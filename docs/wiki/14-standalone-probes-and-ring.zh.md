@@ -13,7 +13,7 @@
 传统的 GPU 内核追踪器（包括早期的共享缓冲方案）往往把所有 warp 的事件写进同一块全局数组，因此每打一次点都要发一条 `ATOMG.ADD` 抢全局下标——成千上万个 warp 同时砸向同一条缓存行，动辄制造数千周期的序列化排队，把原本想测的微秒级内核彻底测歪。
 
 AIKET Standalone 的设计极简却彻底根治了这个问题：
-1. **Per-Warp 独占 Slab**：给每个全局 warp 分配一块互不重叠的定长连续内存，**彻底消灭全局原子操作**；
+1. **Per-Warp 独占 Slab**：在每个 CTA 的线程数是 `32` 的正整数倍这一前提下，给每个全局 warp（`global_tid >> 5`）分配一块互不重叠的定长连续内存，**彻底消灭全局原子操作**（若某个 launch 的每 CTA 线程数不是 `32` 的倍数，相邻 CTA 的尾部 warp 会共享同一个 `global_tid >> 5`，因此当前 Standalone 协议要求每 CTA 线程数为 `32` 的正整数倍，解码器 [decode.py:91](../../aiket/decode.py#L91) 也会显式拒绝非整 warp CTA）；
 2. **双统一寄存器偶对驻留（`0` 个持久 GPR）**：用原内核**完全未触碰**的两对偶数统一寄存器 **`ur_cursor_pair`** 和 **`ur_base_pair`** 分别保存当前 warp 的「写入游标」与「slab 基址」——因为同一 warp 的 32 个线程共享同一套 UR，全内核生命周期不占用任何 1 个 GPR；
 3. **热路径单写者直写**：每个事件站点只需 `ELECT` 选出 1 个活线程，读 32-bit `SR_CLOCKLO`，用 1 条 `LEA` 把 `site_id` 塞进低 6 位，`@P STG.E [RZ.U32 + URcursor]` 直写内存，最后 `UIADD3.64` 把游标 `+8`，**最短仅 5 条指令**！
 
@@ -51,7 +51,7 @@ warp_id 的 slab 基址 = trace_buf + warp_id * slab_bytes
 ```
 
 - **`site_id == 0` 保留为空槽哨兵**：宿主机分配的 `trace_buf` 启动前整块清零，解码器扫到 `tag == 0` 即知该槽位未被写入；因此单个内核最多支持 `MAX_STANDALONE_SITES = 63` 个独立站点（1-based `1..63`）；
-- **时间精度完全无损吗？** `sm_clock32 << 6` 相当于保留了 `SR_CLOCKLO` 的低 **26 位**（`2^26 = 67,108,864` 周期，在 1.5 GHz 下约 **44.7 ms** 才回绕一次）；解码器利用头部 32-bit `entry_sm_clock` 锚点并追踪 26-bit 单调回绕，能把每条记录无损还原成完整时间线（详见第 19 章）；
+- **26-bit 时间戳回绕与解卷边界**：`sm_clock32 << 6` 相当于保留了 `SR_CLOCKLO` 的低 **26 位**（`2^26 = 67,108,864` 周期，在 1.5 GHz 下约 **44.7 ms** 一圈）；解码器利用头部 32-bit `entry_sm_clock` 锚点并按 26-bit 无符号模差单调推进——只要相邻记录或锚点间隔小于一整圈（`< 2^26` 周期），即可唯一还原时间线（若两次相邻记录之间跨过一整圈以上，模数圈数本身存在歧义，此时应插内联 `SYNC` 锚点重新锁定 32-bit 相位，详见 [第 19 章](19-sm-clock-calibration-and-wrap.zh.md)）；
 - **那内联 `SYNC` 锚点（16 字节 = 2 槽）怎么装？** `SYNC` 用来在长内核中途刷新 `(globaltimer64, sm_clock32)` 锚点，占连续 16 字节（见 [standalone.py:446-453](../../aiket/standalone.py#L446-L453)）：
   - `+0x00`：`(sm_clock32 << 6) | site_id`（非零 tag，标识这是 sync 站点）
   - `+0x04`：`globaltimer_lo`（低 32 位）
@@ -74,7 +74,7 @@ warp_id 的 slab 基址 = trace_buf + warp_id * slab_bytes
 
 ### 1. `INIT` 入口探针（`_build_init_words`，[standalone.py:255-325](../../aiket/standalone.py#L255-L325)）
 
-`INIT` 插在原内核 `PC 0x0` 之前，整个内核启动时仅执行一次，做三件事：
+`INIT` 插在原内核 `PC 0x0` 之前，每个进入该内核的 warp 启动时各执行一次（循环回边经 `branch_entry_map[0]` 跳过 `INIT`），做三件事：
 1. **用 Horner 展开算 3D `global_tid`**（`((((ctaid.z * gridDim.y + ctaid.y) * gridDim.x + ctaid.x) * blockDim.z + tid.z) * blockDim.y + tid.y) * blockDim.x + tid.x`），再 `SHF.R.U32.HI >> 5` 得到 `global_warp_id`；
    - **1D CTA 快捷优化（`init_1d_cta`）**：如果 cubin 的 `.nv.info` 声明了 `EIATTR_REQNTID` 且 `blockDim.y == 1`、`blockDim.z == 1`，直接跳过 `tid.z` 和 `tid.y` 两轮乘加，**立省 6 条指令**！
 2. **算 `ur_base_pair` 与 `ur_cursor_pair`**：`R2UR` 把 `warp_id` 搬进 `ur_tmp`，`ULDC.64`/`LDCU.64` 读入追加参数 `trace_buf`，`UIMAD.WIDE.U32` 一步算出 64-bit `ur_base = trace_buf + warp_id * slab_bytes`，`UIADD3.64` 加 `32` 得到 `ur_cursor`；
@@ -96,7 +96,7 @@ warp_id 的 slab 基址 = trace_buf + warp_id * slab_bytes
 > 为什么 `elide_zero_payload` 可以省掉写 `+4` 的第二条 `STG.E`？因为整块 `trace_buf` 启动前已清零，且在 `stop` 模式无回绕覆盖、无 16-byte `SYNC` 错位覆盖的前提下，每个槽位的高 32 位天然永远是 `0`！
 
 其余 3 种形态的精巧设计同样值得一提：
-- **偶数对合并写（`coalesced = True`）**：当站点采集的是奇数编号 GPR payload（如 `R15`）且紧挨着它的偶数搭档 `R14` 恰好空闲时（或者采集 `UR` payload 且有空闲偶对 `r_clk:r_clk+1`），把 `r_clk` 放在偶号 `R14` 上，直接一条 **`STG.E.64 [URcursor + 0], R14`** 把 `(tag, payload)` 8 字节一次性写出，比两条 32-bit `STG.E` 省掉一半写事务！
+- **偶数对合并写（`coalesced = True`）**：当站点采集的是奇数编号 GPR payload（如 `R15`）且紧挨着它的偶数搭档 `R14` 恰好空闲时（或者采集 `UR` payload 且有空闲偶对 `r_clk:r_clk+1`），把 `r_clk` 放在偶号 `R14` 上，用单条 **`STG.E.64 [URcursor + 0], R14`** 把原本两条 32-bit 写合并为一条 64-bit 写！
 - **`UR` payload 零额外 GPR 复用**：非合并路径下，先发 `STG.E.32` 写出 `r_clk`（`tag`），紧接着在 `MOV r_clk, URpayload` 上挂 `wait_mask = 1 << sb_slot`（等前一条 `STG` 抓完 `r_clk` 后原地覆写 `r_clk`！），再发 `STG.E.32 [URcursor + 4], r_clk`——全程依然只需 **1 个免费 GPR**！
 - **7 谓词全活借用（`r_save_pred`）**：入口插 `SEL r_save_pred, RZ, 0x1, !p_guard`，末尾插 `ISETP.NE.AND p_guard, PT, r_save_pred, RZ, PT`（见第 12 章）。
 - **自包含退休**：注意 `wait_mask = 1 << sb_slot` 始终打在探针自己的 `UIADD3.64` 上，**完全不修改原内核的任何一条后续指令**！
@@ -112,13 +112,17 @@ warp_id 的 slab 基址 = trace_buf + warp_id * slab_bytes
 AIKET 的解法漂亮得像编译器后端教科书：
 - **无条件 `EXIT`**：直接在 `EXIT` 前内联 `_build_exit_anchor_words()`，并在原 `EXIT` 指令的 OPEX `wait_mask` 上打入 `1 << sb_slot`；
 - **条件 `@[!]P EXIT`**：**原地改写成 `@[!]P BRA cold_stub`**（且保留原 `EXIT` 的控制字 `stall`/`wait_mask`！），把退出锚点 + 真正的无条件 `EXIT` 全部搬到 `.text` 末尾的冷代码区！于是活跃的 fall-through warp 走过时**零额外退出锚点开销**！
-- **贪心兼容分组去重**：多个条件 `EXIT` 如果共享一组在它们并集 `unavailable` 下都空闲的 `(gt_pair, clk, pred, sb_slot)` 且 `reclaimed` 标志一致，就**合并共用同一个 `cold_stub`**，极大压缩代码体积膨胀（结果记在 `report['deduplicated_cold_exit_stubs']`）。
+- **贪心兼容分组与按机器字去重**：多个条件 `EXIT` 若 `reclaimed` 标志一致，且在取**最小可用 GPR 配额**、**合并 `unavailable` 集合**与**合并占用 scoreboard 槽位**后仍能通过 `_try_exit_resources()` 分配出公共 `(gt_pair, clk, pred, sb_slot)`，就会合并进同一分组；最终生成的冷桩再按完整机器字序列去重，报告中的 `deduplicated_cold_exit_stubs` 等于条件 `EXIT` 站点数减去唯一冷桩数。
 
 ---
 
-## 14.5 `ring` 环形缓冲防溢出模式（无分支 3 指令回绕）
+## 14.5 线性 `stop` 容量前提与 `ring` 无分支环形缓冲模式
 
-在长循环内核里，如果 `capacity` 设小了，默认的 `stop` 模式会在解码时把越界槽位判为溢出（如果真卡写穿还会踩到下一个 warp 的 slab，所以 `stop` 要求预估足够大的 `--capacity`）。而启用 **`--overflow-mode ring`** 后，每个 warp 的记录区变成一个真正的**无分支环形缓冲区**（永远保留最近的 `capacity` 条记录，绝不写穿相邻 warp 的 slab！）：
+首先必须明确默认 **`--overflow-mode stop`** 的精确语义：
+- **设备端并不在达到 `capacity` 时主动停写！** `stop` 模式的探针只做线性 `ur_cursor += 8`（普通 `RECORD` 占 **1 槽**，内联 `SYNC` 占 **2 槽**）；如果运行期单 warp 写入槽数超过 `--capacity`，游标会继续向后写穿并踩到相邻 warp 的 slab（乃至越出整块 `trace_buf`）。因此 `stop` 模式要求用户提前预估足够大的 `--capacity`；
+- 宿主机解码器在 `stop` 模式下最多只扫描前 `capacity` 个槽位，只要 `used >= capacity`（包括恰好写满）即把该 warp 标记为 `overflow` 并提示调大 `--capacity` 或切换 `ring` 模式。
+
+对于迭代次数极长或未知的循环，启用 **`--overflow-mode ring`** 后，每个 warp 的记录区变成一个**设备端无分支环形缓冲区**（绝不写穿相邻 warp 的 slab）：
 
 1. **每条 `RECORD` / `SYNC` 末尾追加 3 条零分支回绕指令**（`_build_ring_wrap_words`，[standalone.py:161-182](../../aiket/standalone.py#L161-L182)）：
    ```text
@@ -126,8 +130,8 @@ AIKET 的解法漂亮得像编译器后端教科书：
    2. UISETP.GE.U32.AND up_ring_tmp, UPT, ur_ring_tmp, ring_limit, UPT # offset >= 32 + 8*C ?
    3. @up_ring_tmp UIADD3.64 ur_cursor, ur_base, 32, URZ              # 若满，游标无分支复位回 +0x20！
    ```
-2. **2-slot `SYNC` 的 1 槽护栏**：当 `overflow_mode == 'ring'` 且存在 `SYNC` 站点时，万一 `SYNC` 恰好从最后一个槽位 `capacity - 1` 开始写 16 字节，高 8 字节会落到 `ring_limit_bytes` 上！因此 [standalone.py:910-912](../../aiket/standalone.py#L910-L912) 自动把 `slab_bytes = ring_limit_bytes + WARP_RECORD_BYTES`（多留 1 个 8 字节护栏槽），确保哪怕最后一条是 16 字节 `SYNC` 也绝不越界！
-3. **`EXIT` 写出 `ring_head_offset`**：退出锚点多发 3 条指令（`UIADD3` 算偏移 → `MOV` 进 `r_clk` → `STG.E.32` 写入 header `+0x1C`），宿主机解码器读到 `+0x1C` 就能精准找到最旧记录的起点，把环状数组无损展开回严格时间序（见第 20 章）。
+2. **关于 1-slot 护栏与 `ring` + `SYNC` 混用边界**：当 `overflow_mode == 'ring'` 且存在 `SYNC` 站点时，[standalone.py:910-912](../../aiket/standalone.py#L910-L912) 会把 `slab_bytes = ring_limit_bytes + WARP_RECORD_BYTES`（多留 1 个 8 字节护栏槽），防止从末槽 `capacity - 1` 起写的 16 字节 `SYNC` 越过 slab 尾部。**但请注意当前格式的一条重要边界**：由于 1 槽 `RECORD` 与 2 槽 `SYNC` 长度不等，若在同一环形缓冲中混用两者且发生回绕覆盖，新的 1 槽 `RECORD` 可能只覆写掉旧 `SYNC` 的前半槽而留下孤立的后半槽，导致解码器把该残留字误当成普通 tag（引发伪事件或 `Unknown site_id`）。因此，**`ring` 模式推荐仅用于全 1-slot `RECORD` 追踪；若需内联 `SYNC` 锚点，请配合足够 `--capacity` 的 `stop` 模式**！
+3. **`EXIT` 写出 `ring_head_offset`**：退出锚点多发 3 条指令（`UIADD3` 算偏移 → `MOV` 进 `r_clk` → `STG.E.32` 写入 header `+0x1C`），宿主机解码器读到 `+0x1C` 即可从最旧槽位起按两段顺序把纯 1-slot 环状数组展开回时间序（详见 [第 20 章](20-compact-binary-pftrace-and-merge.zh.md)）。
 
 ---
 

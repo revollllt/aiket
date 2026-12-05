@@ -12,7 +12,7 @@
 
 第 01 章提到过：只要往 CUDA 源码里加一行内联汇编（或者修改 PTX 重新过一遍 `ptxas`），编译器就会彻底重排指令调度、破坏原有寄存器分配、甚至把 `240` 个寄存器挤爆成 `255` + 局部内存溢出。
 
-要想实现**零调度扰动、零额外寄存器增长（`+0 GPR`）**，唯一干净的办法就是把原 `.cubin` 里的机器指令原封不动保留下来，再在选定的精确 PC 上**直接缝入一小段手搓好的 128-bit SASS 机器字**。
+要想在**保留原 SASS 调度顺序不重编、且不引入显式寄存器扩张时维持静态 `+0 GPR`**，唯一干净的办法就是把原 `.cubin` 里的机器指令原封不动保留下来，再在选定的精确 PC 上**直接缝入一小段手搓好的 128-bit SASS 机器字**。
 
 幸运的是，AIKET Standalone 探针要做的事情极其纯粹——读时钟、算地址、写内存、挪游标——因此它完全不需要实现一整套通用的全指令集汇编器，只需要 [aiket/isa/emit.py](../../aiket/isa/emit.py) 里 **19 个经过 `nvcc`/`nvdisasm` 往返实测校验的精简编码器**就足够覆盖从 `INIT`、`RECORD`、`SYNC`、`EXIT` 到环形缓冲与全谓词借用的全部场景！
 
@@ -34,8 +34,9 @@
 
 高 64 位 hi（bits 64..127，对应 hi 内部偏移 0..63）：
   bits  64..104 (41 bit) : 源操作数 3 Rc / 修饰符 / 特殊寄存器号 / 目的谓词 Pd (hi<<17 即 bit 81..83)
-  bits 105..125 (21 bit) : OPEX 调度控制字（stall / !yield / write_barrier / read_barrier / wait_mask / reuse）
-  bits 126..127 ( 2 bit) : 保留为 0
+  bits 105..125 (21 bit) : OPEX 调度控制字（stall 105..108 / !yield 109 / write_barrier 110..112 /
+                           read_barrier 113..115 / wait_mask 116..121 / reuse 122..125）
+  bits 126..127 ( 2 bit) : 高位保留位（Control.apply() 原样保留不改写）
 ```
 
 注意两条跨指令复用的通用编码规律（可在 [aiket/isa/emit.py](../../aiket/isa/emit.py) 里一眼印证）：
@@ -46,7 +47,7 @@
 
 ## 13.3 最小完备指令集总表（全部 19 个 `encode_*` 函数）
 
-按功能把 [aiket/isa/emit.py](../../aiket/isa/emit.py) 的 19 个编码器与 [aiket/isa/sm90.py](../../aiket/isa/sm90.py#L46-L55) 的 `encode_nop` 归成五大类，每类都带有严格的寄存器范围与偶对齐校验（`check_gpr`、`check_ur`、`check_pred`）：
+按功能把 [aiket/isa/emit.py](../../aiket/isa/emit.py) 的 19 个编码器与 [aiket/isa/sm90.py](../../aiket/isa/sm90.py#L402) 的 `encode_nop` 归成五大类，每类都带有严格的寄存器范围与偶对齐校验（`check_gpr`、`check_ur`、`check_pred`）：
 
 | 类别 | 编码函数 | 产出 SASS 助记符 | 低 12 位 Opcode | 在 AIKET 中的用途 |
 | :--- | :--- | :--- | :---: | :--- |
@@ -72,7 +73,7 @@
 | | `encode_exit` | `[@[!]P] EXIT` | `0x94D` | 冷退出桩末尾的真正 `EXIT` 指令 |
 
 > 特别欣赏 `encode_lea_imm` 与 `encode_stg_ur` 这两颗明珠：
-> - **`LEA Rd, Rclk, site_id, 6`** 一条单周期整数指令同时完成「左移 6 位 + 加上 1-based `site_id`」，省掉单独的 `SHL` + `OR`；
+> - **`LEA Rd, Rclk, site_id, 6`** 用一条 `LEA` 指令同时完成「左移 6 位 + 加上 1-based `site_id`」，省掉单独的 `SHL` + `OR`；
 > - **`@P STG.E [RZ.U32 + URcursor + offset], Rval`** 用 `RZ.U32` 作线程地址、用 64-bit 偶数对 `URcursor` 作统一基址（`hi` 低 8 位填 `ur_base_pair`，`lo` bits `40..63` 填有符号 24-bit 字节偏移），让所有 32 个线程完全不耗费任何 GPR 来保存写缓冲指针！
 
 ---
@@ -84,11 +85,11 @@
 | `ArchSpec` 字段 | SM90（Hopper） | SM120（Blackwell） | 工程影响 |
 | :--- | :---: | :---: | :--- |
 | **`c0_dim_offsets`** | `(0x00, 0x04, 0x08, 0x0C, 0x10)` | `(0x360, 0x364, 0x368, 0x370, 0x374)` | `INIT` 读 `blockDim.xyz`、`gridDim.xy` 的 `c[0x0]` 偏移完全不同 |
-| **`use_ldcu`** | `False`（`ULDC 0x7AB9`，偏移 `<< 40`） | `True`（`LDCU 0x77AC`，偏移 `<< 39` + `0xFF<<24`） | 统一常量加载指令换了新操作码与位移 |
+| **`use_ldcu`** | `False`（`ULDC 0x7AB9`，`(offset >> 2) << 40`） | `True`（`LDCU 0x77AC`，`(offset >> 2) << 39` + `0xFF<<24`） | 统一常量加载指令换了新操作码与位移 |
 | **`max_encodable_ur` / `urz_encoding`** | `62` / `63` | `254` / `255` | SM120 的 UR 编号空间扩到 8-bit，`UIADD3` 的 `URZ` 从 `63` 变成 `255`！ |
 | **`max_scratch_ur`** | `62` | `62`（受 `nvdisasm_ugpr_life_cap=62` 限制） | SM120 上 `nvdisasm --print-life-ranges` 只报告 `UR0..UR62`，因此探针保守限制在 `<= 62` 区间内分配 |
 | **`elect_uses_sm120_encoding`** | `False`（`lo=...3F3F782F`, `hi=0x08000100\|...`） | `True`（`lo=...00FF782F`, `hi=0x03800000\|...`） | SM120 `ELECT` 的源掩码与高位常量不同 |
-| **`dim_load_stall` / `pointer_load_stall` / `stg_wait_stall`** | `1` / `1` / `4` | `2` / `6` / `4` | SM120 `LDCU` 至少需要 6 周期才能被后续 `wait_mask` 观测到；SM90/SM120 `STG` `read_barrier` 需留 `>= 4` 周期再由 `UIADD3.64` 回收 |
+| **`dim_load_stall` / `pointer_load_stall` / `stg_wait_stall`** | `1` / `1` / `4` | `2` / `6` / `4` | SM120 `LDCU` 实测需留 `>= 6` 周期才能被 `wait_mask` 观测到；`STG` `read_barrier` 设保守值 `stg_wait_stall=4`（SM120 隔离实验中 `2` 和 `4` 均零出错） |
 
 > 注意最后一行血泪踩坑记录：`stg_wait_stall = 4` 与 SM120 的 `pointer_load_stall = 6` 并非拍脑袋拍出来的，而是真卡实测发现——如果 `STG` 后只设 `stall=1` 就立刻在下一条统一数据通路指令 `UIADD3.64` 上用 `wait_mask` 等待，硬件流水线可能还没把 `read_barrier` 记进记分牌就被 `UIADD3.64` 冲过去了，进而引发地址自增与源捕获竞态！多留的 3 个 stall 周期完全藏在 LSU 源操作数捕获延迟里，**不增加一条指令**。
 

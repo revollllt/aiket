@@ -13,24 +13,25 @@
 假设我们在原内核的 `0x40` 之前插入了一段 5 条指令（`80 B`）的事件探针，又在内核入口 `0x00` 之前插入了一段 21 条指令（`336 B`）的 `INIT` 探针。新指令流里，每条原指令 `old_pc` 其实对应着**两个截然不同的新地址**：
 
 ```text
-新 .text 布局示意：
-  new_pc = 0x000 .. 0x140 : [INIT 探针 (21 条)]
-  new_pc = 0x150          : [原 0x00 的事件探针（若有）]  ◄── branch_entry_map[0x00] = 0x150（跳过 INIT！）
-  new_pc = 0x1A0          : 原指令 @0x00                ◄── pc_map[0x00]           = 0x1A0
-  ...
-  new_pc = 0x220          : [原 0x40 的事件探针 (5 条)]   ◄── branch_entry_map[0x40] = 0x220
-  new_pc = 0x270          : 原指令 @0x40                ◄── pc_map[0x40]           = 0x270
+新 .text 布局示意（与 15.4 节算例一致：仅在 0x00 前插 21 条 INIT、在 0x40 前插 5 条 RECORD）：
+  new_pc = 0x000 .. 0x140 : [INIT 探针 (21 条 = 0x150 B)]
+  new_pc = 0x150          : 原指令 @0x00                ◄── branch_entry_map[0x00] = pc_map[0x00] = 0x150（跳过 INIT！）
+  new_pc = 0x160 .. 0x180 : 原指令 @0x10 .. @0x30
+  new_pc = 0x190 .. 0x1D0 : [原 0x40 的事件探针 (5 条 = 0x50 B)] ◄── branch_entry_map[0x40] = 0x190
+  new_pc = 0x1E0          : 原指令 @0x40                ◄── pc_map[0x40]           = 0x1E0
   ...
   new_pc = 0x800          : [冷 EXIT 桩 0]              ◄── cold_stub_pcs[0]
-  new_pc = 0x860          : [NOP 对齐填充至 128B 倍数]
+  new_pc = 0x860          : [NOP 填充至 .text 节 alignment 倍数]
 ```
 
-对照看这两张映射表各自管什么（见 [aiket/standalone.py](../../aiket/standalone.py#L1202-L1220)）：
+对照看这两张映射表各自管什么（见 [aiket/standalone.py](../../aiket/standalone.py#L1202-L1220) 与 [aiket/elf.py](../../aiket/elf.py#L336-L390)）：
 
 | 映射表 | 指向的位置 | 谁必须查这张表？ |
 | :--- | :--- | :--- |
-| **`pc_map[old_pc]`** | **原指令本体**的新 PC | 重定位源指令自身的位置（`new_pc`）、ELF 中指向某条特定原指令的属性（如 `EIATTR_COOP_GROUP_INSTR_OFFSETS`、`.debug_line` / 符号偏移等） |
-| **`branch_entry_map[old_pc]`** | **该原指令前的事件探针入口**（若无探针则等于 `pc_map[old_pc]`）；**特例：`branch_entry_map[0] = 16 * len(init_words)`**（严格落在 `INIT` 之后！） | **所有控制流跳转目标**（`BRA`、`BSSY`、`CALL.REL`、返回 PC `MOV`、`BRX` 跳转表、ELF `EIATTR_INDIRECT_BRANCH_TARGETS` 0x34） |
+| **`pc_map[old_pc]`** | **原指令本体**的新 PC | 重定位源指令自身的新位置（`new_pc`）、ELF 中指向某条特定原指令的属性（含 `pc_attributes` 与 `EIATTR_INDIRECT_BRANCH_TARGETS 0x34` 里的源跳转 PC） |
+| **`branch_entry_map[old_pc]`** | **该原指令前的事件探针入口**（若无探针则等于 `pc_map[old_pc]`）；**特例：`branch_entry_map[0] = 16 * len(init_words)`**（严格落在 `INIT` 之后！） | **所有控制流跳转目标**（`BRA`、`BSSY`、`CALL.REL`、返回 PC `MOV`、`BRX` 跳转表、ELF `EIATTR 0x34` 目标列表以及 `.text` 内子函数符号偏移） |
+
+> 注：`.debug_line` 等调试段及其对应重定位节会在 `container.replace_text()` 时被清空（见 [第 04 章](04-cubin-elf-and-params.zh.md)），不通过 `pc_map` 逐行重写。
 
 想一想为什么跳转目标必须查 `branch_entry_map` 而不是 `pc_map`：
 1. 如果循环回边跳往 `0x40`，而 `0x40` 处插了一个事件探针，查 `branch_entry_map[0x40]` 就能保证**每次循环跳回 `0x40` 都会先踩中探针，再执行原指令**；若误查 `pc_map[0x40]`，探针就只会被首次顺序进入时踩中一次，后面全漏掉了！
@@ -42,15 +43,15 @@
 
 新流排好后，[aiket/standalone.py](../../aiket/standalone.py#L1225-L1265) 逐条扫描原指令，按 4 种控制流分类重定位（全部实现在 [aiket/isa/sm90.py](../../aiket/isa/sm90.py#L91-L224)）：
 
-### 类别 1：直接分支 `BRA`（`0x947` / `0x547` / `0x348`）与收敛点 `BSSY`（`0x945`）
+### 类别 1：直接分支 `BRA` / `BRA.U` / `WARPSYNC.COLLECTIVE`（`0x947` / `0x547` / `0x348`）与收敛点 `BSSY`（`0x945`）
 
-所有 PC 相对跳转的硬件计算基准都是**下一条指令地址 `new_pc + 16`**，所以通用位移都是：
+所有 PC 相对跳转的硬件计算基准都是**下一条指令地址 `new_pc + 16`**，所以通用位移都是（重定位前会严格检查 `old_pc`、`new_pc`、`new_target` 全部 16 字节对齐且位移不越界）：
 
 $$\text{displacement} = \text{new\_target} - \text{new\_pc} - 16$$
 
 区别在于两者的位域编码方式：
 - **`BSSY`（`0x945`）**：直接把有符号 **32-bit 字节位移** 塞进 bits `32..63`（范围 `[-2 GiB, +2 GiB)`）；
-- **`BRA` / `BRA.U` / `EXIT`-to-cold-stub（`0x947`, `0x547`, `0x348`）**：把位移除以 4 得到有符号 **56-bit 字（4-byte）位移 `encoded = displacement // 4`**，再拆成两段拼接写回：
+- **`BRA`（`0x947`，冷 `EXIT` 桩改写也使用此编码）、`BRA.U`（`0x547`）、`WARPSYNC.COLLECTIVE`（`0x348`）**：把位移除以 4 得到有符号 **56-bit 字（4-byte）位移 `encoded = displacement // 4`**，再拆成两段拼接写回：
   - 低 8 位 `encoded & 0xFF` 写入 bits `16..23`；
   - 高 48 位 `(encoded >> 8)` 写入 bits `34..81`（横跨 `lo` 与 `hi`！）。
 
@@ -75,21 +76,21 @@ $$\text{displacement} = \text{new\_target} - \text{new\_pc} - 16$$
 ```
 
 把整段指令拉长后，这三条必须**步调完全一致**地重定位：
-1. **`CALL.REL.NOINC`（`0x944`）**：调用 `relocate_call_rel(word, old_pc, new_pc, branch_entry_map[target])`（与 `BRA` 同样的 56-bit 拆分位移编码，并自带往返断言）；
-2. **`MOV Rd, imm32`（`0x802`）**：由 `_plan_call_rel_returns()`（[standalone.py:678-726](../../aiket/standalone.py#L678-L726)）在每条 `CALL.REL.NOINC` 之前最多回扫 16 条同基本块指令（遇到非 `fallthrough` 或真正的非顺序 `branch_targets` 即停），**要求找到且仅找到 1 条无谓词 `MOV imm32` 且立即数正好等于 `row.pc + 16`**（找到 0 条或多条直接 fail-closed 报错！），然后调用 `relocate_mov_imm32()` 把 bits `32..63` 的旧返回 PC 替换成 **`branch_entry_map[old_ret_pc]`**；
-3. **`RET.REL.NODEC`（`0x950`）**：调用 `relocate_ret_rel(word, old_pc, new_pc, 0)`，使其 PC 相对基址依然准确指回内核起点 **`0x0`**，于是运行期 `0x0 + R10 = branch_entry_map[old_ret_pc]` 精确返回！
+1. **`CALL.REL.NOINC`（`0x944`）**：调用 `relocate_call_rel(word, old_pc, new_pc, branch_entry_map[target])`（与 `BRA` 同样的 56-bit 拆分位移编码，并自带往返校验）；
+2. **`MOV Rd, imm32`（`0x802`）**：当前 `_plan_call_rel_returns()`（[standalone.py:678-726](../../aiket/standalone.py#L678-L726)）采用的是**局部同块模式匹配**——在每条 `CALL.REL.NOINC` 之前最多回扫 16 条指令（遇到非 `fallthrough` 或非顺序 `branch_targets` 即停），要求找到且仅找到 1 条无谓词 `MOV imm32` 且立即数正好等于 `row.pc + 16`（找到 0 条或多条则直接 fail-closed 报错），随后调用 `relocate_mov_imm32()` 把 bits `32..63` 替换成 **`branch_entry_map[old_ret_pc]`**（注：这基于 `nvcc` 标准的紧邻立即数物化惯例，未做跨函数到 `RET` 源寄存器的完整定值流证明）；
+3. **`RET.REL.NODEC`（`0x950`）**：调用 `relocate_ret_rel(word, old_pc, new_pc, 0)`（前置检查原 `RET` 基址为 `0` 且自带往返校验），使其 PC 相对基址依然准确指回内核起点 **`0x0`**，于是运行期 `0x0 + R10 = branch_entry_map[old_ret_pc]` 精确返回！
 
 ### 类别 3：间接跳转 `BRX`（`0x949`）+ `.nv.constant2.<kernel>` 跳转表重写
 
 `switch-case` 或状态机在 SASS 里会编译成间接跳转 `BRX R_off, base`：硬件运行期算出目标 `target = runtime_base + R_off`，而 `R_off` 往往刚从内核专属的常量段 `.nv.constant2.<kernel>` 里通过 `LDC R_off, c[0x2][Ridx + table_off]` 查表读出！
 
-盲目重定位 `BRX` 极易把内核跳飞，因此 `_plan_brx_jump_tables()`（[standalone.py:591-665](../../aiket/standalone.py#L591-L665)）在动刀前强加了 **6 重 fail-closed 准入校验**：
-1. **指令形态白名单**：`brx_base()` 只放行无 `INC`/`DEC`、无显式谓词、bit 33 为 0、且使用偶号 GPR 对的常规 `0x949` `BRX`（`BRXU`/`JMX`/`JMXU`/`CAL` 全部拒绝）；
+盲目重定位 `BRX` 极易把内核跳飞，因此 `_plan_brx_jump_tables()`（[standalone.py:591-665](../../aiket/standalone.py#L591-L665)）在动刀前执行了 **6 项静态准入核验**：
+1. **指令形态白名单**：`brx_base()`（[sm90.py:123-138](../../aiket/isa/sm90.py#L123-L138)）只放行 opcode `0x949`、bits `32..33 == 0`、bits `85..86 == 0`、bits `87..90 == 7`（无显式谓词）、且索引源寄存器为偶号且 `< 254` 的常规 `BRX`（`BRXU`/`JMX`/`JMXU`/`CAL` 全部拒绝）；
 2. **存在干净的 `.nv.constant2.<kernel>` 段**：段必须存在且不含任何 ELF 重定位表（`not container.constant2_has_relocations`）；
 3. **存在 `EIATTR_INDIRECT_BRANCH_TARGETS`（`0x34`）声明**：ELF 元数据必须明确列出该 `BRX` 的全部合法目标 PC；
-4. **同基本块 `LDC c[0x2]` 溯源**：在 `BRX` 前最多 16 条同基本块指令里，必须找到定义 `R_target` 的 `LDC R_target, c[0x2][Ridx + table_offset]`（若被其他指令改写或没找到，直接拒绝）；
-5. **表内容与 `EIATTR 0x34` 逐项闭环核对**：按 `len(targets)` 从 `c[0x2] + table_offset` 解出有符号 32-bit 整数数组 `raw_entries`，验证 **`{old_base + e for e in raw_entries} == set(declared_targets)`**——哪怕差一个目标都绝不放行！
-6. **无冲突重写**：重定位时让 `BRX` 的运行期基址保持 `new_base = plan.old_base`（调用 `relocate_brx(word, old_pc, new_pc, new_base)` 修正 `BRX` 自身的 PC 相对位移），同时把 `.nv.constant2` 里每个表项重写为 **`branch_entry_map[old_target] - new_base`**，再经 `container.rewrite_constant2_words()` 写回 ELF！
+4. **局部 `LDC c[0x2]` 溯源**：在 `BRX` 前最多 16 条同基本块指令里按 `C2_TABLE_LOAD_RE` 扫描加载 `R_target` 的 `LDC R_target, c[0x2][Ridx + table_offset]`（若中途被其他指令改写或未找到则拒绝；注：这是面向标准 `nvcc` 跳表序列的局部模式检查，未对跨基本块入边或 64-bit 高半符号扩展做全路径数据流证明）；
+5. **表内容与 `EIATTR 0x34` 静态集合核对**：按 `len(targets)` 从 `c[0x2] + table_offset` 解出有符号 32-bit 整数数组 `raw_entries`，验证 **`{old_base + e for e in raw_entries} == set(declared_targets)`**；
+6. **无冲突重写与范围校验**：重定位时让 `BRX` 的运行期基址保持 `new_base = plan.old_base`（调用 `relocate_brx(word, old_pc, new_pc, new_base)` 修正 `BRX` 自身的 PC 相对位移并往返校验），同时把 `.nv.constant2` 里每个表项重写为 **`branch_entry_map[old_target] - new_base`**（校验每个新偏移都在有符号 `int32` 范围内且 16 字节对齐），再经 `container.rewrite_constant2_words()` 写回 ELF！
 
 ---
 
@@ -97,10 +98,10 @@ $$\text{displacement} = \text{new\_target} - \text{new\_pc} - 16$$
 
 指令流全部重定位完毕并追加冷 `EXIT` 桩之后，[aiket/standalone.py](../../aiket/standalone.py#L1266-L1297) 还要做最后 4 步收尾，缺一步都会被 CUDA 驱动拒载：
 
-1. **`.text` 128 字节对齐补 `NOP`**：SM90 / SM120 的 `.text` 节对齐要求为 128 字节（`8` 条 16 字节指令）。追加冷桩后如果总指令数不是 `text_align_slots` 的整数倍，末尾自动补足 `encode_nop(Control(stall=1, yield_flag=False))`；
+1. **`.text` 按输入节 `alignment` 补齐 `NOP`**：按输入 `.text.<kernel>` 节的 `alignment`（SM90 / SM120 通常为 128 字节 = `8` 条 16 字节指令）计算 `text_align_slots = max(1, alignment // 16)`，追加冷桩后若不足整数倍则末尾补足 `encode_nop(Control(stall=1, yield_flag=False))`；
 2. **静态寄存器数更新（仅当 `extra_registers > 0`）**：在全局 `.nv.info` 段里定位 `EIATTR_REGCOUNT (0x2F)` 且符号索引匹配本内核的记录，更新为 `target_register_count`（同时第 04 章提过的 ELF 节头 `sh_info` 高 8 位同步由 `container` 处理）；
-3. **`container.replace_text(new_text, pc_map, entry_map=branch_entry_map)`**：把第 04 章讲过的所有 PC 相关 ELF 属性一次性重映射（`EIATTR_INDIRECT_BRANCH_TARGETS 0x34` 等跳转目标用 `branch_entry_map`，指令本体偏移用 `pc_map`），并同步更新内核符号 `st_size` 与所有后续节偏移；
-4. **二次解析与 `nvdisasm` 往返验收**：立即调用 `Cubin.parse(output_bytes, kernel)` 自检新 ELF 结构完整；外层 `optimize_standalone()` 还会把生成的 `.cubin` 喂给 `nvdisasm --no-dataflow` 做一遍原生反汇编验收，确保没有任何非法编码或截断。
+3. **`container.replace_text(new_text, pc_map, entry_map=branch_entry_map)`**：把 [第 04 章](04-cubin-elf-and-params.zh.md) 讲过的所有 PC 相关 ELF 属性一次性重映射（`EIATTR 0x34` 目标列表与 `.text` 子函数符号用 `branch_entry_map`，原指令本体偏移与 `0x34` 源 PC 用 `pc_map`），并同步更新内核符号 `st_size` 与所有后续节偏移；
+4. **二次解析与 `nvdisasm` 反汇编验收**：立即调用 `Cubin.parse(output_bytes, kernel)` 自检新 ELF 结构完整；外层 `optimize_standalone()` 还会把生成的 `.cubin` 喂给 `nvdisasm --no-dataflow` 做反汇编层面的编码/截断验收（加载与运行期语义仍需真卡验证）。
 
 ---
 
@@ -108,7 +109,7 @@ $$\text{displacement} = \text{new\_target} - \text{new\_pc} - 16$$
 
 > 运行前提：从仓库根目录执行，Python `>= 3.10`。
 
-模拟一次真实的二进制拼接重定位：原内核在 `0x00..0x60` 之间插进了 21 条 `INIT` 指令（`0x150` 字节）并在 `0x40` 前插进了 5 条 `RECORD` 指令（`0x50` 字节）。我们用 AIKET 的 5 个真实重定位函数对 `BRA`、`BSSY`、`CALL.REL.NOINC` + `MOV imm32` + `RET.REL.NODEC` 与 `BRX` 逐一重定位，并反向解码验证所有目标毫厘不差：
+用 AIKET 的 5 个底层位域重定位函数，演示在 `0x00` 前插 21 条 `INIT`（`0x150` B）、在 `0x40` 前插 5 条 `RECORD`（`0x50` B）后，对 `BRA`、`BSSY`、`CALL.REL.NOINC` + `MOV imm32` + `RET.REL.NODEC` 与 `BRX` 逐一重定位并反向解码往返验证：
 
 ```python
 from aiket.isa import Control
