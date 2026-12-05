@@ -462,6 +462,24 @@ class StandaloneTests(unittest.TestCase):
             [0x20],
         )
 
+    def test_window_shift_ignores_sequential_fallthrough_edges(self) -> None:
+        """Non-branch fallthrough edges must not populate branch_targets and block ±window_shift."""
+        from aiket.flow import control_flow
+        from aiket.isa.sm90 import Instruction
+        from aiket.standalone import _non_fallthrough_targets, _observation_safe_window_pcs
+
+        rows = [
+            Instruction(0x00, 0, 'NOP', frozenset(), frozenset(), None, None, 'fallthrough', 'NOP'),
+            Instruction(0x10, 0, 'FADD R2, R2, R3', frozenset({'R2', 'R3'}), frozenset({'R2'}), None, None, 'fallthrough', 'FADD'),
+            Instruction(0x20, 0, 'NOP', frozenset(), frozenset(), None, None, 'fallthrough', 'NOP'),
+            Instruction(0x30, 0, 'EXIT', frozenset(), frozenset(), None, None, 'exit', 'EXIT'),
+        ]
+        by_pc = {r.pc: r for r in rows}
+        successors = control_flow(rows)
+        branch_targets = _non_fallthrough_targets(by_pc, successors)
+        self.assertEqual(branch_targets, set())
+        self.assertEqual(_observation_safe_window_pcs(0x10, by_pc, branch_targets, set(), None, 3), [0x10, 0x20, 0x00, 0x30])
+
     def test_ring_buffer_encoders_and_wrapped_decode(self) -> None:
         """Verify M4 ring-buffer SM90 encoders and chronological circular unrolling in decode."""
         from aiket.show import format_trace_summary

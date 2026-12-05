@@ -552,7 +552,7 @@ def _unbarriered_pre_exit_reads(rows: Sequence[Instruction], exit_index: int, ma
     registers before the unbarriered memory instruction captures them.
     """
     protected: set[str] = set()
-    stop_flows = {'branch', 'exit', 'call', 'ret'}
+    stop_flows = {'branch', 'exit', 'call', 'ret', 'call_rel', 'ret_rel'}
     low = max(0, exit_index - max_scan)
     for idx in range(exit_index - 1, low - 1, -1):
         prev = rows[idx]
@@ -665,6 +665,19 @@ def _plan_brx_jump_tables(
     return plans
 
 
+def _non_fallthrough_targets(
+    by_pc: Mapping[int, Instruction],
+    successors: Mapping[int, tuple[int, ...]],
+) -> set[int]:
+    """Return PCs targeted by any non-fallthrough CFG edge."""
+    return {
+        target
+        for src_pc, targets in successors.items()
+        for target in targets
+        if target != src_pc + 16 or by_pc[src_pc].flow != 'fallthrough'
+    }
+
+
 def _plan_call_rel_returns(
     rows: Sequence[Instruction],
     successors: Mapping[int, set[int]],
@@ -685,7 +698,7 @@ def _plan_call_rel_returns(
     else:
         pass
     by_pc = {row.pc: row for row in rows}
-    branch_targets = {target for targets in successors.values() for target in targets}
+    branch_targets = _non_fallthrough_targets(by_pc, successors)
     mov_map: dict[int, int] = {}
     for row in call_rows:
         old_ret_pc = row.pc + 16
@@ -935,7 +948,7 @@ def splice_standalone_sm_clock(
     # 2. Build per-site SM-clock RECORD probes in original order (with optional
     #    observation-preserving ±window_shift fallback on saturated PCs).
     unbarriered_writes = _unbarriered_async_writes(rows, successors)
-    branch_targets = {target for targets in successors.values() for target in targets}
+    branch_targets = _non_fallthrough_targets(by_pc, successors)
     site_reports: list[dict[str, object]] = []
     window_shifted_sites = 0
     for index, site in enumerate(sites):
