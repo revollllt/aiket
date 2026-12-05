@@ -70,7 +70,7 @@ if control.write_barrier < 6:
 ```
 
 牢记四条铁律：
-1. **只有无谓词指令的 `wait_mask` 能释放号牌**：如果指令是 `@P0 FADD`（带谓词）且设了 `wait_mask = 0x1`，`P0 == False` 的路径并不会停下来等 `SB0`，因此 `released = 0`，必须保守保留 `SB0` 上的所有锁定！
+1. **带谓词的 `wait_mask` 按保守规则不释放号牌**：在静态分析模型中，如果指令是 `@P0 FADD`（带谓词）且设了 `wait_mask = 0x1`，由于 `P0 == False` 路径上的状态无法静态证明已释放，分析器统一令 `released = 0`，保守保留 `SB0` 上的全部锁定。
 2. **逻辑重写绝不能释放硬件锁定**：即使中间有另一条指令往 `R8` 写了新值，只要没经过无谓词 `wait_mask`，之前 `LDG` 在 `SB0` 上对 `R8` 的硬件写锁依然存在。
 3. **汇合点与回边取并集**：任意一条路径可能还没等完，汇合后都继续锁住。
 4. **严格准入校验**：`pending_register_holds()` 先检查每条指令都属于已知的 `ordinary`、`{'HGMMA', 'QGMMA'}` 或 `asynchronous` 白名单（否则抛 `UnsupportedStaticDecodeError`），并明确拒绝 `HGMMA`/`QGMMA` 占用普通 `SB0..SB5` 槽位（张量指令有自己独立的 `gsb0` 管线！）。
@@ -107,12 +107,12 @@ Hopper（SM90）的 Warpgroup 异步张量指令（`HGMMA` / `QGMMA`）**不走�
                                               也会破坏 0x10 刚建好的 WARPGROUP.ARRIVE 栅栏！
 ```
 
-为什么危险？即使 `0x30` 是一条初始化型 `HGMMA`（逻辑活性分析认为 `R24..R55` 在 `0x20` 是**死的**），NVIDIA Hopper 硬件规约要求：**凡是在 `HGMMA` 之前被标量管线写过的累加器寄存器，中间必须经过 `WARPGROUP.ARRIVE` 栅栏才能交给张量管线！** 如果探针插在 `WARPGROUP.ARRIVE` **之后**、`HGMMA` **之前**借用了 `R24`，就等于绕过栅栏偷偷写了累加器！
+为什么危险？即使 `0x30` 是一条初始化型 `HGMMA`（源累加器为 `RZ`，逻辑活性分析认为 `R24..R55` 在 `0x20` 是**死的**），NVIDIA Hopper 硬件规约要求：**在向异步 `HGMMA`/`QGMMA` 交付寄存器访问前，前面所有对这些寄存器（包括累加器 GPR 以及寄存器 A 片段 GPR）的标量写操作都必须位于 `WARPGROUP.ARRIVE` 栅栏之前！** 如果探针插在 `WARPGROUP.ARRIVE` **之后**、`HGMMA` **之前**借用了 `R24`（或寄存器 A 片段中的任意 GPR），就等于绕过栅栏偷偷改写了张量管线即将访问的寄存器！
 
 AIKET 的解法干净利落——`tensor_fence_uses()` 跑一个**反向不动点**：
-- 遇到任何 `HGMMA` / `QGMMA`，把其读写的所有 `R*` 寄存器全部加入 `future[pc]`；
+- 遇到任何 `HGMMA` / `QGMMA`，把其读写的全部 `R*` 寄存器（累加器与寄存器 A 片段 GPR）都加入 `future[pc]`；
 - 逆向传播，**只在遇到无谓词 `WARPGROUP.ARRIVE` 时清空 `incoming = frozenset()`**（注意：`WARPGROUP.DEPBAR.LE` 不会清空它！）；
-- 于是介于 `WARPGROUP.ARRIVE` 和 `HGMMA` 之间的每一个 PC，都会自动把该 `HGMMA` 的全部累加器 GPR 纳入禁用集合，完整保留原内核的栅栏语义，不需要额外插任何新栅栏！
+- 于是介于 `WARPGROUP.ARRIVE` 和 `HGMMA` 之间的每一个 PC，都会自动把该 `HGMMA` 访问的全部 GPR 纳入禁用集合，完整保留原内核的栅栏语义，不需要额外插任何新栅栏！
 
 ---
 
@@ -123,14 +123,14 @@ AIKET 的解法干净利落——`tensor_fence_uses()` 跑一个**反向不动�
 1. **无写屏障的异步加载（`_unbarriered_async_writes`）**：
    编译器有时在内核序言里发出一条死加载，例如 `LDC R1, c[0x0][0x37c]`，因为后面没人读 `R1`，`ptxas` 懒得给它挂写屏障（`write_barrier = 7`）。结果逻辑活性说 `R1` 是死的、scoreboard 也说 `R1` 没锁——但真卡上如果常量缓存未命中，几百周期后回来的数据依然会异步砸进 `R1`！
    因此 `_unbarriered_async_writes()` 前向追踪所有 `UNBARRIERED_ASYNC_LOAD_FAMILIES`（`LDC`/`LDCU`/`ULDC`/`LD`/`LDG`/`LDS`/`LDL`/`LDSM`/`ATOM*`）且 `write_barrier >= 6` 的写目的寄存器，**一直保持禁用，直到遇到一条无谓词的原指令读过该寄存器**（证明其值已就绪）。
-2. **`EXIT` 前无读屏障的内存写（`_unbarriered_pre_exit_reads`）**：
-   内核最后几条 `STG`/`STS`/`ATOM` 紧贴着 `EXIT` 时，`nvcc` 经常不给它们挂 `read_barrier`（置 `7`），因为硬件执行 `EXIT` 本身就会排空所有在途内存操作。但 AIKET 需要在 `EXIT` 前插一段 Exit Anchor 探针！如果探针借用了那条 `STG` 的地址或数据寄存器，就会在 LSU 还没取走数据前把它们覆写掉！因此 `_unbarriered_pre_exit_reads()` 从每个 `EXIT` 最多向前扫描 16 条指令（遇到分支/屏障即停），把所有 `read_barrier == 7` 的内存指令源寄存器加入退出探针的保护集合。
+2. **`EXIT` 前无读屏障的内存指令（`_unbarriered_pre_exit_reads`）**：
+   内核最后几条 `STG`/`STS`/`ATOM` 紧贴着 `EXIT` 时，`nvcc` 经常不给它们挂 `read_barrier`（置 `7`），因为硬件执行 `EXIT` 时会排空在途内存操作。但 AIKET 需要在 `EXIT` 前插一段 Exit Anchor 探针！如果探针借用了那条 `STG` 的地址或数据寄存器，就可能在 LSU 取走源操作数之前把它们覆写掉。为此，`_unbarriered_pre_exit_reads()` 实现为一个保守的**最多 16 条指令的线性向后回扫**：遇到屏障族（`BAR`/`BSYNC`/`MEMBAR`/`FENCE`/`WARPGROUP`/`SYNCS` 等）或控制流标签（`branch`/`exit`/`call`/`ret`/`call_rel`/`ret_rel`）即停止，将回扫窗口内所有未设 `read_barrier`（`>= 6`）的内存指令源寄存器加入 `EXIT` 站点的保护集合。注意这属于面向 `EXIT` 锚点的保守局部回扫，并不依赖全局基本块切分或通用硬件退休模型。
 
 ---
 
 ## 11.6 汇总：Standalone 拼接器的六路 `unavailable` 物理禁用并集
 
-现在打开 [aiket/standalone.py](../../aiket/standalone.py#L960-L967)，这 8 行代码就是整个 Part 3 前四章所有静态分析的大会师：
+现在打开 [aiket/standalone.py](../../aiket/standalone.py#L973-L980)，这 8 行代码就是整个 Part 3 前四章所有静态分析的大会师：
 
 ```python
 unavailable = (
@@ -151,17 +151,18 @@ unavailable = (
 
 > 运行前提：从仓库根目录执行，Python `>= 3.10`。
 
-构造一段 6 条指令的 Hopper 微型内核，同时塞入三种硬件冒险：
+构造一段 6 条指令的 Hopper 微型内核，同时塞入三种硬件冒险，并且故意让 `HGMMA` 使用 **`RZ` 作为累加器源**（初始化型累加——因此 `R24` 在 `0x20` 上**逻辑已死**，不在 `live[0x20]` 里！）：
 - `0x00`：`LDG.E R8, [R4.64]` 挂 **`write_barrier = SB0`**；
-- `0x10`：`WARPGROUP.ARRIVE`（释放前面的 `tensor_fence_uses`）；
-- `0x20`：`NOP`（无等待——此时 `R8` 仍被 `SB0` 锁住，且 `R24..R55` 被后续 `0x30` 的 `HGMMA` 经 `tensor_fence_uses` 保护！）；
-- `0x30`：`HGMMA.64x64x16.F32.BF16 R24, gdesc[UR4], R24, !UPT, gsb0`（提交 `R24..R55` 与 `UR4..UR7` 到 `committed`）；
+- `0x10`：`WARPGROUP.ARRIVE`（截断来自 `0x30` 的反向 `tensor_fence_uses`）；
+- `0x20`：`NOP`（无等待——此时 `R24` **逻辑已死**，但依然被 `0x30` 的 `HGMMA` 经 `tensor_fence_uses` 死死锁住，且 `R8` 被 `SB0` 锁住！）；
+- `0x30`：`HGMMA.64x64x16.F32.BF16 R24, gdesc[UR4], RZ, !UPT, gsb0`（不读旧 `R24`，提交 `R24..R55` 与 `UR4..UR7` 到 `committed`）；
 - `0x40`：`WARPGROUP.DEPBAR.LE gsb0, 0x0` 并附带 **`wait_mask = 1 << 0`（等 `SB0`）**；
 - `0x50`：`EXIT`（所有锁彻底释放！）。
 
-运行并观察每个 PC 的物理保护集合演变：
+运行并对照每个 PC 上的逻辑活性（`R24 in live`）与物理保护集合：
 
 ```python
+from aiket.flow import register_liveness
 from aiket.hazards import pending_register_holds, pending_tensor_holds, tensor_fence_uses
 from aiket.isa import Control
 from aiket.operands import decode_register_instruction
@@ -173,11 +174,12 @@ rows = [
     decode_register_instruction(0x00, make_word(Control(stall=1, yield_flag=False, write_barrier=0)), "LDG.E R8, [R4.64]"),
     decode_register_instruction(0x10, make_word(Control(stall=1, yield_flag=False)), "WARPGROUP.ARRIVE"),
     decode_register_instruction(0x20, make_word(Control(stall=1, yield_flag=False)), "NOP"),
-    decode_register_instruction(0x30, make_word(Control(stall=1, yield_flag=False)), "HGMMA.64x64x16.F32.BF16 R24, gdesc[UR4], R24, !UPT, gsb0"),
+    decode_register_instruction(0x30, make_word(Control(stall=1, yield_flag=False)), "HGMMA.64x64x16.F32.BF16 R24, gdesc[UR4], RZ, !UPT, gsb0"),
     decode_register_instruction(0x40, make_word(Control(stall=1, yield_flag=False, wait_mask=1 << 0)), "WARPGROUP.DEPBAR.LE gsb0, 0x0"),
     decode_register_instruction(0x50, make_word(Control(stall=1, yield_flag=False)), "EXIT"),
 ]
 
+live = register_liveness(rows)
 sb = pending_register_holds(rows)
 th = pending_tensor_holds(rows)
 tf = tensor_fence_uses(rows)
@@ -185,22 +187,22 @@ tf = tensor_fence_uses(rows)
 for r in rows:
     pc = r.pc
     sb_w = sorted(sb[pc].writes)
-    print(f"{pc:#04x} ({r.opcode:24s}) | sb_writes={sb_w} | tensor_comm={len(th[pc].committed):2d} | fence_gprs={len(tf[pc]):2d}")
+    print(f"{pc:#04x} ({r.opcode:24s}) | R24_live={str('R24' in live[pc]):5s} | sb_writes={sb_w} | tensor_comm={len(th[pc].committed):2d} | fence_gprs={len(tf[pc]):2d}")
 ```
 
 预期输出：
 
 ```text
-0x00 (LDG.E                   ) | sb_writes=[] | tensor_comm= 0 | fence_gprs= 0
-0x10 (WARPGROUP.ARRIVE        ) | sb_writes=[(0, 'R8')] | tensor_comm= 0 | fence_gprs= 0
-0x20 (NOP                     ) | sb_writes=[(0, 'R8')] | tensor_comm= 0 | fence_gprs=32
-0x30 (HGMMA.64x64x16.F32.BF16 ) | sb_writes=[(0, 'R8')] | tensor_comm= 0 | fence_gprs=32
-0x40 (WARPGROUP.DEPBAR.LE     ) | sb_writes=[(0, 'R8')] | tensor_comm=36 | fence_gprs= 0
-0x50 (EXIT                    ) | sb_writes=[] | tensor_comm= 0 | fence_gprs= 0
+0x00 (LDG.E                   ) | R24_live=False | sb_writes=[] | tensor_comm= 0 | fence_gprs= 0
+0x10 (WARPGROUP.ARRIVE        ) | R24_live=False | sb_writes=[(0, 'R8')] | tensor_comm= 0 | fence_gprs= 0
+0x20 (NOP                     ) | R24_live=False | sb_writes=[(0, 'R8')] | tensor_comm= 0 | fence_gprs=32
+0x30 (HGMMA.64x64x16.F32.BF16 ) | R24_live=False | sb_writes=[(0, 'R8')] | tensor_comm= 0 | fence_gprs=32
+0x40 (WARPGROUP.DEPBAR.LE     ) | R24_live=False | sb_writes=[(0, 'R8')] | tensor_comm=36 | fence_gprs= 0
+0x50 (EXIT                    ) | R24_live=False | sb_writes=[] | tensor_comm= 0 | fence_gprs= 0
 ```
 
 细看 `0x10 → 0x20 → 0x40 → 0x50` 这四行，整个 GPU 异步物理世界一览无余：
-- `0x10` 是 `WARPGROUP.ARRIVE`，成功截断了来自 `0x30` 的反向栅栏保护（`fence_gprs = 0`），而 `0x20` 位于栅栏之后、`HGMMA` 之前，立刻锁住了整整 `32` 个累加器 GPR（`R24..R55`）；
+- 在 `0x20`，**`R24_live = False`**（逻辑上已死），但因为 `0x20` 位于 `WARPGROUP.ARRIVE` 之后、`HGMMA` 之前，`fence_gprs = 32` 依然把 `R24..R55` 牢牢保护起来；而 `0x10`（`WARPGROUP.ARRIVE` 本身）成功截断了反向传播（`fence_gprs = 0`）；
 - `0x40` 之前：`R8` 被 `SB0` 锁住、`36` 个张量操作数（32 个 GPR + `UR4..UR7`）被 `committed` 锁住；
 - 跨过无谓词的 `0x40`（`WARPGROUP.DEPBAR.LE gsb0, 0x0` + `wait_mask=0x1`）后，`0x50` 处全部物理锁干净归零！
 

@@ -70,7 +70,7 @@ IN(pc)   = reads(pc) ∪ (OUT(pc) - KILL(pc))           （本指令要读的，
 
 ## 10.3 多轮不动点手推演：为什么循环必须算多遍？
 
-对于没有循环的直线或 `if/else` 代码，按 `reversed(instructions)` 从出口往入口扫一遍就能算完。**但只要图里出现一条向后的循环回边，一遍逆序扫描是不够的！**
+只要图中每条后继边的目标 PC 都大于当前 PC（无任何指向更低 PC 的边），按 `reversed(instructions)` 从出口往入口扫一遍就能算完。**但只要图里出现向低地址的边（最常见的是循环回边，或编译器重排后的基本块），一遍逆序扫描是不够的！**
 
 我们拿一个 6 条指令的真实小循环逐轮手推一遍（循环体在 `0x10..0x40`，`0x40` 跳回 `0x10`）：
 
@@ -122,13 +122,13 @@ IN(pc)   = reads(pc) ∪ (OUT(pc) - KILL(pc))           （本指令要读的，
 
 ## 10.4 AIKET 实战中的两个关键工程细节
 
-懂了标准教科书算法后，看 [aiket/standalone.py](../../aiket/standalone.py#L856-L915) 里两个直接关系到真卡正确性的实战处理：
+懂了标准教科书算法后，看 [aiket/standalone.py](../../aiket/standalone.py#L869-L928) 里两个直接关系到真卡正确性的实战处理：
 
 ### 细节 1：先把站点的 Payload 寄存器注入 `reads`，再算活性！
 
 假设你在 `0x30` 插了一个探针记录 `payload_register = R14`，而业务代码在 `0x30` 之后再也不读 `R14` 了。如果直接对原内核跑 `register_liveness()`，`live[0x30]` 里会不含 `R14`——随后探针选临时寄存器时就可能把 `R14` 挑出来当 `r_clk`，一写时间戳就把待记录的 payload 给覆盖了！
 
-因此 [aiket/standalone.py](../../aiket/standalone.py#L873-L875) 在跑活性分析前，先把每个观测站点的 `payload_register` / `payload_ur` 并入对应 `row.reads`：
+因此 [aiket/standalone.py](../../aiket/standalone.py#L886-L888) 在跑活性分析前，先把每个观测站点的 `payload_register` / `payload_ur` 并入对应 `row.reads`：
 
 ```python
 live = register_liveness([
@@ -137,17 +137,17 @@ live = register_liveness([
 ])
 ```
 
-顺便一提，这一步连同 `standalone.py:971`（`unavailable.add(payload_name)`）一起形成了双重保险：哪怕站点被局部微移到相邻 PC，payload 寄存器也绝不会被探针自己当成 scratch 覆写。
+顺便一提，这一步连同 `standalone.py:984`（`unavailable.add(payload_name)`）一起形成了双重保险：哪怕站点被局部微移到相邻 PC，payload 寄存器也绝不会被探针自己当成 scratch 覆写。
 
 ### 细节 2：当循环回边直接跳回 `PC 0x0` 时，`INIT` 探针为什么反而不用避开 `live[0x0]`？
 
 这是一个非常真实的生产内核现象（在紧致循环的 Triton / CUDA 内核中出现过）：编译器有时把循环头直接排在 `PC 0x0`，末尾的 `@P0 BRA 0x0` 直接跳回 `PC 0x0`！
 
 此时 `live[0x0]` 会把整个循环体的所有活寄存器都算进来——仿佛内核入口一个空闲寄存器都没有。但请想清楚硬件实际执行的先后顺序：
-- `INIT` 探针被插在**硬件内核入口之前**，而回边 `@P0 BRA 0x0` 经重定位后会跳到**`INIT` 之后的原 `PC 0x0`**（`pc_map[0x0]`）！
+- `INIT` 探针被插在**硬件内核入口之前**，而回边 `@P0 BRA 0x0` 经重定位后会跳到 `branch_entry_map[0]`——也就是 **`INIT` 之后、原 `PC 0x0` 之前**（如果用户在 `PC 0x0` 恰好还放了一个事件探针，回边会先经过该事件探针，再执行 `pc_map[0]` 处的原指令！）；
 - 也就是说，**`INIT` 在整个内核生命周期里只在最初启动那一刻执行 1 次**，此时没有任何业务指令跑过，GPR 和谓词上还不存在业务活值！
 
-因此 [aiket/standalone.py](../../aiket/standalone.py#L841) & [L910-L914](../../aiket/standalone.py#L910-L914) 显式检测 `entry_is_branch_target = any(0 in targets for targets in successors.values())`：一旦为真，入口 `INIT` 的 `entry_unavailable` 设为空集（同时 `ur_base_pair`/`ur_cursor_pair` 依然严格要求全内核未使用，确保回边后绝不冲突）。
+因此 [aiket/standalone.py](../../aiket/standalone.py#L854) & [L923-L926](../../aiket/standalone.py#L923-L926) 显式检测 `entry_is_branch_target = any(0 in targets for targets in successors.values())`：一旦为真，入口 `INIT` 的 `entry_unavailable` 设为空集（同时 `ur_base_pair`/`ur_cursor_pair` 依然严格要求全内核未使用，确保回边后绝不冲突）。
 
 ---
 

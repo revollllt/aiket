@@ -46,7 +46,7 @@
 3. **在条件分支 `BRA` / `BRA.U` 处按已知事实精确剪枝**：
    - 当状态 `(168, ..., {P0: False})` 走到 `0x30: @!P0 BRA 0x10` 时，`guard_value = not False = True`，**只能走跳转边回 `0x10`**，绝不会漏进 `0x40`；
    - 当状态 `(232, ..., {P0: True})` 走到 `0x30: @!P0 BRA 0x10` 时，`guard_value = not True = False`，**只能走顺序边进 `0x40`**！
-4. **任何改写谓词的指令都会清掉对应旧事实**（`retained = {p: v for p, v in facts if p not in instruction.writes}`），未知定义只损失精度、绝不伪造成功分配；最后对每个可达 PC 取 `guaranteed_caps[pc] = min(possible_caps[pc])`，保证无论哪条执行路径来到该 PC，都至少拥有这么多寄存器！
+4. **任何改写谓词的指令都会清掉对应旧事实**（`retained = {p: v for p, v in facts if p not in instruction.writes}`），未知定义只损失精度、绝不伪造成功分配；最后对每个可达 PC 取 `guaranteed_caps[pc] = min(possible_caps[pc])`。注意整个配额模型建立在一个前提之上：**原内核自身的 launch 配置与 warpgroup `setmaxnreg` 协议是合法的**（分析器验证配额边界与单调性，但不替用户验证 CTA 级总寄存器池是否死锁），在此前提下 `guaranteed_caps[pc]` 给出任意到达路径都满足的下界。
 
 ---
 
@@ -54,7 +54,7 @@
 
 拿到了 `guaranteed_caps[cand_pc]`，是不是就能借用 `0 .. guaranteed_cap - 1` 的全部 GPR？
 
-**不行！** 在真实硅片（H20 静态 `240` 寄存器、H100 动态 `160` 配额，以及 SM120 RTX 6000D 的 `238` 和 `255` 生产内核）上，AIKET 团队实证发现：**名义寄存器分配上限的最后 2 个编号是硬件保留寄存器**（例如声明 `240` 时实际可寻址前缀为 `R0..R237`，声明 `255` 时为 `R0..R252`；强行使用末尾 2 个编号会在硬件上被拒或异常）。
+**不行！** 在已观测的 SM90 / SM120 实卡生产内核镜像（如 H20 静态 `240`、H100 动态 `160` 配额，以及 SM120 RTX 6000D 的 `238` 和 `255` 内核）上，AIKET 采用了一条基于实证的保守后端规则：**保留名义配额上限的末尾 2 个寄存器编号不作借用**（例如 `guaranteed_cap = 240` 时可用前缀为 `R0..R237`，`255` 时为 `R0..R252`），避免触及后端或硬件保留尾槽引发异常。
 
 因此 [aiket/standalone.py](../../aiket/standalone.py#L76) 与 `_usable_gpr_cap()` 和 [aiket/roles.py](../../aiket/roles.py#L115-L118) 严格执行保守上限：
 
@@ -74,7 +74,7 @@ cap = max(0, min(guaranteed_cap - SM90_RESERVED_TAIL_GPRS, 255))
 
 在 240 / 255 寄存器吃满的生产内核里，哪怕精确算出了配额与六路禁用集合，某些热点 PC 依然可能撞上三种极端资源枯竭：**6 块记分牌全占满**、**7 个谓词全活**、或者**当前 PC 恰好连 1 个空闲 GPR 都没有**。
 
-`splice_standalone_sm_clock()`（[aiket/standalone.py](../../aiket/standalone.py#L951-L1065)）准备了三道逐级触发的零 GPR 逃生阀，全都能在不涨 1 个 GPR 的前提下安全落地：
+`splice_standalone_sm_clock()`（[aiket/standalone.py](../../aiket/standalone.py#L951-L1080)）准备了三道逐级触发的零 GPR 逃生阀，在不涨 1 个 GPR 的前提下尽量安全落地；如果三道逃生阀全部用尽后仍无法找到满足约束的寄存器或谓词，拼接器会**拒绝猜测并直接抛出 `ValueError`（fail-closed）**：
 
 ### 逃生阀 1：记分牌槽位回收（`_pick_free_scoreboard`）
 
@@ -86,8 +86,8 @@ AIKET 不会直接报错退出，而是挑出 1 块槽位 `sb_slot` 并标记 `r
 
 每个探针都需要 1 个空闲谓词 `p_guard`（`P0..P6`）来承接 `ELECT p_guard`（选出 warp 里唯一一个写者线程）。如果 `P0..P6` 全部在 `unavailable` 里怎么办（这在复杂 softmax/mask 循环里非常常见）？
 
-看 [aiket/standalone.py](../../aiket/standalone.py#L983-L997) 与 `_build_record_words()`（[L384-L428](../../aiket/standalone.py#L384-L428)）：
-1. 在 `P0..P6` 中筛选出**没有正在飞行的变延迟 scoreboard hold**（`not in held_preds`）的候选谓词（如果全部 7 个谓词都在异步写锁中，才诚实报错）；
+看 [aiket/standalone.py](../../aiket/standalone.py#L996-L1018) 与 `_build_record_words()`（[L384-L428](../../aiket/standalone.py#L384-L428)）：
+1. 在 `P0..P6` 中筛选出**没有正在飞行的 scoreboard 读/写 hold**（即既不在 `holds.reads` 也不在 `holds.writes` 中）的候选谓词；如果调用方显式指定了 `preserve_predicate` 且该谓词正处于 hold 中，即使另有其他候选也会拒绝该候选 PC；如果全部 7 个谓词都在异步 hold 中，同样诚实报错；
 2. 多借 1 个空闲 GPR `r_save_pred`（普通事件从需要 1 个免费 GPR 变成需要 2 个）；
 3. 探针入口先发一条 **`SEL r_save_pred, RZ, 0x1, !p_guard`**（把 1-bit 布尔值 `p_guard` 无损存成整数 `0` 或 `1` 放进 `r_save_pred`）；
 4. 随后照常执行 `ELECT p_guard` + `CS2R` + `LEA` + `@p_guard STG.E` + `UIADD3.64`；
@@ -95,7 +95,7 @@ AIKET 不会直接报错退出，而是挑出 1 块槽位 `sb_slot` 并标记 `r
 
 ### 逃生阀 3：保持观测语义的 ±3 指令局部窗口微移（`_observation_safe_window_pcs`）
 
-万一目标 `requested_pc` 正好卡在寄存器尖峰上（连 1 个或 2 个免费 GPR 都挤不出来），AIKET 在报错前还会沿原 PC 尝试 `0, +1, -1, +2, -2, +3, -3`（默认 `window_shift = 3`，交错向外扩散）寻找相邻的安全落点（[aiket/standalone.py](../../aiket/standalone.py#L751-L775)）。
+万一目标 `requested_pc` 正好卡在寄存器尖峰上（连 1 个或 2 个免费 GPR 都挤不出来），AIKET 在报错前还会沿原 PC 尝试 `0, +1, -1, +2, -2, +3, -3`（默认 `window_shift = 3`，交错向外扩散）寻找相邻的安全落点（[aiket/standalone.py](../../aiket/standalone.py#L738-L788)）。
 
 但微移**绝不是随便乱挪**，只要碰到下面 4 道红线立刻停止该方向的探索：
 1. **绝不跨越任何分支目标或非 `fallthrough` 控制流**（保证进入和离开该点的执行次数绝对不变）；
@@ -169,6 +169,6 @@ for r in rows:
 
 至此，**Part 3（SASS 静态分析，第 `08`–`12` 章）**全部完结！我们已经建立起一整套完整的物理安全证明体系：从指令宽操作数解码、CFG 与 `BSSY`/`BSYNC` 可达收敛栈、带谓词的反向活性不动点、OPEX / Scoreboard / WGMMA / 无屏障异步冒险，一直到 Hopper 动态配额、`guaranteed_cap - 2` 与三大零 GPR 逃生阀。
 
-现在对每一个站点 `pc`，我们手里都已经握着完全合法的 `r_clk`、`p_guard`、`sb_slot`、`ur_base_pair` 和 `ur_cursor_pair`。下一步就是真正动手铸造机器码并把它们安全焊进 `.cubin`！
+现在对每一个通过分析校验的站点 `pc`，我们手里都已经握着完全合法的 `r_clk`、`p_guard`、`sb_slot`、`ur_base_pair` 和 `ur_cursor_pair`（而任何无法满足物理与配额约束的站点均已 fail-closed 报错，绝不静默冒险）。下一步就是真正动手铸造机器码并把它们安全焊进 `.cubin`！
 
 下一部分 **Part 4（二进制拼接与重定位，第 13–16 章，即将编写）**将逐位拆解 128-bit SASS 编码、Standalone `INIT`/`EVENT`/`SYNC`/`EXIT`/`ring` 全套汇编探针、`BRA`/`CALL.REL`/`BRX` 重定位算例，以及官方 IKET 优化后端（当前分支可先参考旧版合并章节 [08-standalone-splicing.zh.md](08-standalone-splicing.zh.md) 与 [09-official-iket-backend.zh.md](09-official-iket-backend.zh.md)）。

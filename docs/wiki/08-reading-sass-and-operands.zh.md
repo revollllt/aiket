@@ -67,7 +67,7 @@ SM90 / SM120 拥有四套相互独立的寄存器文件，外加四个硬连线�
 
 为什么要多这一层拆分？因为有两个地方**只需要谓词与控制流，不需要（也不应重复实现）复杂的张量/访存 GPR 宽度规则**：
 1. **原生生命表路径 `parse_life_listing()`**：GPR/UR 读写直接从 `nvdisasm --print-life-ranges` 表格里读，但控制流（`BRA`/`BRA.U`/`BRX`/`BSSY`/`BSYNC`/`BREAK`/`CALL.REL.NOINC`/`RET.REL.NODEC`/`EXIT`）依然共用 `decode_predicate_instruction()` 解析，确保两条路径的控制流图（CFG）100% 同源；
-2. **Fail-Closed 隔离**：只要遇到未建模的指令，底层就抛出类型化异常 `UnsupportedStaticDecodeError`（见 [aiket/isa/sm90.py](../../aiket/isa/sm90.py#L29)），绝不会悄悄给出空的 `reads`/`writes` 集合！
+2. **Fail-Closed 隔离**：遇到未知指令族时底层抛出类型化异常 `UnsupportedStaticDecodeError`（见 [aiket/isa/sm90.py](../../aiket/isa/sm90.py#L29)），遇到已知族但未支持的矩阵/张量形态（如 `LDSM.16.M88.8`）则抛 `ValueError`，绝不会悄悄给出空的 `reads`/`writes` 集合！
 
 ---
 
@@ -106,7 +106,7 @@ def operand_registers(operand: str, width: int = 1) -> set[str]:
 | **`LDG.E.128` / `STG.E.128` / `STAS.128`** | 数据操作数按 **width = 4**（`.64` 按 `2`，无后缀按 `1`）；`STG.E [RZ.U32+URx]` 基址 `URx` 按 **width = 2** | 128-bit 向量加载/存储的后 3 个寄存器被探针覆写 |
 | **`CS2R` vs. `CS2R.32`** | 带 `.32`（读 `SR_CLOCKLO`）**width = 1**；无 `.32`（读 64-bit `SR_GLOBALTIMER`）**width = 2** | `CS2R R6, SR_GLOBALTIMER` 的高半字 `R7` 被漏算 |
 | **`LDSM.16.M88.4` / `STSM.16.M88.4`** | 按显式白名单映射：无尾缀=`1`、`.2`=`2`、`.4`=`4` | 误把 `M88` 解析成宽度，或漏掉 `.4` 占用的 4 个矩阵片段 GPR |
-| **`HGMMA.64xNx16.F32[.BF16]` / `QGMMA.64xNx32.F32.E4M3.E4M3`** | 累加器目的 & 累加器源宽度 = **`N // 2`**（如 `64x64x16` 占 **32 个连续 GPR**，`64x256x16` 占 **128 个连续 GPR**！）；`gdesc[...]` 占 4 个；寄存器 A 矩阵（若非 `gdesc`）占 4 个 | **灾难级漏算**：一个 `HGMMA.64x256x16 R0, ...` 实际读写 `R0..R127`，只看 `R0` 会漏掉 127 个寄存器！ |
+| **`HGMMA.64xNx16.F32[.BF16]` / `QGMMA.64xNx32.F32.E4M3.E4M3`** | 准入范围：F32 `HGMMA` 接受 `N ∈ {64, 128, 192, 256}`（支持 `gdesc` 与 4-GPR 寄存器 A 两种形态），FP8 `QGMMA` 接受 `N = 8..256`（步长 8）的 `gdesc` 形态。累加器目的与源宽度均为 **`N // 2`**（如 `64x64x16` 占 **32 个连续 GPR**，`64x256x16` 占 **128 个连续 GPR**！），`gdesc[...]` 占 4 个 | **灾难级漏算**：一个 `HGMMA.64x256x16 R0, ...` 实际读写 `R0..R127`，只看 `R0` 会漏掉 127 个寄存器！ |
 | **`UTMALDG.2D/4D`、`UTMASTG.2D/4D/5D`、`UTMAPF.L2.4D`** | 按维度查表展开（如 `UTMALDG.4D`：`[URa]` 6 个、`[URb]` 2 个；`UTMASTG.5D`：`[URa]` 6 个、`[URb]` 2 个） | 借用 TMA 坐标/描述符 UR 导致 `ILLEGAL_ADDRESS` |
 | **`P2R` / `R2P` 与 `VOTEU`** | `P2R`/`R2P` 按掩码 `0x00..0x7F` 逐位展开 `P0..P6`；`VOTEU.ANY UR8, UPT, PT` 同时识别第 1 目的 `UR8` 和第 2 目的谓词 `UPT`（`VOTEU.ANY UP1, !P4` 则为单谓词目的） | 漏掉谓词打包/解包依赖，或在 FA3 `D=128` 上遇到双目的 `VOTEU` 报错 |
 
@@ -122,9 +122,9 @@ AIKET 提供了两种把反汇编读成 `list[Instruction]` 的方法（见 [aik
 | :--- | :--- | :--- |
 | **输入来源** | `nvdisasm -c` 纯反汇编文本 + `Cubin.text` | `nvdisasm --print-life-ranges` 四列活性表（`GPR` / `PRED` / `UGPR` / `UPRED`） |
 | **优势** | 速度极快；**支持 `regs=255` 满载内核**（如 SM120 Kimi KDA Triton）；不依赖 `nvdisasm` 的活性表 bug | 对未在静态解码器逐条建模的罕见算术/转换指令（如 `DADD`、`F2IP`、`REDUX`）直接读取 NVIDIA 官方输出的四库 `^`（写）/`v`（读）/`x`（读写）标记 |
-| **已知限制** | 遇到尚未建模的新 opcode 时抛 `UnsupportedStaticDecodeError` | 1. CUDA 13.0/13.2 `nvdisasm --print-life-ranges` 遇到 `regs=255` 会直接崩溃报错；<br>2. SM120 上 `nvdisasm` 的 `UGPR` 列上限硬截断在 `UR62`，`parse_life_listing()` 必须把源码文本中出现但超出 `ugpr_max_col` 的 `UR63+` 保守同时标为读+写（[L276-L286](../../aiket/operands.py#L276-L286)）；<br>3. `nvdisasm` 会省略末尾对齐 `NOP`，需逐条校验剩余机器字严格等于 `0x7918` 才能补回（[L322-L330](../../aiket/operands.py#L322-L330)） |
+| **已知限制** | 遇到尚未建模的指令族抛 `UnsupportedStaticDecodeError`；已知族但未支持的形态抛 `ValueError` | 1. CUDA 13.0/13.2 `nvdisasm --print-life-ranges` 遇到 `regs=255` 会直接崩溃报错；<br>2. SM120 上 `nvdisasm` 的 `UGPR` 列上限硬截断在 `UR62`，`parse_life_listing()` 必须把源码文本中出现但超出 `ugpr_max_col` 的 `UR63+` 保守同时标为读+写（[L276-L286](../../aiket/operands.py#L276-L286)）；<br>3. `nvdisasm` 会省略末尾对齐 `NOP`，需逐条校验机器字低 105 位严格等于 `0x7918` 才保留原机器字补回（[L322-L330](../../aiket/operands.py#L322-L330)） |
 
-因此 `aiket` 在 standalone 流水线里采用**「静态解码优先，遇到 `UnsupportedStaticDecodeError` 再按需回退到 `--print-life-ranges`」**的策略，同时把高频出现的指令持续沉淀进 `operands.py`（Code-as-Policy）。
+因此 `aiket/pipeline.py` 的 `optimize_standalone()` 在自动模式下采用**「静态解码优先，捕获 `UnsupportedStaticDecodeError` 再自动回退到 `--print-life-ranges`」**的策略（若直接调用底层 `splice_standalone_sm_clock()`，则严格使用参数选定的那一个解析器），同时把高频出现的指令持续沉淀进 `operands.py`（Code-as-Policy）。
 
 两条路径最后都执行两道铁律校验：
 1. `.nv.info` 的 `EIATTR 0x34` 间接跳转表与代码里的 `BRX` 指令 PC 严格匹配；
