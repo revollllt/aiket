@@ -46,8 +46,18 @@ class Control:
                    (control >> 8) & 7, (control >> 11) & 63, (control >> 17) & 15)
 
     def apply(self, word: int) -> int:
+        if not 0 <= self.stall <= 15:
+            raise ValueError(f'OPEX stall out of 4-bit range: {self.stall}')
+        if not 0 <= self.write_barrier <= 7 or not 0 <= self.read_barrier <= 7:
+            raise ValueError(f'OPEX barrier out of 3-bit range: wb={self.write_barrier}, rb={self.read_barrier}')
+        if not 0 <= self.wait_mask <= 63:
+            raise ValueError(f'OPEX wait_mask out of 6-bit range: {self.wait_mask}')
+        if not 0 <= self.reuse <= 15:
+            raise ValueError(f'OPEX reuse out of 4-bit range: {self.reuse}')
         if not self.yield_flag and not 1 <= self.stall <= 11:
             raise ValueError("SM90 no-yield OPEX only accepts stalls 1 through 11")
+        else:
+            pass
         control = (self.stall | (int(not self.yield_flag) << 4)
                    | (self.write_barrier << 5) | (self.read_barrier << 8)
                    | (self.wait_mask << 11) | (self.reuse << 17))

@@ -480,6 +480,36 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(branch_targets, set())
         self.assertEqual(_observation_safe_window_pcs(0x10, by_pc, branch_targets, set(), None, 3), [0x10, 0x20, 0x00, 0x30])
 
+    def test_control_apply_rejects_out_of_range_opex_fields(self) -> None:
+        """Control.apply must reject out-of-range OPEX bitfields instead of spilling into neighbors."""
+        from aiket.isa import Control
+
+        for bad in (
+            Control(stall=16, yield_flag=True),
+            Control(stall=-1, yield_flag=True),
+            Control(stall=1, yield_flag=True, write_barrier=8),
+            Control(stall=1, yield_flag=True, read_barrier=8),
+            Control(stall=1, yield_flag=True, wait_mask=64),
+            Control(stall=1, yield_flag=True, reuse=16),
+        ):
+            with self.assertRaises(ValueError):
+                bad.apply(0)
+
+    def test_standalone_scan_rejects_non_warp_multiple_block(self) -> None:
+        """StandaloneScan must require threads per CTA to be a positive multiple of 32."""
+        from aiket.decode import StandaloneScan
+
+        report = {
+            'kernel': 'k',
+            'warp_header_bytes': 32,
+            'warp_record_bytes': 8,
+            'capacity_per_warp': 4,
+            'warp_slab_bytes': 64,
+            'sites': [],
+        }
+        with self.assertRaises(ValueError):
+            StandaloneScan(b'\x00' * 128, report, grid=(2, 1, 1), block=(16, 1, 1))
+
     def test_ring_buffer_encoders_and_wrapped_decode(self) -> None:
         """Verify M4 ring-buffer SM90 encoders and chronological circular unrolling in decode."""
         from aiket.show import format_trace_summary

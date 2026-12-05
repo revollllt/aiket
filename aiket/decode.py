@@ -88,8 +88,8 @@ class StandaloneScan:
             raise ValueError('Unexpected standalone layout')
         threads = block[0] * block[1] * block[2]
         total_threads = grid[0] * grid[1] * grid[2] * threads
-        if total_threads % 32:
-            raise ValueError('Block/grid thread count must be a multiple of 32')
+        if threads <= 0 or threads % 32 or total_threads <= 0:
+            raise ValueError('Block thread count must be a positive multiple of 32')
         self.warps_per_cta = threads // 32
         self.num_warps = total_threads // 32
         if len(raw) < self.num_warps * self.slab:

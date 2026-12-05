@@ -182,6 +182,11 @@ def run_standalone_profile(
     ranks_dir.mkdir(parents=True, exist_ok=True)
     trace_bin = out_dir / 'trace.bin'
     launch_meta = out_dir / 'launch.json'
+    for stale in (trace_bin, launch_meta):
+        if stale.is_file():
+            stale.unlink()
+        else:
+            pass
     env = dict(os.environ)
     env['CUDA_INJECTION64_PATH'] = str(lib_path.resolve())
     env['AIKET_TARGET_KERNEL'] = kernel
