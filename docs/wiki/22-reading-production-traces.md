@@ -2,9 +2,9 @@
 
 > Language: **English** | [中文](22-reading-production-traces.zh.md) | [Handbook Home](README.md)
 >
-> **Chapter Goal**: Learn to diagnose GPU kernels directly from timeline visuals like a performance engineer—dissecting four real production LLM kernel traces from this repository (FlashAttention-3, FlashMLA Dense, and FlashMLA Sparse FP8 on H100, plus Kimi KDA Triton on SM120), mastering pipeline staggering, producer bottlenecks, cross-wave HBM tail latency, `unmatched` / `overflow` troubleshooting, and quantifying inter-phase gaps programmatically in Python.
+> **Chapter Goal**: Learn to diagnose GPU kernels directly from timeline visuals like a performance engineer—dissecting four real production LLM kernel traces from this repository (FlashAttention-3, FlashMLA Dense, and FlashMLA Sparse FP8 on H100, plus Kimi KDA Triton on SM120), mastering pipeline staggering, producer bottlenecks, cross-wave HBM tail latency, site-accuracy verification via static SASS audits and hardware cycle floors, `unmatched` / `overflow` troubleshooting, and quantifying inter-phase gaps programmatically in Python.
 >
-> **Assets & Source**: [docs/images/](../images/), [aiket/decode.py](../../aiket/decode.py), [aiket/show.py](../../aiket/show.py)
+> **Assets & Source**: [docs/images/](../images/), [aiket/lines.py](../../aiket/lines.py), [aiket/decode.py](../../aiket/decode.py), [aiket/show.py](../../aiket/show.py)
 
 ---
 
@@ -72,19 +72,54 @@ Two macro/micro patterns stand out:
 
 ---
 
-## 22.6 Field Troubleshooting Cheat Sheet: Diagnosing Anomalous Metrics
+## 22.6 Verifying Site Accuracy: Static Opcode Audit + Hardware Cycle-Floor Cross-Check
+
+Before attributing performance to any phase, answer a more fundamental question first: **"Did the interval you timed actually contain the work you think it did?"** Following AIKET's Code-as-Policy split, site verification combines a **pre-capture deterministic static audit (Code)** with a **post-capture hardware cycle-floor cross-check (Semantic / Agent)**:
+
+### Step 1: Pre-Capture Deterministic Audit (Code) — `--dry-run` Static SASS Range Check
+
+Regardless of whether sites come from `--range`, `--source`, `--marked`, or a manually/Agent-edited `--sites sites.json`, running `--dry-run` executes `audit_site_ranges()` ([aiket/lines.py](../../aiket/lines.py#L627-L679)) and prints `Static SASS ranges [start_pc, end_pc)` at the bottom of the preview:
+
+```text
+Static SASS ranges [start_pc, end_pc)
+  qk_wgmma [0x1200, 0x1640)  instructions=68  HGMMA=8 WARPGROUP.DEPBAR.LE=1
+  softmax_exp [0x1780, 0x1a00)  instructions=40  MUFU.EX2=16
+  tma_issue [0x0900, 0x0940)  instructions=4  UTMALDG=2
+    WARNING : Static range contains async issue instructions with no synchronization or wait. Timing may capture only issue latency, before the operations complete.
+```
+
+Check three things before touching the GPU:
+1. **Non-empty increasing bounds**: `(non-increasing, empty) instructions=0` means the endpoints inverted—fix `@OCC` or `sites.json` first.
+2. **Expected core opcodes live inside `[start_pc, end_pc)`**: a phase labeled `softmax_exp` with `MUFU.EX2=0`, or `qk_wgmma` with zero `HGMMA`/`QGMMA`, indicates the compiler moved the core instructions outside your static anchors or you picked the wrong `@OCC`.
+3. **No unintended async-without-wait warnings**: if a range contains `HGMMA`, `QGMMA`, `UTMALDG`, `UTMASTG`, `UTMAREDG`, `UBLKCP`, `UBLKRED`, or `LDGSTS` without any sync/wait opcode (`WARPGROUP.DEPBAR*`, `BAR`, `BSYNC`, `WARPSYNC`, `SYNCS`, `DEPBAR`, `LDGDEPBAR`, `MEMBAR`, `FENCE`, `UCGABAR_WAIT`, `ACQBULK`), the timing likely measures async issue latency rather than completion (note that this is an opcode-presence check: any recognized sync opcode in the span suppresses the warning without proving ordering or completion of a specific async op).
+
+### Step 2: Post-Capture Hardware Cycle-Floor Cross-Check (Semantic / Agent)
+
+Once GPU capture finishes, cross-check each phase's measured `p50_cycles` (from decoded SM clock-counter deltas, shown in `summary.json` and the `p50 cyc` column of `aiket show`) against the **hardware physical throughput floor** of the instructions actually executed along that phase's path:
+
+- **Canonical worked example (H100 SM90 SFU `MUFU.EX2`)**: On H100 (SM90), each SM has 4 SMSPs, and each SMSP has only 4 SFU (XU) pipelines. Because a 32-thread warp issues to a single SMSP, executing 1 `MUFU.EX2` instruction across a full active 32-lane warp has a pure throughput physical floor of **`32 / 4 = 8 cycles`** (before applying an `8K` floor, verify the **dynamic** executed count `K`, active lane mask, sampled warp cohort, and completion-bounded endpoints—and adjust for architectures with different SFU widths). Once you confirm that every execution runs `K` full-warp `MUFU.EX2` instructions (e.g., `K = 16`), its physical cycle floor is at least `8K = 128 cycles`.
+- **Hard veto gate (`measured_cycles < theoretical_floor`)**: Whenever measured `p50_cycles` falls **below** the verified physical throughput floor, **never conclude that the phase is "fast" or proceed to performance attribution**. First double-check your floor model and cohort assumptions, then diagnose these four measurement defects and repair `sites.json` (or capture settings) before attributing anything:
+  1. **Missed/hoisted instructions**: the compiler moved core instructions before `start_pc` or after `end_pc`;
+  2. **Wrong `@OCC` region**: a source line split into multiple unrolled/inlined regions and the selected one contains only scalar/address setup;
+  3. **Issue measured instead of completion**: async Tensor Core / TMA instructions lack their matching `WARPGROUP.DEPBAR.LE` / barrier wait inside `[start_pc, end_pc)`;
+  4. **SM clock-counter wrap or cycle-to-ns calibration error**: if raw `p50_cycles` is implausibly low, check whether an ultra-long span wrapped the 26-bit SM counter without `--sync` anchors; if `p50_cycles` is sound while converted `ns` looks off, inspect `effective_sm_clock_mhz`.
+
+---
+
+## 22.7 Field Troubleshooting Cheat Sheet: Diagnosing Anomalous Metrics
 
 | Symptom | Common Root Cause & Exact Semantics | Diagnosis & Fix |
 | :--- | :--- | :--- |
+| **`measured_cycles < theoretical_floor`** | Measured `p50_cycles` violates the verified hardware throughput floor (e.g., `< 8 cycles` per dynamically executed full-warp `MUFU.EX2` on H100): caused by hoisted/missed instructions, wrong `@OCC`, async issue without wait, or 26-bit SM-counter wrap (note: `effective_sm_clock_mhz` affects `ns` conversion, not raw cycle deltas) | 1. Re-verify floor assumptions (dynamic count, active lanes, warp cohort) and inspect `Static SASS ranges` in `--dry-run` for key opcode counts and async-without-wait warnings.<br>2. Check `nvdisasm` and repair `sites.json` (or `@OCC`) so all intended compute and wait opcodes fall inside `[start_pc, end_pc)`.<br>3. Add `--sync` anchors on ultra-long spans to prevent 26-bit wrap (check `effective_sm_clock_mhz` if only `ns` looks wrong). **Do not attribute performance until the floor check passes.** |
 | **`Unmatched > 0`** | Start/end sites straddle a conditional branch (e.g., `start` outside `if (cond)`, `end` inside `if (cond)`), or `ring` wraparound overwrote earlier endpoints of open ranges (potentially leaving **multiple** unmatched endpoints) | 1. Run `aiket trace --dry-run` to inspect basic blocks and `@OCC` regions for start/end PCs.<br>2. Move both `start` and `end` inside the same branch or after a common reconvergence point.<br>3. For complete untruncated comparisons, **never treat a wrapped `ring` capture as full history**—switch to `stop` mode and size `--capacity` for the full slot count. |
 | **`Overflow warps > 0`** | In `stop` mode, a warp's used slots reached **`used >= capacity`** (even filling to exact capacity triggers the warning; note that the device probe does not halt writes—exceeding `capacity` overwrites into the neighboring slab!) | Tally peak slots per warp at 1 slot per range endpoint, 1 slot per `mark`, and **2 slots** per `sync`, then raise `--capacity` with headroom (e.g., `512` / `4096`) and re-capture. |
 | **`ring_wrapped_warps > 0` (even if `overflow_warps == 0`)** | In `ring` mode, the cursor wrapped at least once and overwrote the oldest history | Only the most recent ring window survives, not the full execution; if you need total event counts or first-vs-last iteration comparisons, switch to `stop` mode with sufficient capacity. |
-| **A phase shows near-zero or suspiciously short duration** | The compiler hoisted loop-body work above the source line, or the line split into multiple `@OCC` regions and you selected an address-calc-only `@1` | Inspect `At PC` and `Prev` SASS in `--dry-run` output to verify that start/end PCs truly bracket `HGMMA` / `MUFU.EX2` / `UTMALDG` compute instructions, and select the right `@OCC` region. |
+| **A phase shows near-zero or suspiciously short duration** | The compiler hoisted loop-body work above the source line, or the line split into multiple `@OCC` regions and you selected an address-calc-only `@1` | Inspect `Static SASS ranges`, `At PC`, and `Prev` SASS in `--dry-run` output to verify that start/end PCs truly bracket `HGMMA` / `MUFU.EX2` / `UTMALDG` compute instructions, and select the right `@OCC` region. |
 | **Exported `.pftrace` is huge and sluggish in the browser** | Expanding millions of events across all 132 SMs stresses browser rendering | Check `cta_summary.median_cta` in `summary.json`, then run `aiket export out_dir -o cta.pftrace --cta X,Y,Z` to export only a representative CTA (vastly smaller and snappy to inspect in Perfetto UI). |
 
 ---
 
-## 22.7 Hands-On Lab (CPU Only)
+## 22.8 Hands-On Lab (CPU Only)
 
 > Prerequisite: Run from the repository root with Python `>= 3.10`.
 

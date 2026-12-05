@@ -2,7 +2,7 @@
 
 > 语言：**中文** | [English](05-lineinfo-and-occ-regions.md) | [目录首页](README.zh.md)
 >
-> **本章目标**：理解 `-lineinfo` 与 `-G` 在设备端优化上的区别，逐行读懂 `nvdisasm --print-line-info-inline` 的内联调用栈与指令行，看清优化器造成的「指令交错、多副本 `@OCC`、起止静态锚点、空行吸附」四种现象以及「乱序与跨循环错位」两道预警雷达，并在 CPU 上亲手复现 `@1` 与 `@2` 两种选点结果。
+> **本章目标**：理解 `-lineinfo` 与 `-G` 在设备端优化上的区别，逐行读懂 `nvdisasm --print-line-info-inline` 的内联调用栈与指令行，看清优化器造成的「指令交错、多副本 `@OCC`、起止静态锚点、空行吸附」四种现象以及「乱序、跨循环错位与静态区间 SASS 核对」三道预警雷达，并在 CPU 上亲手复现 `@1` 与 `@2` 两种选点结果。
 >
 > **对应源码**：[aiket/lineinfo.py](../../aiket/lineinfo.py)、[aiket/lines.py](../../aiket/lines.py)
 
@@ -156,9 +156,9 @@ for idx in indices[1:]:
 
 ---
 
-## 5.4 两道预警雷达：`reordered` 与 `loop_mismatch`
+## 5.4 三道确定性预警雷达：`reordered`、`loop_mismatch` 与静态区间 SASS 核对
 
-`resolve_line_sites_from_listing()`（[aiket/lines.py](../../aiket/lines.py#L682-L695)）在选出 `start_pc` 与 `end_pc` 后，会自动检查两类高危错位：
+`resolve_line_sites_from_listing()`（[aiket/lines.py](../../aiket/lines.py#L750-L799)）在选出 `start_pc` 与 `end_pc` 后，会自动跑三道确定性检查：
 
 1. **乱序反转（`end_pc <= start_pc`）**：报告 `reordered under -O3: end PC (...) <= start PC (...); check SASS placement or pick @occ`；
 2. **跨循环错位（`loop_mismatch`）**：典型场景是编译器把 `start` 行的循环不变量（LICM）提到了循环头外面，而 `end` 留在循环体里：
@@ -177,9 +177,19 @@ for idx in indices[1:]:
 - 直接从机器字解出跳转目标 `target = branch_target(word, row.pc)`（因为反汇编文本里只写着 `.L_x_1` 标签，真正的 PC 偏移藏在 16 字节机器字里！）；
 - 凡满足 `target <= row.pc` 的向后跳转，就记录闭区间 `(target, row.pc)`；只要 `start_pc` 和 `end_pc` 落入的闭区间列表不相等，就发出 `loop_mismatch` 告警。
 
+3. **静态区间 SASS 指令核对与异步无等待提示（`audit_site_ranges()`，[aiket/lines.py](../../aiket/lines.py#L627-L679)）**：
+   AIKET 按声明顺序配对区间（`start`/`end` 按名称 FIFO、`push`/`pop` 按 LIFO），扫描原 `U` 二进制在静态半开区间 `[start_pc, end_pc)` 内的原始 SASS，并在预览末尾渲染 `Static SASS ranges [start_pc, end_pc)`（[aiket/lines.py](../../aiket/lines.py#L1182-L1193)）：
+   - 统计区间总指令数 `instructions=<N>`（当 `end_pc <= start_pc` 时标为 `(non-increasing, empty) instructions=0`）；
+   - 汇总区间内关键硬件操作码计数：
+     - **异步发射族**：`HGMMA`、`QGMMA`、`UTMALDG`、`UTMASTG`、`UTMAREDG`、`UBLKCP`、`UBLKRED`、`LDGSTS`；
+     - **同步/等待族**：`WARPGROUP.DEPBAR*`（保留完整操作码，如 `WARPGROUP.DEPBAR.LE`）、`BAR`、`BSYNC`、`WARPSYNC`、`SYNCS`、`DEPBAR`、`LDGDEPBAR`、`MEMBAR`、`FENCE`、`UCGABAR_WAIT`、`ACQBULK`；
+     - **其他关键算子**：`MUFU.<op>`（如 `MUFU.EX2`、`MUFU.RCP`）、`QMMA`、`HMMA`；
+   - **异步发射无同步告警**：若区间内出现了任意异步发射族指令、却**不含任何同步/等待指令**，立刻输出提示 `Static range contains async issue instructions with no synchronization or wait. Timing may capture only issue latency, before the operations complete.`，防止把「发射耗时」误当成「计算/搬运完成耗时」。
+   - **全前端共用**：除 `--range` / `--source` 外，`--marked --dry-run`（[aiket/match.py](../../aiket/match.py#L753-L754)）与 `--sites --dry-run`（[aiket/__main__.py](../../aiket/__main__.py#L438-L442)）均复用同一套 `audit_site_ranges()` 静态核对。
+
 > **重要提醒（必须知晓的处理边界）**：
-> 1. 这里的循环包围判定是基于 `head <= pc <= tail` 闭区间的快速近似，并未做完整 CFG 支配树分析（完整 CFG 与控制流分析在第 09 章展开）；
-> 2. 与第 07 章双编译的 `needs_review` 门禁不同，`reordered` 和 `loop_mismatch` 在 `aiket trace --range/--source` 路径里**只记录 warning 并在预览中打印，不会自动中断拼接**（见 [aiket/__main__.py](../../aiket/__main__.py#L401)）。因此务必先跑 `--dry-run`，确认没有这两类 `WARNING` 再上卡采集！
+> 1. 这里的循环包围判定是基于 `head <= pc <= tail` 闭区间的快速近似，静态指令核对同样按线性 PC 区间 `[start_pc, end_pc)` 统计，均未做完整 CFG 支配树或动态分支频次分析（完整 CFG 与控制流分析在第 09 章展开）；其中异步无等待检查属于操作码存在性启发式——只要区间内出现任意已识别同步族操作码（含无关或带谓词的 `FENCE`）就不会报警，不验证指令先后顺序或特定异步操作是否真正等待完成，纯单点计划也不输出 `Static SASS ranges` 段；
+> 2. 与第 07 章双编译的 `needs_review` 门禁不同，`reordered`、`loop_mismatch` 与静态异步无等待提示**只记录 warning 并在预览中打印，不会自动中断拼接**（见 [aiket/__main__.py](../../aiket/__main__.py#L401-L444)）。因此务必先跑 `--dry-run`，逐项核对 `Static SASS ranges` 与告警后再上卡采集；采集完成后再结合硬件理论周期下界做闭环验真（详见 [第 22 章](22-reading-production-traces.zh.md) 与 [第 23 章](23-agent-optimization-loop.zh.md)）。
 
 ---
 
@@ -261,6 +271,9 @@ Kernel : demo_kernel   Sites : 2
     At PC   : /*0060*/ NOP  [kernel.cu:34]  <-- probe inserted BEFORE this
     WARNING : loop_mismatch: start loops=[] != end loops=[[32, 128]]
 
+Static SASS ranges [start_pc, end_pc)
+  compute [0x10, 0x60)  instructions=5
+
 === start_occ=2 ===
 AIKET Site Placement Preview (Source <-> SASS)
 ==============================================================================
@@ -278,12 +291,15 @@ Kernel : demo_kernel   Sites : 2
     At PC   : /*0060*/ NOP  [kernel.cu:34]  <-- probe inserted BEFORE this
     WARNING : reordered under -O3: end PC (0x60) <= start PC (0x90); check SASS placement or pick @occ
     WARNING : loop_mismatch: start loops=[] != end loops=[[32, 128]]
+
+Static SASS ranges [start_pc, end_pc)
+  compute [0x90, 0x60) (non-increasing, empty)  instructions=0
 ```
 
 ---
 
 ## 小结与下一章
 
-本章拆解了 AIKET 把源码行号翻译成静态 SASS 锚点的全套机制：从 `nvdisasm --print-line-info-inline` 的帧栈与 `INSN_RE` 解析，到应对优化器交错、`@OCC` 独立选点、边界吸附，以及 `reordered` / `loop_mismatch` 预警边界。
+本章拆解了 AIKET 把源码行号翻译成静态 SASS 锚点的全套机制：从 `nvdisasm --print-line-info-inline` 的帧栈与 `INSN_RE` 解析，到应对优化器交错、`@OCC` 独立选点、边界吸附，以及 `reordered`、`loop_mismatch` 与静态区间 SASS 核对三道预警雷达。
 
 下一步要解决两个高频需求：第一，改源码时命令行行号漂移怎么办？第二，单编译模式下如何自动抓住循环迭代号（Payload）？下一章 [06 零侵入宏扫描与循环归纳变量（Payload）自动推断](06-macro-scan-and-loop-payloads.zh.md) 将逐行拆解源码宏扫描与归纳变量启发式推导。

@@ -8,14 +8,18 @@
 
 ---
 
-## 7.1 Where Single-Build Inference Stops—and What Dual-Build Can and Cannot Do
+## 7.1 Zero-Extra-GPU-Overhead Dual-Build Sentinels: Positioning and Capability Boundaries
 
-Chapter 06's loop-variable heuristic recognizes only constant-step `for` counters. Two scenarios call for dual-build matching (`aiket trace --cubin U.cubin --marked M.cubin`, or standalone `aiket match U.cubin M.cubin -o sites.json`):
+Chapter 06's loop-variable heuristic recognizes only constant-step `for` counters. When you control the build of an in-house CUDA / CUTLASS kernel and face any of the scenarios below, dual-build sentinel mode (`aiket trace --cubin U.cubin --marked M.cubin` or standalone `aiket match U.cubin M.cubin -o sites.json`) is the high-precision deterministic frontend of choice:
 
-1. **Non-loop GPR payloads**: for example, recording a task ID `req_id` already computed by the kernel (or a simple affine offset such as `tile_idx + 1`) that is not a `for` loop counter and cannot be inferred from `-lineinfo` alone;
-2. **Existing `iket-cuda` `M.cubin` binaries**: extracting recording shapes automatically from an existing `iket-cuda` `M.cubin` as candidate standalone sites.
+1. **High-precision deterministic anchoring for controlled builds**: `pmevent.mask` sentinels pin semantic sites directly in `M.cubin`, resisting cross-line code motion better than bare line ranges and enforcing a strict `needs_review` gate on ambiguous copies;
+2. **Non-loop GPR payloads**: recording a task ID `req_id` already computed by the kernel (or a single-layer affine offset such as `tile_idx + 1`) that is not a `for` loop counter and cannot be inferred from `-lineinfo` alone;
+3. **Existing `iket-cuda` `M.cubin` binaries**: extracting recording shapes automatically from an existing `iket-cuda` `M.cubin` as candidate standalone sites.
 
-Establish one essential **capability boundary** up front—dual-build matching is not magic: it can **only recover a value in `U.cubin` that `U` itself already computes and holds in some GPR (or differs from by a single `MOV`/`VIADD`/`IADD3` constant add/sub)**:
+> **Core positioning: in standalone dual-build mode, `M.cubin` NEVER executes on the GPU — zero extra GPU runtime overhead**
+> Readers seeing "dual-build" often worry that `M.cubin`'s sentinels will slow down the GPU or alter register allocation. In fact, on the standalone dual-build path (`aiket trace --cubin U.cubin --marked M.cubin` / `aiket match`), **`M.cubin` is used solely offline on the host for `U <-> M` context fingerprint matching to produce `sites.json`, and is never loaded onto the GPU**. The binary actually spliced and launched on the GPU is still the completely clean `U.cubin` (only when benchmarking the official IKET `U + M -> A` baseline does `run-iket` run `M.cubin`). For equivalent spliced probes and payloads, standalone dual-build costs only one extra offline host compilation—its **GPU runtime overhead is identical to single-build (`--source`) and `--range` mode**.
+
+At the same time, establish one essential **payload-recovery boundary** up front—dual-build matching is not magic: it can **only recover a value in `U.cubin` that `U` itself already computes and holds in some GPR (or differs from by a single `MOV`/`VIADD`/`IADD3` constant add/sub)**:
 
 | Case | Source Example | Recoverable via `U <-> M` Voting? | Why |
 | :--- | :--- | :---: | :--- |
@@ -164,7 +168,7 @@ Whenever `best_sim >= 0.65`, it casts `weight = max(1, round(best_sim * 10))` vo
 | **`margin < 0.05`** | `margin_threshold = 0.05` | Top two candidates score too close together (e.g., symmetric unrolled copies where the bounded proximity prior cannot separate them cleanly) |
 | **`payload_base_reg_m` present but voting failed** | `u_payload_reg is None` | `M` extracted a payload register, but neighborhood voting found no matching GPR in `U` |
 
-**Note the Python API vs. CLI split**: `match_sites_between_cubins()` and the standalone command `aiket match` only emit `sites.json` annotated with `needs_review` and `top_candidates` (top 3); the gate that actually prints the warning and exits before splicing lives in **`aiket trace --marked`** (see [aiket/__main__.py](../../aiket/__main__.py#L416)). After inspecting or editing `sites.json`, pass it directly with `--sites sites.json`, or override the gate with `--allow-review`.
+**Note the Python API vs. CLI split**: `match_sites_between_cubins()` and the standalone command `aiket match` only emit `sites.json` annotated with `needs_review` and `top_candidates` (top 3); the gate that actually prints the warning and exits before splicing lives in **`aiket trace --marked`** (see [aiket/__main__.py](../../aiket/__main__.py#L418-L435)). Passing `--dry-run` also runs Chapter 05's `audit_site_ranges()` static SASS opcode audit over the matched pairs and prints the placement preview (see [aiket/match.py](../../aiket/match.py#L753-L754)). After an engineer or Agent inspects/edits `sites.json`, pass it directly with `--sites sites.json`, or override the gate with `--allow-review`.
 
 > **A silent boundary you must know (magic mismatch drops payload)**:
 > `detect_markers_in_m()` accepts any in-range `PMTRIG 0x101..0x13f` as a site; **it populates `payload_base_reg_m` only when `PMTRIG` is predicated and an `ISETP` matching the exact magic `0x5a1e7000 | id` appears within 15 instructions before it**. If a compiler rewrite or manual typo breaks the magic constant (e.g., `0x5a1e7002` instead of `0x5a1e7001`), `payload_base_reg_m` stays `None`—the site still matches its PC with a high score and `needs_review=False`, yet **`payload_register` silently becomes `None`**! When reviewing `sites.json`, always check the expected site count, phases, and that every payload-bearing site actually has a non-null `payload_register`.
@@ -261,14 +265,15 @@ Round 3 (wrong magic) : PC=0x0030 payload=None conf=0.8648 margin=0.1517 review=
 
 ---
 
-## 7.6 Frontend Handoff Contract: What `sites.json` Looks Like Going from Part 2 to Part 3
+## 7.6 Unified Intermediate Contract `sites.json`: Where Every Frontend and Agent Refinement Converges
 
-Whether produced by Chapter 05's `--range`, Chapter 06's zero-intrusion macros, or this chapter's dual-build `match`, every frontend converges on the same `sites.json` item schema (see [aiket/lines.py](../../aiket/lines.py#L317) and [aiket/match.py](../../aiket/match.py#L702)):
+`sites.json` is the **unified intermediate contract** for AIKET's entire frontend layer—whether produced by Chapter 05's `--range`, Chapter 06's zero-intrusion macros (`--source`), this chapter's dual-build `--marked` / `aiket match`, or an engineer / Coding Agent refining PCs from `nvdisasm`, every path converges on the same splice input JSON containing top-level `kernel` and `sites` (with frontend-specific optional metadata such as `source_resolution` or `matching`; see [aiket/lines.py](../../aiket/lines.py#L320), [aiket/match.py](../../aiket/match.py#L703), and [aiket/pipeline.py](../../aiket/pipeline.py#L202-L215)):
 
 ```json
 {
   "site_id": 1,
   "original_pc": 48,
+  "meaning": "qk_wgmma start",
   "name": "qk_wgmma",
   "phase": "start",
   "payload_register": 14,
@@ -278,7 +283,12 @@ Whether produced by Chapter 05's `--range`, Chapter 06's zero-intrusion macros, 
 }
 ```
 
-Two notes on the contract: first, when a site has no register payload, both `payload_register` and `payload_ur` are `null` (pure literals populate only `payload_addend`); second, when downstream `standalone.py` encounters full register saturation at `original_pc` and nudges the probe within its local ±3-instruction window, the splice report records both the user-requested `requested_pc` and the final placed `original_pc` (see [aiket/standalone.py](../../aiket/standalone.py#L1071)).
+This contract defines a clean split between deterministic tooling and agentic judgment:
+- **One-shot deterministic generation for routine kernels**: standard CUDA, CUTLASS, and Triton kernels generate `sites.json` directly via `--source`, `--marked`, or `--range` without manual disassembly reading;
+- **On-demand Agent refinement for extreme kernels**: only when extreme template unrolling, heavy cross-line code motion, or multi-branch convergence in large third-party kernels triggers `--dry-run` warnings (`reordered`, `loop_mismatch`, `needs_review`, async-without-wait) or post-capture anomalies (`Unmatched > 0` or measured cycles below hardware throughput floors) does an engineer or Coding Agent read `nvdisasm` to refine `sites.json`;
+- **Identical downstream engine**: passing a refined plan (preserving top-level exact `kernel` and per-site `original_pc`/`meaning`) via `aiket trace --cubin U.cubin --sites sites.json --dry-run` runs the exact same `audit_site_ranges()` static SASS audit (see [aiket/__main__.py](../../aiket/__main__.py#L438-L442)) and feeds the identical SASS splicer, CUPTI injector, and trace decoder downstream.
+
+Two schema details: first, when a site has no register payload, both `payload_register` and `payload_ur` are `null` (pure literals populate only `payload_addend`); second, when downstream `standalone.py` encounters full register saturation at `original_pc` and nudges the probe within its local ±3-instruction window, the splice report records both the user-requested `requested_pc` and the final placed `original_pc` (see [aiket/standalone.py](../../aiket/standalone.py#L1084-L1088)).
 
 ---
 

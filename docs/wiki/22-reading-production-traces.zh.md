@@ -2,9 +2,9 @@
 
 > 语言：**中文** | [English](22-reading-production-traces.md) | [目录首页](README.zh.md)
 >
-> **本章目标**：学会像 GPU 性能专家一样「看图说话」——结合仓库中 4 个真实生产 LLM 内核的实测时间线（H100 上的 FlashAttention-3、FlashMLA Dense、FlashMLA Sparse FP8，以及 SM120 上的 Kimi KDA Triton），掌握定位流水线错峰、生产者瓶颈、跨波次 HBM 读长尾、以及排查 `unmatched` / `overflow` 的完整实战方法，并用 Python 脚本自动量化空等气泡。
+> **本章目标**：学会像 GPU 性能专家一样「看图说话」——结合仓库中 4 个真实生产 LLM 内核的实测时间线（H100 上的 FlashAttention-3、FlashMLA Dense、FlashMLA Sparse FP8，以及 SM120 上的 Kimi KDA Triton），掌握定位流水线错峰、生产者瓶颈、跨波次 HBM 读长尾、用「静态指令核对 + 硬件理论周期下界」验证选点准确性、以及排查 `unmatched` / `overflow` 的完整实战方法，并用 Python 脚本自动量化空等气泡。
 >
-> **对应资源**：[docs/images/](../images/)、[aiket/decode.py](../../aiket/decode.py)、[aiket/show.py](../../aiket/show.py)
+> **对应资源**：[docs/images/](../images/)、[aiket/lines.py](../../aiket/lines.py)、[aiket/decode.py](../../aiket/decode.py)、[aiket/show.py](../../aiket/show.py)
 
 ---
 
@@ -72,19 +72,54 @@ DeepSeek-V3.2 Cluster `2×1` 稀疏 FP8 解码内核（132 个 SM × 12 warp = 1
 
 ---
 
-## 22.6 实战排障速查：遇到异常指标怎么办？
+## 22.6 选点准确性验真：静态指令核对 + 硬件理论周期下界
+
+在做任何性能归因之前，必须先回答一个更根本的问题：**「你量到的区间，真的是你以为的那段计算吗？」** 遵照 AIKET 的 Code-as-Policy 分工，选点验真由**上卡前确定性静态检查（Code）**与**采集后硬件物理下界交叉验真（Semantic / Agent）**共同构成闭环：
+
+### 第一步：上卡前确定性检查（Code）——`--dry-run` 静态 SASS 区间审计
+
+无论站点来自 `--range`、`--source`、`--marked` 还是手工/Agent 修订的 `--sites sites.json`，跑 `--dry-run` 时，[aiket/lines.py](../../aiket/lines.py#L627-L679) 的 `audit_site_ranges()` 都会在预览末尾输出 `Static SASS ranges [start_pc, end_pc)`：
+
+```text
+Static SASS ranges [start_pc, end_pc)
+  qk_wgmma [0x1200, 0x1640)  instructions=68  HGMMA=8 WARPGROUP.DEPBAR.LE=1
+  softmax_exp [0x1780, 0x1a00)  instructions=40  MUFU.EX2=16
+  tma_issue [0x0900, 0x0940)  instructions=4  UTMALDG=2
+    WARNING : Static range contains async issue instructions with no synchronization or wait. Timing may capture only issue latency, before the operations complete.
+```
+
+核对三件事：
+1. **区间是否非空且顺序递增**：若出现 `(non-increasing, empty) instructions=0`，说明起止点已反转，必须先修正 `@OCC` 或 `sites.json`；
+2. **关键算子指令是否真在 `[start_pc, end_pc)` 内**：例如声称测 `softmax_exp` 却 `MUFU.EX2=0`，或声称测 `qk_wgmma` 却 `HGMMA`/`QGMMA` 为 `0`，说明编译器把核心指令移出了静态锚点区间或选错了 `@OCC`；
+3. **是否触发异步无等待告警**：只要区间含 `HGMMA`、`QGMMA`、`UTMALDG`、`UTMASTG`、`UTMAREDG`、`UBLKCP`、`UBLKRED`、`LDGSTS` 却不含 `WARPGROUP.DEPBAR*`、`BAR`、`BSYNC`、`WARPSYNC`、`SYNCS`、`DEPBAR`、`LDGDEPBAR`、`MEMBAR`、`FENCE`、`UCGABAR_WAIT`、`ACQBULK` 等同步等待指令，就会提示你可能只量到了异步发射耗时，而不是操作真正完成的耗时（注意这是基于操作码存在性的静态提示：只要区间含任一同步族操作码就不会报警，不证明先后顺序或对应等待已完成）。
+
+### 第二步：采集后硬件理论周期下界交叉验真（Semantic / Agent）
+
+静态区间核对通过后，上卡拿到 `summary.json` / `aiket show` 的实测 `p50_cycles`（来自解码后的 SM 时钟计数器差值，终端表的 `p50 cyc` 列），立刻与**目标架构的硬件物理吞吐下界**交叉核对：
+
+- **典型算例（H100 SM90 的 SFU `MUFU.EX2`）**：在 H100（SM90）上，每个 SM 有 4 个 SMSP，每个 SMSP 仅有 4 条 SFU（XU）流水线；一个 32 线程 warp 固定在一个 SMSP 上发射，因此在 32 条 lane 满活跃的前提下，**单个 warp 执行 1 条 `MUFU.EX2` 的纯吞吐物理下界至少为 `32 / 4 = 8 cycles`**（套用 `8K` 下界前，需核实该阶段在真实采样 warp 群体上的**动态**执行条数 `K`、活跃 lane 掩码、以及起止点是否覆盖到完成边界；换用不同 SFU 宽度的微架构也需按目标架构吞吐率折算）。当确认每次执行必经 `K` 条满活跃 `MUFU.EX2`（例如 `K = 16`）时，其物理周期下界至少为 `8K = 128 cycles`。
+- **一票否决门禁（`measured_cycles < theoretical_floor`）**：一旦实测 `p50_cycles` **低于**确认后的物理吞吐下界，**严禁直接下结论称「该阶段很快」或继续做性能归因**！先核对你的下界模型与采样假设，再按以下四类常见测量失真排查并修正 `sites.json`（或采集配置）：
+  1. **选点漏指令**：编译器把部分核心计算指令提到了 `start_pc` 之前或推到了 `end_pc` 之后；
+  2. **选错 `@OCC` 区域**：同一源码行有多份展开/内联副本，实际圈住的只是少量标量或地址指令；
+  3. **测成发射而非完成**：异步 Tensor Core / TMA 区间未把对应的 `WARPGROUP.DEPBAR.LE` / barrier wait 包进 `[start_pc, end_pc)`；
+  4. **SM 周期计数器回绕或时钟换算异常**：若原始 `p50_cycles` 异常偏低，排查超长区间是否跨 26-bit SM 计数器回绕而缺少 `--sync` 锚点；若 `p50_cycles` 正常但折算出的 `ns` 异常，再排查 `effective_sm_clock_mhz` 校准斜率。
+
+---
+
+## 22.7 实战排障速查：遇到异常指标怎么办？
 
 | 现象 | 常见根因与精确语义 | 排查与修复步骤 |
 | :--- | :--- | :--- |
+| **`measured_cycles < theoretical_floor`** | 实测 `p50_cycles` 违背已核实的硬件物理吞吐下界（如 H100 上满活跃 warp 每条动态执行的 `MUFU.EX2` 低于 `8 cycles`）：源于漏指令、选错 `@OCC`、异步发射未包等待、或 26-bit SM 计数器回绕（注：`effective_sm_clock_mhz` 影响的是 `ns` 换算而非原始周期差） | 1. 复核下界假设（动态指令数、活跃 lane 掩码、采样 warp 群体），并看 `--dry-run` 的 `Static SASS ranges` 核对关键指令计数与异步无等待告警；<br>2. 对照 `nvdisasm` 修正 `sites.json`（或调整 `@OCC`），把漏掉的计算/等待指令纳入区间；<br>3. 超长区间补 `--sync` 锚点防 26-bit 回绕（若仅 `ns` 异常再查 `effective_sm_clock_mhz`）；**未通过下界验真前不做性能归因** |
 | **`Unmatched > 0`** | 起止点跨过了条件分支（例如 `start` 在 `if (cond)` 外、`end` 在 `if (cond)` 内），或 `ring` 环绕覆盖截断了已开区间（可能留下**多个**未配对端点） | 1. 跑 `aiket trace --dry-run` 检查起止 PC 所在的基本块与 `@OCC` 区域；<br>2. 把 `start` 和 `end` 放到同一分支内部或同一汇聚点之后；<br>3. 若需完整无截断对比，**绝不能把 `ring` 截断当成完整采集**，应改用 `stop` 并按实际总槽数扩大 `--capacity` 重采 |
 | **`Overflow warps > 0`** | `stop` 模式下单 warp 已用槽数 **`used >= capacity`**（包括恰好写满都会触发警告；注意设备端并不停写，超出 `capacity` 会写穿相邻 slab！） | 按每条普通区间端点 1 槽、每条 `mark` 1 槽、每条 `sync` **2 槽**核算单 warp 峰值槽数，留足余量调大 `--capacity`（如 `512` / `4096`）后重采 |
 | **`ring_wrapped_warps > 0`（即使 `overflow_warps == 0`）** | `ring` 模式下游标已绕满至少一圈并覆盖了最早历史记录 | 这说明仅保留了最近一圈窗口而非全程历史；若要对比全程事件总数或首尾迭代，应切回足够容量的 `stop` 模式 |
-| **某阶段耗时明显偏短或为 0** | 编译器把循环体代码提到了行号之前，或该行拆成了多个 `@OCC` 区域，你选中了只含地址计算的 `@1` | 看 `--dry-run` 输出的 `At PC` 与 `Prev` SASS 汇编，确认起止 PC 真正包裹了 `HGMMA` / `MUFU.EX2` / `UTMALDG` 等核心计算指令，用 `@OCC` 切到正确区域 |
+| **某阶段耗时明显偏短或为 0** | 编译器把循环体代码提到了行号之前，或该行拆成了多个 `@OCC` 区域，你选中了只含地址计算的 `@1` | 看 `--dry-run` 输出的 `Static SASS ranges`、`At PC` 与 `Prev` SASS 汇编，确认起止 PC 真正包裹了 `HGMMA` / `MUFU.EX2` / `UTMALDG` 等核心计算指令，用 `@OCC` 切到正确区域 |
 | **导出 `.pftrace` 文件过大拖动卡顿** | 132 SM × 全量数百万事件全部展开后浏览器压力大 | 先看 `summary.json` 里的 `cta_summary.median_cta`，再用 `aiket export out_dir -o cta.pftrace --cta X,Y,Z` 只导出代表 CTA（体积大幅缩小，便于 Perfetto UI 缩放排查） |
 
 ---
 
-## 22.7 动手小实验（纯 CPU 即可运行）
+## 22.8 动手小实验（纯 CPU 即可运行）
 
 > 运行前提：从仓库根目录执行，Python `>= 3.10`。
 

@@ -2,7 +2,7 @@
 
 > Language: **English** | [中文](05-lineinfo-and-occ-regions.zh.md) | [Handbook Home](README.md)
 >
-> **Chapter Goal**: Understand how `-lineinfo` differs from `-G` for device-side optimization, read `nvdisasm --print-line-info-inline` inline call stacks and instruction lines line by line, master four optimizer transformations (interleaving, multiple `@OCC` regions, static start/end anchors, and blank-line snapping) plus two warning radars (`reordered` and `loop_mismatch`), and reproduce `@1` vs. `@2` placement on CPU.
+> **Chapter Goal**: Understand how `-lineinfo` differs from `-G` for device-side optimization, read `nvdisasm --print-line-info-inline` inline call stacks and instruction lines line by line, master four optimizer transformations (interleaving, multiple `@OCC` regions, static start/end anchors, and blank-line snapping) plus three deterministic warning radars (`reordered`, `loop_mismatch`, and static SASS range auditing), and reproduce `@1` vs. `@2` placement on CPU.
 >
 > **Source**: [aiket/lineinfo.py](../../aiket/lineinfo.py), [aiket/lines.py](../../aiket/lines.py)
 
@@ -156,9 +156,9 @@ In addition, when `place_after=True`, if `run_last` is `EXIT` or **is itself the
 
 ---
 
-## 5.4 Two Warning Radars: `reordered` and `loop_mismatch`
+## 5.4 Three Deterministic Warning Radars: `reordered`, `loop_mismatch`, and Static SASS Range Auditing
 
-After picking `start_pc` and `end_pc`, `resolve_line_sites_from_listing()` ([aiket/lines.py](../../aiket/lines.py#L682-L695)) automatically checks for two high-risk misalignments:
+After picking `start_pc` and `end_pc`, `resolve_line_sites_from_listing()` ([aiket/lines.py](../../aiket/lines.py#L750-L799)) automatically runs three deterministic checks:
 
 1. **Reordered inversion (`end_pc <= start_pc`)**: reports `reordered under -O3: end PC (...) <= start PC (...); check SASS placement or pick @occ`;
 2. **Cross-loop mismatch (`loop_mismatch`)**: the classic case where LICM hoists a loop-invariant instruction from the `start` line outside the loop header while `end` stays inside the loop body:
@@ -177,9 +177,19 @@ After picking `start_pc` and `end_pc`, `resolve_line_sites_from_listing()` ([aik
 - It decodes the branch target directly from the machine word via `target = branch_target(word, row.pc)` (because disassembly text only prints labels like `.L_x_1`, whereas the true PC offset lives in the 16-byte instruction word);
 - Any backward branch with `target <= row.pc` records the closed interval `(target, row.pc)`; whenever the enclosing interval lists for `start_pc` and `end_pc` differ, it emits a `loop_mismatch` warning.
 
+3. **Static SASS range opcode audit & async-without-wait warning (`audit_site_ranges()`, [aiket/lines.py](../../aiket/lines.py#L627-L679))**:
+   AIKET pairs ranges in declaration order (`start`/`end` FIFO by name, `push`/`pop` LIFO), scans the original `U` SASS inside each static half-open interval `[start_pc, end_pc)`, and renders `Static SASS ranges [start_pc, end_pc)` at the end of the preview ([aiket/lines.py](../../aiket/lines.py#L1182-L1193)):
+   - Reports total instruction count `instructions=<N>` (flagging `end_pc <= start_pc` as `(non-increasing, empty) instructions=0`);
+   - Tallies key hardware opcode families inside the span:
+     - **Async issue families**: `HGMMA`, `QGMMA`, `UTMALDG`, `UTMASTG`, `UTMAREDG`, `UBLKCP`, `UBLKRED`, `LDGSTS`;
+     - **Sync/wait families**: `WARPGROUP.DEPBAR*` (preserving full opcode such as `WARPGROUP.DEPBAR.LE`), `BAR`, `BSYNC`, `WARPSYNC`, `SYNCS`, `DEPBAR`, `LDGDEPBAR`, `MEMBAR`, `FENCE`, `UCGABAR_WAIT`, `ACQBULK`;
+     - **Other key compute opcodes**: `MUFU.<op>` (e.g., `MUFU.EX2`, `MUFU.RCP`), `QMMA`, `HMMA`;
+   - **Async-without-wait warning**: whenever a range contains any async issue instruction but **zero** synchronization or wait instructions, it emits `Static range contains async issue instructions with no synchronization or wait. Timing may capture only issue latency, before the operations complete.`, helping prevent mistaking issue latency for completion time.
+   - **Shared across all frontends**: in addition to `--range` and `--source`, both `--marked --dry-run` ([aiket/match.py](../../aiket/match.py#L753-L754)) and `--sites --dry-run` ([aiket/__main__.py](../../aiket/__main__.py#L438-L442)) run the exact same `audit_site_ranges()` check.
+
 > **Important caveats (known enforcement boundaries)**:
-> 1. Loop containment here is a fast approximation based on `head <= pc <= tail` closed intervals rather than a full CFG dominator-tree analysis (full CFG and control-flow analysis are covered in Chapter 09);
-> 2. Unlike Chapter 07's dual-build `needs_review` gate, `reordered` and `loop_mismatch` on the `aiket trace --range/--source` path **only record warnings and print them in the preview—they do not abort splicing automatically** (see [aiket/__main__.py](../../aiket/__main__.py#L401)). Always run `--dry-run` first and confirm neither `WARNING` appears before capturing on GPU.
+> 1. Loop containment here is a fast approximation based on `head <= pc <= tail` closed intervals, and static range auditing similarly inspects the linear PC span `[start_pc, end_pc)` without full CFG dominator-tree or dynamic branch-frequency analysis (full CFG and control-flow analysis are covered in Chapter 09). In particular, the async-without-wait check is an opcode-presence heuristic: any recognized sync-family opcode inside `[start_pc, end_pc)` (even an unrelated or predicated `FENCE`) suppresses the warning without proving ordering or completion of a specific async op, and point-only plans emit no `Static SASS ranges` block;
+> 2. Unlike Chapter 07's dual-build `needs_review` gate, `reordered`, `loop_mismatch`, and static async-without-wait hints **only record warnings and print them in the preview—they do not abort splicing automatically** (see [aiket/__main__.py](../../aiket/__main__.py#L401-L444)). Always run `--dry-run` first to inspect `Static SASS ranges` and warnings before capturing on GPU, then cross-check measured cycles against hardware throughput floors after capture (see [Chapter 22](22-reading-production-traces.md) and [Chapter 23](23-agent-optimization-loop.md)).
 
 ---
 
@@ -261,6 +271,9 @@ Kernel : demo_kernel   Sites : 2
     At PC   : /*0060*/ NOP  [kernel.cu:34]  <-- probe inserted BEFORE this
     WARNING : loop_mismatch: start loops=[] != end loops=[[32, 128]]
 
+Static SASS ranges [start_pc, end_pc)
+  compute [0x10, 0x60)  instructions=5
+
 === start_occ=2 ===
 AIKET Site Placement Preview (Source <-> SASS)
 ==============================================================================
@@ -278,12 +291,15 @@ Kernel : demo_kernel   Sites : 2
     At PC   : /*0060*/ NOP  [kernel.cu:34]  <-- probe inserted BEFORE this
     WARNING : reordered under -O3: end PC (0x60) <= start PC (0x90); check SASS placement or pick @occ
     WARNING : loop_mismatch: start loops=[] != end loops=[[32, 128]]
+
+Static SASS ranges [start_pc, end_pc)
+  compute [0x90, 0x60) (non-increasing, empty)  instructions=0
 ```
 
 ---
 
 ## Summary & Next Chapter
 
-This chapter unpacked how AIKET translates source lines into static SASS anchors: from `nvdisasm --print-line-info-inline` inline frame stacks and `INSN_RE` parsing, to handling optimizer interleaving, independent `@OCC` selection, bounded snapping, and the exact scope of `reordered` / `loop_mismatch` warnings.
+This chapter unpacked how AIKET translates source lines into static SASS anchors: from `nvdisasm --print-line-info-inline` inline frame stacks and `INSN_RE` parsing, to handling optimizer interleaving, independent `@OCC` selection, bounded snapping, and the three deterministic warning radars (`reordered`, `loop_mismatch`, and static SASS range auditing).
 
 Two everyday needs remain: first, how do you stop CLI line numbers from drifting as you edit kernel source? Second, how can single-build mode capture loop iteration numbers (payloads) automatically? The next chapter, [06 Zero-Intrusion Macro Scanning and Loop Induction Payload Inference](06-macro-scan-and-loop-payloads.md), walks line by line through the source macro scanner and the induction-variable heuristic.

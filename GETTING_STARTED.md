@@ -46,7 +46,9 @@ The C++ graph helper installs at `<prefix>/include/aiket/graph.hpp`.
 | :--- | :---: | :---: | :--- |
 | **Option 1: Source line ranges (`--range` / `--mark`)** | None | None | Triton Python kernels, third-party CUDA / FlashInfer cubins |
 | **Option 2: Zero-intrusion CUDA macros (`aiket_markers.cuh`)** | Lightweight macros | None (single `U.cubin`) | Your own CUDA C++ kernels (recommended) |
-| **Option 3: `iket-cuda` macro shim (`aiket_iket_compat.cuh`)** | Swap `#include` only | Optional `M.cubin` | Existing `iket-cuda`-annotated kernels or custom payload expressions |
+| **Option 3: `iket-cuda` / sentinel macros (`aiket_iket_compat.cuh` / `aiket_markers.cuh`)** | Swap `#include` or add ID macros | Optional offline `M.cubin` (**never runs on GPU**) | Existing `iket-cuda` kernels, or controlled CUDA / CUTLASS builds needing high-precision deterministic anchoring or non-loop GPR payloads |
+
+**Unified `sites.json` contract & `--dry-run` static audit:** All frontends (`--range`, `--source`, `--marked`, or a manually/Agent-refined `--sites sites.json` plan) converge on the same `sites.json` contract and share the exact same downstream splicer, CUPTI injector, and decoder. Routine kernels generate `sites.json` in one deterministic CLI command; only when extreme template unrolling or multi-branch convergence in large third-party kernels triggers warnings or `Unmatched > 0` do you (or a Coding Agent) inspect `nvdisasm` to refine `sites.json`. Running `--dry-run` offline with `--cubin U.cubin` on any of those four frontends also prints `Static SASS ranges [start_pc, end_pc)` with key SASS opcode counts and async-without-wait warnings before touching the GPU (`At PC`/`Prev`/loop notes are included when `source_resolution` is present).
 
 ---
 
@@ -217,16 +219,27 @@ Two build modes are supported:
      --capacity 128 --out-dir attn_trace_out -- ./run_attn
    ```
 
-2. **Dual-build sentinel mode (optional, `-DAIKET_ENABLE=1 -lineinfo`):**
-   When a payload expression is more complex than a loop induction variable, you
-   can compile a companion `M.cubin` with `-DAIKET_ENABLE=1 -lineinfo`. Each
-   site emits only 1–2 non-memory `pmevent.mask` sentinel instructions (zero
-   shared memory, zero runtime collector), and `--marked M.cubin` runs heuristic
-   `U <-> M` sentinel matching ([aiket/match.py](aiket/match.py)) to bind PCs
-   and payload registers. If any site needs review, AIKET writes the candidate
-   `sites.json`, prints the flagged sites and exits before splicing. Inspect or
-   edit the file and re-run with `--sites attn_trace_out/sites.json`. To accept
-   the inferred placements directly, add `--allow-review` to the marked command.
+2. **Dual-build sentinel mode (optional, `-DAIKET_ENABLE=1 -lineinfo` — zero extra GPU runtime overhead in standalone mode):**
+   For self-owned CUDA / CUTLASS builds where you want high-precision
+   deterministic site anchoring or non-loop GPR payloads (values already
+   computed in `U` or single-layer affine offsets; explicit-ID macros in
+   `aiket_markers.cuh` support this mode as well), compile a companion `M.cubin`
+   with `-DAIKET_ENABLE=1 -lineinfo`. Each site emits only 1–2 non-memory
+   sentinel instructions (a bare `pmevent.mask`, or `setp.eq.u32` plus a
+   predicated `pmevent.mask` when carrying a payload; zero shared memory, zero
+   runtime collector), and `--marked M.cubin` runs deterministic `U <-> M`
+   context fingerprint matching ([aiket/match.py](aiket/match.py)) to bind PCs
+   and payload registers back onto clean `U.cubin`. **In standalone `trace --marked`
+   / `match`, `M.cubin` never executes on the GPU**—AIKET still splices and runs
+   clean `U.cubin`, so for equivalent spliced probes and payloads, GPU runtime
+   overhead is identical to single-build (`--source`) and `--range` mode (by
+   contrast, only the official IKET `U + M -> A` comparison path runs `M.cubin`
+   under `run-iket` as its baseline). If any site needs review, AIKET writes the
+   candidate `sites.json`, prints the flagged sites and exits before splicing.
+   Inspect or edit the file (run `--cubin U.cubin --sites attn_trace_out/sites.json --dry-run`
+   to inspect static SASS range opcode counts and async-without-wait warnings)
+   and re-run with `--sites attn_trace_out/sites.json`. To accept the inferred
+   placements directly, add `--allow-review` to the marked command.
    ```bash
    nvcc -arch=sm_120a -O3 -lineinfo -DAIKET_ENABLE=0 \
      -I aiket/include -cubin attn.cu -o U.cubin

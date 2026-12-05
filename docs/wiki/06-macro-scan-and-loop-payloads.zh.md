@@ -55,7 +55,7 @@
   产出 LineRangeSpec[] + LinePointSpec[]（origin='source_macro'，file_hint 为 basename）
 ```
 
-精读 [aiket/lines.py](../../aiket/lines.py#L763-L1013) 时，有五条决定实际行为的边界必须记牢：
+精读 [aiket/lines.py](../../aiket/lines.py#L826-L1075) 时，有五条决定实际行为的边界必须记牢：
 
 1. **自动发现没有扩展名筛选**：`discover_source_files_from_listing()` 只检查 `Path(full_path).is_file()`，并跳过路径含 `/cuda/`、以 `/usr/` 开头、或 basename 恰好为 `aiket_markers.cuh` / `aiket_iket_compat.cuh` / `iket.cuh` 的文件。找不到任何可读文件时抛 `ValueError` 提示显式传 `--source` 或 `--range`。
 2. **注释剥离的细节**：`_strip_c_comments()` 会维护 `in_str` / `in_chr` 状态机以避开普通字符串里的 `"http://..."` 或 `"/*...*/"`；对 `/* ... */` 块注释用等长空格替代并保留其中的 `\n`，而对 `//` 行注释会删掉 `//` 这两个字符、把后续内容换为空格并保留行尾 `\n`（行号仍绝对不变）。
@@ -119,7 +119,7 @@ for (int kv = 0; kv < num_kv_blocks; ++kv) {     // 第 23 行
 
 ### 第五步：为什么推出 `UR4 - 1`——以及它何时成立、何时失准？
 
-核心计算只有一行（[aiket/lines.py](../../aiket/lines.py#L529)）：
+核心计算只有一行（[aiket/lines.py](../../aiket/lines.py#L532)）：
 
 ```python
 kind, reg_num, inc_pc, step = chosen_pool[0]
@@ -148,7 +148,7 @@ addend = -step if site_pc > inc_pc else 0
 
 ## 6.5 另外两种 Payload 路径：字面量与 `--payload` 覆写
 
-在 `_apply_payload_binding()`（[aiket/lines.py](../../aiket/lines.py#L559-L611)）与 `resolve_line_sites_from_listing()`（[L629-L674](../../aiket/lines.py#L629-L674)）中，优先级从高到低为：
+在 `_apply_payload_binding()`（[aiket/lines.py](../../aiket/lines.py#L562-L614)）与 `resolve_line_sites_from_listing()`（[L697-L789](../../aiket/lines.py#L697-L789)）中，优先级从高到低为：
 
 1. **CLI 显式覆写 `--payload NAME=UR4-1` / `NAME=R12+0`**：按站点 `name` 覆写（同一个 `name` 传多次时最后一项生效），同时作用于范围的 `start`/`end` 两个端点以及非 `sync` 单点；并通过 `validate_register(arch)` 校验寄存器可编码范围（SM90 `UR0..UR62`，SM120 `UR0..UR254`，GPR `R0..R254`）；
 2. **纯整型字面量（如 `AIKET_POINT("done", 99)`）**：设置 `payload_register=None, payload_ur=None, payload_addend=99`，不读任何寄存器，离线解码按 `0 + 99` 还原（注：设备端是否能省掉写载荷字的 store，还取决于整份计划是否同时满足 `stop` 模式、无 `sync` 与全站点无寄存器载荷，见第 14 章）；
@@ -290,16 +290,22 @@ Kernel : demo   Sites : 5
     Source  : 14 | }
     Payload : const 99 (zero-overhead literal payload)
 
+Static SASS ranges [start_pc, end_pc)
+  qk_gemm [0x10, 0x20)  instructions=1
+  softmax [0x30, 0x40)  instructions=1  MUFU.EX2=1
+
 --- Round 2A: Predicated @UP0 UIADD3 (heuristic caveate) ---
 softmax start: 4 -1 []
 --- Round 2B: Two UIADD3 UR4 candidates (rejected safely) ---
 softmax start: None 0 ["payload expr 'kv' could not be uniquely inferred from -lineinfo; pass --payload softmax=R<n>|UR<n> or --marked M.cubin"]
 ```
 
+留意 Round 1 预览末尾自动附带的 `Static SASS ranges [start_pc, end_pc)`：`softmax [0x30, 0x40)` 确定性地统计出包含 `MUFU.EX2=1`，可作为后续硬件理论周期下界验真的静态依据（详见 [第 22 章](22-reading-production-traces.zh.md)）。
+
 ---
 
 ## 小结与下一章
 
-本章拆解了单编译零侵入宏的全链路：三类宏族的求值边界、逐行源码扫描器的能力与限制，以及五步循环归纳变量启发式推导和它的成立条件。
+本章拆解了单编译零侵入宏的全链路：三类宏族的求值边界、逐行源码扫描器的能力与限制，以及五步循环归纳变量启发式推导和它的成立条件；它产出的结果与第 05 章的 `--range` 一样，最终都收敛为同一份 `sites.json` 契约。
 
-当你想抓的 payload 不是简单循环变量（而是 `U` 中本来就算好的某个非循环 GPR，或其 `+imm` 仿射偏移），或者手头有一份 `iket-cuda` 编出的 `M.cubin` 时，就需要进入下一章 [07 双编译 `pmevent.mask` 哨兵与 `U <-> M` 上下文指纹匹配](07-sentinel-and-fingerprint-match.zh.md)。
+当你需要更高精度的确定性落点、想抓的 payload 是 `U` 中本来就算好的非循环 GPR（或其 `+imm` 仿射偏移），或者手头有一份 `iket-cuda` 编出的 `M.cubin` 时，就需要进入下一章 [07 双编译 `pmevent.mask` 哨兵与 `U <-> M` 上下文指纹匹配](07-sentinel-and-fingerprint-match.zh.md)——记住，双编译的 `M.cubin` 仅用于离线匹配、绝不上 GPU 执行，因此运行时开销与本章单编译完全一致。

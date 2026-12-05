@@ -24,13 +24,13 @@ AIKET's **Code-as-Policy** split assigns each half what it does best:
   +-----------------------------------------------------------------------+
   |                 AIKET x Coding Agent Automated Loop                   |
   |                                                                       |
-  |   1. Choose Sites        2. Low-Perturbation       3. Low-Token       |
-  |   Agent reads source /      Capture                   Diagnosis       |
-  |   nvdisasm, builds   --->  aiket trace --dry-run  ---> Read ~3 KB     |
-  |   --range / sites          verifies PCs & payload      summary.json;  |
-  |         ^                  runs trace.bin on GPU       call load_trace|
-  |         |                                              on 1 median CTA|
-  |         |                                                    |        |
+  |   1. Choose Sites        2. Static Audit +         3. Floor Check &   |
+  |   Deterministic CLI         Capture                   Diagnosis       |
+  |   (Agent refines     --->  aiket trace --dry-run  ---> Verify p50_cyc |
+  |   sites.json only on       checks Static SASS &       >= hw floor;    |
+  |   extreme kernels)         async-wait before GPU      read summary /  |
+  |         ^                        ^                    load_trace CTA  |
+  |         |                        +- If below floor: fix sites.json ---+
   |         |               5. Strict Regression        4. Implement Fix  |
   |         +-------------     Gate                  <--- Edit kernel /   |
   |                            Matched Stock U check      schedule, or    |
@@ -48,8 +48,8 @@ AIKET makes "machine-readable, tiny by default, drill down on demand" its native
    Single-GPU top-level keys directly expose global health (`active_warps`, `unmatched_events`, `overflow_warps`, `effective_sm_clock_mhz`), per-phase quantiles (`phase_stats`), the representative CTA anchor (`cta_summary.median_cta`), and tail outliers (`top_slowest`). In multi-rank merged summaries, per-GPU details live under `ranks` and cross-rank aggregates under `combined_phase_stats`.
 2. **`aiket.load_trace(out_dir, cta=..., sm=..., include_events=False)` (on-demand local drill-down)**:
    Uncompressed `trace.bin` is mapped via read-only `mmap` (`.bin.gz` is decompressed first). Pass 1 still scans whole-device warp headers for calibration (and active warp records if inline `sync` sites exist), while Pass 2 decodes only the requested `cta` / `sm` slice—letting an agent pull `median_cta` or an outlier SM rapidly to measure inter-round gaps.
-3. **`aiket trace --cubin U.cubin <site-source> --dry-run` (zero-GPU source ↔ SASS pre-audit)**:
-   Verifies `At PC`, `Prev`, `enclosing_loops`, inferred `Payload` registers, and static splice register declarations on CPU before touching a GPU (note that `Unmatched` is a runtime pairing metric checked after an actual capture).
+3. **`aiket trace --cubin U.cubin <site-source> --dry-run` (offline zero-GPU source ↔ SASS pre-audit & static opcode check)**:
+   Requires `--cubin U.cubin` (runtime `--kernel`-only mode does not run offline dry-runs) and uniformly supports `--range`, `--source`, `--marked`, and `--sites sites.json`. Plans with `source_resolution` (`--range`/`--source`) expand `At PC`, `Prev`, `enclosing_loops`, and inferred `Payload` notes; `--marked --dry-run` and PC-authored `--sites --dry-run` display site PCs, static splice register declarations, and the appended **`Static SASS ranges [start_pc, end_pc)` opcode counts and async-without-wait warnings** (see [Chapter 05](05-lineinfo-and-occ-regions.md)). Routine kernels generate `sites.json` in one deterministic CLI run; only when extreme template unrolling or multi-branch convergence triggers warnings or runtime `Unmatched > 0` does an Agent inspect `nvdisasm` to refine `sites.json` (note that `Unmatched` is a runtime pairing metric checked after an actual capture).
 
 ---
 
@@ -62,11 +62,17 @@ A battle-tested prompt constraint template when directing a Coding Agent to opti
 ```text
 Goal: Reduce kernel latency without degrading numerical accuracy (max_abs_err <= 1e-3).
 Constraints:
-1. Run `aiket trace --cubin U.cubin --range ... --dry-run` first to verify start/end PCs
-   and static GPR declarations.
-2. Run a baseline capture, confirm Unmatched = 0, then read `summary.json` and call
-   `aiket.load_trace("out_dir", cta=median_cta)` to quantify marked-interval coverage
-   and inter-round gaps; propose an evidence-backed bottleneck hypothesis and edit plan.
+1. Run `aiket trace --cubin U.cubin <site-source> --dry-run` first to verify start/end PCs,
+   static GPR declarations, and `Static SASS ranges [start_pc, end_pc)` opcode counts /
+   async-without-wait warnings.
+2. Run a baseline capture, confirm Unmatched = 0 and Overflow = 0, then cross-check each
+   phase's measured `p50_cycles` against the hardware throughput floor implied by the
+   dynamically executed instructions (e.g., on H100 SM90 with 4 SFUs per SMSP, each
+   dynamically executed full-warp `MUFU.EX2` has a floor of >= 8 cycles). Whenever
+   `measured_cycles < theoretical_floor`, first verify your floor model/cohort assumptions,
+   then diagnose missed instructions / wrong `@OCC` / issue-vs-completion / 26-bit SM-counter
+   wrap, repair `sites.json` (or add `--sync`), and re-verify before reading `summary.json`
+   and calling `aiket.load_trace("out_dir", cta=median_cta)` to propose an evidence-backed edit plan.
 3. After each change, run matched comparisons on the same GPU:
    - Numerical verification (against unmodified Stock U)
    - Pure GPU kernel latency (uninjected Stock U, median of warmed-up CUDA Events / CUPTI Activity)
@@ -92,7 +98,7 @@ Whenever AIKET hits a fail-closed error on a new kernel or compiler release—su
 Distilled from [AGENTS.md](../../AGENTS.md) and [SKILL.md](../../.agents/skills/optimize-iket/SKILL.md):
 
 1. **Strictly separate pure kernel latency from injector host overhead**: `aiket profile` executes `cuMemsetD8Async` to zero the trace buffer before each launch; therefore, judge kernel speedups on **uninjected clean Stock `U`** using warmed-up CUDA Events or CUPTI Activity.
-2. **Never wave through ambiguous matches or unmatched events**: When `trace --marked` flags `needs_review`, or a capture reports `Unmatched > 0` or `Overflow warps > 0`, fix the site plan or buffer capacity first—never drop events silently to tidy up a report.
+2. **Never wave through ambiguous matches, unmatched events, or physically impossible cycle counts**: When `trace --marked` flags `needs_review`, `--dry-run` shows missing core opcodes or async-without-wait warnings, a capture reports `Unmatched > 0` or `Overflow warps > 0`, or measured `p50_cycles < theoretical_floor` (see [Section 22.6](22-reading-production-traces.md#226-verifying-site-accuracy-static-opcode-audit--hardware-cycle-floor-cross-check)), repair `sites.json` or buffer capacity and re-verify first—never attribute performance to a skewed span or drop events silently to tidy up a report.
 3. **Keep observation semantics strictly matched**: Before/after phase comparisons must measure identical hardware boundaries (e.g., both ending after `WARPGROUP.DEPBAR.LE`, never comparing issue time in one build against completion wait in another).
 4. **Land only empirically beneficial general rules**: Keep failed experiments, zero-benefit patches, raw traces, and experiment journals outside the product repository.
 5. **Distinguish verification tiers honestly**: Clearly separate conclusions backed by **source inspection / CPU unit tests / native GPU collection / binary fidelity checks / matched perturbation measurements**—never present a CPU smoke test as a silicon performance guarantee.

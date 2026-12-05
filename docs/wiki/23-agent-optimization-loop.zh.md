@@ -24,15 +24,15 @@ AIKET 的 **Code-as-Policy** 分工正好把两者各自最擅长的事拆开：
   ┌─────────────────────────────────────────────────────────────────────┐
   │                  AIKET × Coding Agent 自动化闭环                     │
   │                                                                     │
-  │   ① 设定观测点        ② 低扰动实测采集         ③ 低 Token 精准诊断   │
-  │   Agent 读源码/       aiket trace --dry-run    Agent 先读 ~3 KB      │
-  │   nvdisasm，生成 ───► 确认 PC 与 payload ───►  summary.json 锁定瓶颈  │
-  │   --range / sites     上卡跑出 trace.bin       必要时调 load_trace() │
-  │         ▲                                      仅拉取 1 个代表 CTA    │
-  │         │                                              │            │
-  │         │             ⑤ 严格回归门禁           ④ 提出并实施改动      │
-  │         └───────────  同口径对比 Stock U  ◄─── 改内核源码/调度策略   │
-  │                       数值误差 + 延迟收益      或沉淀通用 SASS 规则  │
+  │   ① 设定观测点        ② 静态核对 + 实测采集      ③ 理论下界验真 & 诊断│
+  │   常规核用确定性 CLI   aiket trace --dry-run     先核对 p50_cycles >=│
+  │   极端大核由 Agent ──► 核对 Static SASS ranges ─►硬件理论下界，再读  │
+  │   精调 sites.json      与异步无等待提示再上卡    summary / load_trace│
+  │         ▲                    ▲                           │          │
+  │         │                    └─ 若低于下界：先修 sites.json          │
+  │         │             ⑤ 严格回归门禁             ④ 提出并实施改动   │
+  │         └───────────  同口径对比 Stock U  ◄───── 改内核源码/调度策略│
+  │                       数值误差 + 延迟收益        或沉淀通用 SASS 规则│
   └─────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -46,8 +46,8 @@ AIKET 把「机器可读、体积极小、按需下钻」做成了默认契约�
    单卡顶层直接包含全局健康度（`active_warps`、`unmatched_events`、`overflow_warps`、`effective_sm_clock_mhz`）、按阶段分位数 `phase_stats`、代表 CTA 锚点 `cta_summary.median_cta` 以及长尾异常表 `top_slowest`（多 rank 合并摘要中，逐卡明细位于 `ranks` 数组，跨卡统计位于 `combined_phase_stats`）；
 2. **`aiket.load_trace(out_dir, cta=..., sm=..., include_events=False)`（按需局部下钻）**：
    未压缩 `trace.bin` 通过只读 `mmap` 映射（`.bin.gz` 会先整份解压）；校准阶段仍会扫描全设备 warp 头（含内联 `sync` 时也会扫描活跃 warp 记录），随后第二遍仅解码选中的 `cta` / `sm` 区间，便于 Agent 快速拉出 `median_cta` 或异常 SM 量化轮间间隙；
-3. **`aiket trace --cubin U.cubin <站点来源> --dry-run`（零 GPU 消耗的源码 ↔ SASS 预审）**：
-   上卡前先在 CPU 上核对 `At PC`、`Prev`、`enclosing_loops`、推断的 `Payload` 寄存器以及静态拼接报告中的寄存器声明（注意 `Unmatched` 属于运行期配对指标，需在实际采集后检查）。
+3. **`aiket trace --cubin U.cubin <站点来源> --dry-run`（离线零 GPU 消耗的源码 ↔ SASS 预审与静态指令核对）**：
+   需传入 `--cubin U.cubin`（不支持仅传 `--kernel` 的离线 dry-run），统一覆盖 `--range`、`--source`、`--marked` 与 `--sites sites.json`。其中 `--range` / `--source` 会附带 `source_resolution` 详细展示 `At PC`、`Prev`、`enclosing_loops` 与推断的 `Payload` 寄存器；`--marked --dry-run` 与手工/Agent 编写的 `--sites --dry-run` 则展示站点 PC、静态拼接报告的寄存器声明，以及末尾的 **`Static SASS ranges [start_pc, end_pc)` 关键指令计数与异步无等待提示**（见 [第 05 章](05-lineinfo-and-occ-regions.zh.md)）。常规内核直接一键生成 `sites.json`，仅当极端模板展开或多分支汇聚的大核触发告警或运行期 `Unmatched > 0` 时，才由 Agent 审阅 `nvdisasm` 精调 `sites.json`（注意 `Unmatched` 属于运行期配对指标，需在实际采集后检查）。
 
 ---
 
@@ -60,9 +60,13 @@ AIKET 把「机器可读、体积极小、按需下钻」做成了默认契约�
 ```text
 目标：在不损失数值精度（max_abs_err <= 1e-3）的前提下降低 kernel 延迟。
 约束：
-1. 先用 `aiket trace --cubin U.cubin --range ... --dry-run` 核对起止 PC 与静态 GPR 声明。
-2. 跑一次基线采集，确认 Unmatched = 0，再读取 `summary.json` 并用
-   `aiket.load_trace("out_dir", cta=median_cta)` 量化已标记区间覆盖率与轮间间隙，
+1. 先用 `aiket trace --cubin U.cubin <站点来源> --dry-run` 核对起止 PC、静态 GPR 声明，
+   以及 `Static SASS ranges [start_pc, end_pc)` 内的关键指令计数与异步无等待告警。
+2. 跑一次基线采集，确认 Unmatched = 0、Overflow = 0；再把各阶段实测 `p50_cycles` 与
+   实际执行路径上指令对应的硬件理论周期下界交叉比对（例如 H100 单 SMSP 4 条 SFU → 满活跃 warp
+   每条动态执行的 `MUFU.EX2` 至少 `8 cycles`）。只要出现 `measured_cycles < theoretical_floor`，
+   先复核下界模型与活跃 lane/采样群体，再排查选点漏指令/选错 `@OCC`/测成发射而非完成/SM 计数器回绕，
+   修正 `sites.json` 或 `--sync` 并重采通过验真，再读取 `summary.json` 与 `aiket.load_trace("out_dir", cta=median_cta)`
    给出基于时间戳证据的瓶颈假设与改动方案。
 3. 每次改动后在同一张 GPU 上跑同口径对比：
    - 数值校验（相对原版 Stock U）
@@ -89,7 +93,7 @@ AIKET 把「机器可读、体积极小、按需下钻」做成了默认契约�
 汇总自 [AGENTS.md](../../AGENTS.md) 与 [SKILL.md](../../.agents/skills/optimize-iket/SKILL.md)：
 
 1. **严格区分「纯内核耗时」与「注入器外围耗时」**：`aiket profile` 每次发射前会做 `cuMemsetD8Async` 清零缓冲，因此评判业务优化是否提速，必须在**无注入的干净 Stock `U`** 上用预热后的 CUDA Event 或 CUPTI Activity 测纯 GPU 耗时；
-2. **禁止放行歧义匹配与未配对事件**：遇到 `trace --marked` 报 `needs_review`、`Unmatched > 0` 或 `Overflow warps > 0`，必须先修站点计划或容量，绝不允许为了报表好看而静默丢弃事件；
+2. **禁止放行歧义匹配、未配对事件与违背硬件物理下界的采集**：遇到 `trace --marked` 报 `needs_review`、`--dry-run` 静态核对发现漏指令/异步无等待、`Unmatched > 0`、`Overflow warps > 0`，或实测 `p50_cycles < theoretical_floor`（见 [第 22.6 节](22-reading-production-traces.zh.md#226-选点准确性验真静态指令核对--硬件理论周期下界)），必须先修正 `sites.json` 或容量并重新验真，绝不允许在选点失真的前提下做性能归因或静默丢弃事件；
 3. **保持观测语义完全一致**：对比优化前后各阶段耗时，起止点的硬件含义必须同口径（例如都以 `WARPGROUP.DEPBAR.LE` 等待完成为终点，绝不能一版测发射时间、一版测等待完成时间）；
 4. **只沉淀经实证有净收益的通用规则**：所有失败实验、无收益补丁、原始 trace 和实验日志全部留在仓库之外；
 5. **诚实区分验证层级**：汇报结果时必须明确标出哪些结论来自 **源码检查 / 纯 CPU 单测 / 真机原生采集 / 二进制保真度核验 / 同口径扰动实测**，绝不把 CPU 冒烟测试包装成真卡性能保证！

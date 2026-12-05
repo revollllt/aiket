@@ -15,9 +15,9 @@
 | :--- | :---: | :---: | :--- | :--- |
 | **方式 1：源码行号（`--range` / `--mark`）** | 否 | 否 | 默认为 `0`，可用 `--payload NAME=UR4-1` 显式绑定 | **Triton / CuTe DSL（Python）/ TileLang** 等 JIT 前端、FlashAttention / FlashMLA / FlashInfer 等第三方源码或现成 cubin |
 | **方式 2：零编译侵入宏（`aiket_markers.cuh`）** | 轻度加宏（编译前变空操作） | 否（单次 `U.cubin`） | 自动推断简单循环计数器与整型常量 | **自研 CUDA C++ 与 CUTLASS / CuTe C++ 内核（推荐）**，改完行号也不会漂移 |
-| **方式 3：`iket-cuda` 宏兼容（`aiket_iket_compat.cuh`）** | 仅替换 `#include` | 可选（双编译哨兵模式） | 单编译同方式 2；双编译支持任意复杂 C++ payload 表达式 | 已有 `iket-cuda` 宏的存量 CUDA / CUTLASS 内核，或需要捕获非循环变量的复杂 payload |
+| **方式 3：`iket-cuda` / 哨兵宏（`aiket_iket_compat.cuh` / `aiket_markers.cuh`）** | 仅替换 `#include` 或加带 ID 宏 | 可选（离线双编译 `M.cubin`，**不上 GPU 执行**） | 单编译同方式 2；双编译可从 `U` 中找回非循环 GPR 及其单层仿射偏移 | 已有 `iket-cuda` 宏的存量核，或可控制构建、需要高精度确定性选点 / 非循环 GPR payload 的自研 CUDA / CUTLASS 内核 |
 
-无论选哪一种，底层都汇聚成同一份标准的 `sites.json` 站点计划，后面的静态分析、SASS 拼接、CUPTI 注入和 `.pftrace` 导出完全共用同一条流水线。
+**统一中间契约 `sites.json`**：无论来自 `--range`、`--source`、`--marked M.cubin`，还是由人工 / Coding Agent 审阅 `nvdisasm` 后微调出的站点计划，所有前端最终都汇聚成同一份标准的 **`sites.json`**。常规内核用确定性 CLI 一键生成即可；只有在面对极端模板展开或多分支汇聚的第三方大核、触发预览告警或运行期 `Unmatched > 0` 时，才需要由人或 Agent 读反汇编精调 `sites.json` 并通过 `--sites sites.json` 传入。下游的 `--dry-run` 静态指令核对、SASS 拼接、CUPTI 注入与 `.pftrace` 导出完全共用同一条流水线。
 
 ---
 
@@ -125,31 +125,34 @@ __global__ void attention_kernel(/* ... */) {
 方式 3 支持两种构建模式：
 
 1. **单编译模式（默认 `-DAIKET_ENABLE=0 -lineinfo`）**：宏全部展开为空操作，走和方式 2 完全一样的源码扫描 + `-lineinfo` 路径。
-2. **双编译哨兵模式（可选 `-DAIKET_ENABLE=1 -lineinfo`）**：如果你的 payload 不是简单的循环变量，而是一个复杂的 C++ 表达式（例如 `req_id * 1024 + split_idx`），单靠行号静态推断很难确定表达式落在哪个寄存器里。此时可以额外编一份 `M.cubin`：
+2. **双编译哨兵模式（可选 `-DAIKET_ENABLE=1 -lineinfo`——零额外 GPU 运行时开销）**：如果你能控制自研 CUDA / CUTLASS 内核的编译流程，希望获得更高精度的确定性落点，或者要捕获非循环变量的 GPR payload（例如内核本身已算好的 `req_id` 或其单层仿射偏移 `tile_idx + 1`，详见 [第 07 章](07-sentinel-and-fingerprint-match.zh.md) 的恢复边界），可以额外编一份 `M.cubin`（`aiket_markers.cuh` 的带 ID 宏同样支持该模式）：
    ```bash
    nvcc -arch=sm_90a -O3 -lineinfo -DAIKET_ENABLE=0 -I aiket/include -cubin attn.cu -o U.cubin
    nvcc -arch=sm_90a -O3 -lineinfo -DAIKET_ENABLE=1 -I aiket/include -cubin attn.cu -o M.cubin
 
    aiket trace --cubin U.cubin --marked M.cubin --capacity 128 --out-dir attn_out -- ./run_attn
    ```
-   在 `M.cubin` 中，每个带 payload 的站点只会发射 1–2 条非访存的 `pmevent.mask` 哨兵指令（不碰共享内存、不依赖官方 IKET 运行时），`aiket match` 通过比对 `U.cubin` 和 `M.cubin` 的上下文指令指纹，把精确 PC 和 payload 寄存器找回干净的 `U.cubin` 中。
+   在 `M.cubin` 中，每个带 payload 的站点只发射 1–2 条非访存哨兵指令（无 payload 为单条 `pmevent.mask`，带 payload 为 `setp.eq.u32` 加谓词 `pmevent.mask`；不碰共享内存、不依赖官方 IKET 运行时）；`aiket match` 通过比对 `U.cubin` 和 `M.cubin` 的上下文指令指纹，把精确 PC 和 payload 寄存器映射回干净的 `U.cubin` 并产出 `sites.json`。
+   - **关键特性：在 Standalone 双编译模式（`trace --marked` / `match`）下，`M.cubin` 绝不上 GPU 执行！** 真正被拼接探针并加载到 GPU 运行的仍然是未经哨兵改动的干净 `U.cubin`（注：仅在官方 IKET `U + M -> A` 对比基线时，才会把 `M.cubin` 交给 `run-iket` 跑对照组）。因此在同等探针布局与载荷下，Standalone 双编译只多了一次离线主机端编译，**GPU 运行时开销与单编译（`--source`）或 `--range` 模式完全一致**。
 
-> 安全保护：如果 `U <-> M` 匹配出现置信度偏低的歧义站点（`needs_review`），AIKET 会把候选计划写进 `sites.json` 并**默认拒绝继续拼接**，防止静默测错区间。开发者检查或修正 `sites.json` 后用 `--sites sites.json` 重跑（或显式加 `--allow-review` 放行）。
+> 安全保护与上卡前验真：如果 `U <-> M` 匹配出现置信度偏低的歧义站点（`needs_review`），`aiket trace --marked` 会把候选计划写进 `sites.json` 并**默认拒绝继续拼接**，防止静默测错区间。此外，无论是 `--range`、`--source`、`--marked` 还是 `--sites`，上卡前都建议先跑 `--dry-run`：AIKET 会在预览末尾确定性审计每个配对区间 `[start_pc, end_pc)` 内的关键 SASS 指令数（如 `HGMMA`/`QGMMA`、`MUFU.EX2`、`UTMALDG`/`UTMASTG` 与同步等待指令），并在区间含异步发射却缺少同步等待时发出提示；上卡采集后再结合硬件理论周期下界交叉验真（完整闭环见 [第 05 章](05-lineinfo-and-occ-regions.zh.md) 与 [第 22](22-reading-production-traces.zh.md)/[23 章](23-agent-optimization-loop.zh.md)）。
 
 ---
 
 ## 3.5 一分钟选型决策树与常见框架对照
 
 ```text
-你想追踪的内核属于哪类前端？
+你想追踪的内核属于哪类前端？（所有路径最终统一汇聚为 sites.json）
  ├── Python DSL / 第三方库 / 现成 cubin（Triton、CuTe DSL Python、TileLang、预编译库）
  │     └── 选【方式 1】：--range / --mark（JIT 内核用 --kernel，离线用 --cubin）
- └── 可改源码的 CUDA C++（含 CUTLASS / CuTe C++ 模板核）
-       ├── 代码里原本就有 iket-cuda 宏？
-       │     └── 选【方式 3】：换 #include "aiket_iket_compat.cuh"
-       │           ├── 只要简单循环 payload → 单编译 (-DAIKET_ENABLE=0)
-       │           └── 要复杂表达式 payload → 双编译 (--marked M.cubin)
-       └── 新加观测点？
+ │           └── 若极端模板展开 / 多分支汇聚触发告警或 Unmatched > 0：
+ │               由人或 Agent 读 nvdisasm 精调 sites.json，再传 --sites sites.json
+ └── 可控构建的自研 CUDA C++（含 CUTLASS / CuTe C++ 模板核）
+       ├── 已有 iket-cuda 宏，或需要高精度确定性选点 / 非循环 GPR payload？
+       │     └── 选【方式 3】：#include "aiket_iket_compat.cuh" 或带 ID 的 aiket_markers.cuh
+       │           ├── 简单循环 payload → 单编译 (-DAIKET_ENABLE=0)
+       │           └── 更高确定性 / 非循环 GPR payload → 双编译 (--marked M.cubin；M.cubin 不上卡，GPU 开销同单编译)
+       └── 新加常规观测点？
              └── 选【方式 2】：#include "aiket_markers.cuh" + AIKET_START / AIKET_END
                    （打包在 .so / PyTorch 扩展里时，直接用 --kernel 走 CUPTI 运行时拦截）
 ```
@@ -159,7 +162,7 @@ __global__ void attention_kernel(/* ... */) {
 | 内核前端 | 推荐接入方式 | 关键注意点 |
 | :--- | :--- | :--- |
 | **CUDA C++** | 方式 2（或方式 1） | 编译加 `-lineinfo`；离线 cubin 用 `--cubin`，内嵌在可执行文件/`.so` 里用 `--kernel` |
-| **CUTLASS / CuTe C++** | 方式 2 / 方式 1（已有宏用方式 3） | 本质仍是 `nvcc` 编译的 CUDA C++；模板深层内联或循环展开易产生多份 `@OCC` 区域，先用 `--dry-run` 核对落点；复杂 `cute` 坐标 payload 可用 `--payload` 或方式 3 双编译补绑 |
+| **CUTLASS / CuTe C++** | 方式 2 / 方式 1（已有宏用方式 3） | 本质仍是 `nvcc` 编译的 CUDA C++；模板深层内联或循环展开易产生多份 `@OCC` 区域，先用 `--dry-run` 核对落点；已在 `U` 中算好的 `cute` 坐标寄存器（或单层仿射偏移）可用 `--payload` 或方式 3 双编译补绑 |
 | **Triton（Python）** | 方式 1（`--kernel` + `--range`/`--mark`） | Triton 默认带 `-lineinfo`，直接按 `.py` 行号追踪，CUPTI 自动拦截 JIT cubin |
 | **CuTe DSL（Python）** | 方式 1（`--kernel` + `--range`/`--mark`） | Python JIT 走 CUPTI 自动拦截；若需在 Python 侧显式替换（例如对接官方 IKET 后端），编译加 `--keep-cubin` 后用 [aiket/cute.py](../../aiket/cute.py) 的 `bind_transformed_cute()`（见 [第 18 章](18-jit-cuda-graph-and-cute.zh.md)） |
 | **TileLang（Python → CUDA）** | 方式 1（`--kernel` + `--range`/`--mark`） | 编译参数需确保开启 `-lineinfo`；先检查目标 cubin 的 `-lineinfo` 指向生成后的 CUDA 文件还是源码行，再用 `--dry-run` 确认起止 PC 后上卡采集 |
