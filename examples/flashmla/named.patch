@@ -1,0 +1,59 @@
+--- a/csrc/kernels/sm90/decode/dense/splitkv_mla.cuh
++++ b/csrc/kernels/sm90/decode/dense/splitkv_mla.cuh
+@@ -1,3 +1,11 @@
++
++#ifdef IKET_ENABLE
++#include <iket/iket.cuh>
++IKET_DECLARE_START_END(k01_wg0_bundle, 1, "wg0_softmax_bundle", ::iket::Payload::U32);
++IKET_DECLARE_START_END(k01_wg1_bundle, 2, "wg1_softmax_bundle", ::iket::Payload::U32);
++IKET_DECLARE_START_END(k01_wg0_pv, 3, "wg0_pv_flight", ::iket::Payload::U32);
++#endif
++
+ #include <cutlass/cutlass.h>
+ 
+ #include "kernels/utils.h"
+@@ -775,7 +783,13 @@
+ 
+     Tensor rPb = make_tensor<T::InputT>(Shape<Shape<_2, _2, _2>, _1, _4>{});
+     // Calc P0 = softmax(P0)
++#ifdef IKET_ENABLE
++IKET_RANGE_START(k01_wg0_bundle, static_cast<unsigned>(block_idx));
++#endif
+     wg0_bunch_0<T, IS_BLK0_LAST||IS_BLK1_LAST>(rPb, rP0, rO0, sScale0, sM, rL, rRightBorderForQSeq, params.scale_softmax_log2, start_token_idx, idx_in_warpgroup);
++#ifdef IKET_ENABLE
++IKET_RANGE_END(k01_wg0_bundle, static_cast<unsigned>(block_idx));
++#endif
+     NamedBarrier::arrive(T::NUM_THREADS, NamedBarriers::sScale0Ready);
+ 
+     // Issue rO0 += rPb @ sV0L
+@@ -783,10 +797,16 @@
+         fill_oob_V<T>(sV0L, seqlen_k-start_token_idx, idx_in_warpgroup);
+         cutlass::arch::fence_view_async_shared();
+     }
++#ifdef IKET_ENABLE
++IKET_RANGE_START(k01_wg0_pv, static_cast<unsigned>(block_idx));
++#endif
+     warpgroup_cooperative_pv_gemm_localP<T>(rPb, sV0L, rO0, idx_in_warpgroup);
+ 
+     // Wait for rO0, launch TMA for the next V0L
+     cute::warpgroup_wait<0>();
++#ifdef IKET_ENABLE
++IKET_RANGE_END(k01_wg0_pv, static_cast<unsigned>(block_idx));
++#endif
+     
+     // Wait for warpgroup 1, rescale P0, notify warpgroup 1
+     NamedBarrier::arrive_and_wait(T::NUM_THREADS, NamedBarriers::sScale1Ready);
+@@ -888,7 +908,13 @@
+ 
+     // Wait for rP1 and warpgroup 0, run bunch 1, notify warpgroup 0
+     NamedBarrier::arrive_and_wait(T::NUM_THREADS, NamedBarriers::sScale0Ready);
++#ifdef IKET_ENABLE
++IKET_RANGE_START(k01_wg1_bundle, static_cast<unsigned>(block_idx));
++#endif
+     wg1_bunch_0<T, IS_BLK0_LAST, IS_BLK1_LAST, IS_BLK2_LAST>(rP1b, sScale1, rO1, sM, rL, rRightBorderForQSeq, sScale0, rP1, params.scale_softmax_log2, start_token_idx+T::PAGE_BLOCK_SIZE, idx_in_warpgroup);
++#ifdef IKET_ENABLE
++IKET_RANGE_END(k01_wg1_bundle, static_cast<unsigned>(block_idx));
++#endif
+     NamedBarrier::arrive(T::NUM_THREADS, NamedBarriers::sScale1Ready);
+ 
+     // Save rPb to sP, and issue rO1 += rP1b @ sV1R

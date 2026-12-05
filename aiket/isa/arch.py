@@ -1,0 +1,40 @@
+"""Architecture facts used by the SM90 and SM120 decoders and probe encoders."""
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ArchSpec:
+    arch: int
+    c0_dim_offsets: tuple[int, int, int, int, int]  # blockDim.xyz, gridDim.xy
+    max_encodable_ur: int
+    urz_encoding: int
+    use_ldcu: bool
+    elect_uses_sm120_encoding: bool
+    dim_load_stall: int
+    pointer_load_stall: int
+    stg_wait_stall: int
+    nvdisasm_ugpr_life_cap: int | None
+    max_scratch_ur: int
+
+
+SM90 = ArchSpec(
+    arch=90, c0_dim_offsets=(0x00, 0x04, 0x08, 0x0C, 0x10),
+    max_encodable_ur=62, urz_encoding=63, use_ldcu=False, elect_uses_sm120_encoding=False,
+    dim_load_stall=1, pointer_load_stall=1, stg_wait_stall=4,
+    nvdisasm_ugpr_life_cap=None, max_scratch_ur=62,
+)
+SM120 = ArchSpec(
+    arch=120, c0_dim_offsets=(0x360, 0x364, 0x368, 0x370, 0x374),
+    max_encodable_ur=254, urz_encoding=255, use_ldcu=True, elect_uses_sm120_encoding=True,
+    dim_load_stall=2, pointer_load_stall=6, stg_wait_stall=4,
+    nvdisasm_ugpr_life_cap=62, max_scratch_ur=62,
+)
+SUPPORTED_ARCHS = frozenset({SM90.arch, SM120.arch})
+
+
+def arch_spec(arch: int) -> ArchSpec:
+    if arch == SM90.arch:
+        return SM90
+    if arch == SM120.arch:
+        return SM120
+    raise ValueError(f'Unsupported architecture: sm_{arch}')

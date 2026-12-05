@@ -1,0 +1,171 @@
+# 03 Choosing Among the Three Tracing Modes
+
+> Language: **English** | [中文](03-tracing-modes.zh.md) | [Handbook Home](README.md)
+>
+> **Chapter Goal**: Master AIKET's three observation frontends (source line ranges, zero-intrusion CUDA macros, and `iket-cuda` macro compatibility), understand how each binds start/end sites and payloads, and know which mode fits each GPU kernel ecosystem.
+> **Source**: [aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh), [aiket/include/aiket_iket_compat.cuh](../../aiket/include/aiket_iket_compat.cuh), [aiket/lines.py](../../aiket/lines.py), [aiket/match.py](../../aiket/match.py)
+
+---
+
+## 3.1 Comparing the Three Modes at a Glance
+
+Adding probes to a GPU kernel is like installing electric meters in a building. Three situations show up in practice: the building was built by someone else or generated on the fly by a DSL (Triton / CuTe DSL / TileLang / third-party libraries), you are drawing the blueprints yourself (CUDA C++ / CUTLASS & CuTe C++), or an older meter socket is already wired in and you just want to swap the core (existing `iket-cuda` macros). AIKET maps one-to-one onto those three cases:
+
+| Tracing Mode | Source Edits? | Extra `M.cubin` Build? | Payload Capture | Best For |
+| :--- | :---: | :---: | :--- | :--- |
+| **Option 1: Source line ranges (`--range` / `--mark`)** | None | None | Defaults to `0`; bind explicitly with `--payload NAME=UR4-1` | **Triton / CuTe DSL (Python) / TileLang** JIT frontends, third-party FlashAttention / FlashMLA / FlashInfer source or prebuilt cubins |
+| **Option 2: Zero-intrusion macros (`aiket_markers.cuh`)** | Light macros (compile to no-ops) | None (single `U.cubin`) | Auto-infers simple loop induction counters and integer constants | **In-house CUDA C++ and CUTLASS / CuTe C++ kernels (recommended)**—no line-number drift as you edit code |
+| **Option 3: `iket-cuda` macro shim (`aiket_iket_compat.cuh`)** | Swap `#include` only | Optional (dual-build sentinel mode) | Single-build matches Option 2; dual-build supports arbitrary C++ payload expressions | Existing `iket-cuda`-annotated CUDA / CUTLASS kernels, or complex non-loop payload expressions |
+
+No matter which frontend you pick, all three converge on the exact same `sites.json` plan and share the identical static-analysis, SASS-splicing, CUPTI-injection, and `.pftrace`-export pipeline downstream.
+
+---
+
+## 3.2 Option 1: Zero Source Edits — Tracing by `-lineinfo` Line Ranges
+
+As long as the kernel was compiled with `-lineinfo` (**Triton emits it by default**; pass `-lineinfo` to `nvcc`), you can define observation intervals without editing a single line of kernel source via `--range`, `--mark`, and `--sync`.
+
+### Scenario A: Triton / CuTe DSL / TileLang / PyTorch JIT Kernels (Omit `--cubin`, Auto-Intercept at Runtime)
+
+When a cubin is JIT-compiled at runtime by Triton, CuTe DSL (Python), TileLang, or PyTorch, there is no standalone `.cubin` file on disk. Omit `--cubin` and pass `--kernel <exact-name-or-substring>` instead:
+
+```bash
+aiket trace \
+  --kernel fused_sigmoid_gating_delta_rule_update_kernel \
+  --range state_load=fused_sigmoid_gating_recurrent.py:271-280 \
+  --range gating_norm=fused_sigmoid_gating_recurrent.py:324-446@4 \
+  --range delta_and_out=fused_sigmoid_gating_recurrent.py:467@3-490@2 \
+  --range state_store=fused_sigmoid_gating_recurrent.py:527@2-535 \
+  --capacity 64 \
+  --out-dir kda_trace_out \
+  -- python3 run_kda_decode.py
+```
+
+What happens under the hood (see [Chapter 10](10-cupti-injection-and-cache.md)): CUPTI intercepts the raw JIT cubin bytes as the CUDA driver loads the module, invokes AIKET on the fly to resolve lines and splice probes, caches the patched binary in `~/.cache/aiket/spliced`, and resumes execution seamlessly. Subsequent runs hit the cache immediately.
+
+### Scenario B: Offline Cubin + Line Ranges
+
+If you already have `mla_decode.cubin`, you can trace it purely by source lines without relying on macros:
+
+```bash
+aiket trace \
+  --cubin mla_decode.cubin \
+  --range qk_gemm=mla_decode.cu:25-33 \
+  --range softmax=mla_decode.cu:37-45 \
+  --range pv_gemm=mla_decode.cu:49-57 \
+  --mark epilogue=mla_decode.cu:61 \
+  --capacity 128 \
+  --out-dir mla_line_out \
+  -- python3 examples/mla_decode/run.py mla_decode.cubin
+```
+
+### Line-Range Syntax Cheat Sheet
+
+| Flag | Syntax | Meaning |
+| :--- | :--- | :--- |
+| `--range` | `NAME=[FILE:]START[@OCC]-END[@OCC]` | Insert `start` before the first instruction of `START` and `end` after the last instruction of `END` |
+| `--mark` | `NAME=[FILE:]LINE[@OCC]` | Record a single-point timestamp (Perfetto instant event) at `LINE` |
+| `--sync` | `NAME=[FILE:]LINE[@OCC]` | Insert a mid-kernel `(globaltimer64, sm_clock32)` calibration anchor at `LINE` (uses 2 slots; useful for ultra-long / 26-bit wrap / DVFS kernels) |
+| `--payload` | `NAME=UR4`, `NAME=UR4-1`, or `NAME=R12+0` | Explicitly bind a 32-bit register payload (with optional constant delta) to a site |
+
+> Why suffixes like `@4` or `@3`? When the compiler unrolls a loop into multiple copies or splits a Python/CUDA statement across multiple basic blocks, the same source line appears multiple times in disassembly. Running `--dry-run` lists every candidate region (`@1=0x...`, `@2=0x...`) so you can select the exact occurrence with `@OCC` (see [Chapter 04](04-cubin-and-lineinfo.md)).
+
+---
+
+## 3.3 Option 2: Zero-Compiler-Intrusion Macros (`aiket_markers.cuh`, Recommended)
+
+Option 1's only friction is that CLI line numbers shift whenever you add or delete lines while iterating on your `.cu` file. For in-house CUDA C++ kernels, use [aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh):
+
+```cpp
+#include "aiket_markers.cuh"
+
+__global__ void attention_kernel(/* ... */) {
+    for (int kv = 0; kv < num_kv_blocks; ++kv) {
+        AIKET_START("qk_gemm", kv);
+        // ... QK^T ...
+        AIKET_END("qk_gemm");
+
+        AIKET_START("softmax", kv);
+        // ... online softmax ...
+        AIKET_END("softmax");
+    }
+    AIKET_POINT("epilogue");
+}
+```
+
+Two key advantages:
+1. **Zero impact on `nvcc`**: All four macros expand to `do {} while (0)` during preprocessing. The single `U.cubin` you build *is* your production binary—no need to maintain separate "profiling" and "release" builds.
+2. **Automatic line tracking + loop payload inference**: `aiket trace --cubin U.cubin --source kernel.cu` scans the source for `AIKET_START`/`AIKET_END` (you can even omit `--source` when the paths recorded in `-lineinfo` are readable on disk) and automatically binds `kv` to its loop induction register.
+
+---
+
+## 3.4 Option 3: `iket-cuda` Macro Compatibility (`aiket_iket_compat.cuh`)
+
+If your codebase already uses [`iket-cuda`](https://github.com/revollllt/iket-cuda) macros (our CUDA macro wrapper built for the official IKET profiler protocol: `IKET_DECLARE_RANGE`, `IKET_RANGE_START/END`, `IKET_RANGE_PUSH/POP`), you do not need to rewrite a single call site—just swap the header to [aiket/include/aiket_iket_compat.cuh](../../aiket/include/aiket_iket_compat.cuh):
+
+```cpp
+#include "aiket_iket_compat.cuh"
+
+IKET_DECLARE_START_END(EVT_QK, 1, "qk_gemm");
+IKET_DECLARE_RANGE(EVT_SOFTMAX, 3, "softmax");
+
+__global__ void attention_kernel(/* ... */) {
+    for (int kv = 0; kv < num_kv; ++kv) {
+        IKET_RANGE_START(EVT_QK, kv);
+        // ... QK ...
+        IKET_RANGE_END(EVT_QK, kv);
+
+        IKET_RANGE_PUSH(EVT_SOFTMAX, kv);
+        // ... softmax ...
+        IKET_RANGE_POP();
+    }
+}
+```
+
+Option 3 supports two build modes:
+
+1. **Single-build mode (default, `-DAIKET_ENABLE=0 -lineinfo`)**: Macros expand to no-ops and follow the exact same source-scan + `-lineinfo` path as Option 2.
+2. **Dual-build sentinel mode (optional, `-DAIKET_ENABLE=1 -lineinfo`)**: When a payload is a complex C++ expression rather than a simple loop counter (for example `req_id * 1024 + split_idx`), static line-only inference may not identify which register holds that expression. Build a companion `M.cubin`:
+   ```bash
+   nvcc -arch=sm_90a -O3 -lineinfo -DAIKET_ENABLE=0 -I aiket/include -cubin attn.cu -o U.cubin
+   nvcc -arch=sm_90a -O3 -lineinfo -DAIKET_ENABLE=1 -I aiket/include -cubin attn.cu -o M.cubin
+
+   aiket trace --cubin U.cubin --marked M.cubin --capacity 128 --out-dir attn_out -- ./run_attn
+   ```
+   In `M.cubin`, each payload-bearing site emits only 1–2 non-memory `pmevent.mask` sentinel instructions (zero shared memory, no official IKET runtime required). `aiket match` compares surrounding instruction fingerprints between `U.cubin` and `M.cubin` to map exact PCs and payload registers back onto clean `U.cubin`.
+
+> Safety gate: If `U <-> M` matching flags any low-confidence or ambiguous site (`needs_review`), AIKET writes the candidate `sites.json` and **refuses to splice by default** so it never silently traces the wrong interval. Inspect or edit `sites.json` and rerun with `--sites sites.json` (or explicitly pass `--allow-review` to accept the inferred sites).
+
+---
+
+## 3.5 One-Minute Decision Tree & Framework Quick Reference
+
+```text
+What kind of kernel frontend are you tracing?
+ ├── Python DSL / third-party library / prebuilt cubin (Triton, CuTe DSL Python, TileLang, AOT libs)
+ │     └── Pick [Option 1]: --range / --mark (use --kernel for JIT, --cubin for offline)
+ └── Editable CUDA C++ (including CUTLASS / CuTe C++ template kernels)
+       ├── Already annotated with iket-cuda macros?
+       │     └── Pick [Option 3]: swap to #include "aiket_iket_compat.cuh"
+       │           ├── Simple loop payloads only → single-build (-DAIKET_ENABLE=0)
+       │           └── Complex expression payloads → dual-build (--marked M.cubin)
+       └── Adding new observation points?
+             └── Pick [Option 2]: #include "aiket_markers.cuh" + AIKET_START / AIKET_END
+                   (If packaged inside a .so / PyTorch extension, omit --cubin and pass --kernel)
+```
+
+Practical checklist across GPU kernel ecosystems:
+
+| Kernel Frontend | Recommended Mode | Key Practical Notes |
+| :--- | :--- | :--- |
+| **CUDA C++** | Option 2 (or Option 1) | Compile with `-lineinfo`; pass `--cubin` for standalone cubins or `--kernel` for binaries embedded in executables / `.so` files |
+| **CUTLASS / CuTe C++** | Option 2 / Option 1 (Option 3 if already using `iket-cuda`) | Still compiled by `nvcc` as CUDA C++; deep template inlining and loop unrolling often produce multiple `@OCC` regions—always preview with `--dry-run`; bind complex `cute` coordinate payloads via `--payload` or Option 3 dual-build |
+| **Triton (Python)** | Option 1 (`--kernel` + `--range`/`--mark`) | Triton emits `-lineinfo` by default; trace directly by `.py` line numbers while CUPTI intercepts the JIT cubin |
+| **CuTe DSL (Python)** | Option 1 (`--kernel` + `--range`/`--mark`) | Python JIT kernels use CUPTI auto-interception; for explicit Python-side cubin replacement (e.g., official IKET backend), compile with `--keep-cubin` and call `bind_transformed_cute()` in [aiket/cute.py](../../aiket/cute.py) (see [Chapter 10](10-cupti-injection-and-cache.md)) |
+| **TileLang (Python → CUDA)** | Option 1 (`--kernel` + `--range`/`--mark`) | Ensure `-lineinfo` is enabled in compilation flags; inspect whether `-lineinfo` points to generated CUDA files or frontend lines, then confirm start/end PCs with `--dry-run` before capturing |
+
+---
+
+## Summary & Next Chapter
+
+This chapter mapped AIKET's three tracing modes, payload capabilities, and ecosystem boundaries. Starting in Part 2, we open the hood—beginning with [Chapter 04: Cubin ELF Layout & `-lineinfo` Parsing](04-cubin-and-lineinfo.md), which shows what lives inside a `.cubin` binary and how AIKET extracts kernel code sections and source-line tables.

@@ -1,0 +1,483 @@
+"""CPU unit tests for -lineinfo site resolution, preview rendering, and overflow advice."""
+from __future__ import annotations
+
+from pathlib import Path
+import json
+import struct
+import tempfile
+import unittest
+from unittest import mock
+
+from aiket import optimize_standalone
+from aiket.isa import UnsupportedStaticDecodeError
+from aiket.operands import decode_register_instruction
+from aiket.__main__ import _run_subcommand
+from aiket.lines import (
+    format_line_site_preview,
+    parse_payload_override,
+    parse_point_spec,
+    parse_range_spec,
+    resolve_line_sites_from_listing,
+    scan_source_markers,
+)
+from aiket.profile import run_runtime_trace
+from aiket.show import format_trace_summary
+from aiket.isa.sm90 import Control, encode_nop
+from aiket.isa.emit import encode_bra
+
+
+class LinesAndTraceTests(unittest.TestCase):
+    def test_parse_range_and_point_specs(self) -> None:
+        r1 = parse_range_spec('softmax=tiled_softmax.cu:24-31')
+        self.assertEqual((r1.name, r1.file_hint, r1.start_line, r1.end_line, r1.start_occ, r1.end_occ),
+                         ('softmax', 'tiled_softmax.cu', 24, 31, 1, 1))
+        r2 = parse_range_spec('inner=42@2-50@2')
+        self.assertEqual((r2.name, r2.file_hint, r2.start_line, r2.end_line, r2.start_occ, r2.end_occ),
+                         ('inner', None, 42, 50, 2, 2))
+        p1 = parse_point_spec('mid=kernel.cu:60@1', 'sync')
+        self.assertEqual((p1.name, p1.phase, p1.file_hint, p1.line, p1.occ),
+                         ('mid', 'sync', 'kernel.cu', 60, 1))
+        with self.assertRaises(ValueError):
+            parse_range_spec('bad=kernel.cu:50-40')
+        with self.assertRaises(ValueError):
+            parse_point_spec('missing_eq:10', 'mark')
+
+    def test_resolve_line_sites_detects_loops_occurrences_and_renders_preview(self) -> None:
+        listing = """
+.text.demo_kernel:
+        //## File "/tmp/demo.cu", line 10
+        /*0000*/                   MOV R0, RZ ;
+        //## File "/tmp/demo.cu", line 20
+        /*0010*/                   LDG.E R1, [R2.64] ;
+        //## File "/tmp/demo.cu", line 21
+        /*0020*/                   FFMA R3, R1, R1, R3 ;
+        /*0030*/                   FADD R3, R3, R1 ;
+        //## File "/tmp/demo.cu", line 25
+        /*0040*/                   IADD3 R0, R0, 0x1, RZ ;
+        /*0050*/              @!P0 BRA `(.L_loop) ;
+        //## File "/tmp/demo.cu", line 20
+        /*0060*/                   LDG.E R4, [R2.64] ;
+        //## File "/tmp/demo.cu", line 30
+        /*0070*/                   STG.E [R2.64], R3 ;
+        /*0080*/                   EXIT ;
+//---------------------
+"""
+        nop = encode_nop(Control(stall=1, yield_flag=False))
+        bra_back = encode_bra(0, True, 0x50, 0x10, Control(stall=1, yield_flag=False))
+        words = [nop, nop, nop, nop, nop, bra_back, nop, nop, nop]
+        text_bytes = b''.join(w.to_bytes(16, 'little') for w in words)
+
+        # Range 20-21 inside loop (0x10..0x50): line 20 appears twice (@1=0x10, @2=0x60).
+        # End line 21 spans 0x20..0x30 -> probe placed after 0x30 = at 0x40!
+        plan = resolve_line_sites_from_listing(
+            listing,
+            'demo_kernel',
+            text_bytes,
+            ranges=[parse_range_spec('compute=demo.cu:20-21')],
+            points=[parse_point_spec('epilogue=demo.cu:30', 'mark')],
+        )
+        sites = plan['sites']
+        assert isinstance(sites, list)
+        self.assertEqual(len(sites), 3)
+        self.assertEqual(sites[0]['original_pc'], 0x10)
+        self.assertEqual(sites[0]['phase'], 'start')
+        self.assertEqual(sites[1]['original_pc'], 0x40)
+        self.assertEqual(sites[1]['phase'], 'end')
+        self.assertEqual(sites[2]['original_pc'], 0x70)
+        self.assertEqual(sites[2]['phase'], 'mark')
+
+        start_res = sites[0]['source_resolution']
+        assert isinstance(start_res, dict)
+        self.assertEqual(start_res['enclosing_loops'], [[0x10, 0x50]])
+        self.assertEqual(start_res['total_occurrences'], 2)
+        self.assertTrue(any('2 code regions' in str(w) for w in start_res['warnings']))
+
+        # Loop mismatch check: start at line 10 (outside loop) -> end at line 21 (inside loop)
+        mismatch_plan = resolve_line_sites_from_listing(
+            listing,
+            'demo_kernel',
+            text_bytes,
+            ranges=[parse_range_spec('cross=demo.cu:10-21')],
+        )
+        mismatch_sites = mismatch_plan['sites']
+        assert isinstance(mismatch_sites, list)
+        end_res = mismatch_sites[1]['source_resolution']
+        assert isinstance(end_res, dict)
+        self.assertTrue(any('loop_mismatch' in str(w) for w in end_res['warnings']))
+
+        preview = format_line_site_preview(plan)
+        self.assertIn('AIKET Site Placement Preview (Source <-> SASS)', preview)
+        self.assertIn('/*0010*/ LDG.E R1, [R2.64]', preview)
+        self.assertIn('<-- probe inserted BEFORE this', preview)
+        self.assertIn('loop: 0x10..0x50', preview)
+
+    def test_show_overflow_warning_and_native_effects_fallback_predicate(self) -> None:
+        decoded = {
+            'kernel': 'dense_loop',
+            'active_warps': 128,
+            'anchored_sms': 16,
+            'effective_sm_clock_mhz': 1800.0,
+            'total_events': 8192,
+            'total_ranges': 4096,
+            'unmatched_events': 0,
+            'overflow_warps': 64,
+            'capacity_per_warp': 256,
+            'phase_stats': {},
+            'ranges': [],
+        }
+        summary = format_trace_summary(decoded)
+        self.assertIn('WARNING: 64 warp(s) hit slab capacity (256 slots)', summary)
+        self.assertIn('--capacity 1024', summary)
+
+        for opcode in ('UTMALDG.5D [UR8], [UR16]', 'LD.E R0, [R2]'):
+            with self.subTest(opcode=opcode), self.assertRaises(UnsupportedStaticDecodeError):
+                decode_register_instruction(0, 0, opcode)
+
+    def test_native_retry_only_for_static_decode_errors_in_auto_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original, sites, output = root / 'U.cubin', root / 'sites.json', root / 'A.cubin'
+            original.touch()
+            sites.write_text('{"kernel": "demo", "sites": []}')
+            with (mock.patch('aiket.pipeline.Cubin.parse'), mock.patch('aiket.pipeline.subprocess.run', return_value=mock.Mock(returncode=0, stdout='')),
+                  mock.patch('aiket.pipeline.shutil.which', return_value='nvdisasm'),
+                  mock.patch('aiket.standalone.splice_standalone_sm_clock') as splice):
+                splice.side_effect = [UnsupportedStaticDecodeError('unknown form'), (b'A', {})]
+                report = optimize_standalone(original, sites, output)
+                self.assertEqual(report['analysis_mode'], 'native_effects')
+                self.assertEqual([call.kwargs['native_effects'] for call in splice.call_args_list],
+                                 [False, True])
+
+                for error, mode in ((ValueError('Unqualified register-effects instruction'), None),
+                                    (ValueError('No physically free even GPR pair below R17'), None),
+                                    (ValueError('Standalone splicer refuses unmodeled indirect/call control flow'), None),
+                                    (UnsupportedStaticDecodeError('unknown form'), False)):
+                    splice.reset_mock()
+                    splice.side_effect = error
+                    with self.subTest(error=error, mode=mode), self.assertRaises(ValueError) as raised:
+                        optimize_standalone(original, sites, output, native_effects=mode)
+                    self.assertIs(raised.exception, error)
+                    splice.assert_called_once()
+
+    def test_scan_source_markers_supports_aiket_and_iket_and_ignores_comments(self) -> None:
+        source = """// AIKET_START(commented_out)
+/* AIKET_START(block_comment) */
+AIKET_DECLARE_RANGE(1, 2, "smem_load");
+IKET_DECLARE_START_END(vec_phase, 10, "vec_scale", uint32_t);
+IKET_DECLARE_SYNC(mid_sync, 12, "mid_sync");
+
+__global__ void k(float* x) {
+    AIKET_START(fast_phase);
+    x[0] = 1.0f;
+    AIKET_END(fast_phase);
+    AIKET_RANGE_START_PAYLOAD(1, 0);
+    x[1] = 2.0f;
+    AIKET_RANGE_END_PAYLOAD(2, 0);
+    IKET_RANGE_START(vec_phase, 0);
+    x[2] = 3.0f;
+    IKET_RANGE_END(vec_phase, 0);
+    IKET_SYNC(mid_sync);
+    AIKET_POINT(done_mark);
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cu_path = Path(tmp) / 'sample.cu'
+            cu_path.write_text(source)
+            ranges, points = scan_source_markers([cu_path])
+            self.assertEqual(
+                [(r.name, r.start_line, r.end_line, r.origin) for r in ranges],
+                [
+                    ('fast_phase', 8, 10, 'source_macro'),
+                    ('smem_load', 11, 13, 'source_macro'),
+                    ('vec_scale', 14, 16, 'source_macro'),
+                ],
+            )
+            self.assertEqual(
+                [(p.name, p.phase, p.line, p.origin) for p in points],
+                [
+                    ('mid_sync', 'sync', 17, 'source_macro'),
+                    ('done_mark', 'mark', 18, 'source_macro'),
+                ],
+            )
+
+            bad_path = Path(tmp) / 'bad.cu'
+            bad_path.write_text('AIKET_START(unclosed);\n')
+            with self.assertRaises(ValueError):
+                scan_source_markers([bad_path])
+
+    def test_runtime_auto_profile_contract_and_cli_validation(self) -> None:
+        with self.assertRaises(SystemExit):
+            _run_subcommand(['trace', '--out-dir', '/tmp/aiket_no_kernel', '--', 'echo', 'hi'])
+        with self.assertRaises(SystemExit):
+            _run_subcommand(['trace', '--kernel', 'foo', '--dry-run', '--', 'echo', 'hi'])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / 'out'
+            cache_dir = root / 'cache'
+            fake_so = root / 'libaiket_inject_fake.so'
+            fake_so.write_bytes(b'fake')
+            captured_env: dict[str, str] = {}
+
+            def fake_run(cmd: list[str], *, env: dict[str, str], check: bool) -> None:
+                self.assertEqual(cmd, ['echo', 'ok'])
+                self.assertTrue(check)
+                captured_env.update(env)
+                # Write a valid 1-warp standalone trace buffer (32B header + 2*8B records)
+                # Header: entry_gt64, entry_sm32, exit_gt64, exit_sm32, smid(u32), count(u32)
+                # wait: decode.py expects WARP_HEADER_BYTES=32: <QIIQII? Let's write 0-event valid header
+                meta_obj = {
+                    'kernel': '_Z11demo_kernelPf',
+                    'warp_header_bytes': 32,
+                    'warp_record_bytes': 8,
+                    'capacity_per_warp': 8,
+                    'warp_slab_bytes': 96,
+                    'site_id_bits': 8,
+                    'appended_param_ordinal': 1,
+                    'appended_param_offset': 8,
+                    'sites': [
+                        {'site_id': 1, 'name': 'p', 'phase': 'start'},
+                        {'site_id': 2, 'name': 'p', 'phase': 'end'},
+                    ],
+                }
+                Path(env['AIKET_PATCHED_META_OUT']).write_text(json.dumps(meta_obj))
+                Path(env['AIKET_LAUNCH_META_OUT']).write_text(json.dumps({
+                    'kernel': '_Z11demo_kernelPf',
+                    'grid': [1, 1, 1],
+                    'block': [32, 1, 1],
+                    'slab_bytes': 96,
+                    'trace_bytes': 96,
+                    'launch_count': 1,
+                }))
+                header = struct.pack('<QIIQII', 1_000_000, 1000, 3, 1_001_000, 2500, 2)
+                rec1 = struct.pack('<II', (1100 << 8) | 1, 0)
+                rec2 = struct.pack('<II', (1400 << 8) | 2, 0)
+                buf = header + rec1 + rec2 + bytes(96 - 32 - 16)
+                Path(env['AIKET_TRACE_OUT']).write_bytes(buf)
+
+            with mock.patch('aiket.profile.build_injector_library', return_value=fake_so), \
+                 mock.patch('aiket.profile.subprocess.run', side_effect=fake_run):
+                decoded = run_runtime_trace(
+                    'demo_kernel',
+                    ['echo', 'ok'],
+                    splice_config={'ranges': ['p=demo.cu:10-20'], 'capacity': 8},
+                    out_dir=out_dir,
+                    cache_dir=cache_dir,
+                    emit_pftrace=True,
+                )
+
+            self.assertEqual(captured_env['AIKET_AUTO_SPLICE'], '1')
+            self.assertEqual(captured_env['CUDA_MODULE_LOADING'], 'EAGER')
+            self.assertEqual(captured_env['AIKET_TARGET_KERNEL'], 'demo_kernel')
+            self.assertEqual(captured_env['AIKET_KERNEL_MATCH_SUBSTR'], '1')
+            self.assertEqual(Path(captured_env['AIKET_CACHE_DIR']), (cache_dir / 'spliced').resolve())
+            self.assertTrue((out_dir / 'splice_config.json').is_file())
+            self.assertTrue((out_dir / 'summary.json').is_file())
+            self.assertTrue((out_dir / 'trace.pftrace').is_file())
+            self.assertEqual(decoded['total_events'], 2)
+            self.assertEqual(decoded['total_ranges'], 1)
+            self.assertEqual(decoded['unmatched_events'], 0)
+
+    def test_loop_induction_payload_inference_and_ur_payload_decode(self) -> None:
+        from aiket.decode import decode_standalone_buffer
+        from aiket.standalone import SITE_ID_BITS, WARP_HEADER_BYTES, WARP_RECORD_BYTES, _build_record_words
+
+        ov = parse_payload_override('smem_load=UR4-1')
+        self.assertEqual((ov.name, ov.reg_kind, ov.reg_num, ov.addend), ('smem_load', 'UR', 4, -1))
+        with self.assertRaises(ValueError):
+            parse_payload_override('bad=UR99')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cu_path = Path(tmp) / 'loop_demo.cu'
+            cu_path.write_text(
+                '__global__ void k(float* x, int tiles) {\n'
+                '    for (int t = 0; t < tiles; ++t) {\n'
+                '        AIKET_START(phase, t);\n'
+                '        float v = x[t];\n'
+                '        x[t] = v * 2.0f;\n'
+                '        AIKET_END(phase, t);\n'
+                '    }\n'
+                '}\n'
+            )
+            ranges, points = scan_source_markers([cu_path])
+            self.assertEqual(len(ranges), 1)
+            self.assertEqual((ranges[0].start_payload_expr, ranges[0].end_payload_expr), ('t', 't'))
+
+            listing = f"""
+.text.k:
+        //## File "{cu_path}", line 2
+        /*0000*/                   UMOV UR4, URZ ;
+        //## File "{cu_path}", line 4
+        /*0010*/                   LDG.E R1, [R2.64] ;
+        //## File "{cu_path}", line 2
+        /*0020*/                   UIADD3 UR4, UR4, 0x1, URZ ;
+        //## File "{cu_path}", line 5
+        /*0030*/                   FMUL R1, R1, 2.0 ;
+        /*0040*/                   STG.E [R2.64], R1 ;
+        //## File "{cu_path}", line 2
+        /*0050*/              @!P0 BRA `(.L_loop) ;
+        /*0060*/                   EXIT ;
+//---------------------
+"""
+            nop = encode_nop(Control(stall=1, yield_flag=False))
+            bra_back = encode_bra(0, True, 0x50, 0x10, Control(stall=1, yield_flag=False))
+            text_bytes = b''.join(w.to_bytes(16, 'little') for w in [nop, nop, nop, nop, nop, bra_back, nop])
+            plan = resolve_line_sites_from_listing(listing, 'k', text_bytes, ranges=ranges, points=points)
+            sites = plan['sites']
+            assert isinstance(sites, list)
+            # start at 0x10 (before UIADD3@0x20) -> UR4 + 0; end at 0x50 (after UIADD3@0x20) -> UR4 - 1!
+            self.assertEqual((sites[0]['payload_ur'], sites[0]['payload_addend']), (4, 0))
+            self.assertEqual((sites[1]['payload_ur'], sites[1]['payload_addend']), (4, -1))
+            preview = format_line_site_preview(plan)
+            self.assertIn("Payload : UR4 (inferred from loop 't'", preview)
+            self.assertIn("Payload : UR4 -1 (inferred from loop 't'", preview)
+
+        # Verify UR payload record probe builds 7 words (+0 extra GPR) and decodes with addend:
+        rec_words = _build_record_words(1, 0, 4, 255, 0, 0, payload_ur=4)
+        self.assertEqual(len(rec_words), 7)
+        slab = WARP_HEADER_BYTES + 4 * WARP_RECORD_BYTES
+        buf = bytearray(slab)
+        struct.pack_into('<QIIQII', buf, 0, 1_000_000, 1000, 1, 1_001_000, 2000, 0)
+        struct.pack_into('<II', buf, WARP_HEADER_BYTES + 0, (1100 << SITE_ID_BITS) | 1, 7)
+        struct.pack_into('<II', buf, WARP_HEADER_BYTES + 8, (1250 << SITE_ID_BITS) | 2, 8)
+        meta = {
+            'kernel': 'k',
+            'warp_header_bytes': WARP_HEADER_BYTES,
+            'warp_record_bytes': WARP_RECORD_BYTES,
+            'capacity_per_warp': 4,
+            'warp_slab_bytes': slab,
+            'sites': [
+                {'site_id': 1, 'name': 'phase', 'phase': 'start', 'payload_register': None, 'payload_ur': 4, 'payload_addend': 0},
+                {'site_id': 2, 'name': 'phase', 'phase': 'end', 'payload_register': None, 'payload_ur': 4, 'payload_addend': -1},
+            ],
+        }
+        decoded = decode_standalone_buffer(bytes(buf), meta, grid=(1, 1, 1), block=(32, 1, 1))
+        self.assertEqual(decoded['ranges'][0]['payload'], 7)
+
+    def test_nested_loop_outer_payload_and_constant_literal_payload(self) -> None:
+        from aiket.decode import decode_standalone_buffer
+        from aiket.standalone import SITE_ID_BITS, WARP_HEADER_BYTES, WARP_RECORD_BYTES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cu_path = Path(tmp) / 'nested.cu'
+            cu_path.write_text(
+                '__global__ void nested(float* x, int M, int K) {\n'
+                '    for (int outer = 0; outer < M; ++outer) {\n'
+                '        for (int inner = 0; inner < K; ++inner) {\n'
+                '            AIKET_START(outer_tag, outer);\n'
+                '            AIKET_POINT(stage_id, 3);\n'
+                '            x[outer * K + inner] *= 2.0f;\n'
+                '            AIKET_END(outer_tag, outer);\n'
+                '        }\n'
+                '    }\n'
+                '}\n'
+            )
+            ranges, points = scan_source_markers([cu_path])
+            listing = f"""
+.text.nested:
+        //## File "{cu_path}", line 2
+        /*0000*/                   UMOV UR4, URZ ;
+        //## File "{cu_path}", line 3
+        /*0010*/                   UMOV UR5, URZ ;
+        //## File "{cu_path}", line 6
+        /*0020*/                   LDG.E R1, [R2.64] ;
+        /*0030*/                   FMUL R1, R1, 2.0 ;
+        //## File "{cu_path}", line 3
+        /*0040*/                   UIADD3 UR5, UR5, 0x1, URZ ;
+        /*0050*/              @!P0 BRA `(.L_inner) ;
+        //## File "{cu_path}", line 2
+        /*0060*/                   UIADD3 UR4, UR4, 0x1, URZ ;
+        /*0070*/              @!P1 BRA `(.L_outer) ;
+        /*0080*/                   EXIT ;
+//---------------------
+"""
+            nop = encode_nop(Control(stall=1, yield_flag=False))
+            bra_inner = encode_bra(0, True, 0x50, 0x20, Control(stall=1, yield_flag=False))
+            bra_outer = encode_bra(1, True, 0x70, 0x10, Control(stall=1, yield_flag=False))
+            text_bytes = b''.join(
+                w.to_bytes(16, 'little')
+                for w in [nop, nop, nop, nop, nop, bra_inner, nop, bra_outer, nop]
+            )
+            plan = resolve_line_sites_from_listing(listing, 'nested', text_bytes, ranges=ranges, points=points)
+            sites = {f'{s["name"]}:{s["phase"]}': s for s in plan['sites']}  # type: ignore[index]
+            # outer_tag inside inner loop resolves to outer loop UR4 (not inner loop UR5)!
+            self.assertEqual((sites['outer_tag:start']['payload_ur'], sites['outer_tag:start']['payload_addend']), (4, 0))
+            self.assertEqual((sites['outer_tag:end']['payload_ur'], sites['outer_tag:end']['payload_addend']), (4, 0))
+            # stage_id literal 3 binds zero-overhead constant addend=3!
+            self.assertIsNone(sites['stage_id:mark']['payload_register'])
+            self.assertIsNone(sites['stage_id:mark']['payload_ur'])
+            self.assertEqual(sites['stage_id:mark']['payload_addend'], 3)
+
+        slab = WARP_HEADER_BYTES + 2 * WARP_RECORD_BYTES
+        buf = bytearray(slab)
+        struct.pack_into('<QIIQII', buf, 0, 1_000_000, 1000, 1, 1_001_000, 2000, 0)
+        struct.pack_into('<II', buf, WARP_HEADER_BYTES + 0, (1100 << SITE_ID_BITS) | 1, 0)
+        meta = {
+            'kernel': 'nested',
+            'warp_header_bytes': WARP_HEADER_BYTES,
+            'warp_record_bytes': WARP_RECORD_BYTES,
+            'capacity_per_warp': 2,
+            'warp_slab_bytes': slab,
+            'sites': [
+                {'site_id': 1, 'name': 'stage_id', 'phase': 'mark', 'payload_register': None, 'payload_ur': None, 'payload_addend': 3},
+            ],
+        }
+        decoded = decode_standalone_buffer(bytes(buf), meta, grid=(1, 1, 1), block=(32, 1, 1))
+        self.assertEqual(decoded['events'][0]['payload'], 3)
+
+    def test_sm120_carry_predicate_uiadd3_payload_inference_and_ui2fp_qualification(self) -> None:
+        from aiket.hazards import pending_register_holds
+        from aiket.isa.sm90 import Instruction
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cu_path = Path(tmp) / 'sm120_loop.cu'
+            cu_path.write_text(
+                '__global__ void sm120_loop(float* out, int n) {\n'
+                '    for (int kv = 0; kv < n; ++kv) {\n'
+                '        AIKET_START("qk_gemm", kv);\n'
+                '        out[kv] = (float)kv;\n'
+                '        AIKET_END("qk_gemm", kv);\n'
+                '    }\n'
+                '}\n'
+            )
+            ranges, points = scan_source_markers([cu_path])
+            listing = f"""
+.text.sm120_loop:
+        //## File "{cu_path}", line 2
+        /*0000*/                   UMOV UR4, URZ ;
+        //## File "{cu_path}", line 4
+        /*0010*/                   UI2FP.F32.U32 UR5, UR4 ;
+        /*0020*/                   UIADD3 UR4, UPT, UPT, UR4, 0x1, URZ ;
+        /*0030*/                   STG.E [R2.64], R5 ;
+        //## File "{cu_path}", line 2
+        /*0040*/              @!P0 BRA `(.L_loop) ;
+        /*0050*/                   EXIT ;
+//---------------------
+"""
+            nop = encode_nop(Control(stall=1, yield_flag=False))
+            bra_back = encode_bra(0, True, 0x40, 0x10, Control(stall=1, yield_flag=False))
+            text_bytes = b''.join(w.to_bytes(16, 'little') for w in [nop, nop, nop, nop, bra_back, nop])
+            plan = resolve_line_sites_from_listing(listing, 'sm120_loop', text_bytes, ranges=ranges, points=points)
+            sites = {f'{s["name"]}:{s["phase"]}': s for s in plan['sites']}  # type: ignore[index]
+            # Start is before UIADD3@0x20 -> UR4+0; end is after UIADD3@0x20 -> UR4-1.
+            self.assertEqual((sites['qk_gemm:start']['payload_ur'], sites['qk_gemm:start']['payload_addend']), (4, 0))
+            self.assertEqual((sites['qk_gemm:end']['payload_ur'], sites['qk_gemm:end']['payload_addend']), (4, -1))
+
+        # Verify UI2FP is qualified in hazards.pending_register_holds:
+        ui2fp_inst = Instruction(
+            pc=0x0,
+            word=encode_nop(Control(stall=1, yield_flag=False)),
+            text='UI2FP.F32.U32 UR5, UR4',
+            reads=frozenset({'UR4'}),
+            writes=frozenset({'UR5'}),
+            predicate=None,
+            target=None,
+            flow='next',
+            opcode='UI2FP.F32.U32',
+        )
+        holds = pending_register_holds([ui2fp_inst])
+        self.assertIn(0x0, holds)
+
+
+if __name__ == '__main__':
+    unittest.main()

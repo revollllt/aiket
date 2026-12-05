@@ -1,0 +1,900 @@
+"""CPU unit tests for standalone SM90 encoders, binary decoding, and SM-clock calibration."""
+from __future__ import annotations
+
+import struct
+import unittest
+
+from aiket.decode import decode_standalone_buffer
+from aiket.elf import Cubin, NvAttribute, Section, encode_attributes
+from aiket.isa.sm90 import Control, branch_target, encode_nop, relocate_branch
+from aiket.isa.emit import (
+    SR_CTAID_X,
+    SR_CTAID_Y,
+    SR_CTAID_Z,
+    SR_TID_X,
+    SR_TID_Y,
+    SR_TID_Z,
+    SR_VIRTUALSMID,
+    encode_bra,
+    encode_cs2r_clock32,
+    encode_cs2r_globaltimer64,
+    encode_elect,
+    encode_exit,
+    encode_imad_ru,
+    encode_isetp_restore_pred,
+    encode_lea_imm,
+    encode_mov_r_ur,
+    encode_r2ur,
+    encode_s2r,
+    encode_sel_save_pred,
+    encode_shf_r_u32_hi,
+    encode_stg_ur,
+    encode_uiadd3_64_imm,
+    encode_uimad_wide_u32_imm,
+    encode_uldc_u32,
+    encode_uldc_u64,
+)
+from aiket.standalone import (
+    C0_DIM_OFFSETS, SITE_ID_BITS, WARP_HEADER_BYTES, WARP_RECORD_BYTES, StandaloneSite, splice_standalone_sm_clock,
+)
+
+
+class StandaloneTests(unittest.TestCase):
+    def splice_kernel(
+        self, arch: int, body: list[tuple[str, int]], sites: list[StandaloneSite], *,
+        attributes: tuple[NvAttribute, ...] = (), register_count: int = 10, overflow_mode: str = 'stop',
+    ) -> tuple[list[int], dict[str, object]]:
+        """Splice a small ELF with real parameter metadata and reparse its emitted text."""
+        names = b'\0.strtab\0.symtab\0.text.k\0.nv.info.k\0.nv.constant0.k\0.nv.info\0k\0'
+        text = b''.join(word.to_bytes(16, 'little') for _, word in body)
+        param_base = 0x380 if arch == 120 else 0x210
+        info = encode_attributes([
+            NvAttribute(4, 0x17, struct.pack('<IHHI', 0, 0, 0, 0x21F000)),
+            NvAttribute(4, 0x0A, struct.pack('<IHH', 2, param_base, 8)),
+            NvAttribute(3, 0x19, 8), *attributes,
+        ])
+        symbols = (bytes(24) + struct.pack('<IBBHQQ', names.rindex(b'k\0'), 0x12, 0, 3, 0, len(text))
+                   + struct.pack('<IBBHQQ', 0, 3, 0, 5, 0, param_base + 8))
+        sections = [
+            Section(names.index(name.encode() + b'\0'), kind, 0, 0, 0, len(content), link, 0,
+                    alignment, entry_size, content, name)
+            for name, kind, content, link, alignment, entry_size in [
+                ('', 0, b'', 0, 1, 0), ('.strtab', 3, names, 0, 1, 0), ('.symtab', 2, symbols, 1, 8, 24),
+                ('.text.k', 1, text, 2, 16, 0), ('.nv.info.k', 0x70000000, info, 0, 4, 0),
+                ('.nv.constant0.k', 1, bytes(param_base + 8), 0, 8, 0),
+                ('.nv.info', 0x70000000, encode_attributes([
+                    NvAttribute(4, 0x2F, struct.pack('<II', 1, register_count)),
+                ]), 0, 4, 0),
+            ]
+        ]
+        header = struct.pack('<16sHHIQQQIHHHHHH', b'\x7fELF\x02\x01\x01\x33\x07', 2, 190, 1, 0, 0, 0,
+                             arch, 64, 0, 0, 64, len(sections), 1)
+        image = Cubin(header, 'k', sections, 3, 4, 5, 2, 1, arch, register_count, param_base, 8, 0, changed=True)
+        listing = '.text.k:\n' + '\n'.join(f'/*{16 * i:04x}*/ {asm} ;' for i, (asm, _) in enumerate(body))
+        candidate, report = splice_standalone_sm_clock(Cubin.parse(image.to_bytes(), 'k'), listing, sites,
+                                                       window_shift=0, overflow_mode=overflow_mode)
+        emitted = Cubin.parse(candidate, 'k')
+        self.assertEqual(emitted.register_count, register_count)
+        self.assertEqual(report['window_shifted_sites'], 0)
+        return [int.from_bytes(emitted.text[i:i + 16], 'little') for i in range(0, len(emitted.text), 16)], report
+
+    def test_sm90_encodings_match_observed_nvcc_words(self) -> None:
+        """Verify exact 128-bit bitfields against observed CUDA 13.1 SM90a words."""
+        # ULDC UR62, c[0x0][0x10]
+        w_uldc = encode_uldc_u32(62, 0x10, Control(stall=1, yield_flag=False))
+        self.assertEqual(w_uldc, 0x000FE2000000080000000400003E7AB9)
+
+        # ULDC.64 UR54, c[0x0][0x780]
+        w_uldc64 = encode_uldc_u64(54, 0x780, Control(stall=1, yield_flag=False))
+        self.assertEqual(w_uldc64, 0x000FE20000000A000001E00000367AB9)
+
+        # S2R R45, SR_VIRTUALSMID
+        w_s2r = encode_s2r(45, SR_VIRTUALSMID, Control(stall=1, yield_flag=False, write_barrier=0, read_barrier=1))
+        self.assertEqual(w_s2r, 0x000222000000430000000000002D7919)
+
+        # S2R R212, SR_CTAID.Z
+        w_ctaidz = encode_s2r(212, SR_CTAID_Z, Control(stall=1, yield_flag=False, write_barrier=0, read_barrier=1))
+        self.assertEqual(w_ctaidz, 0x00022200000027000000000000D47919)
+
+        # IMAD R27, R212, UR62, R236 (wait_mask=5)
+        w_imad = encode_imad_ru(27, 212, 62, 236, Control(stall=1, yield_flag=False, wait_mask=5))
+        self.assertEqual(w_imad, 0x005FE2000F8E02EC0000003ED41B7C24)
+
+        # SHF.R.U32.HI R40, RZ, 0x5, R39 (stall=6, yield=False)
+        w_shf = encode_shf_r_u32_hi(40, 39, 5, Control(stall=6, yield_flag=False))
+        self.assertEqual(w_shf, 0x000FEC000001162700000005FF287819)
+
+        # R2UR UR56, R40
+        w_r2ur = encode_r2ur(56, 40, Control(stall=1, yield_flag=False))
+        self.assertEqual(w_r2ur, 0x000FE200000E000000000000283872CA)
+
+        # UIMAD.WIDE.U32 UR2, UR56, 0x240, UR54
+        w_uimad = encode_uimad_wide_u32_imm(2, 56, 0x240, 54, Control(stall=1, yield_flag=False))
+        self.assertEqual(w_uimad, 0x000FE2000F8E003600000240380278A5)
+
+        # UIADD3.64 UR0, UR2, 0x28, URZ (stall=7, yield=False)
+        w_uiadd = encode_uiadd3_64_imm(0, 2, 0x28, Control(stall=7, yield_flag=False))
+        self.assertEqual(w_uiadd, 0x000FEE000FFFE03F0000002802007897)
+
+        # ELECT P3, URZ, ~URZ
+        w_elect = encode_elect(3, Control(stall=1, yield_flag=False))
+        self.assertEqual(w_elect, 0x000FE20008060100000000003F3F782F)
+
+        # CS2R R42, SR_GLOBALTIMERLO (stall=2, yield=False)
+        w_gt = encode_cs2r_globaltimer64(42, Control(stall=2, yield_flag=False))
+        self.assertEqual(w_gt, 0x000FE4000001520000000000002A7805)
+
+        # CS2R.32 R44, SR_CLOCKLO
+        w_clk = encode_cs2r_clock32(44, Control(stall=1, yield_flag=False))
+        self.assertEqual(w_clk, 0x000FE2000000500000000000002C7805)
+
+        # LEA R8, R8, 0x15, 0x6
+        w_lea = encode_lea_imm(8, 8, 0x15, 6, Control(stall=1, yield_flag=False))
+        self.assertEqual(w_lea, 0x000FE200078E30FF0000001508087811)
+
+        # @P3 STG.E.64 [RZ.U32+UR2], R42 (read_barrier=1)
+        w_stg64 = encode_stg_ur(42, 2, 0, 3, 64, Control(stall=1, yield_flag=False, read_barrier=1))
+        self.assertEqual(w_stg64, 0x0003E20008100B020000002AFF003986)
+
+        # @P4 STG.E [RZ.U32+UR0+0x4], R222 (read_barrier=2)
+        w_stg32 = encode_stg_ur(222, 0, 4, 4, 32, Control(stall=1, yield_flag=False, read_barrier=2))
+        self.assertEqual(w_stg32, 0x0005E20008100900000004DEFF004986)
+
+        # SEL R11, RZ, 0x1, !P3 (observed @ 0x02a40)
+        w_sel = encode_sel_save_pred(11, 3, Control(stall=4, yield_flag=True))
+        self.assertEqual(w_sel, 0x000FC8000580000000000001FF0B7807)
+
+        # ISETP.NE.AND P1, PT, R0, RZ, PT (observed @ 0x000a0 with wait_mask=2)
+        w_isetp = encode_isetp_restore_pred(1, 0, Control(stall=1, yield_flag=False, wait_mask=2))
+        self.assertEqual(w_isetp, 0x002FE20003F25270000000FF0000720C)
+
+        # @P0 EXIT (observed @ 0x00590)
+        w_exit = encode_exit(0, False, Control(stall=5, yield_flag=False))
+        self.assertEqual(w_exit, 0x000FEA0003800000000000000000094D)
+
+        # @P0 BRA forward by +0x1d0 bytes (target = pc + 0x1e0)
+        w_bra = encode_bra(0, False, 0xF40, 0x1120, Control(stall=6, yield_flag=False))
+        self.assertEqual(w_bra & 0xFFFF, 0x0947)
+
+    def test_decode_standalone_crossing_ranges_26bit_wrap_and_affine_payload(self) -> None:
+        """Verify 26-bit SM clock unwrap, multi-SM calibration, offline affine payload, and crossing ranges."""
+        capacity = 16
+        slab_bytes = WARP_HEADER_BYTES + capacity * WARP_RECORD_BYTES
+        report = {
+            'kernel': 'test_flashmla',
+            'capacity_per_warp': capacity,
+            'warp_header_bytes': WARP_HEADER_BYTES,
+            'warp_record_bytes': WARP_RECORD_BYTES,
+            'warp_slab_bytes': slab_bytes,
+            'sites': [
+                {'site_id': 1, 'name': 'wg0_softmax', 'phase': 'start', 'payload_register': 223, 'payload_addend': -2},
+                {'site_id': 2, 'name': 'wg0_pv', 'phase': 'start', 'payload_register': 223, 'payload_addend': -2},
+                {'site_id': 3, 'name': 'wg0_softmax', 'phase': 'end', 'payload_register': 223, 'payload_addend': -2},
+                {'site_id': 4, 'name': 'wg0_pv', 'phase': 'end', 'payload_register': 223, 'payload_addend': -2},
+            ],
+        }
+        buf = bytearray(2 * slab_bytes)
+        w0_entry_sm = (1 << 26) - 100
+        w0_entry_gt = 1_000_000
+        w0_exit_sm = w0_entry_sm + 2000
+        w0_exit_gt = w0_entry_gt + 1000
+        struct.pack_into('<QIIQII', buf, 0, w0_entry_gt, w0_entry_sm, 3, w0_exit_gt, w0_exit_sm, 0)
+        raw_events = [
+            (1, (w0_entry_sm + 40) & 0x03FFFFFF, 7),
+            (2, (w0_entry_sm + 240) & 0x03FFFFFF, 7),
+            (3, (w0_entry_sm + 440) & 0x03FFFFFF, 7),
+            (4, (w0_entry_sm + 1040) & 0x03FFFFFF, 7),
+        ]
+        for slot, (sid, sm26, raw_pay) in enumerate(raw_events):
+            word0 = ((sm26 << SITE_ID_BITS) | sid) & 0xFFFFFFFF
+            struct.pack_into('<II', buf, WARP_HEADER_BYTES + slot * WARP_RECORD_BYTES, word0, raw_pay)
+
+        w1_entry_sm = 50_000_000
+        w1_entry_gt = 1_000_000
+        w1_exit_sm = w1_entry_sm + 4000
+        w1_exit_gt = w1_entry_gt + 2000
+        struct.pack_into('<QIIQII', buf, slab_bytes, w1_entry_gt, w1_entry_sm, 7, w1_exit_gt, w1_exit_sm, 0)
+        for slot, (sid, sm26, raw_pay) in enumerate([
+            (1, (w1_entry_sm + 200) & 0x03FFFFFF, 10),
+            (3, (w1_entry_sm + 1000) & 0x03FFFFFF, 10),
+        ]):
+            word0 = ((sm26 << SITE_ID_BITS) | sid) & 0xFFFFFFFF
+            struct.pack_into('<II', buf, slab_bytes + WARP_HEADER_BYTES + slot * WARP_RECORD_BYTES, word0, raw_pay)
+
+        decoded = decode_standalone_buffer(bytes(buf), report, grid=(1, 1, 1), block=(64, 1, 1))
+        self.assertEqual(decoded['active_warps'], 2)
+        self.assertEqual(decoded['anchored_sms'], 2)
+        self.assertEqual(decoded['total_events'], 6)
+        self.assertEqual(decoded['total_ranges'], 3)
+        self.assertEqual(decoded['unmatched_events'], 0)
+        self.assertEqual(decoded['overflow_warps'], 0)
+        self.assertAlmostEqual(float(decoded['effective_sm_clock_mhz']), 2000.0, places=2)
+
+        ranges = decoded['ranges']
+        assert isinstance(ranges, list)
+        w0_sm = next(r for r in ranges if r['warp_index'] == 0 and r['name'] == 'wg0_softmax')
+        w0_pv = next(r for r in ranges if r['warp_index'] == 0 and r['name'] == 'wg0_pv')
+        w1_sm = next(r for r in ranges if r['warp_index'] == 1 and r['name'] == 'wg0_softmax')
+        self.assertEqual((w0_sm['duration_sm_cycles'], w0_sm['duration_ns'], w0_sm['payload']), (400, 200, 5))
+        self.assertEqual((w0_pv['duration_sm_cycles'], w0_pv['duration_ns'], w0_pv['payload']), (800, 400, 5))
+        self.assertEqual((w1_sm['duration_sm_cycles'], w1_sm['duration_ns'], w1_sm['payload']), (800, 400, 8))
+        self.assertEqual(w1_sm['start_ns'] - w0_sm['start_ns'], 80)
+
+    def test_inline_sync_anchor_tracks_multi_wrap_and_dvfs_shift(self) -> None:
+        """Verify 2-slot inline sync anchor calibrates DVFS shift + >67M-cycle wrap."""
+        capacity = 16
+        slab_bytes = WARP_HEADER_BYTES + capacity * WARP_RECORD_BYTES
+        report: dict[str, object] = {
+            'kernel': 'long_persistent',
+            'capacity_per_warp': capacity,
+            'warp_slab_bytes': slab_bytes,
+            'warp_header_bytes': WARP_HEADER_BYTES,
+            'warp_record_bytes': WARP_RECORD_BYTES,
+            'sites': [
+                {'site_id': 1, 'name': 'phase_a', 'phase': 'start', 'payload_register': None, 'payload_addend': 0},
+                {'site_id': 2, 'name': 'phase_a', 'phase': 'end', 'payload_register': None, 'payload_addend': 0},
+                {'site_id': 3, 'name': 'loop_sync', 'phase': 'sync', 'payload_register': None, 'payload_addend': 0},
+            ],
+        }
+        buf = bytearray(slab_bytes)
+        # Segment 1 (entry -> sync): 2000 MHz (0.5 ns/cyc), spans 40,000,000 cycles = 20,000,000 ns
+        # Segment 2 (sync -> exit):  1000 MHz (1.0 ns/cyc), spans 40,000,000 cycles = 40,000,000 ns
+        # Total span = 80,000,000 cycles (> 2^26 = 67,108,864 cycles!)
+        entry_sm = 10_000_000
+        entry_gt = 5_000_000_000
+        sync_sm = entry_sm + 40_000_000
+        sync_gt = entry_gt + 20_000_000
+        exit_sm = sync_sm + 40_000_000
+        exit_gt = sync_gt + 40_000_000
+        struct.pack_into('<QIIQII', buf, 0, entry_gt, entry_sm, 3, exit_gt, exit_sm, 0)
+
+        def pack_rec(slot: int, sid: int, sm32: int, pay: int = 0) -> None:
+            word0 = (((sm32 & 0x03FFFFFF) << SITE_ID_BITS) | sid) & 0xFFFFFFFF
+            struct.pack_into('<II', buf, WARP_HEADER_BYTES + slot * WARP_RECORD_BYTES, word0, pay)
+
+        # Range 1 in 2000 MHz regime: 1000 cycles -> 500 ns
+        pack_rec(0, 1, entry_sm + 5_000)
+        pack_rec(1, 2, entry_sm + 6_000)
+        # 2-slot inline sync anchor at slot 2..3
+        sync_tag = (((sync_sm & 0x03FFFFFF) << SITE_ID_BITS) | 3) & 0xFFFFFFFF
+        struct.pack_into('<II', buf, WARP_HEADER_BYTES + 2 * WARP_RECORD_BYTES, sync_tag, sync_gt & 0xFFFFFFFF)
+        struct.pack_into('<II', buf, WARP_HEADER_BYTES + 3 * WARP_RECORD_BYTES, sync_sm & 0xFFFFFFFF, (sync_gt >> 32) & 0xFFFFFFFF)
+        # Range 2 in 1000 MHz regime (after >67M total cycles): 1000 cycles -> 1000 ns
+        pack_rec(4, 1, sync_sm + 35_000_000)
+        pack_rec(5, 2, sync_sm + 35_001_000)
+
+        decoded = decode_standalone_buffer(bytes(buf), report, grid=(1, 1, 1), block=(32, 1, 1))
+        self.assertEqual(decoded['inline_sync_anchors'], 1)
+        self.assertEqual(decoded['total_ranges'], 2)
+        self.assertEqual(decoded['unmatched_events'], 0)
+        ranges = decoded['ranges']
+        assert isinstance(ranges, list)
+        self.assertEqual(ranges[0]['duration_sm_cycles'], 1000)
+        self.assertAlmostEqual(ranges[0]['duration_ns'], 500, delta=2)
+        self.assertEqual(ranges[1]['duration_sm_cycles'], 1000)
+        self.assertAlmostEqual(ranges[1]['duration_ns'], 1000, delta=2)
+
+    def test_sync_probe_builder_and_negated_bra_encoding(self) -> None:
+        from aiket.standalone import _build_sync_anchor_words
+        words_plain = _build_sync_anchor_words(5, 0, 10, 12, 13, 2, 0)
+        self.assertEqual(len(words_plain), 9)
+        words_pred = _build_sync_anchor_words(5, 0, 10, 12, 13, 2, 0, r_save_pred=14)
+        self.assertEqual(len(words_pred), 11)
+        bra_neg = encode_bra(0, True, 0x100, 0x200, Control(stall=5, yield_flag=False))
+        # Negated P0 sets guard nibble (bits 12..15) to 0x8.
+        self.assertEqual((bra_neg >> 12) & 0xF, 0x8)
+        bra_pos = encode_bra(0, False, 0x100, 0x200, Control(stall=5, yield_flag=False))
+        self.assertEqual((bra_pos >> 12) & 0xF, 0x0)
+
+    def test_usable_gpr_cap_reserves_sm90_tail_registers(self) -> None:
+        """SM90 reserves the top two registers of nominal allocation (witnessed on H100)."""
+        from aiket.standalone import _pick_free_gprs, _usable_gpr_cap
+        self.assertEqual(_usable_gpr_cap(19), 17)
+        self.assertEqual(_usable_gpr_cap(240), 238)
+        # With R0..R15 unavailable (only R16 free below cap=17), even-pair R16:R17 must be rejected.
+        unavailable = {f'R{i}' for i in range(16)}
+        with self.assertRaises(ValueError):
+            _pick_free_gprs(unavailable, _usable_gpr_cap(19), 2, need_even_pair=True)
+        # Bumping static regcount 19 -> 21 opens R16:R17 safely below usable cap 19.
+        self.assertEqual(_pick_free_gprs(unavailable, _usable_gpr_cap(21), 2, need_even_pair=True), [16, 17])
+
+    def test_unbarriered_pre_exit_store_reads_protected(self) -> None:
+        """Unbarriered STG immediately before EXIT must keep its address/value GPRs out of exit scratch."""
+        from aiket.isa.sm90 import Instruction
+        from aiket.standalone import _unbarriered_pre_exit_reads
+
+        no_rb_word = Control(stall=1, yield_flag=False, read_barrier=7).apply(0)
+        with_rb_word = Control(stall=1, yield_flag=False, read_barrier=2).apply(0)
+        rows = [
+            Instruction(0x100, with_rb_word, 'STG.E [R4.64], R5', frozenset({'R4', 'R5'}), frozenset(), None, None, 'fallthrough', 'STG.E'),
+            Instruction(0x110, no_rb_word, 'STG.E desc[UR6][R2.64], R7', frozenset({'R2', 'R3', 'R7', 'UR6'}), frozenset(), None, None, 'fallthrough', 'STG.E'),
+            Instruction(0x120, no_rb_word, 'EXIT', frozenset(), frozenset(), None, None, 'exit', 'EXIT'),
+        ]
+        protected = _unbarriered_pre_exit_reads(rows, 2)
+        self.assertEqual(protected, {'R2', 'R3', 'R7', 'UR6'})
+
+    def test_break_decode_and_brx_relocation_round_trip(self) -> None:
+        """Verify SM90 BREAK fallthrough decode and plain BRX base relocation."""
+        from aiket.isa.sm90 import brx_base, decode_predicate_instruction, relocate_brx
+
+        brk = decode_predicate_instruction(0x14A80, 0, '@P0 BREAK B4 ;')
+        self.assertEqual((brk.opcode, brk.flow, brk.predicate, brk.barrier), ('BREAK', 'fallthrough', 'P0', 4))
+        self.assertEqual(brk.reads, frozenset({'P0'}))
+        self.assertEqual(brk.writes, frozenset())
+        with self.assertRaises(ValueError):
+            decode_predicate_instruction(0x100, 0, 'BREAK R4 ;')
+
+        # Real observed CUDA 13.1 SM90a word for `/*08a0*/ BRX R4 -0x8b0 ;`
+        k02_brx = (0x000FEA000383FFFF << 64) | 0xFFFFFFF404D47949
+        self.assertEqual(brx_base(k02_brx, 0x8A0), 0)
+        relocated = relocate_brx(k02_brx, 0x8A0, 0xA70, 0)
+        self.assertEqual(brx_base(relocated, 0xA70), 0)
+        self.assertEqual((relocated >> 24) & 255, 4)
+        self.assertEqual(Control.from_word(relocated), Control.from_word(k02_brx))
+
+    def test_brx_jump_table_plan_and_constant2_rewrite(self) -> None:
+        """Verify strict c[0x2] jump-table qualification and int32 rewrite."""
+        from aiket.elf import Cubin, NvAttribute, Section, encode_attributes
+        from aiket.isa.sm90 import Instruction
+        from aiket.standalone import _plan_brx_jump_tables
+
+        k02_brx = (0x000FEA000383FFFF << 64) | 0xFFFFFFF404D47949
+        # EIATTR 0x34: pc=0x8a0, flags=0, count=3, targets=[0x41f0, 0x08b0, 0xab70]
+        attr34 = struct.pack('<6I', 0x8A0, 0, 3, 0x41F0, 0x08B0, 0xAB70)
+        info_data = encode_attributes([NvAttribute(4, 0x34, attr34)])
+        c2_data = struct.pack('<3i', 0x41F0, 0x08B0, 0xAB70)
+        sections = [
+            Section(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b'', ''),
+            Section(0, 0x70000000, 0, 0, 0, len(info_data), 0, 0, 4, 0, info_data, '.nv.info.k'),
+            Section(0, 1, 2, 0, 0, len(c2_data), 0, 0, 4, 0, c2_data, '.nv.constant2.k'),
+        ]
+        cubin = Cubin(b'', 'k', sections, 0, 1, 0, 0, 0, 90, 168, 0x210, 0x10, 0)
+        rows = [
+            Instruction(0x880, 0, 'LDC R4, c[0x2][R3]', frozenset({'R3'}), frozenset({'R4'}), None, None, 'fallthrough', 'LDC'),
+            Instruction(0x890, 0, 'SHF.R.S32.HI R5, RZ, 0x1f, R4', frozenset({'R4'}), frozenset({'R5'}), None, None, 'fallthrough', 'SHF.R.S32.HI'),
+            Instruction(0x8A0, k02_brx, 'BRX R4 -0x8b0', frozenset({'R4', 'R5'}), frozenset(), None, None, 'branch', 'BRX', None, (0x41F0, 0x08B0, 0xAB70)),
+        ]
+        plans = _plan_brx_jump_tables(cubin, rows, {0x880: {0x890}, 0x890: {0x8A0}, 0x8A0: {0x41F0, 0x08B0, 0xAB70}})
+        self.assertIn(0x8A0, plans)
+        plan = plans[0x8A0]
+        self.assertEqual((plan.old_base, plan.constant2_index, plan.table_byte_offset), (0, 2, 0))
+        self.assertEqual(plan.table_targets, (0x41F0, 0x08B0, 0xAB70))
+        cubin.rewrite_constant2_words(2, {0: 0x4410, 4: 0x0A80, 8: 0xAEA0})
+        self.assertEqual(struct.unpack('<3i', cubin.sections[2].data), (0x4410, 0x0A80, 0xAEA0))
+
+        # Tampering with a constant2 word must cause fail-closed rejection.
+        cubin.rewrite_constant2_words(2, {4: 0xDEAD0})
+        with self.assertRaises(ValueError):
+            _plan_brx_jump_tables(cubin, rows, {0x880: {0x890}, 0x890: {0x8A0}, 0x8A0: {0x41F0, 0x08B0, 0xAB70}})
+
+    def test_call_rel_ret_rel_and_return_pc_mov_relocation(self) -> None:
+        """Verify K08-observed SM90 CALL.REL.NOINC / RET.REL.NODEC / MOV imm32 relocation."""
+        from aiket.flow import control_flow
+        from aiket.isa.sm90 import (
+            Instruction,
+            call_rel_target,
+            decode_predicate_instruction,
+            relocate_call_rel,
+            relocate_mov_imm32,
+            relocate_ret_rel,
+            ret_rel_base,
+        )
+        from aiket.standalone import _plan_call_rel_returns
+
+        k08_mov = (0x000FCE0000000F00 << 64) | 0x00003910000E7802
+        k08_call = (0x000FEA0003C00000 << 64) | 0x0000013800247944
+        k08_ret = (0x002FEA0003C3FFFF << 64) | 0xFFFFFE880AC07950
+
+        self.assertEqual(call_rel_target(k08_call, 0x3900), 0x171A0)
+        self.assertEqual(ret_rel_base(k08_ret, 0x174F0), 0x0)
+
+        rel_call = relocate_call_rel(k08_call, 0x3900, 0x3A20, 0x17310)
+        self.assertEqual(call_rel_target(rel_call, 0x3A20), 0x17310)
+        self.assertEqual(Control.from_word(rel_call), Control.from_word(k08_call))
+
+        rel_ret = relocate_ret_rel(k08_ret, 0x174F0, 0x17660, 0x0)
+        self.assertEqual(ret_rel_base(rel_ret, 0x17660), 0x0)
+        self.assertEqual(Control.from_word(rel_ret), Control.from_word(k08_ret))
+
+        rel_mov = relocate_mov_imm32(k08_mov, 0x3910, 0x3A30)
+        self.assertEqual((rel_mov >> 32) & 0xFFFFFFFF, 0x3A30)
+        self.assertEqual(rel_mov & 0xFFFFFFFF, k08_mov & 0xFFFFFFFF)
+
+        p_call = decode_predicate_instruction(0x3900, k08_call, 'CALL.REL.NOINC `(slowpath) ;')
+        p_ret = decode_predicate_instruction(0x174F0, k08_ret, 'RET.REL.NODEC R10 `(base) ;')
+        self.assertEqual((p_call.flow, p_call.target), ('call_rel', 0x171A0))
+        self.assertEqual((p_ret.flow, p_ret.target), ('ret_rel', None))
+
+        mov_ret = relocate_mov_imm32(k08_mov, 0x3910, 0x20)
+        call_30 = relocate_call_rel(k08_call, 0x3900, 0x10, 0x30)
+        ret_40 = relocate_ret_rel(k08_ret, 0x174F0, 0x40, 0x0)
+        rows = [
+            Instruction(0x00, mov_ret, 'MOV R14, 0x20', frozenset(), frozenset({'R14'}), None, None, 'fallthrough', 'MOV'),
+            Instruction(0x10, call_30, 'CALL.REL.NOINC `(sub)', frozenset(), frozenset(), None, 0x30, 'call_rel', 'CALL.REL.NOINC'),
+            Instruction(0x20, 0, 'EXIT', frozenset(), frozenset(), None, None, 'exit', 'EXIT'),
+            Instruction(0x30, 0, 'MOV R10, R14', frozenset({'R14'}), frozenset({'R10'}), None, None, 'fallthrough', 'MOV'),
+            Instruction(0x40, ret_40, 'RET.REL.NODEC R10 `(k)', frozenset({'R10'}), frozenset(), None, None, 'ret_rel', 'RET.REL.NODEC'),
+        ]
+        succ = control_flow(rows)
+        self.assertEqual(succ[0x10], {0x30})
+        self.assertEqual(succ[0x40], {0x20})
+        self.assertEqual(_plan_call_rel_returns(rows, succ), {0x00: 0x20})
+
+        rows_missing = [
+            Instruction(0x00, 0, 'NOP', frozenset(), frozenset(), None, None, 'fallthrough', 'NOP'),
+            *rows[1:],
+        ]
+        with self.assertRaises(ValueError):
+            _plan_call_rel_returns(rows_missing, succ)
+
+    def test_observation_safe_window_respects_cuts_targets_and_payload_writes(self) -> None:
+        """M3 window shift stays within same BB and never crosses barriers, TMA/WGMMA, or payload writes."""
+        from aiket.isa.sm90 import Instruction
+        from aiket.standalone import _observation_safe_window_pcs
+
+        by_pc = {
+            0x00: Instruction(0x00, 0, 'BAR.SYNC 0x0', frozenset(), frozenset(), None, None, 'fallthrough', 'BAR.SYNC'),
+            0x10: Instruction(0x10, 0, 'FFMA R1, R2, R3, R4', frozenset({'R2', 'R3', 'R4'}), frozenset({'R1'}), None, None, 'fallthrough', 'FFMA'),
+            0x20: Instruction(0x20, 0, 'FADD R5, R1, R2', frozenset({'R1', 'R2'}), frozenset({'R5'}), None, None, 'fallthrough', 'FADD'),
+            0x30: Instruction(0x30, 0, 'IADD3 R6, R6, 0x1, RZ', frozenset({'R6'}), frozenset({'R6'}), None, None, 'fallthrough', 'IADD3'),
+            0x40: Instruction(0x40, 0, 'HGMMA.64x64x16.F32 R8, desc[UR4], desc[UR6]', frozenset(), frozenset({'R8'}), None, None, 'fallthrough', 'HGMMA.64x64x16.F32'),
+            0x50: Instruction(0x50, 0, 'EXIT', frozenset(), frozenset(), None, None, 'exit', 'EXIT'),
+        }
+        # From 0x20: backward stops before BAR.SYNC at 0x00 (so 0x10 is ok, 0x00 is not);
+        # forward crosses FADD@0x20 -> 0x30, IADD3@0x30 -> 0x40, then stops before crossing HGMMA@0x40 -> 0x50!
+        self.assertEqual(
+            _observation_safe_window_pcs(0x20, by_pc, set(), set(), None, 3),
+            [0x20, 0x30, 0x10, 0x40],
+        )
+        # If payload is R6, forward cannot cross IADD3@0x30 which writes R6 -> stops at 0x30!
+        self.assertEqual(
+            _observation_safe_window_pcs(0x20, by_pc, set(), set(), 'R6', 3),
+            [0x20, 0x30, 0x10],
+        )
+        # If 0x30 is a branch target or another site PC, forward stops at 0x20!
+        self.assertEqual(
+            _observation_safe_window_pcs(0x20, by_pc, {0x30}, set(), None, 3),
+            [0x20, 0x10],
+        )
+        # max_shift=0 disables shifting completely.
+        self.assertEqual(
+            _observation_safe_window_pcs(0x20, by_pc, set(), set(), None, 0),
+            [0x20],
+        )
+
+    def test_ring_buffer_encoders_and_wrapped_decode(self) -> None:
+        """Verify M4 ring-buffer SM90 encoders and chronological circular unrolling in decode."""
+        from aiket.show import format_trace_summary
+        from aiket.isa.emit import (
+            encode_mov_r_ur,
+            encode_uiadd3_64_imm,
+            encode_uiadd3_sub_ur,
+            encode_uisetp_ge_u32_imm,
+        )
+        from aiket.standalone import _build_exit_anchor_words, _build_record_words
+
+        ctrl = Control(stall=2, yield_flag=False)
+        self.assertEqual(
+            encode_uiadd3_sub_ur(10, 8, 6, ctrl),
+            ctrl.apply((0x000000000FFFE03F << 64) | (1 << 63) | (6 << 32) | (8 << 24) | (10 << 16) | 0x7290),
+        )
+        self.assertEqual(
+            encode_uisetp_ge_u32_imm(2, 10, 0x420, ctrl),
+            ctrl.apply((0x000000000BF06070 << 64) | (2 << (64 + 17)) | (0x420 << 32) | (10 << 24) | 0x788C),
+        )
+        self.assertEqual(
+            encode_uiadd3_64_imm(8, 6, 0x20, ctrl, up_guard=2),
+            ctrl.apply((0x000000000FFFE03F << 64) | (0x20 << 32) | (6 << 24) | (8 << 16) | (2 << 12) | 0x897),
+        )
+        self.assertEqual(
+            encode_mov_r_ur(5, 10, ctrl),
+            ctrl.apply((0x0000000008000F00 << 64) | (10 << 32) | (5 << 16) | 0x7C02),
+        )
+
+        rec_ring = _build_record_words(1, 8, 4, 255, 0, 0, ring_wrap=(6, 10, 2, 0x420))
+        self.assertEqual(len(rec_ring), 9)  # 6 base + 3 ring wrap words
+        exit_ring = _build_exit_anchor_words(6, 4, 2, 0, 0, ring_head=(8, 10))
+        self.assertEqual(len(exit_ring), 8)  # 5 base + 3 ring head store words
+
+        # Simulate a 4-slot ring buffer that wrote 3 pairs (6 events):
+        #   slots [0,1] were overwritten by pair #3 (payload=3, sm=5000..5300)
+        #   slots [2,3] hold pair #2 (payload=2, sm=3000..3200)
+        #   ring_head_off = 32 + 2*8 = 48 (pointing at slot 2, the oldest surviving slot).
+        capacity = 4
+        slab_bytes = WARP_HEADER_BYTES + capacity * WARP_RECORD_BYTES
+        report = {
+            'kernel': 'ring_demo',
+            'warp_header_bytes': WARP_HEADER_BYTES,
+            'warp_record_bytes': WARP_RECORD_BYTES,
+            'capacity_per_warp': capacity,
+            'overflow_mode': 'ring',
+            'warp_slab_bytes': slab_bytes,
+            'sites': [
+                {'site_id': 1, 'name': 'iter', 'phase': 'start', 'payload_register': 4, 'payload_addend': 0},
+                {'site_id': 2, 'name': 'iter', 'phase': 'end', 'payload_register': 4, 'payload_addend': 0},
+            ],
+        }
+        buf = bytearray(slab_bytes)
+        struct.pack_into('<QIIQII', buf, 0, 1_000_000, 1000, 7, 1_006_000, 7000, WARP_HEADER_BYTES + 2 * WARP_RECORD_BYTES)
+        # Slot 0..1 = newest pair (iter 3: 5000..5300 -> 300 cyc = 300 ns at 1 GHz)
+        struct.pack_into('<II', buf, WARP_HEADER_BYTES + 0 * 8, (5000 << SITE_ID_BITS) | 1, 3)
+        struct.pack_into('<II', buf, WARP_HEADER_BYTES + 1 * 8, (5300 << SITE_ID_BITS) | 2, 3)
+        # Slot 2..3 = older surviving pair (iter 2: 3000..3200 -> 200 cyc = 200 ns at 1 GHz)
+        struct.pack_into('<II', buf, WARP_HEADER_BYTES + 2 * 8, (3000 << SITE_ID_BITS) | 1, 2)
+        struct.pack_into('<II', buf, WARP_HEADER_BYTES + 3 * 8, (3200 << SITE_ID_BITS) | 2, 2)
+
+        decoded = decode_standalone_buffer(bytes(buf), report, grid=(1, 1, 1), block=(32, 1, 1))
+        self.assertEqual(decoded['overflow_mode'], 'ring')
+        self.assertEqual(decoded['ring_wrapped_warps'], 1)
+        self.assertEqual(decoded['overflow_warps'], 0)
+        self.assertEqual(decoded['unmatched_events'], 0)
+        ranges = decoded['ranges']
+        assert isinstance(ranges, list)
+        self.assertEqual(len(ranges), 2)
+        # Chronological order must be iter 2 (200 cyc) THEN iter 3 (300 cyc)!
+        self.assertEqual([(r['payload'], r['duration_sm_cycles']) for r in ranges], [(2, 200), (3, 300)])
+        summary = format_trace_summary(decoded)
+        self.assertIn('NOTE: ring buffer wrapped on 1 warp(s)', summary)
+
+    def test_init_dims_header_and_barriers(self) -> None:
+        control = Control(stall=1, yield_flag=False)
+        for arch in (90, 120):
+            for dims in (None, (128, 1, 1), (128, 2, 1), (128, 1, 2), (0, 1, 1)):
+                for two_pairs in (False, True):
+                    with self.subTest(arch=arch, required=dims, two_pairs=two_pairs):
+                        # An exact requirement may specialize INIT. MAX_THREADS alone cannot.
+                        attrs = (NvAttribute(4, 0x05, struct.pack('<III', 128, 1, 1)),)
+                        if dims is not None:
+                            attrs += (NvAttribute(4, 0x10, struct.pack('<III', *dims)),)
+                        else:
+                            pass
+                        # R3 and R5 are live. R2 is an isolated free single before the second pair R6:R7.
+                        live_regs = (3, 5) if two_pairs else (3, 5, 7)
+                        body = [(f'STG.E [RZ.U32+UR8], R{reg}', encode_stg_ur(reg, 8, 0, 7, 32, control, arch=arch))
+                                for reg in live_regs]
+                        body.append(('EXIT', encode_exit(7, False, control)))
+                        words, report = self.splice_kernel(arch, body, [StandaloneSite(0, 'entry')], attributes=attrs)
+                        one_dim = dims == (128, 1, 1)
+                        count = 29 - int(two_pairs) - 6 * int(one_dim)
+                        self.assertEqual(report['init_instruction_count'], count)
+                        self.assertIs(report['init_1d_cta'], one_dim)
+                        self.assertIs(report['init_coalesced_header_store'], two_pairs)
+                        init = words[:count]
+                        bdim_x, bdim_y, bdim_z, gdim_x, gdim_y = C0_DIM_OFFSETS[arch]
+                        load_opcode, shift = (0x77AC, 39) if arch == 120 else (0x7AB9, 40)
+                        loads = [i for i, word in enumerate(init) if word & 0xFFFF == load_opcode]
+                        offsets = [((init[i] >> shift) & 0x3FFF) * 4 for i in loads]
+                        self.assertEqual(offsets, [gdim_y, gdim_x, *([] if one_dim else [bdim_z, bdim_y]),
+                                                   bdim_x, report['appended_param_c0_offset']])
+                        special_regs = [(word >> 72) & 255 for word in init if word & 0xFFFF == 0x7919]
+                        self.assertEqual(special_regs, [SR_CTAID_Z, SR_CTAID_Y, SR_CTAID_X,
+                                                        *([] if one_dim else [SR_TID_Z, SR_TID_Y]), SR_TID_X, SR_VIRTUALSMID])
+                        for index in loads:
+                            producer = Control.from_word(init[index])
+                            self.assertLess(producer.write_barrier, 6)
+                            wait = next(j for j in range(index + 1, count)
+                                        if Control.from_word(init[j]).wait_mask & (1 << producer.write_barrier))
+                            self.assertEqual(init[wait] & 0xFFFF, 0x78A5 if index == loads[-1] else 0x7C24)
+                            if arch == 120:
+                                self.assertGreaterEqual(sum(Control.from_word(w).stall for w in init[index:wait]), 6)
+                            else:
+                                pass
+                        clk, smid = (6, 7) if two_pairs else (2, 4)
+                        stores = [word for word in init if word & 0xFFF == 0x986]
+                        hold = Control(stall=1, yield_flag=False, read_barrier=2)
+                        ready = Control(stall=4, yield_flag=False, read_barrier=2, wait_mask=2)
+                        expected = [encode_stg_ur(0, 2, 0, 0, 64, hold, arch=arch)]
+                        if two_pairs:
+                            expected.append(encode_stg_ur(clk, 2, 8, 0, 64, ready, arch=arch))
+                        else:
+                            expected.extend([encode_stg_ur(clk, 2, 8, 0, 32, hold, arch=arch),
+                                             encode_stg_ur(smid, 2, 12, 0, 32, ready, arch=arch)])
+                        self.assertEqual(stores, expected)
+                        self.assertEqual(init[-len(stores)-3], encode_cs2r_clock32(clk, Control(stall=6, yield_flag=False)))
+                        self.assertEqual(init[-len(stores)-2], encode_s2r(smid, SR_VIRTUALSMID,
+                                                                         Control(stall=1, yield_flag=False, write_barrier=1)))
+                        self.assertEqual(init[-1], encode_nop(Control(stall=1, yield_flag=False, wait_mask=4)))
+
+    def test_malformed_required_dims(self) -> None:
+        body = [('EXIT', encode_exit(7, False, Control()))]
+        for malformed in (NvAttribute(4, 0x10, bytes(8)), NvAttribute(4, 0x10, bytes(16)), NvAttribute(3, 0x10, 12)):
+            with self.subTest(attribute=malformed), self.assertRaisesRegex(ValueError, 'EIATTR_REQNTID'):
+                self.splice_kernel(120, body, [StandaloneSite(0, 'entry')], attributes=(malformed,))
+
+    def test_shared_exit_targets_and_controls(self) -> None:
+        ctrl = Control(stall=4, yield_flag=False)
+        guards = [(0, False, ctrl), (3, True, Control(stall=7, yield_flag=False, wait_mask=4)),
+                  (2, True, Control(stall=9, yield_flag=True)), (1, False, ctrl), (1, True, ctrl)]
+        for arch in (90, 120):
+            for mode in ('stop', 'ring'):
+                with self.subTest(arch=arch, mode=mode):
+                    exits = [(f'@{"!" if negated else ""}P{p} EXIT', encode_exit(p, negated, control))
+                             for p, negated, control in guards]
+                    bssy = relocate_branch(ctrl.apply(0x7945), 0, 0, 0x20)
+                    pending = [(f'S2R R{8 + slot}, SR_TID.X', encode_s2r(8 + slot, SR_TID_X,
+                                Control(stall=6, yield_flag=False, write_barrier=slot))) for slot in range(6)]
+                    body = [('BSSY B0, 0x20', bssy), *exits[:2],
+                            ('STG.E [RZ.U32+UR8], R0', encode_stg_ur(0, 8, 0, 7, 32, ctrl, arch=arch)),
+                            exits[2], pending[0], exits[3], *pending[1:], exits[4], ('EXIT', encode_exit(7, False, ctrl))]
+                    words, report = self.splice_kernel(arch, body, [StandaloneSite(0, 'entry')],
+                                                       register_count=18, overflow_mode=mode)
+                    self.assertEqual((report['cold_exit_stub_count'], report['deduplicated_cold_exit_stubs']), (2, 3))
+                    branches = [(i * 16, word) for i, word in enumerate(words) if word & 0xFFF == 0x947]
+                    targets = [branch_target(word, pc) for pc, word in branches]
+                    self.assertEqual(len(branches), len(guards))
+                    for (pc, word), target, (p, negated, control) in zip(branches, targets, guards):
+                        self.assertEqual(word, encode_bra(p, negated, pc, target, control))
+                    # Exits 0..3 share one common stub (gt_pair=R2:R3 avoiding R0, sb=1 avoiding slot 0);
+                    # exit 4 has all 6 scoreboard slots occupied and keeps its own reclaim-wait stub.
+                    self.assertEqual(len(set(targets[:4])), 1)
+                    self.assertNotEqual(targets[0], targets[4])
+                    stub_size = 6 if mode == 'stop' else 9
+                    self.assertEqual([targets[0], targets[4]], list(range(targets[0], 16 * len(words), 16 * stub_size)))
+                    self.assertEqual([(words[t // 16 + 1] >> 16) & 255 for t in targets], [2, 2, 2, 2, 0])
+                    self.assertEqual([Control.from_word(words[t // 16 + 3]).read_barrier for t in targets], [1, 1, 1, 1, 0])
+                    self.assertEqual([Control.from_word(words[t // 16]).wait_mask for t in targets], [0, 0, 0, 0, 1])
+                    self.assertEqual(words[targets[0] // 16 - 1] & 0xFFFF, 0x794D)
+                    bssy_pc = next(i * 16 for i, word in enumerate(words) if word & 0xFFF == 0x945)
+                    self.assertEqual(branch_target(words[bssy_pc // 16], bssy_pc), branches[1][0])
+
+    def test_shared_exit_separates_disjoint_register_budgets(self) -> None:
+        """Conditional EXITs with no common free even GPR pair cleanly emit separate stubs."""
+        ctrl = Control(stall=4, yield_flag=False)
+        for arch in (90, 120):
+            with self.subTest(arch=arch):
+                # register_count=8 -> usable cap=6 (R0..R5). Define R0, R2, R4 after PC 0
+                # so INIT has all 6 GPRs free, while Exit 0 protects R0,R2 (only R4:R5 free)
+                # and Exit 1 protects R4 (only R0:R1 or R2:R3 free) -> no common even pair!
+                body = [
+                    ('S2R R0, SR_TID.X', encode_s2r(0, SR_TID_X, ctrl)),
+                    ('S2R R2, SR_TID.X', encode_s2r(2, SR_TID_X, ctrl)),
+                    ('S2R R4, SR_TID.X', encode_s2r(4, SR_TID_X, ctrl)),
+                    ('STG.E [RZ.U32+UR8], R0', encode_stg_ur(0, 8, 0, 7, 32, ctrl, arch=arch)),
+                    ('STG.E [RZ.U32+UR8], R2', encode_stg_ur(2, 8, 0, 7, 32, ctrl, arch=arch)),
+                    ('@P0 EXIT', encode_exit(0, False, ctrl)),
+                    ('STG.E [RZ.U32+UR8], R4', encode_stg_ur(4, 8, 0, 7, 32, ctrl, arch=arch)),
+                    ('@P1 EXIT', encode_exit(1, False, ctrl)),
+                    ('EXIT', encode_exit(7, False, ctrl)),
+                ]
+                _, report = self.splice_kernel(arch, body, [StandaloneSite(0, 'entry')], register_count=8)
+                self.assertEqual((report['cold_exit_stub_count'], report['deduplicated_cold_exit_stubs']), (2, 0))
+                cond_exits = [e for e in report['exits'] if e['kind'] == 'conditional_cold_stub']
+                self.assertEqual(cond_exits[0]['gt_pair'], [4, 5])
+                self.assertEqual(cond_exits[1]['gt_pair'], [0, 1])
+
+    def test_record_store_selection_under_register_pressure(self) -> None:
+        control = Control(stall=6, yield_flag=False)
+        for arch in (90, 120):
+            uniform = 68 if arch == 120 else 10
+            # GPR, UR, pending writes, all predicates live, expected tag GPR, paired store
+            for gpr, ur, held, preserve, clk, paired in [
+                (5, None, (), False, 4, True), (5, None, (), True, 4, True),
+                (5, None, (4,), False, 0, False), (4, None, (), False, 0, False),
+                (None, uniform, (0,), False, 2, True), (None, uniform, (), True, 0, True),
+                (None, uniform, (1, 3, 5), False, 0, False),
+                (None, uniform, (1, 2, 3, 4, 5), False, 0, False),
+                (None, uniform, (2, 3, 4, 5), True, 0, False),
+            ]:
+                with self.subTest(arch=arch, gpr=gpr, ur=ur, held=held, preserve=preserve):
+                    preds = range(7) if preserve else range(0)
+                    body = [(f'ELECT P{p}, URZ, PT', encode_elect(p, control, arch=arch)) for p in preds]
+                    pending = Control(stall=6, yield_flag=False, write_barrier=0)
+                    body.extend((f'S2R R{reg}, SR_TID.X', encode_s2r(reg, SR_TID_X, pending)) for reg in held)
+                    pc = 16 * len(body)
+                    body.append(('NOP', encode_nop(Control(stall=1, yield_flag=False, wait_mask=1))))
+                    body.extend((f'@P{p} EXIT', encode_exit(p, False, control)) for p in preds)
+                    body.append(('EXIT', encode_exit(7, False, control)))
+                    site = StandaloneSite(pc, 'record', payload_register=gpr, payload_ur=ur)
+                    words, report = self.splice_kernel(arch, body, [site], register_count=8)
+                    init_count, sites = report['init_instruction_count'], report['sites']
+                    assert isinstance(init_count, int) and isinstance(sites, list)
+                    site_report = sites[0]
+                    self.assertEqual(report['coalesced_record_sites'], int(paired))
+                    self.assertEqual(report['elided_zero_payload_sites'], 0)
+                    self.assertEqual((site_report['original_pc'], site_report['scratch_gpr']), (pc, clk))
+                    count = 6 + int(ur is not None) - int(paired) + 2 * int(preserve)
+                    self.assertEqual(site_report['probe_instruction_count'], count)
+                    start = init_count + pc // 16
+                    probe = words[start:start + count]
+                    slot = 1 if held else 0
+                    guard = 6 if preserve else 0
+                    hold = Control(stall=1, yield_flag=False, read_barrier=slot)
+                    wait_hold = Control(stall=4, yield_flag=False, read_barrier=slot)
+                    if preserve:
+                        saved = site_report['predicate_save_gpr']
+                        self.assertNotIn(saved, (clk, gpr, *held))
+                        if paired:
+                            self.assertNotEqual(saved, clk + 1)
+                        else:
+                            pass
+                        self.assertEqual(probe[0], encode_sel_save_pred(saved, guard, Control(stall=2, yield_flag=False)))
+                        self.assertEqual(probe[-1], encode_isetp_restore_pred(guard, saved, Control()))
+                        probe = probe[1:-1]
+                    else:
+                        self.assertIsNone(site_report['predicate_save_gpr'])
+                    self.assertEqual(probe[:3], [encode_elect(guard, Control(stall=2, yield_flag=False), arch=arch),
+                                                 encode_cs2r_clock32(clk, control), encode_lea_imm(clk, clk, 1, SITE_ID_BITS, control)])
+                    self.assertEqual(probe[-1], encode_uiadd3_64_imm(0, 0, WARP_RECORD_BYTES,
+                                                                    Control(stall=2, yield_flag=False, wait_mask=1 << slot), arch=arch))
+                    if paired:
+                        moves = [] if ur is None else [encode_mov_r_ur(clk + 1, ur, control, arch=arch)]
+                        self.assertEqual(probe[3:-1], [*moves, encode_stg_ur(clk, 0, 0, guard, 64, wait_hold, arch=arch)])
+                    else:
+                        moves = [] if ur is None else [encode_mov_r_ur(clk, ur,
+                            Control(stall=6, yield_flag=False, wait_mask=1 << slot), arch=arch)]
+                        first_hold = wait_hold if ur is not None else hold
+                        self.assertEqual(probe[3:-1], [encode_stg_ur(clk, 0, 0, guard, 32, first_hold, arch=arch), *moves,
+                                                      encode_stg_ur(clk if gpr is None else gpr, 0, 4, guard, 32, wait_hold, arch=arch)])
+
+    def test_unretired_odd_payload_rejected_at_exact_pc(self) -> None:
+        pending = Control(stall=6, yield_flag=False, write_barrier=0)
+        body = [('S2R R3, SR_TID.X', encode_s2r(3, SR_TID_X, pending)), ('EXIT', encode_exit(7, False, Control()))]
+        for arch in (90, 120):
+            with self.subTest(arch=arch), self.assertRaisesRegex(ValueError, 'Payload R3 at 0x10 has an unretired'):
+                self.splice_kernel(arch, body, [StandaloneSite(16, 'record', payload_register=3)])
+
+    def test_zero_payload_elision_requires_whole_stop_plan(self) -> None:
+        first = StandaloneSite(0, 'first')
+        for arch in (90, 120):
+            for mode, second, elide in [
+                ('stop', StandaloneSite(16, 'zero', payload_addend=7), True),
+                ('ring', StandaloneSite(16, 'zero'), False),
+                ('stop', StandaloneSite(16, 'sync', phase='sync'), False),
+                ('stop', StandaloneSite(16, 'gpr', payload_register=5), False),
+                ('stop', StandaloneSite(16, 'ur', payload_ur=12), False),
+                ('stop', StandaloneSite(16, 'explicit RZ', payload_register=255), False),
+            ]:
+                with self.subTest(arch=arch, mode=mode, second=second.meaning):
+                    nop = encode_nop(Control())
+                    body = [('NOP', nop), ('NOP', nop), ('EXIT', encode_exit(7, False, Control()))]
+                    words, report = self.splice_kernel(arch, body, [first, second], overflow_mode=mode)
+                    self.assertEqual(report['elided_zero_payload_sites'], 2 if elide else 0)
+                    init_count, sites = report['init_instruction_count'], report['sites']
+                    assert isinstance(init_count, int) and isinstance(sites, list)
+                    start = init_count
+                    for site in sites:
+                        count = site['probe_instruction_count']
+                        probe = words[start:start + count]
+                        if site['site_id'] == 1 or elide:
+                            self.assertEqual(count, 6 - int(elide) + 3 * int(mode == 'ring'))
+                            stores = [word for word in probe if word & 0xFFF == 0x986]
+                            hold = Control(stall=1, yield_flag=False, read_barrier=0)
+                            wait_hold = Control(stall=4, yield_flag=False, read_barrier=0)
+                            expected = [encode_stg_ur(site['scratch_gpr'], 0, 0, 0, 32, wait_hold if elide else hold, arch=arch)]
+                            if not elide:
+                                expected.append(encode_stg_ur(255, 0, 4, 0, 32, wait_hold, arch=arch))
+                            else:
+                                pass
+                            self.assertEqual(stores, expected)
+                            advance = probe[-4] if mode == 'ring' else probe[-1]
+                            self.assertEqual(Control.from_word(advance).wait_mask, 1)
+                            self.assertEqual((advance >> 32) & 0xFFFFFFFF, WARP_RECORD_BYTES)
+                        else:
+                            pass
+                        self.assertEqual(words[start + count], nop)
+                        start += count + 1
+
+    def test_sm120_encoders_and_init_offsets(self) -> None:
+        """Verify SM120 Blackwell ISA deltas: LDCU, ELECT, URZ=0xFF, UR>62, and c[0x0] dim offsets."""
+        from aiket.isa.sm90 import decode_predicate_instruction
+        from aiket.isa.emit import (
+            encode_elect,
+            encode_mov_r_ur,
+            encode_uiadd3_64_imm,
+            encode_uiadd3_sub_ur,
+            encode_uldc_u32,
+            encode_uldc_u64,
+        )
+        from aiket.standalone import C0_DIM_OFFSETS, _build_init_words, _build_record_words
+
+        ctrl = Control(stall=2, yield_flag=False)
+        # LDCU UR6, c[0x0][0x388] and LDCU.64 UR6, c[0x0][0x380] match CUDA 13.2 nvdisasm -b SM120.
+        self.assertEqual(
+            encode_uldc_u32(6, 0x388, ctrl, arch=120),
+            ctrl.apply((0x0000000008000800 << 64) | 0x00007100FF0677AC),
+        )
+        self.assertEqual(
+            encode_uldc_u64(6, 0x380, ctrl, arch=120),
+            ctrl.apply((0x0000000008000A00 << 64) | 0x00007000FF0677AC),
+        )
+        # ELECT P3, URZ, PT uses SM120 URZ=0xFF and PT field.
+        self.assertEqual(
+            encode_elect(3, ctrl, arch=120),
+            ctrl.apply(((0x0000000003800000 | (3 << 17)) << 64) | 0x0000000000FF782F),
+        )
+        # UIADD3.64 and UIADD3 sub encode URZ=0xFF instead of SM90 0x3F.
+        self.assertEqual(
+            encode_uiadd3_64_imm(0, 2, 0x20, ctrl, up_guard=4, arch=120),
+            ctrl.apply((0x000000000FFFE0FF << 64) | (0x20 << 32) | (2 << 24) | (0 << 16) | (4 << 12) | 0x897),
+        )
+        self.assertEqual(
+            encode_uiadd3_sub_ur(6, 0, 4, ctrl, arch=120),
+            ctrl.apply((0x000000000FFFE0FF << 64) | (1 << 63) | (4 << 32) | (0 << 24) | (6 << 16) | 0x7290),
+        )
+        # SM120 permits high UR payload indices (>= 63) while SM90 rejects them.
+        self.assertEqual(
+            encode_mov_r_ur(5, 68, ctrl, arch=120),
+            ctrl.apply((0x0000000008000F00 << 64) | (68 << 32) | (5 << 16) | 0x7C02),
+        )
+        with self.assertRaises(ValueError):
+            encode_mov_r_ur(5, 68, ctrl, arch=90)
+        # SM120 INIT loads blockDim/gridDim from c[0x0][0x360..0x374] via LDCU (0x77AC),
+        # and keeps >= 6 stall cycles from every LDCU write_barrier to its first wait_mask
+        # consumer (SM120 LDCU write_barrier arming latency hazard).
+        init120 = _build_init_words(0x390, 544, 2, 0, 62, 4, 6, 7, 0, arch=120)
+        self.assertEqual(len(init120), 28)
+        self.assertEqual(init120[0] & 0xFFFF, 0x77AC)
+        self.assertEqual((init120[0] >> 39) & 0x3FFF, C0_DIM_OFFSETS[120][4] >> 2)
+        for idx, word in enumerate(init120):
+            if (word & 0xFFFF) != 0x77AC:
+                continue
+            ctrl_ldcu = Control.from_word(word)
+            self.assertLess(ctrl_ldcu.write_barrier, 6)
+            cycles = ctrl_ldcu.stall
+            for consumer in init120[idx + 1:]:
+                ctrl_c = Control.from_word(consumer)
+                if ctrl_c.wait_mask & (1 << ctrl_ldcu.write_barrier):
+                    self.assertGreaterEqual(cycles, 6)
+                    break
+                else:
+                    cycles += ctrl_c.stall
+        rec120 = _build_record_words(1, 0, 4, 255, 0, 0, payload_ur=68, arch=120)
+        self.assertEqual(len(rec120), 7)
+        # Negated explicit-UP branch (`BRA.U !UP0, ...`) observed in SM120 kernels decodes cleanly.
+        bra_u_word = (0x000FE20003800000 << 64) | 0x547
+        proj = decode_predicate_instruction(0x60, bra_u_word, 'BRA.U !UP0, `(.L_x_0)')
+        self.assertEqual(proj.flow, 'branch')
+        self.assertEqual(proj.predicate, '!UP0')
+
+    def test_sm120_stg_read_barrier_wait_stall(self) -> None:
+        """SM120 pads STG read_barrier before an immediate wait_mask consumer; SM90 keeps stall=1."""
+        from aiket.standalone import (
+            _build_exit_anchor_words,
+            _build_init_words,
+            _build_record_words,
+            _build_sync_anchor_words,
+        )
+
+        def assert_stg_wait_spacing(words: list[int], min_cycles: int) -> None:
+            for idx, word in enumerate(words):
+                ctrl = Control.from_word(word)
+                if ctrl.read_barrier >= 6:
+                    continue
+                cycles = ctrl.stall
+                for consumer in words[idx + 1:]:
+                    c_ctrl = Control.from_word(consumer)
+                    if c_ctrl.wait_mask & (1 << ctrl.read_barrier):
+                        self.assertGreaterEqual(cycles, min_cycles)
+                        break
+                    else:
+                        cycles += c_ctrl.stall
+
+        for arch, expected in ((120, 4), (90, 4)):
+            assert_stg_wait_spacing(_build_init_words(0x390 if arch == 120 else 0x160, 544, 2, 0, 62, 4, 6, 7, 0, arch=arch), expected)
+            assert_stg_wait_spacing(_build_record_words(1, 0, 4, 5, 0, 1, coalesced=True, arch=arch), expected)
+            assert_stg_wait_spacing(_build_record_words(1, 0, 4, 255, 0, 1, elide_zero_payload=True, arch=arch), expected)
+            assert_stg_wait_spacing(_build_record_words(1, 0, 4, 255, 0, 1, payload_ur=10, coalesced=False, arch=arch), expected)
+            assert_stg_wait_spacing(_build_record_words(1, 0, 4, 255, 0, 1, payload_ur=10, coalesced=True, arch=arch), expected)
+            assert_stg_wait_spacing(_build_sync_anchor_words(1, 0, 4, 6, 7, 0, 1, arch=arch), expected)
+            exit_words = _build_exit_anchor_words(2, 4, 6, 0, 1, arch=arch)
+            self.assertEqual(Control.from_word(exit_words[-1]).stall, expected)
+
+    def test_unbarriered_dead_ldc_register_excluded_from_record_and_exit_scratch(self) -> None:
+        """Dead prologue LDC with write_barrier=7 stays excluded from RECORD/EXIT scratch GPRs."""
+        ldc_r1_wb7 = Control(stall=8, yield_flag=False, write_barrier=7).apply(0x7B82 | (1 << 16))
+        control = Control(stall=6, yield_flag=False)
+        for arch in (90, 120):
+            with self.subTest(arch=arch):
+                body = [
+                    ('LDC R1, c[0x0][0x37c]', ldc_r1_wb7),
+                    ('STG.E [RZ.U32+UR8], R0', encode_stg_ur(0, 8, 0, 7, 32, control, arch=arch)),
+                    ('EXIT', encode_exit(7, False, control)),
+                ]
+                _, rep = self.splice_kernel(arch, body, [StandaloneSite(0x10, 'mid')], register_count=8)
+                sites = rep['sites']
+                exits = rep['exits']
+                assert isinstance(sites, list) and isinstance(exits, list)
+                # R0 is live (read by STG at 0x10) and R1 is an unbarriered dead LDC write -> picks R2!
+                self.assertEqual(sites[0]['scratch_gpr'], 2)
+                self.assertNotIn(1, exits[0]['gt_pair'])
+                self.assertNotEqual(exits[0]['clk_gpr'], 1)

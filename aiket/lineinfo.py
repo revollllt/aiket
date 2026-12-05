@@ -1,0 +1,80 @@
+"""Acquire nvdisasm listings and retain raw instruction fields and inline frames."""
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+LINE_INFO_RE = re.compile(r'//##\s+File\s+"([^"]+)",\s+line\s+(\d+)(?:\s+inlined\s+at\s+"([^"]+)",\s+line\s+(\d+))?')
+INSN_RE = re.compile(r'/\*([0-9a-fA-F]+)\*/\s+(?:(@!?P[0-6]|@!?PT)\s+)?([A-Z0-9_.]+)(?:\s+(.*?))?\s*;')
+
+
+@dataclass(frozen=True)
+class SourceRow:
+    pc: int
+    opcode: str
+    predicate: str | None
+    operands: str
+    frames: tuple[tuple[str, int], ...]  # ((full_path, line_no), ...)
+
+    @property
+    def text(self) -> str:
+        prefix = f'{self.predicate} ' if self.predicate is not None else ''
+        suffix = f' {self.operands}' if self.operands else ''
+        return f'{prefix}{self.opcode}{suffix}'
+
+
+def line_info_listing(cubin: Path) -> str:
+    disassembler = shutil.which('nvdisasm')
+    if disassembler is None:
+        raise FileNotFoundError('nvdisasm must be available on PATH')
+    return subprocess.run(
+        [disassembler, '--print-line-info-inline', str(cubin.resolve())],
+        stdout=subprocess.PIPE, text=True, check=True,
+    ).stdout
+
+
+def parse_source_rows(listing: str, kernel: str) -> list[SourceRow]:
+    """Read one exact .text section, keeping full paths and repeated instruction locations."""
+    section = f'.text.{kernel}'
+    declaration = re.compile(r'\.section\s+' + re.escape(section) + r'(?=[,\s]|$)')
+    lines = iter(line.strip() for line in listing.splitlines())
+    for line in lines:
+        if line == section + ':' or declaration.match(line):
+            break
+        else:
+            continue
+    else:
+        raise ValueError(f'Could not locate {section} in nvdisasm listing')
+
+    frames: list[tuple[str, int]] = []
+    new_location = True
+    rows: list[SourceRow] = []
+    for line in lines:
+        if line.startswith('//---------------------') or re.match(r'\.section\s', line):
+            break
+        location = LINE_INFO_RE.search(line)
+        if location is not None:
+            if new_location:
+                frames = []
+                new_location = False
+            else:
+                pass
+            for path, number in ((location[1], location[2]), (location[3], location[4])):
+                if path is None:
+                    continue
+                frame = (path, int(number))
+                if not frames or frame != frames[-1]:
+                    frames.append(frame)
+                else:
+                    pass
+            continue
+        instruction = INSN_RE.search(line)
+        if instruction is None:
+            continue
+        new_location = True
+        rows.append(SourceRow(int(instruction[1], 16), instruction[3], instruction[2],
+                              (instruction[4] or '').strip(), tuple(frames)))
+    if not rows:
+        raise ValueError(f'No instructions parsed from {section} (verify cubin has -lineinfo)')
+    return rows

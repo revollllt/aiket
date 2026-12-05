@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aiket"
+version = "0.0.1"
+description = "In-kernel event tracing and IKET instrumentation optimization for NVIDIA GPUs"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+keywords = ["cuda", "gpu", "profiling", "tracing"]
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Debuggers",
+    "Typing :: Typed",
+]
+
+[project.scripts]
+aiket = "aiket.__main__:main"
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+include = ["aiket", "aiket.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+aiket = ["runtime/*.cpp", "include/*.cuh", "py.typed"]
+
+[tool.setuptools.data-files]
+"include/aiket" = ["include/aiket/graph.hpp"]

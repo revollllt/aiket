@@ -1,0 +1,16 @@
+.venv*/
+__pycache__/
+*.egg-info/
+build/
+dist/
+artifacts/
+aiket-draft/
+.claude/
+quickstart-output/
+agent-capture/
+*_trace_out/
+*.cubin
+*.bin
+*.bin.gz
+.env
+.DS_Store

@@ -1,0 +1,66 @@
+---
+name: optimize-iket
+description: Optimize already IKET-instrumented GPU kernels through source and SASS analysis and reusable assembly transformations while preserving official IKET collection.
+---
+
+# Optimize existing IKET observations
+
+Start with human-named IKET phases and their original kernel. AIKET follows a code-as-policy split: use the agent to resolve source/SASS semantics, explore optimization hypotheses and diagnose edge cases, and distill validated general strategies into reusable deterministic code rather than hand-authoring timing placeholder SASS per kernel. AIKET changes an existing observation's cost or preserves more original computation; IKET owns collection, records, decoding and output. Keep ordinary IKET when a supported transformation cannot establish a useful improvement.
+
+For verified per-architecture SASS encodings, constant-bank ABIs, microarchitecture hazards and `nvdisasm` limits, consult [docs/isa_notes/](../../../docs/isa_notes/README.md).
+
+## Establish what actually runs
+
+- **U** is the kernel without IKET. Existing upstream timing calls remain part of U unless the task explicitly changes them in every arm.
+- **M** is the compiled image with ordinary IKET placeholders and metadata.
+- **F(M)** is the actual official collector-patched executable, including recording paths and helpers. Analyze and measure this representation when claiming collected behavior. A valid edit to M or a successful standalone Context operation does not prove the executed F(M) changed.
+- Confirm the selected implementation, compiler/flags, launch geometry, role register allocation and input layout. An API alias or source-package path does not establish the selected kernel symbol. Native CuTe DSL can regenerate/load an emitted module; an edited standalone cubin can be bypassed.
+- Associate native dumps with the full selected symbol and module, and compare their unpatched body with M. Truncated dump filenames can collide across functions.
+
+Use one unchanged workload to compare U, ordinary collected IKET, and the collected candidate. Keep event meaning, participating warps/lanes, payloads, logical visits and buffer guarantees the same. Repair or refine the ordinary observation first when its meaning is ambiguous; apply that same view to both collected arms.
+
+## Resolve source meaning before selecting PCs
+
+- State what each endpoint observes: existing register fence, first async issue, original wait, producer readiness or cohort arrival. Issue is not completion. A wait leaving one group outstanding differs from wait0; post-wait0 scalar work cannot overlap this caller's already drained groups.
+- Source lines and range names do not establish instruction membership. Follow the real max/exp/reduction/scale/convert data producers and consumers: compilers can hoist or interleave them across source markers. Preserve the intended phase work rather than choosing an attractive short span.
+- When intended phases cross, establish an ordinary named START/END view that can represent crossing intervals. Do not truncate work merely to force LIFO nesting.
+- Local K indices, expert IDs and iteration counters can repeat across persistent tasks. Join existing scheduler metadata, recorded context and role-local occurrence. The scheduler's queue coordinate can differ from CTA-x; actual warp-header SM identity may supply the missing join. Add device payload only when the intended task cannot otherwise be identified.
+- Allocation capacity, aligned token limits, actual route populations, residency and grid size are distinct. Derive record bounds from the selected source schedule and view, then retain actual task metadata. Size bytes from actual record widths and module payload width, not the numerical magnitude of a payload or a count of endpoints. Never drop overflow, unmatched endpoints or duplicate source visits to make a trace fit.
+
+A source `__syncwarp()` does not by itself prove one later recorder execution group. Payload emission elects within its current active mask, while payload-free POP can be unguarded. If the source provides only a fixed-leader timing policy, select that defined lane consistently at both endpoints and context marks, and label leader progress/cohort arrival honestly. This is an observation choice, not an optimization result or earliest-all-lanes timing.
+
+## Delegate mechanics to reusable code
+
+The agent resolves semantic sites, payload expressions and any explicit predicate-preservation or source-readiness witnesses for this binary. Justify newly introduced reads, including a saved predicate read before its original first consumer. Code checks supplied witnesses, definitions, holds and issue ages for supported forms; it does not infer complete RF timing for arbitrary new sites. Exact PCs belong in that per-binary input; reusable code must not choose optimizations through kernel-name, shape, PC or known-register switches.
+
+Use code to prove and emit the supported transformation:
+
+- Compute reaching definitions and liveness over real branches and reconvergence, including reused BSSY/BSYNC bindings. Preserve original instruction order and relocate branches coherently when restoring original computation.
+- Include declared current and future observation inputs in liveness. Treat logical deadness and physical availability separately. Pending scoreboard reads/writes, open or committed tensor groups and future register-fence operands can retain a register after its apparent last scalar use. Preserve those holds and the original application parallelism.
+- Use proved per-role register ownership after `setmaxnreg`; the cubin REGCOUNT is not every role's operand cap. The examined CUDA 13.1 SM90 allocator excludes the last two indices of each nominal quota, using H20 static-allocation and H100 dynamic-allocation evidence. Default scratch is untouched anywhere in decoded U. With explicit all-warp branch facts and complete native register effects, it may instead be untouched over every possible executing role's whole lifetime. Retain unspecified loops/cold paths, initialize scratch before reads, and retire stores before deallocation. Locally dead application GPRs remain outside this allocator.
+- For literal GPR-addressed IKET points, preserve the actual LEA/store template and original rank readiness witness. A paired address needs unchanged ownership and value across its entire PUSH→POP region; owned endpoints do not justify release/reacquire. Keep its register out of timestamp/payload allocation and in store-retirement holds. `full_warp_election` is an independently justified source fact, not a result inferred from ELECT or `__syncwarp()`.
+- Treat an explicit quota edit as U→Uq→A, keeping true U and both compositions visible. Check the original operands and CTA-pool protocol; no automatic quota sweep or baseline relabeling.
+- When static allocation lacks scratch, a small explicit `extra_registers` increment can preserve U's original operand allocation. Check the compiler maximum, actual loaded resources and launch residency first; the code rejects growth across `USETMAXREG`. Isolate this choice with an ordinary-IKET image having the same declaration. Retain growth only with matched numerical, record, fidelity and timing evidence; do not sweep arbitrary register limits or hide a residency loss.
+- Include predicate-bank effects: P2R mask bits and FSEL/guards are real reads. Use the checked preservation/readiness path when a predicate must be saved. Insufficient scratch rejects the transformation. Do not treat logical deadness or a ready consumer as proof that every older register access has retired.
+- Preserve actual producer-to-reader readiness and recorder operand retirement. A payload dependency does not justify moving the clock across the intended fence/wait or draining unrelated TMA/WGMMA work. Retire the added dependency that needs retirement.
+- Start from actual native IKET recording templates. Preserve IDs, payload widths, participation, cursor/buffer behavior and clock interpretation. Replacing the recorder or silently changing its time domain breaks the comparison.
+
+Current native evidence covers the retained SM90/Hopper U32/POP and native CuTe START/END paths, with the examined register, predicate and direct/reconvergent control forms. A familiar mnemonic is not proof for another encoding, predicate form, architecture or helper revision. Unsupported control flow, operand semantics or readiness remains an explicit uncertainty; keep ordinary IKET instead of emitting an approximation.
+
+Run the implemented single transformation with original U, ordinary marked M, and the ordered source-site plan (which contains `kernel`):
+
+```bash
+python -m aiket U.cubin M.cubin sites.json -o A.cubin
+```
+
+The tool resolves `nvdisasm` on PATH and uses official `iket.Context`; it writes A and `A.json`. Its native ELECT rule is limited to the observed SM90 PT-input form and a conservative first-guard issue age13. Successful metadata/decoding checks do not prove that an application loaded A. C++ can use its existing driver/cache input or replace one unique top-level captured kernel with `include/aiket/graph.hpp`; instantiate a new graph executable and retain the capture buffers/module. Default native CuTe DSL can use `aiket.cute.bind_transformed_cute` before first launch. Keep the official collector and verify the actual final executable.
+
+## Decide whether to retain a rule
+
+Screen the smallest source-supported hypothesis before a wider kernel panel. Distinguish original-computation fidelity, added instructions/resources, record bytes and event populations from runtime perturbation. A smaller static body is not automatically a cheaper dynamic recording path.
+
+Use actual final bodies, numerical outputs and complete official raw/decoded records to check the changed behavior. Measure matching U/I/A workloads with paired/reversed order and A/A noise; identify whether timing covers the target kernel or the full call. Trace durations alone do not establish hardware busy time or improved accuracy.
+
+Use separate module copies and loading permutations that exchange candidate and baseline positions. A full reversal can keep both candidate copies in the middle. Verify the actual module orders and report each copy contrast from the same timing windows.
+
+Promote a reusable rule only for repeatable positive value in its demonstrated scope, beyond measurement noise, with preserved observations and correctness. Keep neutral, regressing and unresolved candidates and their evidence outside product code/skills. A tested lack of improvement means ordinary IKET remains a valid choice in that scope; it does not establish a global optimum.

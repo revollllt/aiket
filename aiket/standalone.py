@@ -1,0 +1,1322 @@
+"""Standalone SM90 SM-clock binary splicer without an external profiler runtime.
+
+Splices a zero-atomic per-warp UR-addressed SM-clock recorder directly into an
+unmarked SM90 cubin:
+  * Appends one 8-byte aligned uint64 trace-buffer pointer kernel parameter.
+  * Computes per-warp slab base/cursor in completely untouched uniform register
+    pairs (0 persistent GPRs) and captures entry (globaltimer, SM clock, smid).
+  * Uses physical-availability analysis (logical liveness + WGMMA/QGMMA open/
+    committed/fence holds + ordinary scoreboard holds + role register quotas)
+    to reuse local dead GPRs and predicates (+0 GPRs on typical sites).
+  * Automatically preserves a live predicate via SEL/ISETP when all 7 predicates
+    are live at an exact site PC (e.g., dense WGMMA/softmax boundaries).
+  * Redirects conditional early EXITs to cold exit-anchor stubs so active
+    fall-through warps execute zero exit-anchor instructions.
+"""
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+import re
+import struct
+
+from .elf import Cubin, decode_attributes, encode_attributes
+from .flow import control_flow, register_liveness
+from .hazards import pending_register_holds, pending_tensor_holds, tensor_fence_uses
+from .operands import parse_life_listing, parse_listing
+from .roles import RoleFacts, register_budgets
+from .isa import (
+    Control,
+    Instruction,
+    SUPPORTED_ARCHS,
+    arch_spec,
+    brx_base,
+    encode_nop,
+    relocate_branch,
+    relocate_brx,
+    relocate_call_rel,
+    relocate_mov_imm32,
+    relocate_ret_rel,
+)
+from .isa.emit import (
+    SR_CTAID_X,
+    SR_CTAID_Y,
+    SR_CTAID_Z,
+    SR_TID_X,
+    SR_TID_Y,
+    SR_TID_Z,
+    SR_VIRTUALSMID,
+    encode_bra,
+    encode_cs2r_clock32,
+    encode_cs2r_globaltimer64,
+    encode_elect,
+    encode_exit,
+    encode_imad_ru,
+    encode_isetp_restore_pred,
+    encode_lea_imm,
+    encode_mov_r_ur,
+    encode_r2ur,
+    encode_s2r,
+    encode_sel_save_pred,
+    encode_shf_r_u32_hi,
+    encode_stg_ur,
+    encode_uiadd3_64_imm,
+    encode_uiadd3_sub_ur,
+    encode_uimad_wide_u32_imm,
+    encode_uisetp_ge_u32_imm,
+    encode_uldc_u32,
+    encode_uldc_u64,
+)
+from .trace_format import (
+    MAX_STANDALONE_SITES, SITE_ID_BITS, WARP_HEADER_BYTES, WARP_RECORD_BYTES, WARP_SYNC_RECORD_BYTES,
+)
+
+
+SM90_RESERVED_TAIL_GPRS = 2  # SM90/SM120 reserve the top 2 registers of nominal allocation
+SUPPORTED_STANDALONE_ARCHS = SUPPORTED_ARCHS
+C0_DIM_OFFSETS = {arch: arch_spec(arch).c0_dim_offsets for arch in SUPPORTED_ARCHS}
+UNSUPPORTED_CONTROL_OPCODES = frozenset({'BRXU', 'JMX', 'JMXU', 'CAL'})
+QUALIFIED_CALL_RET_OPCODES = frozenset({'CALL.REL.NOINC', 'RET.REL.NODEC'})
+OBSERVATION_CUT_FAMILIES = frozenset({
+    'BAR', 'BSYNC', 'BSSY', 'WARPSYNC', 'WARPGROUP', 'SYNCS', 'ARRIVES',
+    'MEMBAR', 'FENCE', 'ERRBAR', 'CGAERRBAR', 'DEPBAR', 'LDGDEPBAR',
+    'UCGABAR_ARV', 'UCGABAR_WAIT', 'USETMAXREG', 'ACQBULK',
+    'UTMALDG', 'UTMASTG', 'UTMAREDG', 'UBLKCP', 'UBLKRED',
+    'HGMMA', 'QGMMA', 'PMTRIG', 'CALL', 'RET', 'BRA', 'BRX', 'BREAK', 'EXIT',
+})
+UR_DESC_RE = re.compile(r'g?desc\[UR(\d+)\]')
+C2_TABLE_LOAD_RE = re.compile(
+    r'^(?:@\S+\s+)?LDC\s+R(\d+),\s*c\[0x2\]\[R\d+(?:\+(0x[0-9a-fA-F]+|\d+))?\]$'
+)
+
+
+@dataclass(frozen=True)
+class StandaloneSite:
+    original_pc: int
+    meaning: str
+    name: str = ''
+    phase: str = 'mark'  # 'start' | 'end' | 'push' | 'pop' | 'mark' | 'sync'
+    payload_register: int | None = None
+    payload_ur: int | None = None
+    payload_addend: int = 0
+    preserve_predicate: int | None = None
+
+
+def _select_unused_ur_pairs(
+    used_registers: set[str],
+    entry_live_registers: frozenset[str] = frozenset(),
+    *, max_scratch_ur: int = arch_spec(90).max_scratch_ur,
+) -> tuple[int, int, int]:
+    """Select (ur_base_pair, ur_cursor_pair, ur_init_tmp).
+
+    ur_base_pair and ur_cursor_pair remain live for the whole kernel and must be
+    completely untouched in U. ur_init_tmp is only live inside INIT (before
+    original PC 0 executes), so an untouched UR is preferred with fallback to
+    any UR dead at kernel entry.
+    """
+    free_pairs = [
+        index for index in range(0, max_scratch_ur, 2)
+        if f'UR{index}' not in used_registers and f'UR{index + 1}' not in used_registers
+    ]
+    if len(free_pairs) < 2:
+        raise ValueError(f'Standalone splicer requires two untouched even UR pairs; found {free_pairs}')
+    ur_cursor_pair = free_pairs[0]
+    ur_base_pair = free_pairs[1]
+    used_for_pairs = {ur_cursor_pair, ur_cursor_pair + 1, ur_base_pair, ur_base_pair + 1}
+    free_singles = [
+        index for index in range(max_scratch_ur, -1, -1)
+        if index not in used_for_pairs and f'UR{index}' not in used_registers
+    ]
+    if free_singles:
+        return ur_base_pair, ur_cursor_pair, free_singles[0]
+    else:
+        entry_dead_singles = [
+            index for index in range(max_scratch_ur, -1, -1)
+            if index not in used_for_pairs and f'UR{index}' not in entry_live_registers
+        ]
+        if not entry_dead_singles:
+            raise ValueError('Standalone splicer requires one temporary UR dead at kernel entry for INIT')
+        return ur_base_pair, ur_cursor_pair, entry_dead_singles[0]
+
+
+def _select_ring_temps(used_registers: set[str], reserved_urs: set[int], *,
+                       max_scratch_ur: int = arch_spec(90).max_scratch_ur) -> tuple[int, int]:
+    """Select one untouched temporary UR and one untouched UP0..UP6 for ring wrap."""
+    ur_tmp = next(
+        (idx for idx in range(max_scratch_ur, -1, -1) if idx not in reserved_urs and f'UR{idx}' not in used_registers),
+        None,
+    )
+    if ur_tmp is None:
+        raise ValueError('Ring-buffer mode requires one untouched UR in U (try --overflow-mode stop)')
+    up_tmp = next(
+        (idx for idx in range(6, -1, -1) if f'UP{idx}' not in used_registers),
+        None,
+    )
+    if up_tmp is None:
+        raise ValueError('Ring-buffer mode requires one untouched UP0..UP6 in U (try --overflow-mode stop)')
+    return ur_tmp, up_tmp
+
+
+def _build_ring_wrap_words(
+    ur_base_pair: int,
+    ur_cursor_pair: int,
+    ur_ring_tmp: int,
+    up_ring_tmp: int,
+    ring_limit_bytes: int,
+    *,
+    arch: int = 90,
+) -> list[int]:
+    """Wrap ur_cursor_pair back to ur_base_pair + WARP_HEADER_BYTES once offset >= ring_limit_bytes."""
+    return [
+        encode_uiadd3_sub_ur(ur_ring_tmp, ur_cursor_pair, ur_base_pair, Control(stall=6, yield_flag=False), arch=arch),
+        encode_uisetp_ge_u32_imm(up_ring_tmp, ur_ring_tmp, ring_limit_bytes, Control(stall=13, yield_flag=True), arch=arch),
+        encode_uiadd3_64_imm(
+            ur_cursor_pair,
+            ur_base_pair,
+            WARP_HEADER_BYTES,
+            Control(stall=6, yield_flag=False),
+            up_guard=up_ring_tmp,
+            arch=arch,
+        ),
+    ]
+
+
+def _usable_gpr_cap(guaranteed_cap: int) -> int:
+    """Exclude the two SM90 hardware-reserved tail GPRs of the nominal allocation."""
+    return max(0, min(guaranteed_cap - SM90_RESERVED_TAIL_GPRS, 255))
+
+
+def even_gpr_pairs(free: Sequence[int]) -> list[int]:
+    """Return the low halves of intact even pairs in ascending free GPR indices."""
+    return [low for low, high in zip(free, free[1:]) if low % 2 == 0 and high == low + 1]
+
+
+def _pick_free_gprs(unavailable: set[str], cap: int, count: int, *, need_even_pair: bool = False,
+                    prefer_second_pair: bool = False) -> list[int]:
+    """Return `count` physically free GPR indices below `cap` (with an even pair first if requested)."""
+    free = [index for index in range(cap) if f'R{index}' not in unavailable]
+    if need_even_pair:
+        pairs = even_gpr_pairs(free)
+        if not pairs:
+            raise ValueError(
+                f'No physically free even GPR pair below R{cap} '
+                f'(SM90 reserves top {SM90_RESERVED_TAIL_GPRS} tail GPRs; '
+                f'try --extra-registers for static-allocation kernels)'
+            )
+        selected_pairs = pairs[:2] if prefer_second_pair and count >= 4 else pairs[:1]
+        chosen = [reg for low in selected_pairs for reg in (low, low + 1)]
+        rest = [r for r in free if r not in chosen]
+        if len(free) < count:
+            raise ValueError(
+                f'Need {count} free GPRs (including even pair) below R{cap}; found {len(free)} '
+                f'(try --extra-registers for static-allocation kernels)'
+            )
+        return chosen + rest[:count - len(chosen)]
+    if len(free) < count:
+        raise ValueError(
+            f'Need {count} physically free GPRs below R{cap}; found {len(free)} '
+            f'(try --extra-registers for static-allocation kernels)'
+        )
+    return free[:count]
+
+
+def _pick_free_scoreboard(occupied: set[int]) -> tuple[int, bool]:
+    """Return (slot, needs_reclaim) from SM90 scoreboard slots 0..5."""
+    for slot in range(6):
+        if slot not in occupied:
+            return slot, False
+    return 0, True
+
+
+def _try_exit_resources(
+    unavailable: set[str],
+    cap: int,
+    occupied: set[int],
+    needs_reclaim: bool,
+) -> tuple[list[int], int, int, int] | None:
+    """Return (gt_pair_and_clk, pred, sb_slot, reclaim_wait) for a cold EXIT group, or None."""
+    free_gprs = [index for index in range(cap) if f'R{index}' not in unavailable]
+    pairs = even_gpr_pairs(free_gprs)
+    if not pairs or len(free_gprs) < 3:
+        return None
+    preds = [p for p in range(7) if f'P{p}' not in unavailable]
+    if not preds:
+        return None
+    sb_slot, reclaimed = _pick_free_scoreboard(occupied)
+    if reclaimed != needs_reclaim:
+        return None
+    pair_base = pairs[0]
+    clk_gpr = next(reg for reg in free_gprs if reg not in {pair_base, pair_base + 1})
+    reclaim_wait = (1 << sb_slot) if reclaimed else 0
+    return [pair_base, pair_base + 1, clk_gpr], preds[0], sb_slot, reclaim_wait
+
+
+def _build_init_words(
+    c0_param_offset: int,
+    slab_bytes: int,
+    ur_base_pair: int,
+    ur_cursor_pair: int,
+    ur_tmp: int,
+    r_gt_pair: int,
+    r_acc: int,
+    r_tmp: int,
+    p_init: int,
+    *,
+    init_1d_cta: bool = False,
+    arch: int = 90,
+) -> list[int]:
+    """Build warp-entry INIT probe: compute per-warp slab base/cursor + write entry anchor."""
+    # Entry runs at PC 0 before original kernel uses any scoreboard slot.
+    sb_s2r = 0
+    sb_smid = 1
+    sb_stg = 2
+    w_s2r = 1 << sb_s2r
+    w_smid = 1 << sb_smid
+    w_stg = 1 << sb_stg
+    spec = arch_spec(arch)
+    bdim_x, bdim_y, bdim_z, gdim_x, gdim_y = spec.c0_dim_offsets
+    # SM120 LDCU requires >=6 cycles before a consumer wait_mask observes its
+    # write_barrier; pad LDCU stalls on SM120 so INIT never races past LDCU.
+    ldcu_pair_stall = spec.dim_load_stall
+    ldcu_ptr_stall = spec.pointer_load_stall
+    words = [
+        # global_tid = (((((ctaid.z * gridDim.y + ctaid.y) * gridDim.x + ctaid.x)
+        #                 * blockDim.z + tid.z) * blockDim.y + tid.y) * blockDim.x + tid.x)
+        encode_uldc_u32(ur_tmp, gdim_y, Control(stall=1, yield_flag=False, write_barrier=sb_s2r), arch=arch),
+        encode_s2r(r_acc, SR_CTAID_Z, Control(stall=1, yield_flag=False, write_barrier=sb_s2r)),
+        encode_s2r(r_tmp, SR_CTAID_Y, Control(stall=4, yield_flag=False, write_barrier=sb_s2r)),
+        encode_imad_ru(r_acc, r_acc, ur_tmp, r_tmp, Control(stall=5, yield_flag=False, wait_mask=w_s2r), arch=arch),
+    ]
+    block_yz = () if init_1d_cta else ((bdim_z, SR_TID_Z), (bdim_y, SR_TID_Y))
+    for dimension, coordinate in ((gdim_x, SR_CTAID_X), *block_yz, (bdim_x, SR_TID_X)):
+        words.extend([
+            encode_uldc_u32(ur_tmp, dimension, Control(stall=ldcu_pair_stall, yield_flag=False, write_barrier=sb_s2r), arch=arch),
+            encode_s2r(r_tmp, coordinate, Control(stall=4, yield_flag=False, write_barrier=sb_s2r)),
+            encode_imad_ru(r_acc, r_acc, ur_tmp, r_tmp, Control(stall=5, yield_flag=False, wait_mask=w_s2r), arch=arch),
+        ])
+    words.extend([
+        encode_shf_r_u32_hi(r_acc, r_acc, 5, Control(stall=6, yield_flag=False)),
+        encode_r2ur(ur_tmp, r_acc, Control(stall=1, yield_flag=False, write_barrier=sb_s2r), arch=arch),
+        # Temporarily load trace_buf base into ur_cursor_pair, then compute ur_base & ur_cursor.
+        encode_uldc_u64(ur_cursor_pair, c0_param_offset, Control(stall=ldcu_ptr_stall, yield_flag=False, write_barrier=sb_s2r), arch=arch),
+        encode_uimad_wide_u32_imm(ur_base_pair, ur_tmp, slab_bytes, ur_cursor_pair, Control(stall=6, yield_flag=False, wait_mask=w_s2r), arch=arch),
+        encode_uiadd3_64_imm(ur_cursor_pair, ur_base_pair, WARP_HEADER_BYTES, Control(stall=1, yield_flag=False), arch=arch),
+        encode_elect(p_init, Control(stall=2, yield_flag=False), arch=arch),
+        encode_cs2r_globaltimer64(r_gt_pair, Control(stall=13, yield_flag=True)),
+        encode_cs2r_clock32(r_acc, Control(stall=6, yield_flag=False)),
+        encode_s2r(r_tmp, SR_VIRTUALSMID, Control(stall=1, yield_flag=False, write_barrier=sb_smid)),
+        encode_stg_ur(r_gt_pair, ur_base_pair, 0x00, p_init, 64, Control(stall=1, yield_flag=False, read_barrier=sb_stg), arch=arch),
+    ])
+    # Both SM90 and SM120 STG read_barrier require >=2 cycles before a following
+    # wait_mask (especially on Uniform Datapath UIADD3.64) observes it; pad to 4
+    # cycles, which hides inside LSU operand capture at zero instruction cost.
+    stg_wait_stall = spec.stg_wait_stall
+    ready_smid = Control(stall=stg_wait_stall, yield_flag=False, read_barrier=sb_stg, wait_mask=w_smid)
+    if r_acc % 2 == 0 and r_tmp == r_acc + 1:
+        words.append(encode_stg_ur(r_acc, ur_base_pair, 0x08, p_init, 64, ready_smid, arch=arch))
+    else:
+        words.extend([
+            encode_stg_ur(r_acc, ur_base_pair, 0x08, p_init, 32, Control(stall=1, yield_flag=False, read_barrier=sb_stg), arch=arch),
+            encode_stg_ur(r_tmp, ur_base_pair, 0x0C, p_init, 32, ready_smid, arch=arch),
+        ])
+    # Retire STG source capture before original kernel overwrites entry scratch GPRs.
+    words.append(encode_nop(Control(stall=1, yield_flag=False, wait_mask=w_stg)))
+    return words
+
+
+def _build_exit_anchor_words(
+    ur_base_pair: int,
+    r_gt_pair: int,
+    r_clk: int,
+    p_exit: int,
+    sb_slot: int,
+    *,
+    reclaim_entry_wait: int = 0,
+    ring_head: tuple[int, int] | None = None,
+    arch: int = 90,
+) -> list[int]:
+    """Build exit anchor capturing (exit_globaltimer, exit_sm_clock[, ring_head_offset])."""
+    stg_wait_stall = arch_spec(arch).stg_wait_stall
+    clk_store_stall = 1 if ring_head is not None else stg_wait_stall
+    words = [
+        encode_elect(p_exit, Control(stall=2, yield_flag=False, wait_mask=reclaim_entry_wait), arch=arch),
+        encode_cs2r_globaltimer64(r_gt_pair, Control(stall=13, yield_flag=True)),
+        encode_cs2r_clock32(r_clk, Control(stall=6, yield_flag=False)),
+        encode_stg_ur(r_gt_pair, ur_base_pair, 0x10, p_exit, 64, Control(stall=1, yield_flag=False, read_barrier=sb_slot), arch=arch),
+        encode_stg_ur(r_clk, ur_base_pair, 0x18, p_exit, 32, Control(stall=clk_store_stall, yield_flag=False, read_barrier=sb_slot), arch=arch),
+    ]
+    if ring_head is not None:
+        ur_cursor_pair, ur_ring_tmp = ring_head
+        words.extend([
+            encode_uiadd3_sub_ur(ur_ring_tmp, ur_cursor_pair, ur_base_pair, Control(stall=6, yield_flag=False), arch=arch),
+            encode_mov_r_ur(r_clk, ur_ring_tmp, Control(stall=6, yield_flag=False, wait_mask=1 << sb_slot), arch=arch),
+            encode_stg_ur(r_clk, ur_base_pair, 0x1C, p_exit, 32, Control(stall=stg_wait_stall, yield_flag=False, read_barrier=sb_slot), arch=arch),
+        ])
+    else:
+        pass
+    return words
+
+
+def _build_record_words(
+    site_id_1based: int,
+    ur_cursor_pair: int,
+    r_clk: int,
+    r_payload: int,
+    p_guard: int,
+    sb_slot: int,
+    *,
+    payload_ur: int | None = None,
+    coalesced: bool = False,
+    elide_zero_payload: bool = False,
+    r_save_pred: int | None = None,
+    reclaim_entry_wait: int = 0,
+    ring_wrap: tuple[int, int, int, int] | None = None,
+    arch: int = 90,
+) -> list[int]:
+    """Build one SM-clock probe with a paired, scalar, or implicit-zero payload.
+
+    Wait on `sb_slot` is placed on `UIADD3.64 ur_cursor` (or `MOV r_clk, URpayload`)
+    so STG source capture of r_clk, r_payload, p_guard, and ur_cursor retires
+    cleanly within the probe without mutating any downstream original instruction.
+    """
+    words: list[int] = []
+    if r_save_pred is not None:
+        words.append(encode_sel_save_pred(r_save_pred, p_guard, Control(stall=2, yield_flag=False, wait_mask=reclaim_entry_wait)))
+        first_wait = 0
+    else:
+        first_wait = reclaim_entry_wait
+    words.extend([
+        encode_elect(p_guard, Control(stall=2, yield_flag=False, wait_mask=first_wait), arch=arch),
+        encode_cs2r_clock32(r_clk, Control(stall=6, yield_flag=False)),
+        encode_lea_imm(r_clk, r_clk, site_id_1based, SITE_ID_BITS, Control(stall=6, yield_flag=False)),
+    ])
+    stg_wait_stall = arch_spec(arch).stg_wait_stall
+    store_control = Control(stall=1, yield_flag=False, read_barrier=sb_slot)
+    wait_store_control = Control(stall=stg_wait_stall, yield_flag=False, read_barrier=sb_slot)
+    if coalesced:
+        if payload_ur is not None:
+            words.append(encode_mov_r_ur(r_clk + 1, payload_ur, Control(stall=6, yield_flag=False), arch=arch))
+        else:
+            pass  # The odd application GPR already holds the payload.
+        words.append(encode_stg_ur(r_clk, ur_cursor_pair, 0, p_guard, 64, wait_store_control, arch=arch))
+    else:
+        first_store_control = wait_store_control if (payload_ur is not None or elide_zero_payload) else store_control
+        words.append(encode_stg_ur(r_clk, ur_cursor_pair, 0, p_guard, 32, first_store_control, arch=arch))
+        if payload_ur is not None:
+            # Reuse the tag GPR only after the scalar store captures it.
+            words.append(encode_mov_r_ur(r_clk, payload_ur, Control(stall=6, yield_flag=False, wait_mask=1 << sb_slot), arch=arch))
+            r_payload = r_clk
+        else:
+            pass
+        if not elide_zero_payload:
+            words.append(encode_stg_ur(r_payload, ur_cursor_pair, 4, p_guard, 32, wait_store_control, arch=arch))
+        else:
+            pass
+    words.append(
+        encode_uiadd3_64_imm(ur_cursor_pair, ur_cursor_pair, WARP_RECORD_BYTES,
+                             Control(stall=6 if ring_wrap is not None else 2, yield_flag=False, wait_mask=1 << sb_slot), arch=arch)
+    )
+    if ring_wrap is not None:
+        ur_base_pair, ur_ring_tmp, up_ring_tmp, ring_limit_bytes = ring_wrap
+        words.extend(_build_ring_wrap_words(ur_base_pair, ur_cursor_pair, ur_ring_tmp, up_ring_tmp, ring_limit_bytes, arch=arch))
+    else:
+        pass
+    if r_save_pred is not None:
+        words.append(encode_isetp_restore_pred(p_guard, r_save_pred, Control(stall=13, yield_flag=True)))
+    else:
+        pass
+    return words
+
+
+def _build_sync_anchor_words(
+    site_id_1based: int,
+    ur_cursor_pair: int,
+    r_gt_pair: int,
+    r_clk: int,
+    r_tag: int,
+    p_guard: int,
+    sb_slot: int,
+    *,
+    r_save_pred: int | None = None,
+    reclaim_entry_wait: int = 0,
+    ring_wrap: tuple[int, int, int, int] | None = None,
+    arch: int = 90,
+) -> list[int]:
+    """Build a 2-slot (16-byte) inline (globaltimer64, sm_clock32) sync anchor probe.
+
+    Layout at [ur_cursor + 0x00 .. 0x0C]:
+      +0x00: (sm_clock32 << 6) | site_id_1based   (tag word, non-zero)
+      +0x04: globaltimer_lo (32-bit)
+      +0x08: sm_clock32     (exact 32-bit SM cycle counter)
+      +0x0C: globaltimer_hi (32-bit)
+    Advances ur_cursor by 16 bytes (2 record slots) after retiring STG source reads.
+    """
+    stg_wait_stall = arch_spec(arch).stg_wait_stall
+    words: list[int] = []
+    if r_save_pred is not None:
+        words.append(encode_sel_save_pred(r_save_pred, p_guard, Control(stall=2, yield_flag=False, wait_mask=reclaim_entry_wait)))
+        first_wait = 0
+    else:
+        first_wait = reclaim_entry_wait
+    words.extend([
+        encode_elect(p_guard, Control(stall=2, yield_flag=False, wait_mask=first_wait), arch=arch),
+        encode_cs2r_globaltimer64(r_gt_pair, Control(stall=13, yield_flag=True)),
+        encode_cs2r_clock32(r_clk, Control(stall=6, yield_flag=False)),
+        encode_lea_imm(r_tag, r_clk, site_id_1based, SITE_ID_BITS, Control(stall=6, yield_flag=False)),
+        encode_stg_ur(r_tag, ur_cursor_pair, 0x00, p_guard, 32, Control(stall=1, yield_flag=False, read_barrier=sb_slot), arch=arch),
+        encode_stg_ur(r_gt_pair, ur_cursor_pair, 0x04, p_guard, 32, Control(stall=1, yield_flag=False, read_barrier=sb_slot), arch=arch),
+        encode_stg_ur(r_clk, ur_cursor_pair, 0x08, p_guard, 32, Control(stall=1, yield_flag=False, read_barrier=sb_slot), arch=arch),
+        encode_stg_ur(r_gt_pair + 1, ur_cursor_pair, 0x0C, p_guard, 32, Control(stall=stg_wait_stall, yield_flag=False, read_barrier=sb_slot), arch=arch),
+        encode_uiadd3_64_imm(ur_cursor_pair, ur_cursor_pair, WARP_SYNC_RECORD_BYTES,
+                             Control(stall=6 if ring_wrap is not None else 2, yield_flag=False, wait_mask=1 << sb_slot), arch=arch),
+    ])
+    if ring_wrap is not None:
+        ur_base_pair, ur_ring_tmp, up_ring_tmp, ring_limit_bytes = ring_wrap
+        words.extend(_build_ring_wrap_words(ur_base_pair, ur_cursor_pair, ur_ring_tmp, up_ring_tmp, ring_limit_bytes, arch=arch))
+    else:
+        pass
+    if r_save_pred is not None:
+        words.append(encode_isetp_restore_pred(p_guard, r_save_pred, Control(stall=13, yield_flag=True)))
+    else:
+        pass
+    return words
+
+
+UNBARRIERED_MEM_FAMILIES = frozenset({
+    'ST', 'STG', 'STS', 'STL', 'STAS', 'LD', 'LDG', 'LDS', 'LDL',
+    'ATOM', 'ATOMG', 'ATOMS', 'RED', 'REDG', 'REDS',
+    'UTMASTG', 'UTMALDG', 'UTMAREDG', 'UBLKCP', 'UBLKRED',
+})
+
+UNBARRIERED_ASYNC_LOAD_FAMILIES = frozenset({
+    'LDC', 'LDCU', 'ULDC', 'LD', 'LDG', 'LDS', 'LDL', 'LDSM',
+    'ATOM', 'ATOMG', 'ATOMS',
+})
+
+
+def _unbarriered_async_writes(
+    rows: Sequence[Instruction],
+    successors: Mapping[int, set[int]],
+) -> dict[int, frozenset[str]]:
+    """Collect registers with in-flight variable-latency loads lacking a write barrier.
+
+    Compilers emit dead prologue loads such as `LDC R1, c[0x0][0x37c]` with
+    `write_barrier=7` when the destination is never read. Logical liveness marks
+    that register dead and scoreboard analysis sees no barrier, yet a constant-
+    or memory-cache miss can still write the register asynchronously later and
+    clobber a probe scratch GPR. Keep such destinations unavailable until an
+    unguarded original read proves completion.
+    """
+    by_pc = {row.pc: row for row in rows}
+    pending: dict[int, frozenset[str]] = {row.pc: frozenset() for row in rows}
+    queue = deque([rows[0].pc])
+    queued = {rows[0].pc}
+    visited: set[int] = set()
+    while queue:
+        pc = queue.popleft()
+        queued.remove(pc)
+        row = by_pc[pc]
+        outgoing = pending[pc]
+        if row.predicate is None:
+            outgoing = outgoing - row.reads
+        else:
+            pass
+        family = row.opcode.split('.')[0]
+        ctrl = Control.from_word(row.word)
+        if family in UNBARRIERED_ASYNC_LOAD_FAMILIES and ctrl.write_barrier >= 6:
+            outgoing = outgoing | row.writes
+        else:
+            pass
+        visited.add(pc)
+        for target in successors[pc]:
+            merged = pending[target] | outgoing
+            if target not in visited or merged != pending[target]:
+                pending[target] = merged
+                if target not in queued:
+                    queue.append(target)
+                    queued.add(target)
+                else:
+                    pass
+            else:
+                pass
+    return pending
+
+
+def _unbarriered_pre_exit_reads(rows: Sequence[Instruction], exit_index: int, max_scan: int = 16) -> set[str]:
+    """Collect source registers of unbarriered memory ops immediately preceding EXIT.
+
+    nvcc frequently omits a read-barrier scoreboard on a final STG/STS/ATOM
+    immediately before EXIT because hardware EXIT drains pending memory ops.
+    An inserted exit-anchor probe before EXIT must not overwrite those source
+    registers before the unbarriered memory instruction captures them.
+    """
+    protected: set[str] = set()
+    stop_flows = {'branch', 'exit', 'call', 'ret'}
+    low = max(0, exit_index - max_scan)
+    for idx in range(exit_index - 1, low - 1, -1):
+        prev = rows[idx]
+        if prev.flow in stop_flows:
+            break
+        family = prev.opcode.split('.')[0]
+        if family in {'BAR', 'BSYNC', 'MEMBAR', 'FENCE', 'ERRBAR'}:
+            break
+        ctrl = Control.from_word(prev.word)
+        if family in UNBARRIERED_MEM_FAMILIES and ctrl.read_barrier == 7:
+            protected.update(prev.reads)
+        else:
+            pass
+    return protected
+
+
+def _guard_fields_from_predicate(predicate: str | None) -> tuple[int, bool]:
+    if predicate is None:
+        return 7, False
+    negated = predicate.startswith('!')
+    body = predicate[1:] if negated else predicate
+    match = re.fullmatch(r'P([0-6])', body)
+    if match is None:
+        raise ValueError(f'Unsupported EXIT guard predicate for cold stub redirection: {predicate}')
+    return int(match.group(1)), negated
+
+
+@dataclass(frozen=True)
+class _BrxJumpTablePlan:
+    old_base: int
+    constant2_index: int
+    table_byte_offset: int
+    table_targets: tuple[int, ...]
+
+
+def _plan_brx_jump_tables(
+    container: Cubin,
+    rows: Sequence[Instruction],
+    successors: Mapping[int, set[int]],
+) -> dict[int, _BrxJumpTablePlan]:
+    """Qualify plain SM90 BRX instructions backed by `.nv.constant2.<kernel>` jump tables."""
+    declared = container.indirect_targets()
+    brx_indices = [idx for idx, row in enumerate(rows) if row.opcode.split('.')[0] == 'BRX']
+    if not brx_indices:
+        return {}
+    c2_index = container.constant2_index()
+    if c2_index is None:
+        raise ValueError('Standalone splicer refuses BRX without a kernel .nv.constant2 jump-table section')
+    if container.constant2_has_relocations(c2_index):
+        raise ValueError('Standalone splicer refuses BRX whose .nv.constant2 section has ELF relocations')
+    c2_data = container.sections[c2_index].data
+    # Precompute incoming branch/jump targets so backward scan stays within one basic block.
+    block_entries: set[int] = {0}
+    for src_pc, targets in successors.items():
+        for dst_pc in targets:
+            if dst_pc != src_pc + 16:
+                block_entries.add(dst_pc)
+            else:
+                pass
+    plans: dict[int, _BrxJumpTablePlan] = {}
+    claimed_offsets: dict[int, int] = {}
+    for brx_idx in brx_indices:
+        row = rows[brx_idx]
+        targets = declared.get(row.pc)
+        if not targets:
+            raise ValueError(f'Standalone splicer refuses BRX@{row.pc:#x} without EIATTR 0x34 declared targets')
+        old_base = brx_base(row.word, row.pc)
+        r_target = (row.word >> 24) & 255
+        r_target_name = f'R{r_target}'
+        table_offset: int | None = None
+        scan_low = max(0, brx_idx - 16)
+        for prev_idx in range(brx_idx - 1, scan_low - 1, -1):
+            prev = rows[prev_idx]
+            if prev.flow != 'fallthrough':
+                break
+            load_match = C2_TABLE_LOAD_RE.fullmatch(prev.text.strip())
+            if load_match is not None and int(load_match.group(1)) == r_target:
+                table_offset = int(load_match.group(2), 0) if load_match.group(2) is not None else 0
+                break
+            elif r_target_name in prev.writes:
+                raise ValueError(
+                    f'Standalone splicer refuses BRX@{row.pc:#x}: {r_target_name} defined by {prev.text} instead of c[0x2] table load'
+                )
+            else:
+                pass
+            if prev.pc in block_entries:
+                break
+            else:
+                pass
+        if table_offset is None:
+            raise ValueError(f'Standalone splicer refuses BRX@{row.pc:#x}: no local LDC c[0x2] jump-table load found')
+        table_bytes = 4 * len(targets)
+        if table_offset % 4 != 0 or table_offset + table_bytes > len(c2_data):
+            raise ValueError(
+                f'Standalone splicer refuses BRX@{row.pc:#x}: c[0x2] table [{table_offset:#x}..{table_offset + table_bytes:#x}) out of bounds'
+            )
+        raw_entries = struct.unpack_from(f'<{len(targets)}i', c2_data, table_offset)
+        resolved = tuple(old_base + entry for entry in raw_entries)
+        if set(resolved) != set(targets):
+            raise ValueError(
+                f'Standalone splicer refuses BRX@{row.pc:#x}: c[0x2] entries {[hex(t) for t in resolved]} '
+                f'do not match EIATTR 0x34 targets {[hex(t) for t in targets]}'
+            )
+        for slot_i, old_target in enumerate(resolved):
+            word_off = table_offset + 4 * slot_i
+            if word_off in claimed_offsets and claimed_offsets[word_off] != old_target:
+                raise ValueError(f'Conflicting BRX jump-table entries at c[0x2]+{word_off:#x}')
+            claimed_offsets[word_off] = old_target
+        plans[row.pc] = _BrxJumpTablePlan(old_base, c2_index, table_offset, resolved)
+    return plans
+
+
+def _plan_call_rel_returns(
+    rows: Sequence[Instruction],
+    successors: Mapping[int, set[int]],
+) -> dict[int, int]:
+    """Qualify return-PC MOV materializers for intra-kernel CALL.REL.NOINC sites.
+
+    SM90 ptxas emits `MOV Rk, <call_pc + 16>` immediately ahead of
+    `CALL.REL.NOINC` so `RET.REL.NODEC` can return via `kernel_base + Rk`.
+    Returns a map `{mov_pc: old_return_pc}` and fails closed if any call site
+    lacks an unambiguous same-block return-PC MOV materializer.
+    """
+    call_rows = [row for row in rows if row.flow == 'call_rel']
+    ret_rows = [row for row in rows if row.flow == 'ret_rel']
+    if not call_rows and not ret_rows:
+        return {}
+    elif ret_rows and not call_rows:
+        raise ValueError(f'Standalone splicer refuses RET.REL.NODEC@{ret_rows[0].pc:#x} without CALL.REL.NOINC')
+    else:
+        pass
+    by_pc = {row.pc: row for row in rows}
+    branch_targets = {target for targets in successors.values() for target in targets}
+    mov_map: dict[int, int] = {}
+    for row in call_rows:
+        old_ret_pc = row.pc + 16
+        if old_ret_pc not in by_pc:
+            raise ValueError(f'CALL.REL.NOINC@{row.pc:#x} return PC {old_ret_pc:#x} outside text')
+        matches: list[int] = []
+        scan_pc = row.pc - 16
+        for _ in range(16):
+            prev = by_pc.get(scan_pc)
+            if prev is None:
+                break
+            if prev.flow != 'fallthrough':
+                break
+            if (prev.word & 0xFFF) == 0x802 and prev.predicate is None:
+                imm = (prev.word >> 32) & 0xFFFFFFFF
+                if imm == old_ret_pc:
+                    matches.append(prev.pc)
+                else:
+                    pass
+            else:
+                pass
+            if scan_pc in branch_targets:
+                break
+            scan_pc -= 16
+        if len(matches) != 1:
+            raise ValueError(
+                f'Standalone splicer refuses CALL.REL.NOINC@{row.pc:#x}: expected 1 same-block '
+                f'MOV imm32 materializer for return PC {old_ret_pc:#x}, found {len(matches)}'
+            )
+        mov_pc = matches[0]
+        if mov_pc in mov_map and mov_map[mov_pc] != old_ret_pc:
+            raise ValueError(f'Conflicting return-PC MOV materializer at {mov_pc:#x}')
+        mov_map[mov_pc] = old_ret_pc
+    return mov_map
+
+
+def _observation_safe_window_pcs(
+    origin_pc: int,
+    by_pc: Mapping[int, Instruction],
+    branch_targets: set[int],
+    other_site_pcs: set[int],
+    payload_name: str | None,
+    max_shift: int,
+) -> list[int]:
+    """Return [origin_pc, ...] within ±max_shift instructions without crossing observation cuts."""
+    if max_shift <= 0:
+        return [origin_pc]
+    else:
+        pass
+    forward: list[int] = []
+    cur = origin_pc
+    for _ in range(max_shift):
+        row = by_pc[cur]
+        nxt = cur + 16
+        if (nxt not in by_pc or nxt in branch_targets or nxt in other_site_pcs
+                or row.flow != 'fallthrough'
+                or row.opcode.split('.')[0] in OBSERVATION_CUT_FAMILIES
+                or (payload_name is not None and payload_name in row.writes)):
+            break
+        forward.append(nxt)
+        cur = nxt
+
+    backward: list[int] = []
+    cur = origin_pc
+    for _ in range(max_shift):
+        prev_pc = cur - 16
+        if cur in branch_targets or prev_pc not in by_pc or prev_pc in other_site_pcs:
+            break
+        prev_row = by_pc[prev_pc]
+        if (prev_row.flow != 'fallthrough'
+                or prev_row.opcode.split('.')[0] in OBSERVATION_CUT_FAMILIES
+                or (payload_name is not None and payload_name in prev_row.writes)):
+            break
+        backward.append(prev_pc)
+        cur = prev_pc
+
+    candidates = [origin_pc]
+    for step in range(max(len(forward), len(backward))):
+        if step < len(forward):
+            candidates.append(forward[step])
+        else:
+            pass
+        if step < len(backward):
+            candidates.append(backward[step])
+        else:
+            pass
+    return candidates
+
+
+def splice_standalone_sm_clock(
+    original: Cubin,
+    original_listing: str,
+    sites: Sequence[StandaloneSite],
+    *,
+    capacity: int = 64,
+    extra_registers: int = 0,
+    native_effects: bool = False,
+    role_facts: RoleFacts | None = None,
+    window_shift: int = 3,
+    overflow_mode: str = 'stop',
+) -> tuple[bytes, dict[str, object]]:
+    """Splice standalone SM-clock + guarded globaltimer-anchor tracer into unmarked U."""
+    spec = arch_spec(original.arch)
+    arch = spec.arch
+    if not sites or len(sites) > MAX_STANDALONE_SITES:
+        raise ValueError(f'Expected 1..{MAX_STANDALONE_SITES} standalone sites; got {len(sites)}')
+    if type(capacity) is not int or capacity < 1:
+        raise ValueError('capacity must be a positive integer')
+    if type(extra_registers) is not int or extra_registers < 0:
+        raise ValueError('extra_registers must be a nonnegative integer')
+    if overflow_mode not in {'stop', 'ring'}:
+        raise ValueError(f'overflow_mode must be "stop" or "ring"; got {overflow_mode!r}')
+    if role_facts is not None and not native_effects:
+        raise ValueError('role_facts requires native_effects=True')
+    else:
+        reader = parse_life_listing if native_effects else parse_listing
+        rows = reader(original, original_listing)
+
+    target_register_count = original.register_count + extra_registers
+    if extra_registers:
+        if any(row.opcode.split('.')[0] == 'USETMAXREG' for row in rows):
+            raise ValueError('extra_registers requires static allocation; U contains USETMAXREG')
+        else:
+            limit = next((attr.value for attr in decode_attributes(original.sections[original.info_index].data)
+                          if attr.kind == 0x1B), None)
+        if not isinstance(limit, int) or target_register_count > min(limit, 255):
+            raise ValueError(f'Requested register count {target_register_count} exceeds static MAXREG_COUNT/{limit}')
+        else:
+            pass
+    else:
+        pass
+
+    by_pc = {row.pc: row for row in rows}
+    site_pcs = {site.original_pc for site in sites}
+    missing = sorted(pc for pc in site_pcs if pc not in by_pc)
+    if missing:
+        raise ValueError(f'Requested site PCs do not exist in U: {[hex(pc) for pc in missing]}')
+
+    unsupported_cf = [
+        (row.pc, row.opcode) for row in rows
+        if row.opcode.split('.')[0] in UNSUPPORTED_CONTROL_OPCODES
+        or (row.opcode.split('.')[0] in {'CALL', 'RET'} and row.opcode not in QUALIFIED_CALL_RET_OPCODES)
+    ]
+    if unsupported_cf:
+        sample = ', '.join(f'{op}@{pc:#x}' for pc, op in unsupported_cf[:4])
+        raise ValueError(
+            f'Standalone splicer refuses unmodeled indirect/call control flow ({sample})'
+        )
+    else:
+        pass
+
+    successors = control_flow(rows)
+    entry_is_branch_target = any(0 in targets for targets in successors.values())
+    call_return_movs = _plan_call_rel_returns(rows, successors)
+
+    used_registers = {reg for row in rows for reg in row.reads | row.writes}
+    for row in rows:
+        for match in UR_DESC_RE.finditer(row.text):
+            base_ur = int(match.group(1))
+            used_registers.add(f'UR{base_ur}')
+            used_registers.add(f'UR{base_ur + 1}')
+
+    budgets = register_budgets(rows, target_register_count)
+    holds = pending_register_holds(rows)
+    tensors = pending_tensor_holds(rows)
+    future = tensor_fence_uses(rows)
+
+    # Keep all site payload registers (GPR or UR) live through their observation points.
+    payload_reads: dict[int, frozenset[str]] = {}
+    for pc in site_pcs:
+        regs: set[str] = set()
+        for site in sites:
+            if site.original_pc != pc:
+                continue
+            if site.payload_register is not None and site.payload_ur is not None:
+                raise ValueError(f'Site at {pc:#x} cannot specify both payload_register and payload_ur')
+            if site.payload_register is not None and site.payload_register < 255:
+                regs.add(f'R{site.payload_register}')
+            elif site.payload_ur is not None:
+                regs.add(f'UR{site.payload_ur}')
+                used_registers.add(f'UR{site.payload_ur}')
+            else:
+                pass
+        payload_reads[pc] = frozenset(regs)
+    live = register_liveness([
+        replace(row, reads=row.reads | payload_reads.get(row.pc, frozenset())) for row in rows
+    ])
+    entry_live_for_ur = frozenset() if entry_is_branch_target else live[rows[0].pc]
+    ur_base_pair, ur_cursor_pair, ur_init_tmp = _select_unused_ur_pairs(
+        used_registers, entry_live_for_ur, max_scratch_ur=spec.max_scratch_ur,
+    )
+
+    container = Cubin.parse(original.original, original.kernel)
+    brx_plans = _plan_brx_jump_tables(container, rows, successors)
+    param_ordinal, c0_param_offset = container.append_u64_parameter()
+    ring_limit_bytes = WARP_HEADER_BYTES + capacity * WARP_RECORD_BYTES
+    has_sync = any(site.phase == 'sync' for site in sites)
+    # The entire slab starts zeroed. Only these plans leave every record's
+    # payload word zero across all visits and replays.
+    elide_zero_payload = overflow_mode == 'stop' and not has_sync and all(
+        site.payload_register is None and site.payload_ur is None for site in sites
+    )
+    if overflow_mode == 'ring':
+        ur_ring_tmp, up_ring_tmp = _select_ring_temps(
+            used_registers,
+            {ur_base_pair, ur_base_pair + 1, ur_cursor_pair, ur_cursor_pair + 1},
+            max_scratch_ur=spec.max_scratch_ur,
+        )
+        # Allocate 1 guard record slot when 2-slot inline sync anchors are present
+        # so a sync starting at slot (capacity - 1) never writes past slab_bytes.
+        slab_bytes = ring_limit_bytes + (WARP_RECORD_BYTES if has_sync else 0)
+        ring_wrap: tuple[int, int, int, int] | None = (ur_base_pair, ur_ring_tmp, up_ring_tmp, ring_limit_bytes)
+        ring_head: tuple[int, int] | None = (ur_cursor_pair, ur_ring_tmp)
+    else:
+        slab_bytes = ring_limit_bytes
+        ring_wrap = None
+        ring_head = None
+
+    # 1. Build INIT probe at entry PC 0. At hardware kernel entry (prior to any
+    #    backedge targeting PC 0), no GPR or predicate carries live state yet.
+    entry_cap = _usable_gpr_cap(budgets.guaranteed_caps[rows[0].pc])
+    if entry_is_branch_target:
+        entry_unavailable: set[str] = set()
+    else:
+        entry_unavailable = set(live[rows[0].pc]) | {reg for _, reg in holds[rows[0].pc].reads | holds[rows[0].pc].writes}
+    entry_gprs = _pick_free_gprs(entry_unavailable, entry_cap, 4, need_even_pair=True, prefer_second_pair=True)
+    entry_preds = [p for p in range(7) if f'P{p}' not in entry_unavailable]
+    if not entry_preds:
+        raise ValueError('No free predicate at kernel entry PC 0x0 for INIT probe')
+    required_dims = original.required_cta_dims()
+    init_1d_cta = required_dims is not None and required_dims[0] > 0 and required_dims[1:] == (1, 1)
+    init_words = _build_init_words(
+        c0_param_offset,
+        slab_bytes,
+        ur_base_pair,
+        ur_cursor_pair,
+        ur_init_tmp,
+        entry_gprs[0],
+        entry_gprs[2],
+        entry_gprs[3],
+        entry_preds[0],
+        init_1d_cta=init_1d_cta,
+        arch=arch,
+    )
+
+    insertion: dict[int, list[int]] = {rows[0].pc: list(init_words)}
+    # 2. Build per-site SM-clock RECORD probes in original order (with optional
+    #    observation-preserving ±window_shift fallback on saturated PCs).
+    unbarriered_writes = _unbarriered_async_writes(rows, successors)
+    branch_targets = {target for targets in successors.values() for target in targets}
+    site_reports: list[dict[str, object]] = []
+    window_shifted_sites = 0
+    for index, site in enumerate(sites):
+        site_id = index + 1
+        payload_reg = site.payload_register if site.payload_register is not None else 255
+        payload_ur = site.payload_ur
+        if payload_ur is not None:
+            payload_name: str | None = f'UR{payload_ur}'
+        elif payload_reg < 255:
+            payload_name = f'R{payload_reg}'
+        else:
+            payload_name = None
+        other_site_pcs = {s.original_pc for j, s in enumerate(sites) if j != index}
+        candidates = _observation_safe_window_pcs(
+            site.original_pc, by_pc, branch_targets, other_site_pcs, payload_name, window_shift
+        )
+
+        first_error: ValueError | None = None
+        for cand_pc in candidates:
+            try:
+                cap = _usable_gpr_cap(budgets.guaranteed_caps[cand_pc])
+                unavailable = (
+                    set(live[cand_pc])
+                    | tensors[cand_pc].open
+                    | tensors[cand_pc].committed
+                    | future[cand_pc]
+                    | unbarriered_writes[cand_pc]
+                    | {reg for _, reg in holds[cand_pc].reads | holds[cand_pc].writes}
+                )
+                if payload_name is not None:
+                    if any(reg == payload_name for _, reg in holds[cand_pc].writes):
+                        raise ValueError(f'Payload {payload_name} at {cand_pc:#x} has an unretired scoreboard write')
+                    unavailable.add(payload_name)
+                else:
+                    pass
+                occupied_slots = {slot for slot, _ in holds[cand_pc].reads | holds[cand_pc].writes}
+                sb_slot, reclaimed = _pick_free_scoreboard(occupied_slots)
+                reclaim_wait = (1 << sb_slot) if reclaimed else 0
+
+                is_sync = site.phase == 'sync'
+                free_preds = [p for p in range(7) if f'P{p}' not in unavailable]
+                if free_preds:
+                    p_guard = free_preds[0]
+                    r_save_pred: int | None = None
+                else:
+                    held_preds = {reg for _, reg in holds[cand_pc].reads | holds[cand_pc].writes if reg.startswith('P')}
+                    if site.preserve_predicate is not None:
+                        if f'P{site.preserve_predicate}' in held_preds:
+                            raise ValueError(
+                                f'Requested preserve_predicate P{site.preserve_predicate} has pending hold at {cand_pc:#x}'
+                            )
+                        p_guard = site.preserve_predicate
+                    else:
+                        eligible_preds = [p for p in range(7) if f'P{p}' not in held_preds]
+                        if not eligible_preds:
+                            raise ValueError(f'All 7 predicates have pending variable-latency holds at {cand_pc:#x}')
+                        p_guard = eligible_preds[-1]
+                    r_save_pred = -1
+
+                if is_sync:
+                    coalesced = False
+                    need_count = 5 if r_save_pred is not None else 4
+                    gprs = _pick_free_gprs(unavailable, cap, need_count, need_even_pair=True)
+                    r_gt_pair, r_clk, r_tag = gprs[0], gprs[2], gprs[3]
+                    if r_save_pred is not None:
+                        r_save_pred = gprs[4]
+                    else:
+                        pass
+                    probe_words = _build_sync_anchor_words(
+                        site_id,
+                        ur_cursor_pair,
+                        r_gt_pair,
+                        r_clk,
+                        r_tag,
+                        p_guard,
+                        sb_slot,
+                        r_save_pred=r_save_pred,
+                        reclaim_entry_wait=reclaim_wait,
+                        ring_wrap=ring_wrap,
+                        arch=arch,
+                    )
+                else:
+                    need_count = 2 if r_save_pred is not None else 1
+                    free = [reg for reg in range(cap) if f'R{reg}' not in unavailable]
+                    if len(free) < need_count:
+                        raise ValueError(
+                            f'Need {need_count} physically free GPRs below R{cap}; found {len(free)} '
+                            f'(try --extra-registers for static-allocation kernels)'
+                        )
+                    if payload_ur is not None and len(free) > need_count:
+                        pair_base = next(iter(even_gpr_pairs(free)), None)
+                    elif payload_ur is None and payload_reg < 255 and payload_reg % 2 == 1 and payload_reg - 1 in free:
+                        pair_base = payload_reg - 1
+                    else:
+                        pair_base = None
+                    coalesced = pair_base is not None
+                    r_clk = pair_base if pair_base is not None else free[0]
+                    if r_save_pred is not None:
+                        r_save_pred = next(reg for reg in free if reg != r_clk and not (coalesced and reg == r_clk + 1))
+                    else:
+                        pass
+                    probe_words = _build_record_words(
+                        site_id,
+                        ur_cursor_pair,
+                        r_clk,
+                        payload_reg,
+                        p_guard,
+                        sb_slot,
+                        payload_ur=payload_ur,
+                        coalesced=coalesced,
+                        elide_zero_payload=elide_zero_payload,
+                        r_save_pred=r_save_pred,
+                        reclaim_entry_wait=reclaim_wait,
+                        ring_wrap=ring_wrap,
+                        arch=arch,
+                    )
+                break
+            except ValueError as exc:
+                if first_error is None:
+                    first_error = exc
+                else:
+                    pass
+        else:
+            assert first_error is not None
+            raise first_error
+        pc = cand_pc
+        shift_insns = (pc - site.original_pc) // 16
+        if shift_insns != 0:
+            window_shifted_sites += 1
+        else:
+            pass
+        insertion.setdefault(pc, []).extend(probe_words)
+        site_reports.append({
+            'site_id': site_id,
+            'requested_pc': site.original_pc,
+            'original_pc': pc,
+            'window_shift_insns': shift_insns,
+            'name': site.name or site.meaning,
+            'phase': site.phase,
+            'meaning': site.meaning,
+            'payload_register': site.payload_register,
+            'payload_ur': site.payload_ur,
+            'payload_addend': site.payload_addend,
+            'scratch_gpr': r_clk,
+            'guard_predicate': p_guard,
+            'preserved_predicate': p_guard if r_save_pred is not None else None,
+            'predicate_save_gpr': r_save_pred,
+            'scoreboard_slot': sb_slot,
+            'reclaimed_scoreboard': reclaimed,
+            'coalesced_record': coalesced,
+            'probe_instruction_count': len(probe_words),
+        })
+
+    # 3. Handle EXIT instructions:
+    #    - Unconditional EXIT: insert exit anchor directly before EXIT, wait sb on EXIT.
+    #    - Conditional @[!]P EXIT: rewrite in-place to @[!]P BRA cold_stub so active
+    #      fall-through warps execute ZERO exit-anchor instructions! Compatible
+    #      conditional EXITs share one cold stub via common free (gt_pair, clk, pred, sb).
+    exit_reports_by_pc: dict[int, dict[str, object]] = {}
+    all_exit_pcs: list[int] = []
+    cold_stubs: dict[tuple[int, ...], int] = {}  # Complete emitted words -> layout index.
+    replaced_exit_words: dict[int, int] = {}
+    conditional_exit_stub_index: dict[int, int] = {}
+    cold_groups: list[tuple[int, set[str], set[int], bool, list[tuple[int, str]]]] = []
+    for exit_idx, row in enumerate(rows):
+        if row.flow != 'exit':
+            continue
+        pc = row.pc
+        all_exit_pcs.append(pc)
+        cap = _usable_gpr_cap(budgets.guaranteed_caps[pc])
+        occupied_slots = {slot for slot, _ in holds[pc].reads | holds[pc].writes}
+        sb_slot, reclaimed = _pick_free_scoreboard(occupied_slots)
+        reclaim_wait = (1 << sb_slot) if reclaimed else 0
+        pre_exit_reads = _unbarriered_pre_exit_reads(rows, exit_idx)
+        unavailable = (
+            tensors[pc].open
+            | tensors[pc].committed
+            | unbarriered_writes[pc]
+            | {reg for _, reg in holds[pc].reads | holds[pc].writes}
+            | pre_exit_reads
+        )
+        if row.predicate is None:
+            gprs = _pick_free_gprs(unavailable, cap, 3, need_even_pair=True)
+            preds = [p for p in range(7) if f'P{p}' not in unavailable]
+            if not preds:
+                raise ValueError(f'No free predicate at unconditional EXIT {pc:#x}')
+            anchor_words = _build_exit_anchor_words(
+                ur_base_pair, gprs[0], gprs[2], preds[0], sb_slot,
+                reclaim_entry_wait=reclaim_wait, ring_head=ring_head, arch=arch,
+            )
+            insertion.setdefault(pc, []).extend(anchor_words)
+            exit_ctrl = Control.from_word(row.word)
+            replaced_exit_words[pc] = replace(exit_ctrl, wait_mask=exit_ctrl.wait_mask | (1 << sb_slot)).apply(row.word)
+            exit_reports_by_pc[pc] = {
+                'original_pc': pc,
+                'kind': 'unconditional_inline',
+                'gt_pair': [gprs[0], gprs[0] + 1],
+                'clk_gpr': gprs[2],
+                'guard_predicate': preds[0],
+                'scoreboard_slot': sb_slot,
+            }
+        else:
+            # Validate individual feasibility with descriptive errors before group merging.
+            _pick_free_gprs(unavailable, cap, 3, need_even_pair=True)
+            if not any(f'P{p}' not in unavailable for p in range(7)):
+                raise ValueError(f'No free predicate for cold exit stub of {pc:#x}')
+            merged = False
+            for group_idx, (g_cap, g_unavail, g_occ, g_reclaim, g_members) in enumerate(cold_groups):
+                if g_reclaim != reclaimed:
+                    continue
+                cand_cap = min(g_cap, cap)
+                cand_unavail = g_unavail | unavailable
+                cand_occ = g_occ | occupied_slots
+                if _try_exit_resources(cand_unavail, cand_cap, cand_occ, g_reclaim) is not None:
+                    g_members.append((pc, row.predicate))
+                    cold_groups[group_idx] = (cand_cap, cand_unavail, cand_occ, g_reclaim, g_members)
+                    merged = True
+                    break
+                else:
+                    pass
+            if not merged:
+                cold_groups.append((cap, set(unavailable), set(occupied_slots), reclaimed, [(pc, row.predicate)]))
+            else:
+                pass
+
+    for g_cap, g_unavail, g_occ, g_reclaim, g_members in cold_groups:
+        allocated = _try_exit_resources(g_unavail, g_cap, g_occ, g_reclaim)
+        if allocated is None:
+            raise ValueError('Failed to allocate shared cold EXIT stub resources')
+        gprs, pred, sb_slot, reclaim_wait = allocated
+        stub_words = _build_exit_anchor_words(
+            ur_base_pair, gprs[0], gprs[2], pred, sb_slot,
+            reclaim_entry_wait=reclaim_wait, ring_head=ring_head, arch=arch,
+        )
+        stub_words.append(encode_exit(7, False, Control(stall=1, yield_flag=False, wait_mask=1 << sb_slot)))
+        stub_index = cold_stubs.setdefault(tuple(stub_words), len(cold_stubs))
+        for pc, orig_guard in g_members:
+            conditional_exit_stub_index[pc] = stub_index
+            exit_reports_by_pc[pc] = {
+                'original_pc': pc,
+                'kind': 'conditional_cold_stub',
+                'original_guard': orig_guard,
+                'gt_pair': [gprs[0], gprs[0] + 1],
+                'clk_gpr': gprs[2],
+                'guard_predicate': pred,
+                'scoreboard_slot': sb_slot,
+            }
+    exit_reports = [exit_reports_by_pc[pc] for pc in all_exit_pcs]
+
+    # 4. Lay out new instruction stream, relocate all original direct branches, and emit cold stubs.
+    pc_map: dict[int, int] = {}
+    entry_map: dict[int, int] = {}
+    cursor = 0
+    for row in rows:
+        entry_map[row.pc] = cursor
+        cursor += 16 * len(insertion.get(row.pc, ()))
+        pc_map[row.pc] = cursor
+        cursor += 16
+    # Align cold stubs right after original text (already 16-byte aligned).
+    cold_stub_pcs: list[int] = []
+    for stub_words in cold_stubs:
+        cold_stub_pcs.append(cursor)
+        cursor += 16 * len(stub_words)
+
+    # An internal branch/call targeting original PC 0 must land AFTER INIT so
+    # INIT executes exactly once at kernel launch entry.
+    branch_entry_map = dict(entry_map)
+    branch_entry_map[0] = 16 * len(init_words)
+
+    emitted: list[int] = []
+    relocated_branches = 0
+    relocated_calls = 0
+    c2_updates_by_section: dict[int, dict[int, int]] = {}
+    for row in rows:
+        emitted.extend(insertion.get(row.pc, ()))
+        new_pc = pc_map[row.pc]
+        if row.pc in conditional_exit_stub_index:
+            guard_pred, negated = _guard_fields_from_predicate(row.predicate)
+            stub_target = cold_stub_pcs[conditional_exit_stub_index[row.pc]]
+            # Preserve the original EXIT's control word (wait_mask/stall) on the branch!
+            orig_ctrl = Control.from_word(row.word)
+            emitted.append(encode_bra(guard_pred, negated, new_pc, stub_target, orig_ctrl))
+            relocated_branches += 1
+        elif row.pc in replaced_exit_words:
+            emitted.append(replaced_exit_words[row.pc])
+        elif row.pc in brx_plans:
+            plan = brx_plans[row.pc]
+            new_base = plan.old_base
+            emitted.append(relocate_brx(row.word, row.pc, new_pc, new_base))
+            sec_updates = c2_updates_by_section.setdefault(plan.constant2_index, {})
+            for slot_i, old_target in enumerate(plan.table_targets):
+                new_offset = branch_entry_map[old_target] - new_base
+                if not -(1 << 31) <= new_offset < (1 << 31) or new_offset % 16 != 0:
+                    raise ValueError(f'Relocated BRX jump-table offset invalid: {new_offset:#x}')
+                sec_updates[plan.table_byte_offset + 4 * slot_i] = new_offset
+            relocated_branches += 1
+        elif row.flow == 'call_rel':
+            assert row.target is not None
+            emitted.append(relocate_call_rel(row.word, row.pc, new_pc, branch_entry_map[row.target]))
+            relocated_calls += 1
+        elif row.flow == 'ret_rel':
+            # RET.REL.NODEC adds kernel base (0x0) + return-PC GPR materialized by MOV imm32.
+            emitted.append(relocate_ret_rel(row.word, row.pc, new_pc, 0))
+            relocated_calls += 1
+        elif row.pc in call_return_movs:
+            old_ret_pc = call_return_movs[row.pc]
+            emitted.append(relocate_mov_imm32(row.word, old_ret_pc, branch_entry_map[old_ret_pc]))
+        elif row.target is not None:
+            target_pc = branch_entry_map[row.target]
+            emitted.append(relocate_branch(row.word, row.pc, new_pc, target_pc))
+            relocated_branches += 1
+        else:
+            emitted.append(row.word)
+
+    for c2_index, sec_updates in c2_updates_by_section.items():
+        container.rewrite_constant2_words(c2_index, sec_updates)
+
+    for stub_words in cold_stubs:
+        emitted.extend(stub_words)
+
+    # Preserve ELF .text alignment (128 bytes = 8 SM90 instructions) after appending cold stubs.
+    text_align_slots = max(1, container.sections[container.text_index].alignment // 16)
+    pad_slots = (-len(emitted)) % text_align_slots
+    for _ in range(pad_slots):
+        emitted.append(encode_nop(Control(stall=1, yield_flag=False)))
+
+    # Update static register count in .nv.info if extra_registers > 0.
+    if extra_registers:
+        global_info_index = next(i for i, sec in enumerate(container.sections) if sec.name == '.nv.info')
+        global_attrs = decode_attributes(container.sections[global_info_index].data)
+        for attr in global_attrs:
+            if attr.kind == 0x2F and isinstance(attr.value, bytes):
+                sym_idx, _ = int.from_bytes(attr.value[:4], 'little'), int.from_bytes(attr.value[4:8], 'little')
+                if sym_idx == container.symbol_index:
+                    attr.value = container.symbol_index.to_bytes(4, 'little') + target_register_count.to_bytes(4, 'little')
+                else:
+                    pass
+            else:
+                pass
+        container.sections[global_info_index].data = encode_attributes(global_attrs)
+    else:
+        pass
+
+    container.replace_text(b''.join(word.to_bytes(16, 'little') for word in emitted), pc_map, entry_map=branch_entry_map)
+    output_bytes = container.to_bytes()
+    emitted_cubin = Cubin.parse(output_bytes, original.kernel)
+
+    report: dict[str, object] = {
+        'backend': 'standalone_sm_clock',
+        'arch': original.arch,
+        'kernel': original.kernel,
+        'original_slots': len(rows),
+        'new_slots': len(emitted),
+        'net_slot_growth': len(emitted) - len(rows),
+        'original_register_count': original.register_count,
+        'candidate_register_count': emitted_cubin.register_count,
+        'extra_registers': extra_registers,
+        'appended_param_ordinal': param_ordinal,
+        'appended_param_offset': container.parameter_size - 8,
+        'appended_param_c0_offset': c0_param_offset,
+        'ur_base_pair': [ur_base_pair, ur_base_pair + 1],
+        'ur_cursor_pair': [ur_cursor_pair, ur_cursor_pair + 1],
+        'warp_header_bytes': WARP_HEADER_BYTES,
+        'warp_record_bytes': WARP_RECORD_BYTES,
+        'capacity_per_warp': capacity,
+        'overflow_mode': overflow_mode,
+        'warp_slab_bytes': slab_bytes,
+        'site_id_bits': SITE_ID_BITS,
+        'relocated_branches': relocated_branches,
+        'relocated_brx': len(brx_plans),
+        'relocated_calls': relocated_calls,
+        'entry_is_branch_target': entry_is_branch_target,
+        'window_shifted_sites': window_shifted_sites,
+        'init_instruction_count': len(init_words),
+        'init_1d_cta': init_1d_cta,
+        'init_coalesced_header_store': entry_gprs[2] % 2 == 0 and entry_gprs[3] == entry_gprs[2] + 1,
+        'coalesced_record_sites': sum(1 for site_report in site_reports if site_report['coalesced_record']),
+        'elided_zero_payload_sites': len(sites) if elide_zero_payload else 0,
+        'cold_exit_stub_count': len(cold_stubs),
+        'deduplicated_cold_exit_stubs': len(conditional_exit_stub_index) - len(cold_stubs),
+        'sites': site_reports,
+        'exits': exit_reports,
+    }
+    return output_bytes, report

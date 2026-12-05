@@ -1,0 +1,19 @@
+{
+  "kernel": "affine_iterations",
+  "sites": [
+    {
+      "original_pc": 192,
+      "template_start": 240,
+      "template_end": 320,
+      "payload_register": 255,
+      "meaning": "Existing affine_iterations PUSH after original input-load issue and before original multiplier/counter setup; preserve zero U32 payload and the first FMA's original input-readiness wait."
+    },
+    {
+      "original_pc": 288,
+      "template_start": 416,
+      "template_end": 464,
+      "payload_register": null,
+      "meaning": "Existing affine_iterations payload-free POP on original loop-exit fallthrough after 256 iterations and before output-address setup/store."
+    }
+  ]
+}

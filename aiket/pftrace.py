@@ -1,0 +1,195 @@
+"""Stream Perfetto TrackEvent protobuf packets using the standard library."""
+from __future__ import annotations
+
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+import gzip
+from io import BufferedWriter
+from itertools import count
+from pathlib import Path
+from typing import BinaryIO, cast
+
+from .decode import (Buffer, Capture, Dimensions, Interval, StandaloneScan, captures_from_dir, dimensions,
+                     summarize_captures)
+
+
+def varint(value: int) -> bytes:
+    if value < 0:
+        raise ValueError(f'Negative unsigned protobuf value: {value}')
+    encoded = bytearray()
+    while value >= 128:
+        encoded.append(128 | (value & 127))
+        value >>= 7
+    encoded.append(value)
+    return bytes(encoded)
+
+
+def uint(field: int, value: int) -> bytes:
+    return varint(field << 3) + varint(value)
+
+
+def message(field: int, contents: bytes) -> bytes:
+    return varint(field << 3 | 2) + varint(len(contents)) + contents
+
+
+@contextmanager
+def packet_stream(path: str | Path) -> Iterator[BinaryIO]:
+    output = Path(path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if output.suffix == '.gz':
+        with gzip.open(output, 'wb', compresslevel=1) as compressed, BufferedWriter(compressed, 65536) as buffered:
+            yield buffered
+    else:
+        with output.open('wb', buffering=65536) as stream:
+            yield stream
+
+
+class TrackWriter:
+    def __init__(self, stream: BinaryIO) -> None:
+        self.stream = stream
+        self.uuids = count(1)
+        self.sequence = 0
+        self.track_count = 0
+        self.event_count = 0
+        self.packet_count = 0
+        self.processes: dict[int, int] = {}
+        self.names: dict[str, int] = {}
+        self.rank_label: str | int | None = None
+
+    def packet(self, body: bytes) -> None:
+        self.stream.write(message(1, uint(10, self.sequence) + body))
+        self.packet_count += 1
+
+    def begin_rank(self, names: Sequence[str], label: str | int | None) -> None:
+        self.sequence += 1
+        self.rank_label = label
+        self.processes.clear()
+        self.names = {name: i for i, name in enumerate(dict.fromkeys(['warp_lifetime', *names]), 1)}
+        entries = [(1, 1, 'aiket'), (3, 1, 'payload'), (3, 2, 'cycles')]
+        entries.extend((2, iid, name) for name, iid in self.names.items())
+        interned = b''.join(message(field, uint(1, iid) + message(2, name.encode()))
+                           for field, iid, name in entries)
+        self.packet(uint(13, 1) + message(12, interned))
+
+    def descriptor(self, uuid: int, name: str, body: bytes) -> None:
+        self.packet(message(60, uint(1, uuid) + message(2, name.encode()) + body))
+        self.track_count += 1
+
+    def event(self, uuid: int, timestamp: int, kind: int, name: str = '',
+              payload: int = 0, cycles: int | None = None) -> None:
+        body = uint(9, kind) + uint(11, uuid)
+        if kind != 2:
+            body += uint(3, 1) + uint(10, self.names[name])
+        else:
+            pass
+        for key, value in ((1, payload or None), (2, cycles)):
+            if value is not None:
+                body += message(4, uint(1, key) + uint(3, value))
+            else:
+                continue
+        self.packet(uint(8, timestamp) + uint(13, 2) + message(11, body))
+        self.event_count += 1
+
+    def warp(self, sm: int, cta: Dimensions, local: int, lifetime: tuple[int, int] | None,
+             ranges: Sequence[Interval], marks: Sequence[tuple[int, str, int]], offset: int) -> None:
+        if sm not in self.processes:
+            pid = next(self.uuids)
+            self.processes[sm] = pid
+            name = f'SM {sm}' if self.rank_label is None else f'Rank {self.rank_label} SM {sm}'
+            self.descriptor(pid, name, message(3, uint(1, pid) + message(6, name.encode())))
+        else:
+            pid = self.processes[sm]
+        tid = next(self.uuids)
+        thread_name = f'CTA ({cta[0]},{cta[1]},{cta[2]}) W{local}'
+        self.descriptor(tid, thread_name, uint(5, pid) + message(4, uint(1, pid) + uint(2, tid)
+                                                                + message(5, thread_name.encode())))
+
+        # Open longer slices first at equal starts. Each lane has a LIFO stack
+        # of end times; only a true crossing needs another track.
+        starts: list[tuple[int, int, str, int, int | None, bool]] = []
+        if lifetime is not None:
+            starts.append((lifetime[0], lifetime[1], 'warp_lifetime', 0, None, False))
+        else:
+            pass
+        starts.extend((r.start, r.end, r.name, r.payload, r.cycles, False) for r in ranges)
+        starts.extend((ts, ts, name, payload, None, True) for ts, name, payload in marks)
+        starts.sort(key=lambda s: (s[0], -s[1]))
+        lanes: list[tuple[int, list[int]]] = [(tid, [])]
+        for start, end, name, payload, cycles, instant in starts:
+            if end < start:
+                raise ValueError(f'Cannot represent negative duration for {name!r} on {thread_name}')
+            for track, ends in lanes:
+                while ends and ends[-1] <= start:
+                    self.event(track, ends.pop() + offset, 2)
+                if not ends or end <= ends[-1]:
+                    break
+                else:
+                    continue
+            else:
+                track = next(self.uuids)
+                self.descriptor(track, f'{thread_name} ranges {len(lanes)}', uint(5, tid))
+                ends = []
+                lanes.append((track, ends))
+            self.event(track, start + offset, 3 if instant else 1, name, payload, cycles)
+            if instant:
+                continue
+            else:
+                ends.append(end)
+        for track, ends in lanes:
+            for timestamp in reversed(ends):
+                self.event(track, timestamp + offset, 2)
+
+    def scan(self, scan: StandaloneScan, cta: Dimensions | None, sms: set[int] | None, warps: set[int] | None,
+             offset: int, rank: str | int | None) -> None:
+        self.begin_rank([name for site in scan.sites.values() for name in (site.name, site.range_name)], rank)
+        for warp in scan.warps(cta, sms, warps, marks_only=True):
+            self.warp(warp.sm, warp.cta, warp.local, (warp.entry, warp.exit) if warp.exit else None, warp.ranges,
+                      [(e.timestamp, scan.sites[e.site_id].name, e.payload) for e in warp.events], offset)
+
+    def counts(self) -> dict[str, int]:
+        return dict(packets=self.packet_count, track_events=self.event_count, tracks=self.track_count)
+
+
+def write_pftrace_from_buffer(raw: Buffer, report: Mapping[str, object], output_path: str | Path, *,
+                              grid: Dimensions, block: Dimensions, cta_filter: Dimensions | None = None,
+                              sm_filter: set[int] | None = None, warp_filter: set[int] | None = None,
+                              time_offset_ns: int = 0, rank_label: str | int | None = None) -> dict[str, int]:
+    scan = StandaloneScan(raw, report, grid, block)
+    with packet_stream(output_path) as stream:
+        writer = TrackWriter(stream)
+        writer.scan(scan, cta_filter, sm_filter, warp_filter, time_offset_ns, rank_label)
+        return writer.counts()
+
+
+def write_pftrace_from_dir(trace_dir: str | Path, output_path: str | Path, *, cta: Sequence[int] | None = None,
+                           sm: int | Sequence[int] | None = None, warps: Sequence[int] | None = None) -> dict[str, int]:
+    with Capture.from_dir(trace_dir).scan() as scan, packet_stream(output_path) as stream:
+        writer = TrackWriter(stream)
+        writer.scan(scan, dimensions(cta) if cta is not None else None,
+                    {sm} if isinstance(sm, int) else set(sm) if sm is not None else None,
+                    set(warps) if warps is not None else None, 0, None)
+        return writer.counts()
+
+
+def write_aligned_captures(captures: Sequence[Capture], summary: Mapping[str, object], path: str | Path,
+                           cta: Dimensions | None = None, sms: set[int] | None = None) -> None:
+    with packet_stream(path) as stream:
+        writer = TrackWriter(stream)
+        for capture, rank in zip(captures, cast(list[dict[str, object]], summary['ranks'])):
+            with capture.scan() as scan:
+                writer.scan(scan, cta, sms, None, int(rank['offset_applied_ns']),
+                            int(rank['rank']) if rank['rank'] is not None else int(rank['index']))
+
+
+def write_merged_pftrace(rank_dirs_or_captures: Sequence[str | Path | Capture], output_path: str | Path,
+                         *, align: str = 'auto') -> dict[str, object]:
+    """Merge directories or Capture(path, report, launch) objects and return the alignment summary."""
+    captures: list[Capture] = []
+    for entry in rank_dirs_or_captures:
+        if isinstance(entry, Capture):
+            captures.append(entry)
+        else:
+            captures.extend(captures_from_dir(Path(entry)))
+    summary = summarize_captures(captures, align)
+    write_aligned_captures(captures, summary, output_path)
+    return summary

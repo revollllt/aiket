@@ -1,0 +1,303 @@
+{
+  "kernel": "_ZN4sm906decode5dense28flash_fwd_splitkv_mla_kernelINS1_6TraitsIN7cutlass10bfloat16_tEEENS1_9TmaParamsIN4cute5tupleIJiiiiEEENS8_9TiledCopyINS8_9Copy_AtomIJNS8_11Copy_TraitsINS8_13SM90_TMA_LOADEJNS8_1CILi65536EEENS8_12AuxTmaParamsINS9_IJNS8_11ScaledBasisINSF_ILi1EEEJLi1EEEENSI_ISJ_JLi0EEEENSI_ISJ_JLi2EEEENSI_ISJ_JLi3EEEEEEERKNS8_6LayoutINS9_IJNSF_ILi64EEESQ_SJ_SJ_EEESO_EERKNS8_7SwizzleILi3ELi4ELi3EEEEEEEES5_EEENSP_INS9_IJSJ_NS9_IJNS9_IJNS9_IJSQ_SQ_EEENSF_ILi9EEEEEEEEEEEENS9_IJNSF_ILi0EEENS9_IJNS9_IJNS9_IJSQ_SJ_EEENSF_ILi4096EEEEEEEEEEEEEENS9_IJSQ_NSF_ILi576EEEEEEEENS9_IJSQ_S1E_iiEEENSB_IS11_NSP_INS9_IJSJ_NS9_IJNS9_IJS12_SJ_EEEEEEEEENS9_IJS17_NS9_IJNS9_IJS18_S17_EEEEEEEEEEES12_EESA_NSB_INSC_IJNSD_INS8_14SM90_TMA_STOREEJSG_SZ_EEES5_EEENSP_INS9_IJSJ_NS9_IJNS9_IJS12_NSF_ILi8EEEEEEEEEEEES1C_EENS9_IJSQ_NSF_ILi512EEEEEEEEEEEEv21DenseAttnDecodeParamsT0_",
+  "extra_registers": 2,
+  "sites": [
+    {
+      "original_pc": 18112,
+      "template_start": 18144,
+      "template_end": 18224,
+      "payload_register": 223,
+      "meaning": "wg1_loop named start; human source phase all producers / local PV fence-to-existing-wait; payload=R223-2",
+      "payload_addend": -2,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pc": 17664,
+      "payload_readiness_producer_pc": 17664,
+      "payload_readiness_consumer_pc": 17696
+    },
+    {
+      "original_pc": 23280,
+      "template_start": 23104,
+      "template_end": 23168,
+      "payload_register": 223,
+      "meaning": "wg1_loop named end; human source phase all producers / local PV fence-to-existing-wait; payload=R223-2",
+      "payload_addend": -2,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pc": 17664,
+      "payload_readiness_producer_pc": 17664,
+      "payload_readiness_consumer_pc": 17696
+    },
+    {
+      "original_pc": 30288,
+      "template_start": 30464,
+      "template_end": 30544,
+      "payload_register": 222,
+      "meaning": "wg1_last_single_A named start; human source phase all producers / local PV fence-to-existing-wait; payload=R222-1",
+      "payload_addend": -1,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pcs": [
+        3616,
+        3760,
+        4560
+      ]
+    },
+    {
+      "original_pc": 32688,
+      "template_start": 32976,
+      "template_end": 33040,
+      "payload_register": 222,
+      "meaning": "wg1_last_single_A named end; human source phase all producers / local PV fence-to-existing-wait; payload=R222-1",
+      "payload_addend": -1,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pcs": [
+        3616,
+        3760,
+        4560
+      ]
+    },
+    {
+      "original_pc": 34832,
+      "template_start": 35360,
+      "template_end": 35440,
+      "payload_register": 222,
+      "meaning": "wg1_last_pair named start; human source phase all producers / local PV fence-to-existing-wait; payload=R222-2",
+      "payload_addend": -2,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pcs": [
+        3616,
+        3760,
+        4560
+      ]
+    },
+    {
+      "original_pc": 41168,
+      "template_start": 41616,
+      "template_end": 41680,
+      "payload_register": 222,
+      "meaning": "wg1_last_pair named end; human source phase all producers / local PV fence-to-existing-wait; payload=R222-2",
+      "payload_addend": -2,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pcs": [
+        3616,
+        3760,
+        4560
+      ]
+    },
+    {
+      "original_pc": 43760,
+      "template_start": 44496,
+      "template_end": 44576,
+      "payload_register": 222,
+      "meaning": "wg1_three_tail named start; human source phase all producers / local PV fence-to-existing-wait; payload=R222-3",
+      "payload_addend": -3,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pcs": [
+        3616,
+        3760,
+        4560
+      ]
+    },
+    {
+      "original_pc": 50320,
+      "template_start": 50768,
+      "template_end": 50832,
+      "payload_register": 222,
+      "meaning": "wg1_three_tail named end; human source phase all producers / local PV fence-to-existing-wait; payload=R222-3",
+      "payload_addend": -3,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pcs": [
+        3616,
+        3760,
+        4560
+      ]
+    },
+    {
+      "original_pc": 52000,
+      "template_start": 52944,
+      "template_end": 53008,
+      "payload_register": 222,
+      "meaning": "wg1_last_single_B named start; human source phase all producers / local PV fence-to-existing-wait; payload=R222-1",
+      "payload_addend": -1,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pcs": [
+        3616,
+        3760,
+        4560
+      ]
+    },
+    {
+      "original_pc": 54464,
+      "template_start": 55424,
+      "template_end": 55488,
+      "payload_register": 222,
+      "meaning": "wg1_last_single_B named end; human source phase all producers / local PV fence-to-existing-wait; payload=R222-1",
+      "payload_addend": -1,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pcs": [
+        3616,
+        3760,
+        4560
+      ]
+    },
+    {
+      "original_pc": 65536,
+      "template_start": 67216,
+      "template_end": 67296,
+      "payload_register": 223,
+      "meaning": "wg0_loop named start; human source phase all producers / local PV fence-to-existing-wait; payload=R223-2",
+      "payload_addend": -2,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pc": 65520,
+      "payload_readiness_producer_pc": 17664,
+      "payload_readiness_consumer_pc": 17696
+    },
+    {
+      "original_pc": 70336,
+      "template_start": 71184,
+      "template_end": 71248,
+      "payload_register": 223,
+      "meaning": "wg0_pv_loop named start; human source phase all producers / local PV fence-to-existing-wait; payload=R223-2",
+      "payload_addend": -2,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pc": 65520,
+      "preserve_predicate": 6,
+      "payload_readiness_producer_pc": 17664,
+      "payload_readiness_consumer_pc": 17696
+    },
+    {
+      "original_pc": 71184,
+      "template_start": 71072,
+      "template_end": 71136,
+      "payload_register": 223,
+      "meaning": "wg0_loop named end; human source phase all producers / local PV fence-to-existing-wait; payload=R223-2",
+      "payload_addend": -2,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pc": 65520,
+      "payload_readiness_producer_pc": 17664,
+      "payload_readiness_consumer_pc": 17696
+    },
+    {
+      "original_pc": 71200,
+      "template_start": 72640,
+      "template_end": 72704,
+      "payload_register": 223,
+      "meaning": "wg0_pv_loop named end; human source phase all producers / local PV fence-to-existing-wait; payload=R223-2",
+      "payload_addend": -2,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pc": 65520,
+      "payload_readiness_producer_pc": 17664,
+      "payload_readiness_consumer_pc": 17696
+    },
+    {
+      "original_pc": 80912,
+      "template_start": 82496,
+      "template_end": 82576,
+      "payload_register": 222,
+      "meaning": "wg0_last_single named start; human source phase all producers / local PV fence-to-existing-wait; payload=R222-1",
+      "payload_addend": -1,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pcs": [
+        3616,
+        3760,
+        4560
+      ]
+    },
+    {
+      "original_pc": 88704,
+      "template_start": 88640,
+      "template_end": 88704,
+      "payload_register": 222,
+      "meaning": "wg0_last_single named end; human source phase all producers / local PV fence-to-existing-wait; payload=R222-1",
+      "payload_addend": -1,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pcs": [
+        3616,
+        3760,
+        4560
+      ]
+    },
+    {
+      "original_pc": 88896,
+      "template_start": 90800,
+      "template_end": 90864,
+      "payload_register": 222,
+      "meaning": "wg0_pv_last_single named start; human source phase all producers / local PV fence-to-existing-wait; payload=R222-1",
+      "payload_addend": -1,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pcs": [
+        3616,
+        3760,
+        4560
+      ]
+    },
+    {
+      "original_pc": 89104,
+      "template_start": 91232,
+      "template_end": 91296,
+      "payload_register": 222,
+      "meaning": "wg0_pv_last_single named end; human source phase all producers / local PV fence-to-existing-wait; payload=R222-1",
+      "payload_addend": -1,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pcs": [
+        3616,
+        3760,
+        4560
+      ]
+    },
+    {
+      "original_pc": 90336,
+      "template_start": 92336,
+      "template_end": 92416,
+      "payload_register": 222,
+      "meaning": "wg0_last_pair named start; human source phase all producers / local PV fence-to-existing-wait; payload=R222-2",
+      "payload_addend": -2,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pcs": [
+        3616,
+        3760,
+        4560
+      ]
+    },
+    {
+      "original_pc": 96176,
+      "template_start": 97968,
+      "template_end": 98032,
+      "payload_register": 222,
+      "meaning": "wg0_pv_last_pair named start; human source phase all producers / local PV fence-to-existing-wait; payload=R222-2",
+      "payload_addend": -2,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pcs": [
+        3616,
+        3760,
+        4560
+      ]
+    },
+    {
+      "original_pc": 96384,
+      "template_start": 99408,
+      "template_end": 99472,
+      "payload_register": 222,
+      "meaning": "wg0_pv_last_pair named end; human source phase all producers / local PV fence-to-existing-wait; payload=R222-2",
+      "payload_addend": -2,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pcs": [
+        3616,
+        3760,
+        4560
+      ]
+    },
+    {
+      "original_pc": 98016,
+      "template_start": 97856,
+      "template_end": 97920,
+      "payload_register": 222,
+      "meaning": "wg0_last_pair named end; human source phase all producers / local PV fence-to-existing-wait; payload=R222-2",
+      "payload_addend": -2,
+      "payload_original_template_pc": 14480,
+      "payload_definition_pcs": [
+        3616,
+        3760,
+        4560
+      ]
+    }
+  ]
+}
