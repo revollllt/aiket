@@ -2,7 +2,7 @@
 
 > 语言：**中文**（英文版待全书定稿后同步） | [目录首页](README.zh.md)
 >
-> **本章目标**：彻底掀开 `.cubin` 文件的黑盒——理解 GPU 二进制里的五套坐标体系、ELF64 文件头与 CUDA ABI v7/v8 差异、`.nv.info`（`EIATTR`）二进制属性流、AIKET 如何在不重新编译的前提下往内核里「凭空追加」一个 64-bit `trace_buf` 参数，以及代码变长后为了不让 CUDA 驱动拒载必须同步修补的全部 ELF 结构。
+> **本章目标**：彻底掀开 `.cubin` 文件的黑盒——理解 GPU 二进制里的五套坐标体系、ELF64 文件头与 CUDA ABI v7/v8 差异、`.nv.info`（`EIATTR`）二进制属性流、AIKET 如何在不重新编译的前提下往内核里「凭空追加」一个 64-bit `trace_buf` 参数，以及代码变长后调用方、`replace_text()` 与 `to_bytes()` 分别同步修补的全部 ELF 结构。
 >
 > **对应源码**：[aiket/elf.py](../../aiket/elf.py)
 
@@ -16,9 +16,9 @@
 1. **目录全错位了**：第 4 章之后所有章节的起始页码都往后挪了半页；
 2. **书末索引失效了**：「见第 42 页」这种指向正文位置的页码必须改，但正文里写的「循环第 42 次」却**绝对不能改**；
 3. **跨页交叉引用断了**：第 2 章里写的「向后翻 20 页见图表」现在翻不到正确位置；
-4. **装订页边距对齐坏了**：印刷厂要求每一大章必须从偶数页（或 16 页整数倍）开头，硬塞半页会把后面的装订基准全打乱。
+4. **装订页边距对齐坏了**：印刷厂要求每一大章必须按固定页数对齐开头，硬塞半页会把后面的装订基准全打乱。
 
-给 NVIDIA GPU 的 `.cubin` 做二进制拼接（Binary Splicing），面对的就是一模一样的工程问题。`.cubin` 并不是一坨裸 SASS 机器码，而是一个结构严密的 **小端 ELF64 可执行文件**——除了指令字节本身，里面还嵌着节头表、符号表、常量参数区、程序装载段，以及 NVIDIA 专有的 `.nv.info` 元数据流。只要漏修其中任何一处偏移或长度，CUDA 驱动在 `cuModuleLoadData` 时轻则直接报 `CUDA_ERROR_INVALID_IMAGE`，重则在真卡上静默踩坏参数区。
+给 NVIDIA GPU 的 `.cubin` 做二进制拼接（Binary Splicing），面对的就是一模一样的工程问题。`.cubin` 并不是一坨裸 SASS 机器码，而是一个结构严密的 **小端 ELF64 可执行文件**——除了指令字节本身，里面还嵌着节头表、符号表、常量参数区、程序装载段，以及 NVIDIA 专有的 `.nv.info` 元数据流。只要漏修其中任何一处偏移或长度，解析或装载阶段就可能报错，或在运行期踩坏地址与参数边界。
 
 记住本章的核心心智锚点：
 **改写 `.cubin` 不是「往字节流里插数据」，而是「解析结构化容器 → 同步更新所有受影响的坐标与元数据 → 按对齐规则重新序列化」。**
@@ -50,14 +50,14 @@ cubin 文件（字节流起点 = 0x0）
 | :--- | :--- | :--- | :--- |
 | **文件偏移（File Offset）** | `.cubin` 第 0 字节 | 字节 | 从文件字节流切片读出某个 Section，写入 `sh_offset` / `p_offset` |
 | **指令 PC（Section-Relative PC）** | `.text.<kernel>` 第 0 字节 | 16 字节对齐 | `nvdisasm` 显示的 `/*0180*/`、分支目标、`EIATTR` 记录的指令位置 |
-| **指令槽下标（Slot Index）** | `.text.<kernel>` 第 0 条指令 | 1 条 = 16 字节 | Python 数组遍历 `instructions[slot]`，满足 `pc = slot * 16` |
+| **指令槽下标（Slot Index）** | `.text.<kernel>` 第 0 条指令（零基） | 1 条 = 16 字节 | Python 数组遍历 `instructions[slot]`，满足 `pc = slot * 16` |
 | **参数相对偏移（Param Offset）** | 内核参数区起点 `parameter_base` | 字节（按类型对齐） | `EIATTR_KPARAM_INFO` 里第 `k` 个参数的相对偏移（如第 1 个参数从 `0x00` 起） |
 | **常量区偏移（`c[0x0]` Offset）** | `.nv.constant0.<kernel>` 起点 | 字节 | SASS 指令 `ULDC` / `LDCU` / `LDC` 访问的 `c[0x0][offset]`，满足 `c0_offset = parameter_base + param_offset` |
 
 举个具体手算例子：假设 `.text.mla_decode_kernel` 在文件里的起始偏移 `sh_offset = 0x800`，而 `nvdisasm` 打印某条指令地址为 `/*0180*/`：
 
 ```text
-slot        = 0x180 // 16       = 24          （第 24 条 SASS 指令）
+slot        = 0x180 // 16       = 24          （零基槽下标 24，按自然顺序是第 25 条 SASS 指令）
 file_offset = 0x800 + 0x180     = 0x980       （在 .cubin 文件中的字节位置）
 raw_word    = image[0x980:0x990]              （16 字节 = 128-bit 小端机器字）
 ```
@@ -68,33 +68,35 @@ raw_word    = image[0x980:0x990]              （16 字节 = 128-bit 小端机�
 
 ## 4.3 沿 ELF64 文件头查目录：ABI v7 与 v8 的隐藏分叉
 
-打开 [aiket/elf.py](../../aiket/elf.py#L129-L183)，`Cubin.parse(image, kernel)` 第一件事是校验 64 字节 ELF64 文件头：
+打开 [aiket/elf.py](../../aiket/elf.py#L129-L183)，`Cubin.parse(image, kernel)` 用 `struct.unpack_from("<16sHHIQQQIHHHHHH", image)` 解析 64 字节 ELF64 文件头。注意区分哪些字段在 `parse()` 时立刻校验，哪些字段留到发生修改后的 `to_bytes()` 才校验：
 
 ```text
-字节偏移  格式   字段名         AIKET 校验值 / 含义
------------------------------------------------------------------------
-0x00..06  7B    e_ident[0..6]  必须等于 b"\x7fELF\x02\x01\x01"（小端 ELF64）
-0x08      1B    e_ident[8]     EI_ABIVERSION（CUDA ABI 版本：7 或 8）
-0x10      u16   e_type         必须等于 2（ET_EXEC 可执行文件）
-0x12      u16   e_machine      必须等于 190（EM_CUDA）
-0x20      u64   e_phoff        Program Header Table 文件偏移
-0x28      u64   e_shoff        Section Header Table 文件偏移
-0x30      u32   e_flags        架构编号与扩展标志位（sm_90 / sm_120 等）
-0x36      u16   e_phentsize    Program Header 条目大小（56 字节）
-0x38      u16   e_phnum        Program Header 条目数
-0x3A      u16   e_shentsize    Section Header 条目大小（必须为 64 字节）
-0x3C      u16   e_shnum        Section Header 条目数（必须非 0）
-0x3E      u16   e_shstrndx     节名字符串表 .shstrtab 的节下标
+解包下标  字节偏移  格式   字段名         校验时机与含义
+--------------------------------------------------------------------------------
+header[0]  0x00..0F  16s   e_ident        parse(): 前 7B 必须为 \x7fELF\x02\x01\x01；
+                                          e_ident[8] 为 CUDA ABI 版本（7 或 8）
+header[1]  0x10      u16   e_type         parse(): 必须等于 2（ET_EXEC 可执行文件）
+header[2]  0x12      u16   e_machine      parse(): 必须等于 190（EM_CUDA）
+header[5]  0x20      u64   e_phoff        to_bytes(): 当 changed 且 e_phnum!=0 时校验未截断
+header[6]  0x28      u64   e_shoff        parse(): 校验 e_shoff + e_shnum*64 <= len(image)
+header[7]  0x30      u32   e_flags        parse(): 按 ABI 版本提取主架构编号
+header[9]  0x36      u16   e_phentsize    to_bytes(): 当 e_phnum!=0 时必须等于 56
+header[10] 0x38      u16   e_phnum        to_bytes(): Program Header 条目数
+header[11] 0x3A      u16   e_shentsize    parse(): 必须等于 64 字节
+header[12] 0x3C      u16   e_shnum        parse(): 必须非 0
+header[13] 0x3E      u16   e_shstrndx     parse(): 节名字符串表 .shstrtab 的节下标
 ```
+
+排障时按阶段对照异常类型很快就能定位问题：
+- 缺必需节（`.text.<kernel>`、`.nv.info.<kernel>`、`.nv.constant0.<kernel>`、`.nv.info`）→ `KeyError`；
+- 在 `.symtab` 找不到内核符号，或在 `.nv.info` 找不到 `0x0A` / `0x19` / `0x2F` → `StopIteration`；
+- 头字段非法、节内容截断、符号条目非 24 字节或参数元数据不一致 → `ValueError`（或解包越界触发 `struct.error`）。
 
 ### 为什么 CUDA ABI v7 和 v8 读 `e_flags` 的位域不同？
 
-这是一个在真实 CUDA 13.1/13.2 工具链上踩过、不看规范绝对猜不到的细节（见 [aiket/elf.py](../../aiket/elf.py#L172-L180)）：
+这是一个在真实 CUDA 13.1 输入中同时出现过、不看规范很难猜到的细节（见 [aiket/elf.py](../../aiket/elf.py#L172-L180)，引用 LLVM `BinaryFormat/ELF.h` 中的 `ELFABIVERSION_CUDA_V1=7` 与 `V2=8`）：
 
 ```python
-# CUDA ABI version 8 moves SM selection to bits 8..15; version 7 retains
-# it in bits 0..7. Both occur in actual CUDA 13.1 inputs here. LLVM
-# BinaryFormat/ELF.h documents ELFABIVERSION_CUDA_V1=7 and V2=8.
 if header[0][8] == 8:
     architecture = (header[7] >> 8) & 0xFF
 elif header[0][8] == 7:
@@ -103,111 +105,122 @@ else:
     raise ValueError(f'Unsupported CUDA ELF ABI version {header[0][8]}')
 ```
 
-- 在较老的 **CUDA ABI v7**（`e_ident[8] == 7`）中，目标 SM 架构号放在 `e_flags` 的低 8 位（`bits 0..7`）；
-- 在较新的 **CUDA ABI v8**（`e_ident[8] == 8`，例如 SM90a/SM120a 或新版 `nvcc` 产出的 cubin）中，SM 架构号被移到了次低 8 位（`bits 8..15`），低位用来存放额外的 ABI 标志；
-- 如果写死成 `e_flags & 0xFF`，遇到 ABI v8 的 H100/Blackwell cubin 就会读出错误的架构号。同时注意，`-arch=sm_90a` / `-arch=sm_120a` 的架构专属标记位位于 `e_flags` 的高位，AIKET 只读主架构号（`90` / `120`），写回 ELF 时原封不动保留原始 `e_flags`，因此 `a` 后缀不会丢失。
+注意要把 **ELF ABI 版本** 与 **目标架构变体（如 `sm_90a` / `sm_120a`）** 分开看：
+- **ABI v7**（`e_ident[8] == 7`）把目标 SM 架构号放在 `e_flags` 的低 8 位（`bits 0..7`），而 LLVM 定义的旧 ABI 架构加速位（accelerator / `a` 后缀标志）在 `0x800`；
+- **ABI v8**（`e_ident[8] == 8`）把目标 SM 架构号整体移到了次低 8 位（`bits 8..15`），而新 ABI 的 accelerator 位位于低位 `0x8`；
+- 如果写死成 `e_flags & 0xFF`，遇到 ABI v8 的 cubin 就会把低位标志误当成 SM 编号。AIKET 按 ABI 版本只提取主架构号（`90` / `120`），并在 `to_bytes()` 序列化时原封不动保留原始 64 字节 ELF 头的 `e_flags`（只回填 `e_phoff` 和 `e_shoff`），因此无论旧 ABI 还是新 ABI 的变体标志位都会完整保留。
 
 ### 从节名到符号表的「三级跳转」
 
-读出节头表后，`Cubin.parse` 通过 `sh_link` 沿着三条指针链把同一个内核分散在不同节里的信息串起来：
+读出节头表后，`Cubin.parse` 通过 `sh_link` 沿着指针链把分散在不同节里的信息串起来：
 
 ```text
 e_shstrndx ──► .shstrtab（节名字符串表）
                   │  按名称查表
-                  ├──► .text.<kernel>       (text_index)
+                  ├──► .text.<kernel>         (text_index)
                   │       └── sh_link ──► .symtab（ELF64 符号表，每条 24 B）
                   │                         ├── sh_link ──► .strtab（符号名字符串表）
                   │                         └── 查到 kernel 的 symbol_index
-                  ├──► .nv.info.<kernel>    (info_index，本内核私有属性)
+                  ├──► .nv.info.<kernel>      (info_index，本内核私有属性)
                   ├──► .nv.constant0.<kernel> (constant_index，常量 bank 0)
-                  ├──► .nv.info             (全局属性，用 symbol_index 查 0x2F 寄存器数)
-                  └──► .nv.shared.<kernel>  (若存在，取 sh_size 作为静态共享内存大小)
+                  ├──► .nv.info               (全局属性，用 symbol_index 查 0x2F 寄存器数)
+                  └──► .nv.shared.<kernel>    (若存在，取 sh_size 作为静态共享内存大小)
 ```
 
-这里有一个经典陷阱：**`SHT_NOBITS`（`sh_type == 8`）**。静态共享内存节 `.nv.shared.<kernel>` 在运行期由硬件在 SMEM 里分配，在磁盘 `.cubin` 文件里**不占任何实际字节**，但它的 `sh_size` 非零！所以解析时一旦看到 `sh_type == 8`，绝不能执行 `image[sh_offset : sh_offset + sh_size]`，否则会读穿后续节甚至越界报错；[aiket/elf.py](../../aiket/elf.py#L139-L145) 专门对 `values[1] == 8` 把 `body` 设为 `b""`，同时保留 `Section.size`。
+这里有一个经典陷阱：**`SHT_NOBITS`（`sh_type == 8`）**。静态共享内存节 `.nv.shared.<kernel>` 在运行期由硬件在 SMEM 里分配，在磁盘 `.cubin` 文件里**不占任何实体字节**，但它的 `sh_size` 非零。如果不区分 `sh_type == 8`，直接拿 `values[4] + values[5] > len(image)` 做边界检查就会误判截断（而在 Python 里切片超出文件末尾又会静默截短）。因此 [aiket/elf.py](../../aiket/elf.py#L139-L145) 专门对 `values[1] == 8` 把 `body` 设为 `b""`，同时保留 `Section.size`。
 
 ---
 
 ## 4.4 解剖 `.nv.info`：NVIDIA 的 4 字节 TLV 属性流
 
-`.nv.info` 和 `.nv.info.<kernel>` 是 CUDA 驱动加载内核的「说明书」。它的编码极其规整，就是一串首尾相连的 **4 字节头 + 可选变长载荷（TLV）**：
+`.nv.info` 和 `.nv.info.<kernel>` 是 CUDA 驱动加载内核的「说明书」。它的编码是一串首尾相连的 **4 字节头（`<BBH`）+ 可选变长载荷（TLV）**：
 
 ```text
-字节偏移   0          1          2          3          4 .. (4 + len - 1)
-         +----------+----------+----------+----------+--------------------+
-         | format   | kind     | uint16_t (LE)       | payload bytes ...  |
-         +----------+----------+----------+----------+--------------------+
-         |<------------ 固定 4 字节属性头 ------------>|<-- 仅 format == 4 -->|
+字节偏移   0          1          2          3          4 .. (4 + value_size - 1)
+         +----------+----------+----------+----------+--------------------------+
+         | format   | kind     | uint16_t (LE)       | payload bytes ...        |
+         +----------+----------+----------+----------+--------------------------+
+         |<------------ 固定 4 字节头 (<BBH) --------->|<---- 仅 format == 4 ---->|
 ```
 
-- **`format`（1 字节）**：决定后 2 字节怎么解释：
-  - `format == 1`（`EIFMT_NVAL`，无值）、`2`（`EIFMT_BVAL`，1 字节标量）、`3`（`EIFMT_HVAL`，2 字节标量）：第 2–3 字节本身就是整数值，后面没有额外载荷；
-  - `format == 4`（`EIFMT_SVAL`，定长字节串）：第 2–3 字节表示后面紧跟多少字节的载荷 `value_size`。
-- **`kind`（1 字节）**：属性种类编号（`EIATTR_*`）。
+看清规范含义与 `decode_attributes()`（[aiket/elf.py](../../aiket/elf.py#L59-L78)）当前解码行为的对应关系：
+- `format == 4`（`EIFMT_SVAL`）：头里第 2–3 字节是后续载荷的字节长度 `value_size`，解码结果 `NvAttribute.value` 为 `bytes`；
+- `format in (1, 2, 3)`（规范分别对应无值 `NVAL`、1 字节 `BVAL`、2 字节 `HVAL`）：`decode_attributes()` 统一把头里的完整 16-bit 无符号整数原样交给调用方（`NvAttribute.value` 为 `int`），由上层按 `kind` 解释。例如 `parse()` 对 `0x19` 只校验 `isinstance(parameter_size, int)` 且与 `0x0A` 内的 `bank_size` 相等。
 
-下面这张表汇总了 AIKET 在 SM90 / SM120 真实生产内核上遇到的所有关键 `EIATTR`，以及代码变长（插入探针）时必须如何处置它们：
+下面这张表汇总了 AIKET 在 SM90 / SM120 真实内核中处理的关键 `EIATTR`，以及 `replace_text()` 重写代码时的精确策略：
 
-| `kind` | 名称 | 载荷结构 | 在代码重排时如何处理 |
+| `kind` | 名称 | 载荷结构 | 在 `replace_text()` / 追加参数时如何处理 |
 | :---: | :--- | :--- | :--- |
-| `0x0A` | `EIATTR_PARAM_CBANK` | `<IHH`（8 B）：`(c0_sym_idx, param_base, param_size)` | 标量/参数区元信息；追加 `trace_buf` 参数时更新 `param_size` |
-| `0x19` | `EIATTR_CBANK_PARAM_SIZE` | `format=3`（2 B 整数）：参数区总字节数 | 须与 `0x0A` 中的 `param_size` 严格一致 |
+| `0x0A` | `EIATTR_PARAM_CBANK` | `<IHH`（8 B）：`(c0_sym_idx, param_base, param_size)` | 追加 `trace_buf` 时更新 `param_size`；`replace_text()` 原样保留 |
+| `0x19` | `EIATTR_CBANK_PARAM_SIZE` | 整数：参数区总字节数 | 须与 `0x0A` 的 `param_size` 严格一致 |
 | `0x17` | `EIATTR_KPARAM_INFO` | `<IHHI`（12 B）：`(index, ordinal, offset, flags)` | 传统参数描述，大小除以 4 编在 `flags` 的 `bits 20..31` |
-| `0x45` | `EIATTR_KPARAM_INFO_V2` | `<IHHI`（12 B）：`(index, ordinal, offset, byte_size)` | CUDA 12/13 大参数结构体版本（如 FA3/FlashMLA），直接存字节大小 |
-| `0x2F` | `EIATTR_REGCOUNT`（在全局 `.nv.info`） | `<II`（8 B）：`(kernel_sym_idx, register_count)` | 声明每个线程分配的静态 GPR 数量（AIKET 保持它不变，即 `+0 GPR`） |
-| `0x10` | `EIATTR_REQNTID` | `<III`（12 B）：`(blockDim.x, blockDim.y, blockDim.z)` | 编译期 `__launch_bounds__` / 固定块尺寸，不含指令 PC，原样保留 |
-| `0x1C` 等 6 种 | 纯 PC 列表（`0x1C, 0x1D, 0x25, 0x27, 0x28, 0x31`） | 若干 `<I`（每个 4 B） | **全部旧 PC 用 `pc_map[old_pc]` 改写** |
-| `0x34` | `EIATTR_INDIRECT_BRANCH_TARGETS` | 变长记录：`<III` `(brx_pc, flags=0, count)` + `count × <I` 目标 PC | **`brx_pc` 用 `pc_map` 改写，目标表用 `entry_map` 改写**（见第 15 章） |
-| `0x39` / `0x40` / `0x44` | `MBARRIER`（16 B）/ `INSTR_REG_MAP`（12 B）/ `UNUSED_LOAD`（8 B） | 固定步长结构化记录，每条首 4 字节为指令 PC | **只改写每条记录前 4 字节的 `old_pc -> pc_map[old_pc]`**，保留后续字段 |
-| `0x55` | `EIATTR_ANNOTATIONS` | 8 B 记录：`<II` `(tag, old_pc)` | 校验 `tag == 1` 后改写 `old_pc -> pc_map[old_pc]` |
-| 未识别的 `kind` | 未知未来属性 | 未知是否含指令 PC | **立即抛 `ValueError` 拒绝重定位（Fail-Closed）** |
+| `0x45` | `EIATTR_KPARAM_INFO_V2` | `<IHHI`（12 B）：`(index, ordinal, offset, word2)` | 新版参数描述，追加 8 B 参数时 `word2` 直接写入 `8` |
+| `0x2F` | `EIATTR_REGCOUNT`（全局 `.nv.info`） | `<II`（8 B）：`(kernel_sym_idx, register_count)` | 默认 `+0 GPR` 路径保持原值；显式 `extra_registers > 0` 路径才会更新它 |
+| `0x10` | `EIATTR_REQNTID` | `<III`（12 B）：精确要求的 CTA 尺寸 `(x, y, z)` | 注意与 `__launch_bounds__` 的最大线程上限（`.maxntid`）不同；`required_cta_dims()` 缺失返回 `None`，重复或非 12 B 抛错 |
+| `0x29` | 掩码寄存器 ID 等标量集合 | 属于 `scalar_attributes` | 存的是寄存器 ID 而非指令 PC，原样保留 |
+| `0x1C` 等 6 种 | 纯 PC 列表（`0x1C, 0x1D, 0x25, 0x27, 0x28, 0x31`） | 4 B 整数倍的 `<I` 序列 | **全部旧 PC 用 `pc_map[old_pc]` 改写**（缺失键抛 `KeyError`） |
+| `0x34` | `EIATTR_INDIRECT_BRANCH_TARGETS` | `<III` `(brx_pc, flags=0, count)` + `count × <I` 目标 PC | 要求传 `entry_map`；拒绝 `flags != 0`、`count == 0`、截断和重复 `brx_pc`（跨属性重复检查在 `indirect_targets()`）；**`brx_pc` 走 `pc_map`，目标表走 `entry_map`** |
+| `0x39` / `0x40` / `0x44` | `MBARRIER`（16 B）/ `INSTR_REG_MAP`（12 B）/ `UNUSED_LOAD`（8 B） | 固定步长结构化记录，每条首 4 B 为旧 PC | 校验总长度为步长整数倍，**只改写每条前 4 B 为 `pc_map[old_pc]`** |
+| `0x55` | `EIATTR_ANNOTATIONS` | 8 B 记录：`<II` `(tag, old_pc)` | 校验长度 8 B 整数倍且 `tag == 1`，改写 `old_pc -> pc_map[old_pc]` |
+| 其他未识别 `kind` | 未知属性 | 未知是否含指令 PC | **`replace_text()` 遍历选中内核属性时立刻抛 `ValueError`（Fail-Closed）** |
 
-> 为什么遇到未识别的 `EIATTR` 宁可报错也不跳过？因为只要那个新属性里偷偷藏着一个指令 PC，跳过不改就会在驱动加载或硬件执行时指向错误的探针指令，酿成极难排查的偶发崩溃。严格白名单（`pc_attributes` + `scalar_attributes` + 结构化记录）是二进制重写工具的生命线。
+### 为什么 `0x34` 必须同时用 `pc_map` 和 `entry_map`？手算一例
+
+假设原内核 `0x00` 是一条间接跳转 `BRX`，合法目标之一是 `0x10`。现在我们在 `0x00` 前面插了 1 条探针（16 B），在 `0x10` 前面也插了 1 条探针（16 B）：
+
+```text
+原 PC    新布局中发生的事情
+-----------------------------------------------------------------
+(前探针)  新 0x00：插在旧 0x00 前的探针
+旧 0x00   新 0x10：原 BRX 指令本体          ──► pc_map[0x00]    = 0x10
+(前探针)  新 0x20：插在旧 0x10 前的探针      ──► entry_map[0x10] = 0x20
+旧 0x10   新 0x30：原目标指令本体            ──► pc_map[0x10]    = 0x30
+```
+
+因此 `0x34` 记录改写后：分支指令位置写成 `pc_map[0x00] = 0x10`（指向真正的 `BRX` 机器字），但目标表写成 `entry_map[0x10] = 0x20`——这样跳转落地时会**先执行插在旧 `0x10` 前的探针，再执行旧 `0x10` 本体**，绝不漏记一次事件！
 
 ---
 
 ## 4.5 核心源码精读：`append_u64_parameter()` 如何「无中生有」加参数
 
-Standalone 后端需要在内核运行时把事件写进一块设备显存 `trace_buf`，但用户原来的 CUDA 内核函数签名里**根本没有 `trace_buf` 这个参数**：
+Standalone 后端需要在内核运行时把事件写进设备显存 `trace_buf`，但用户原内核的参数签名里并没有 `trace_buf`：
 
 ```cpp
-// 原内核只有 4 个参数（总大小 28 字节）：
-__global__ void demo(const float* a, const float* b, float* out, int n);
-//                    [0x00..0x07]    [0x08..0x0F]    [0x10..0x17] [0x18..0x1B]
+// 原内核参数区（假设 parameter_base = 0x160，总大小 20 = 0x14 字节）：
+// arg 0 (0x00..0x0F, 16 B) + arg 1 (0x10..0x13, 4 B)
 ```
 
-如果不想重新编译源码，AIKET 怎么把 `uint64_t trace_buf` 传进内核？答案就在 [aiket/elf.py](../../aiket/elf.py#L242-L309) 的 `append_u64_parameter()`——**直接修改 `.cubin` 的参数元数据和常量 bank 0，把内核伪装成一个原生就有第 5 个 `uint64_t` 参数的函数！**
+[aiket/elf.py](../../aiket/elf.py#L242-L309) 的 `append_u64_parameter()` 直接改写 `.cubin` 的参数元数据与常量 bank 0，把内核变成原生多出 1 个 8 字节对齐 `uint64_t` 参数的函数：
 
 ```text
-追加前（c[0x0] 参数区，假设 parameter_base = 0x160，old_size = 28 = 0x1C）：
-  0x160..0x167  arg 0 (a,   8 B)
-  0x168..0x16F  arg 1 (b,   8 B)
-  0x170..0x177  arg 2 (out, 8 B)
-  0x178..0x17B  arg 3 (n,   4 B)
-  0x17C..0x17F  [4 B 填充，用于 8 字节对齐]
+追加前（c[0x0] 参数区，parameter_base = 0x160，old_size = 20 = 0x14）：
+  0x160..0x16F  arg 0 (16 B)
+  0x170..0x173  arg 1 (4 B)
+  0x174..0x177  [4 B 填充，用于 8 字节对齐]
 
-追加后（aligned_offset = ((28 + 7) // 8) * 8 = 32 = 0x20，new_size = 40 = 0x28）：
-  0x180..0x187  arg 4 (trace_buf, 8 B)  ◄── c0_offset = 0x160 + 0x20 = 0x180
+追加后（aligned_offset = ((20 + 7) // 8) * 8 = 24 = 0x18，new_size = 32 = 0x20）：
+  0x178..0x17F  arg 2 (trace_buf, 8 B)  ◄── c0_offset = 0x160 + 0x18 = 0x178
 ```
 
-精读 [aiket/elf.py](../../aiket/elf.py#L276-L309) 的关键逻辑，你会发现**短短 30 行里藏着 5 个缺一不可的驱动约束**：
+精读 [aiket/elf.py](../../aiket/elf.py#L250-L309) 的核心逻辑：
 
 ```python
 constant_symbol, parameter_base, old_size = struct.unpack('<IHH', bank_payload)
-aligned_offset = ((old_size + 7) // 8) * 8          # 1. 64-bit 指针必须 8 字节对齐
+aligned_offset = ((old_size + 7) // 8) * 8          # 1. 参数区相对偏移做 8 字节对齐
 new_size = aligned_offset + 8
-new_ordinal = max(kparam_ordinals) + 1              # 2. 新参数序号 = 最大序号 + 1
+new_ordinal = max(kparam_ordinals) + 1              # 2. 要求至少已有 1 条 12 B 的 KPARAM 记录
 
 if uses_kparam_v2:
-    # 3a. 新版 0x45 (KPARAM_INFO_V2)：第 3 个 u32 直接存字节大小 8
+    # 3a. 原属性中只要任一条是 0x45，就发射 V2 记录（最后一个字段直接写字节大小 8）
     new_kparam = NvAttribute(4, 0x45, struct.pack('<IHHI', 0, new_ordinal, aligned_offset, 8))
 else:
-    # 3b. 传统 0x17 (KPARAM_INFO)：字节大小/4 编在 bits 20..31，8B => 2 << 20
+    # 3b. 传统 0x17：字节大小/4 编在 bits 20..31（8B => 2 << 20），配 64-bit 标量标志 0x0001F000
     kparam_flags = (2 << 20) | 0x0001F000
     new_kparam = NvAttribute(4, 0x17, struct.pack('<IHHI', 0, new_ordinal, aligned_offset, kparam_flags))
 
 attributes[param_bank_index].value = struct.pack('<IHH', constant_symbol, parameter_base, new_size)
 attributes[param_size_index].value = new_size
-attributes.insert(first_kparam_index, new_kparam)   # 4. 插在所有 KPARAM 最前面！
+attributes.insert(first_kparam_index, new_kparam)   # 4. 插在首个 KPARAM 前以延续既有降序排列
 self.sections[self.info_index].data = encode_attributes(attributes)
 
 c0_offset = parameter_base + aligned_offset
@@ -215,81 +228,78 @@ needed_c0_size = parameter_base + new_size
 c0_section = self.sections[self.constant_index]
 if len(c0_section.data) < needed_c0_size:
     c0_section.data = c0_section.data + bytes(needed_c0_size - len(c0_section.data))
-# 5. 必须同步扩充 .symtab 中 constant_symbol 的 st_size！
+# 5. 同步扩充 .symtab 中 constant_symbol 的 st_size，保持节长度与符号范围一致
 symbol_size_offset = constant_symbol * 24 + 16
 old_sym_size = struct.unpack_from('<Q', symbols, symbol_size_offset)[0]
 if old_sym_size < len(c0_section.data):
     struct.pack_into('<Q', symbols, symbol_size_offset, len(c0_section.data))
 ```
 
-请特别留意第 4 点和第 5 点这两个反直觉细节：
-- **为什么要 `attributes.insert(first_kparam_index, new_kparam)` 插在最前面？** 因为 `nvcc` 在 `.nv.info.<kernel>` 里按**参数序号倒序**排列 `EIATTR_KPARAM_INFO`（例如 4 个参数按 `ordinal = 3, 2, 1, 0` 存放）。把 `ordinal = 4` 插在 `first_kparam_index` 才能保持驱动期望的严格降序；
-- **为什么既要扩 `.nv.constant0.<kernel>` 节本身，又要改 `.symtab` 里 `constant_symbol` 的 `st_size`？** 因为 `EIATTR_PARAM_CBANK (0x0A)` 是通过符号表下标 `constant_symbol` 引用常量 bank 0 的。如果只拉长节字节而忘了更新符号表的 `st_size`，CUDA 驱动加载时会认为参数区越过了常量符号边界并直接拒载！
-
-等到第 17 章（CUPTI 注入）时，宿主侧的 `aiket_inject.cpp` 只需在拦截 `cuLaunchKernel` 时把 `trace_buf` 指针塞进第 `new_ordinal` 个参数槽，硬件就会自动把它拷贝进 `c[0x0][c0_offset]`，内核里的 `INIT` 探针直接用 `ULDC.64` / `LDCU.64` 就能读到它——业务代码一行都不用改。
+把这条设备侧坐标链和宿主侧注入器（[aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp#L594)）接起来看就完全通透了：
+- **`kernelParams` 指针数组路径**：注入器先向驱动查询原内核参数个数 `N`，再构造长度为 `N + 1` 的新数组，把 `&g_tl_buf_ptr` 填进下标 `N`；
+- **Packed `extra` 缓冲路径**：注入器把原始参数缓冲拷贝到更大缓冲中，在对齐后的 `aligned_offset` 处写入 `trace_buf` 指针并把总尺寸更新为 `new_size`；
+- 最终驱动把这份值装进 `c[0x0][c0_offset]`，设备端 `INIT` 探针用 `ULDC.64` / `LDCU.64` 直接读出！
 
 ---
 
-## 4.6 代码变长后，写回一个合法 ELF 还要同步修什么？
+## 4.6 代码变长后，到底「谁改什么」？
 
-当后面的拼接器生成了更长的 `.text.<kernel>` 机器码后，会依次调用 `Cubin.replace_text(text, pc_map, entry_map=...)` 和 `Cubin.to_bytes()`。
+很多读者容易把「机器码分支重定位」和「ELF 容器改写」混为一谈。下面这张分工表清楚标出三方各自的精确职责（见 [aiket/elf.py](../../aiket/elf.py#L311-L485) 与 [aiket/standalone.py](../../aiket/standalone.py#L1243)）：
 
-### 第一步：`replace_text()` 更新所有指向 `.text` 的内部引用
-
-1. **拒绝含外部代码重定位的内核**：检查是否存在指向 `.text.<kernel>` 的非空 `SHT_RELA (4)` / `SHT_REL (9)` 节，有则立刻拒绝（外部设备函数调用超出了单函数本地重定位边界）。
-2. **重写 `.nv.info.<kernel>` 里的所有指令 PC**：注意 `0x34` 间接跳转属性区分了两个映射表——`pc_map` 指向**原指令本身的新位置**（跳过了插在它前面的探针），而 `entry_map` 指向**插在目标指令前的探针入口**（保证别人跳到目标块时不会漏记探针，第 15 章会展开推演）。
-3. **重写 `.symtab` 里的内核符号与子函数符号**：
-   - 更新内核主符号 `st_size = len(text)`；
-   - 如果内核里包含 `CALL.REL.NOINC` 调用的内部设备子函数（在同一个 `.text.<kernel>` 节内、`st_info & 0xF == STT_FUNC (2)`），同步按 `entry_map` 更新每个子函数的起始偏移 `st_value` 与新长度 `st_size`！
-4. **清空已经过期的旧调试行号节**：把 `.debug_line`、`.debug_frame`、`.nv_debug_line_sass` 及其对应重定位节内容置空，并把节名记入 `dropped_debug_sections`。因为旧行表里记录的全是拼接前的 PC，留着它们只会误导后续调试器。
-
-### 第二步：`to_bytes()` 按对齐重新排布所有节并修正 `Program Header`
-
-修改 `.text`、`.nv.info`、`.nv.constant0` 长度后，文件后半段几乎所有节的文件偏移 `sh_offset` 都会变。`to_bytes()`（[aiket/elf.py](../../aiket/elf.py#L422-L485)）做了三件细致的事：
-
-1. 保留原始 64 字节 ELF 头，按原始节序把每个非空节按 `max(section.alignment, 1)` 补零对齐并顺次拼接，记录新 `offsets[index]` 和 `sizes[index]`；
-2. 紧接着 8 字节对齐后写出新的 `Section Header Table`，再写出新的 `Program Header Table`，并回填 ELF 头偏移 `32`（`e_phoff`）与 `40`（`e_shoff`）；
-3. **重算每个 `PT_LOAD (type == 1)` 装载段的边界**：找出原本落在该段内的所有 `SHF_ALLOC` 成员节，重新取 `min(offset)` 和 `max(offset + size)`。对于 CUDA 常见的「零文件大小 `SHT_NOBITS` 段」（把静态共享内存、保留共享内存等无文件实体节叠在同一个文件偏移上），专门校验对齐后的 `p_memsz` 保持完全一致。
+| 阶段 / 负责方 | 改写什么 | 关键边界与拒绝条件 |
+| :--- | :--- | :--- |
+| **调用方（如 `standalone.py`）** | 重写 `.text` 机器字里的 `BRA` / `CALL.REL.NOINC` 相对偏移；调用 `rewrite_constant2_words()` 重写 `.nv.constant2.<kernel>` 跳表项 | 在调用 `replace_text()` 之前完成 |
+| **`Cubin.replace_text(text, pc_map, entry_map)`** | 1. 按白名单改写 `.nv.info.<kernel>` 里的 PC 列表、结构化 PC 记录与 `0x34`；<br>2. 替换 `.text.<kernel>` 字节，更新内核主符号 `st_size`；<br>3. 更新同一 `.text` 节内其他 `STT_FUNC` 子函数符号的 `st_value`/`st_size`（优先 `entry_map`，回退 `pc_map`，并单独处理恰好等于旧节末尾的 `old_end`）；<br>4. 清空旧 `.debug_line` / `.debug_frame` / `.nv_debug_line_sass` 及其重定位节，记录 `dropped_debug_sections` | 拒绝非 16 B 整数倍的 `text`；拒绝任何以选中 `.text` 为 `sh_info` 的非空 `SHT_REL(9)`/`SHT_RELA(4)` 节；拒绝未知 `EIATTR` 种类 |
+| **`Cubin.to_bytes()`** | 1. 保留原 64 B ELF 头，按节索引顺序遍历所有节（含空节与 `SHT_NOBITS`）按 `max(alignment, 1)` 补零对齐；<br>2. 写出新 `Section Header Table` 和 `Program Header Table`，回填 `e_phoff`（偏移 32）与 `e_shoff`（偏移 40）；<br>3. 重算 `PT_PHDR (6)`（及覆盖原段表的项）与 `PT_LOAD (1)` 边界：普通段按非空文件内容成员重算并保留原 `p_memsz - p_filesz` 差值；零文件 `SHT_NOBITS` 段校验总和或按序对齐后的 `p_memsz` 匹配且各节共享同一新偏移 | 若 `changed == False` 直接返回 `self.original`；`e_phnum != 0` 时要求 `e_phentsize == 56`；不支持的 `p_type` 或不匹配的段边界抛 `ValueError` |
 
 ---
 
 ## 4.7 动手小实验（纯 CPU 即可运行）
 
-不用 GPU、不用 `nvcc`，直接运行下面这段纯 Python 脚本：我们亲手构造一个最小合法 ELF64 `.cubin`，用 `Cubin.parse` 解析它，再调用 `append_u64_parameter()` 追加一个 8 字节对齐的 `trace_buf` 参数，序列化后再重新解析，亲眼验证 5 个字段如何联动变化！
+> 运行前提：从仓库根目录执行，使用 Python `>= 3.10`（无需 GPU 或 `nvcc`）。
+
+下面这段脚本构造了一个**供 `Cubin.parse()` 往返测试的合成 ELF**（遵循 ELF gABI 符号表排序：`STB_LOCAL` 的 `c0_sym` 排在 `STB_GLOBAL` 的 `demo_kernel` 之前；参数区为 20 字节 = 16 B `arg0` + 4 B `arg1`；`.text` 用零字节占位且省略装载段）。运行它，亲眼验证：
+1. `append_u64_parameter()` 把 20 B 参数区 8 字节对齐到 `0x18`，追加 8 B 指针到 `c0_offset = 0x178`；
+2. `.symtab` 里 `c0_sym` 的 `st_size` 同步从 `0x174` 涨到 `0x180`；
+3. `to_bytes()` 重新序列化后能无损再被 `Cubin.parse()` 解析回来。
 
 ```python
 import struct
 from aiket.elf import Cubin, NvAttribute, decode_attributes, encode_attributes
 
-def make_minimal_cubin(*, abi_version: int = 8, arch: int = 90, param_size: int = 20, use_v2: bool = False) -> bytes:
+def make_synthetic_elf(*, abi_version: int = 8, arch: int = 120, use_v2: bool = True) -> bytes:
     kernel = "demo_kernel"
-    shstrtab = b"\x00.shstrtab\x00.strtab\x00.symtab\x00.nv.info\x00.nv.info.demo_kernel\x00.nv.constant0.demo_kernel\x00.text.demo_kernel\x00"
-    strtab = b"\x00demo_kernel\x00c0_sym\x00"
-    # 符号表：0=NULL, 1=demo_kernel(section 7), 2=c0_sym(section 6, size=0x160+param_size)
+    param_base, param_size = 0x160, 20  # arg0: offset 0x00 (16 B), arg1: offset 0x10 (4 B)
+    shstrtab = (
+        b"\x00.shstrtab\x00.strtab\x00.symtab\x00.nv.info\x00"
+        b".nv.info.demo_kernel\x00.nv.constant0.demo_kernel\x00.text.demo_kernel\x00"
+    )
+    strtab = b"\x00c0_sym\x00demo_kernel\x00"
+    # 遵循 ELF 符号表排序：STB_LOCAL (c0_sym, idx=1, section=6) 在 STB_GLOBAL (demo_kernel, idx=2, section=7) 之前
     symtab = (
         struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)
+        + struct.pack("<IBBHQQ", strtab.index(b"c0_sym"), 0x01, 0, 6, 0, param_base + param_size)
         + struct.pack("<IBBHQQ", strtab.index(b"demo_kernel"), 0x12, 0, 7, 0, 32)
-        + struct.pack("<IBBHQQ", strtab.index(b"c0_sym"), 0x01, 0, 6, 0, 0x160 + param_size)
     )
-    global_info = encode_attributes([NvAttribute(4, 0x2F, struct.pack("<II", 1, 32))])
+    global_info = encode_attributes([NvAttribute(4, 0x2F, struct.pack("<II", 2, 32))])
     kparam_kind = 0x45 if use_v2 else 0x17
-    kparam_word = 4 if use_v2 else ((1 << 20) | 0x0001F000)
+    w_arg1 = 4 if use_v2 else ((1 << 20) | 0x0001F000)
+    w_arg0 = 16 if use_v2 else ((4 << 20) | 0x0001F000)
     kernel_info = encode_attributes([
-        NvAttribute(4, 0x0A, struct.pack("<IHH", 2, 0x160, param_size)),
+        NvAttribute(4, 0x0A, struct.pack("<IHH", 1, param_base, param_size)),
         NvAttribute(3, 0x19, param_size),
-        NvAttribute(4, kparam_kind, struct.pack("<IHHI", 0, 0, 0, kparam_word)),
+        # CUDA 按参数序号降序存放 KPARAM（ordinal 1 在 ordinal 0 之前）
+        NvAttribute(4, kparam_kind, struct.pack("<IHHI", 0, 1, 0x10, w_arg1)),
+        NvAttribute(4, kparam_kind, struct.pack("<IHHI", 0, 0, 0x00, w_arg0)),
     ])
-    c0_data = bytes(0x160 + param_size)
-    text_data = bytes(32)  # 2 条 16 字节占位指令
-
     specs = [
         (".shstrtab", 3, 0, 0, 0, 1, 0, shstrtab),
         (".strtab", 3, 0, 0, 0, 1, 0, strtab),
-        (".symtab", 2, 0, 2, 1, 8, 24, symtab),
+        (".symtab", 2, 0, 2, 2, 8, 24, symtab),  # sh_info=2 表示首个非局部符号下标
         (".nv.info", 0x70000000, 0, 3, 0, 4, 0, global_info),
         (".nv.info.demo_kernel", 0x70000000, 0, 3, 7, 4, 0, kernel_info),
-        (".nv.constant0.demo_kernel", 1, 2, 0, 7, 4, 0, c0_data),
-        (".text.demo_kernel", 1, 6, 3, 0, 128, 0, text_data),
+        (".nv.constant0.demo_kernel", 1, 2, 0, 7, 4, 0, bytes(param_base + param_size)),
+        (".text.demo_kernel", 1, 6, 3, 0, 128, 0, bytes(32)),
     ]
     out = bytearray(64)
     sh_rows = [struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)]
@@ -307,42 +317,39 @@ def make_minimal_cubin(*, abi_version: int = 8, arch: int = 90, param_size: int 
     struct.pack_into("<16sHHIQQQIHHHHHH", out, 0, e_ident, 2, 190, 1, 0, 0, shoff, e_flags, 64, 0, 0, 64, len(sh_rows), 1)
     return bytes(out)
 
-raw = make_minimal_cubin(abi_version=8, arch=120, param_size=20, use_v2=True)
+raw = make_synthetic_elf(abi_version=8, arch=120, use_v2=True)
 cubin = Cubin.parse(raw, "demo_kernel")
-print(f"Before: arch=SM{cubin.arch}, regs={cubin.register_count}, param_base={cubin.parameter_base:#x}, param_size={cubin.parameter_size}")
+old_c0_sym_size = struct.unpack_from("<Q", cubin.sections[cubin.symbol_table_index].data, 1 * 24 + 16)[0]
+print(f"Before: arch=SM{cubin.arch}, regs={cubin.register_count}, param_size={cubin.parameter_size}, c0_sym_size={old_c0_sym_size:#x}")
 
 ordinal, c0_offset = cubin.append_u64_parameter()
 patched = Cubin.parse(cubin.to_bytes(), "demo_kernel")
+new_c0_sym_size = struct.unpack_from("<Q", patched.sections[patched.symbol_table_index].data, 1 * 24 + 16)[0]
 attrs = decode_attributes(patched.sections[patched.info_index].data)
 kparams = [struct.unpack("<IHHI", a.value) for a in attrs if a.kind in (0x17, 0x45)]
 print(f"Appended: ordinal={ordinal}, c0_offset={c0_offset:#x}")
-print(f"After : param_size={patched.parameter_size}, c0_len={len(patched.sections[patched.constant_index].data):#x}, kparams(ord,off,sz)={[(k[1], hex(k[2]), k[3]) for k in kparams]}")
+print(f"After : param_size={patched.parameter_size}, c0_len={len(patched.sections[patched.constant_index].data):#x}, c0_sym_size={new_c0_sym_size:#x}")
+print(f"KPARAM(ord,off,sz)={[(k[1], hex(k[2]), k[3]) for k in kparams]}")
 ```
 
 预期输出：
 
 ```text
-Before: arch=SM120, regs=32, param_base=0x160, param_size=20
-Appended: ordinal=1, c0_offset=0x178
-After : param_size=32, c0_len=0x180, kparams(ord,off,sz)=[(1, '0x18', 8), (0, '0x0', 4)]
+Before: arch=SM120, regs=32, param_size=20, c0_sym_size=0x174
+Appended: ordinal=2, c0_offset=0x178
+After : param_size=32, c0_len=0x180, c0_sym_size=0x180
+KPARAM(ord,off,sz)=[(2, '0x18', 8), (1, '0x10', 4), (0, '0x0', 16)]
 ```
 
-留意输出里的两个精妙数字：
-1. 原来 `param_size = 20 (0x14)`，为了 8 字节对齐，新参数起点跳到了 `0x18`（即 `c0_offset = 0x160 + 0x18 = 0x178`），总大小从 `20` 涨到 `32`；
-2. `kparams` 里新参数 `ordinal = 1` 自动插到了 `ordinal = 0` 前面，且沿着原内核保持了 `0x45`（`KPARAM_INFO_V2`）编码风格。
-
----
-
-## 4.8 自检思考题
-
-1. 如果把上面实验脚本中的 `abi_version=8` 改成 `abi_version=7`、`arch=90`，`e_flags` 编码发生了什么变化？为什么 `Cubin.parse` 依然能准确解析出 `SM90`？
-2. 假设某天 CUDA 14 引入了一个新的 `EIATTR` 属性 `0x72`，AIKET 的 `replace_text()` 会怎么处理？你应该怎样判断该把它归入 `scalar_attributes`、`pc_attributes` 还是结构化记录？
-3. 在 `append_u64_parameter()` 中，如果原内核参数总大小 `old_size = 24`（本身已 8 字节对齐），追加一个 `uint64_t` 后 `new_size` 会变成多少？如果漏掉更新 `.symtab` 里 `c0_sym` 的 `st_size`，在真实 CUDA 驱动上会发生什么？
+留意输出里验证的三项联动：
+1. 原来 `param_size = 20 (0x14)`，为了 8 字节对齐，新参数起点跳到 `0x18`（`c0_offset = 0x160 + 0x18 = 0x178`），总大小从 `20` 涨到 `32`；
+2. `.symtab` 里 `c0_sym` 的 `st_size` 同步从 `0x174` 扩到 `0x180`，与 `.nv.constant0.demo_kernel` 节长度完全一致；
+3. 新参数 `ordinal = 2` 自动插在原 `ordinal = 1` 之前，保持了 `2, 1, 0` 的降序排列与 `0x45` 编码风格。
 
 ---
 
 ## 小结与下一章
 
-本章我们从字节级别拆解了 `.cubin` 容器：理清了五套地址坐标、看懂了 CUDA ABI v7/v8 与 `.nv.info` 的 TLV 属性流，并亲手跑通了无重新编译追加 `trace_buf` 参数的全过程。
+本章从字节级别拆解了 `.cubin` 容器：理清了五套地址坐标、看懂了 CUDA ABI v7/v8 与 `.nv.info` 的 `<BBH` TLV 属性流，验证了 `append_u64_parameter()` 的五项联动更新，并划清了调用方、`replace_text()` 与 `to_bytes()` 三方的重写职责。
 
-有了能安全读写 `.cubin` 的「手术刀」，下一步要解决的是「刀该落到哪一行代码对应的哪条 SASS 指令上」。下一章 [05 `-lineinfo` 源码行表与编译器优化后的 `@OCC` 多区域](05-lineinfo-and-occ-regions.zh.md) 将带你读懂 `nvdisasm --print-line-info-inline` 输出，并看清 `-O3` 优化如何把一行优雅的 CUDA / Python 代码拆解、交错和复制成多个机器码区域。
+有了能安全读写 `.cubin` 的「手术刀」，下一步要解决的是「刀该落到哪一行源码对应的哪条 SASS 指令上」。下一章 [05 `-lineinfo` 源码行表与编译器优化后的 `@OCC` 多区域](05-lineinfo-and-occ-regions.zh.md) 将带你读懂 `nvdisasm --print-line-info-inline` 输出，并看清优化器如何把一行代码拆解、交错和复制成多个机器码区域。
