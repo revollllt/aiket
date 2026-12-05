@@ -13,27 +13,28 @@
 一次真实的大模型 FlashAttention / MoE 推理 kernel 可能启动数千个 warp、每个 warp 打出上百条事件——总数轻松突破数十万条。如果像早期工具那样把每一条事件都序列化成冗长的文本 JSON（每条约 150–200 字节），一次抓取就会在磁盘上膨胀出 **100+ MB** 的 JSON 文件，光 `json.load()` 就要卡上好几秒、吃掉几个 GB 内存！
 
 AIKET 的紧凑二进制架构（[aiket/decode.py](../../aiket/decode.py) + [aiket/pftrace.py](../../aiket/pftrace.py)）彻底扭转了这个局面：
-- **落盘即原样 `trace.bin`**：直接保存 GPU 拷回的紧凑 per-warp slab（每条事件仅 **8 字节**！），读取时通过 `mmap(ACCESS_READ)` 零拷贝映射，过滤单个 CTA 时只访问目标 CTA 的几个 slab，内存几乎不涨；
-- **终端与脚本默认只读 `summary.json`**：仅几十 KB，保存各阶段 `min/p50/p95/max`、`top_slowest`、CTA 耗时分布和溢出统计，`aiket show` 毫秒级出图；
-- **按需展开事件或导出 `.pftrace`**：Python 脚本调用 `aiket.load_trace(dir, cta=(0,0,0))` 时才对筛选后的 warp 构造详细列表；需要看全局时间线时，用 `aiket pftrace` / `aiket merge` 直接从 `trace.bin` 流式吐出 Perfetto 原生二进制 `.pftrace`（支持 `.pftrace.gz` 压缩），Chrome / `ui.perfetto.dev` 秒开！
+- **落盘即原样 `trace.bin`**：直接保存 GPU 拷回的紧凑 per-warp slab（普通事件仅 **8 字节**，内联 `SYNC` 占 **16 字节**；要求每 CTA 线程数为 `32` 的正整数倍，且 `stop` 模式需提前按每事件 1 槽、`SYNC` 2 槽预足 `--capacity`）。未压缩的 `trace.bin` 通过只读 `mmap(ACCESS_READ)` 映射（`.bin.gz` 则会整块解压到内存）；
+- **终端与脚本默认只读 `summary.json`**：体积通常仅几 KB，保存各阶段 `min/p50/p95/max`、`top_slowest`、CTA 耗时分布和溢出统计；
+- **按需展开事件或导出 `.pftrace`**：Python 脚本调用 `aiket.load_trace(dir, cta=(0,0,0))` 时仅对筛选后的 warp 构造详细列表；需要看时间线时，用 **`aiket export`** / **`aiket merge`** 直接从 `trace.bin` 流式吐出 Perfetto 原生二进制 `.pftrace`（支持 `.pftrace.gz` 压缩）。
 
 ---
 
-## 20.2 `StandaloneScan`：零拷贝扫描、环形展开与双模式区间配对
+## 20.2 `StandaloneScan`：两遍扫描、环形展开与双模式区间配对
 
-打开 [aiket/decode.py](../../aiket/decode.py#L75-L260)，`StandaloneScan` 的核心流程分为紧凑的两步：
+打开 [aiket/decode.py](../../aiket/decode.py#L75-L260)，`StandaloneScan` 的核心流程分为两遍：
 
-### 第一步：初始化时只扫头部建校准器（`L118-L153`）
-用预编译的 `HEADER = struct.Struct('<QIIQII')`（32 字节）一次性解出每个 warp 的 `(entry, clock, sm, exit_ns, exit_clock, head)`，把所有非零 `entry` / `exit_ns`（以及仅在存在 `sync` 站点时扫描内联 16 字节 `SYNC` 记录）汇入 `anchors[sm]`，立刻构造好每个 SM 的 `AnchorCalibrator` 并算出三级回退后的 `effective_sm_clock_mhz`。
+### 第一遍：全设备校准扫描（`__init__`，`L118-L153`）
+用预编译的 `HEADER = struct.Struct('<QIIQII')`（32 字节）解出**全设备所有 warp** 的 `(entry, clock, sm, exit_ns, exit_clock, head)`，把所有非零 `entry` / `exit_ns` 汇入 `anchors[sm]`；如果配置中存在 `sync` 站点，还会扫描所有有 `entry` 的 warp 记录以收集内联 16 字节 `SYNC` 锚点（因此其他 CTA 在同一 SM 上的锚点也会参与构建该 SM 的 `AnchorCalibrator`，从而影响选中 CTA 的时间戳校准）。
 
-### 第二步：按需遍历选中 warp（`warps()`，`L191-L260`）
-如果用户指定了 `cta_filter = (x, y, z)`，`warps()` 直接按 `start = ((z * gy + y) * gx + x) * warps_per_cta` 精准切片，**连其他 CTA 的记录字节碰都不碰**！对每个活跃 warp 执行三件事：
+### 第二遍：按需过滤遍历选中 warp（`warps()`，`L191-L260`）
+在第二遍里才按 `cta_filter`、`sm_filter`、`warp_filter` 过滤；指定 `cta_filter = (x, y, z)` 时按 `start = ((z * gy + y) * gx + x) * warps_per_cta` 精准切片，跳过其他 CTA 的记录区。对每个活跃 warp 执行三件事：
 1. **`ring` 模式的环绕展开（`slot_spans()`，`L155-L164`）**：
-   读取头部 `+0x1C` 里的 `head` 字节偏移，换算成 `head_slot = (head - 32) // 8`。关键判断是检查 **`head_slot` 本身是否非零**：
-   - 如果 `Record[head_slot]` 非零，说明游标已经绕了一整圈并覆写过旧数据（`wrapped = True`），最旧的存活记录正好就在 `head_slot`！于是按两段 **`(range(head_slot, capacity), range(0, head_slot))`** 拼接遍历，瞬间恢复严格时间顺序！
-   - 如果 `Record[head_slot]` 为零，说明还没写满一圈（`wrapped = False`），只需扫 `range(0, head_slot)`！
-2. **内联 16-byte `SYNC` 记录自动跳槽（`records()`，`L166-L189`）**：
-   扫到 `word & 0x3F in sync_ids` 时，顺手解出下一槽位 `(clock, high)`，拼出 64-bit `global_ns` 并用 `skip_next` 跳过紧邻的后半槽（注意：当 `SYNC` 恰好落在最后一个槽位 `capacity - 1` 时，后半槽位于第 14 章讲的 1 槽护栏区，此时 `skip_next = False`，绝不误吞环绕后的 `Record[0]`！）；
+   读取头部 `+0x1C` 里的 `head` 字节偏移，换算成 `head_slot = (head - 32) // 8`（`head_slot == 0` 也是合法位置）。关键判断是检查 **`Record[head_slot]` 的首字（tag）是否非零**：
+   - 如果非零，说明游标至少写满了一整圈（恰好填满一圈也会计作 `wrapped = True`），最旧的存活记录在 `head_slot`，按两段 **`(range(head_slot, capacity), range(0, head_slot))`** 拼接遍历；
+   - 如果为零，说明还没写满一圈（`wrapped = False`），只需扫 `range(0, head_slot)`。
+   > 如 [第 14 章](14-standalone-probes-and-ring.zh.md) 所述：`ring` 环绕覆盖目前面向全 1-slot `RECORD` 追踪；若混用 2-slot `SYNC` 并发生半槽覆写，孤立的后半槽可能被误解码成普通 tag。
+2. **内联 16-byte `SYNC` 记录布局与跳槽（`records()`，`L166-L189`）**：
+   `SYNC` 占用连续两个 8 字节槽位 **`(tag, global_lo, sm_clock32, global_hi)`**。扫到 `word & 0x3F in sync_ids` 时，解出紧邻后半槽 `(clock, high)` 拼出 64-bit `global_ns`，并置 `skip_next = (slot != capacity - 1)`（当 `SYNC` 位于末槽 `capacity - 1` 时，后半槽落在末尾 1 槽护栏区，不吞 `Record[0]`）；
 3. **双配对状态机（`L245-L257`）**：
    - **`start` / `end`**：按 `range_name` 维护 FIFO 队列 **`named[name]`（`deque`）**，支持多个不同名称的交叉重叠区间；
    - **`push` / `pop`**：维护全局 LIFO 栈 **`stack`**，支持同名或嵌套调用栈；
@@ -45,7 +46,7 @@ AIKET 的紧凑二进制架构（[aiket/decode.py](../../aiket/decode.py) + [aik
 
 很多开发者一想到生成 `.pftrace`（Perfetto 原生 Protobuf 格式）就头疼——要装 `protoc`、编 `.proto`、拉一堆 `protobuf` 依赖包，版本还老冲突。
 
-AIKET 证明了其实根本不需要！翻开 [aiket/pftrace.py](../../aiket/pftrace.py#L16-L33)，**仅仅 3 个函数（18 行纯 Python）**就完整实现了 Perfetto `Trace` → `TracePacket` 所需的全部 Protobuf wire encoding：
+AIKET 证明了其实根本不需要！翻开 [aiket/pftrace.py](../../aiket/pftrace.py#L16-L33)，**仅仅 3 个函数（18 行纯 Python）**就实现了 Perfetto `Trace.packet (field 1)` 所需的全部 Protobuf wire encoding：
 
 ```python
 def varint(value: int) -> bytes: ...                      # Base-128 无符号变长整数
@@ -55,29 +56,24 @@ def message(field: int, contents: bytes) -> bytes:        # wire_type = 2 (lengt
     return varint(field << 3 | 2) + varint(len(contents)) + contents
 ```
 
-在此之上，`TrackWriter`（[pftrace.py:47-151](../../aiket/pftrace.py#L47-L151)）用两招把输出文件体积压到极致、同时保证 Perfetto UI 100% 干净渲染：
+对照 Perfetto `TracePacket` / `TrackEvent` schema，[pftrace.py:47-151](../../aiket/pftrace.py#L47-L151) 的 `TrackWriter` 写入的精确字段编号如下：外层为 `Trace.packet(1)`，包内 `timestamp(8)`（写入 `ts + offset`，未发显式 `ClockSnapshot`）、`trusted_packet_sequence_id(10)`、`track_event(11)`、`interned_data(12)`、`sequence_flags(13)`、`track_descriptor(60)`。在此之上，两招同时压缩体积并保证轨道合法性：
 
 1. **序列级 Interned String Table（`begin_rank()`）**：
-   每个 rank 分配独立 `trusted_packet_sequence_id`（`field 10`），开场先发一个带 `SEQ_INCREMENTAL_STATE_CLEARED (1)` 的 `InternedData`（`field 12`）包，把 `'aiket'`、`payload`、`cycles`、`warp_lifetime` 以及全部阶段/站点名映射成极短的整型 `iid`；后面几十万条 `TrackEvent` 只需写 1–2 字节的 `iid`，无需反复写字符串！
-2. **三层轨道拓扑 + 交叉区间 LIFO 自动分道算法（`warp()`，`L93-L140`）**：
+   每个 rank 分配独立序列号，开场先发 `sequence_flags = 1`（`SEQ_INCREMENTAL_STATE_CLEARED`）加 `InternedData`，把 `'aiket'`、`payload`、`cycles`、`warp_lifetime` 以及全部阶段/站点名映射成极短的整型 `iid`；后续事件包使用 `sequence_flags = 2`（`SEQ_NEEDS_INCREMENTAL_STATE`）只引用 `iid`；且 `SLICE_END (2)` 省略名称与类别，零值 `payload` 省略注解；
+2. **轨道层级与交叉区间 LIFO 自动分道算法（`warp()`，`L93-L140`）**：
    - 顶层 Process 轨：`SM <id>`（多卡合并时为 `Rank <r> SM <id>`）；
    - 二级 Thread 轨：`CTA (x,y,z) W<local>`；
-   - **关键难点**：Perfetto 规定**同一条轨道上的 `SLICE_BEGIN (1)` / `SLICE_END (2)` 必须严格满足 LIFO 嵌套**——如果阶段 A 是 `[100, 300]`、阶段 B 是 `[200, 400]`（真实异步流水线里 TMA 与 WGMMA 经常交叉重叠！），硬塞进同一条轨道就会把 UI 彻底搞乱！
-   - `TrackWriter.warp()` 的解法极其优雅：
-     1. 把该 warp 的 `warp_lifetime`、全部 `ranges` 和瞬时 `marks`（`TYPE_INSTANT = 3`）按 **`(start, -end)`** 排序（同起点时长的区间先开，保证外层先入栈）；
-     2. 维护泳道列表 `lanes = [(tid, ends_stack), ...]`；对每个新区间，先弹出所有 `ends[-1] <= start` 的已结束区间（发出 `SLICE_END`）；
-     3. 只要找到一条泳道满足 `not ends or end <= ends[-1]`（严格嵌套在内层！），就复用到这条泳道；
-     4. **仅当所有现有泳道都发生真正交叉（`end > ends[-1]`）时**，才按需新建一条子泳道 `CTA (x,y,z) W<local> ranges <k>`！
+   - **按需三级子泳道**：Perfetto 要求同一轨道上的 `SLICE_BEGIN (1)` / `SLICE_END (2)` 满足 LIFO 嵌套（真实异步流水线里 TMA 与 WGMMA 经常交叉重叠！）。`TrackWriter.warp()` 按 `(start, -end)` 排序 `warp_lifetime`、`ranges` 和瞬时 `marks`（`TYPE_INSTANT = 3`），维护 `lanes = [(tid, ends_stack), ...]`：先弹出 `ends[-1] <= start` 的已结束区间，只要存在泳道满足 `not ends or end <= ends[-1]`（允许 `end == ends[-1]`）就复用；**仅当所有现有泳道都发生真正交叉（`end > ends[-1]`）时**，才按需新建子泳道 `CTA (x,y,z) W<local> ranges <k>`！
 
 ---
 
 ## 20.4 Python API 与 CLI 全家桶的无缝协作
 
 所有这些底层组件最终汇聚为四个极简用户接口：
-- **`aiket.load_trace(trace_dir, cta=..., sm=..., warps=..., include_events=...)`**（[decode.py:444-453](../../aiket/decode.py#L444-L453)）：Python 一行按需加载任意局部 CTA / SM / warp 的校准后事件与区间；
-- **`aiket show <trace_dir>`**（[show.py:116-236](../../aiket/show.py#L116-L236)）：自动识别单卡 `summary.json`、多卡 `merged_multi_gpu_trace` 或原始 `.bin`/`.bin.gz`，输出终端分位数表、`Top K Slowest Instances`、以及溢出时自动给出 2 的幂推荐 `--capacity`；
-- **`aiket pftrace <trace_dir> -o out.pftrace[.gz]`**：按需导出完整或过滤后的 Perfetto 时间线；
-- **`aiket merge <dir0> <dir1> ... -o merged.pftrace`**（[pftrace.py:184-195](../../aiket/pftrace.py#L184-L195)）：汇总多卡目录，调用 `align_trace_clocks()` 计算每卡偏移并按 `Rank r SM s` 输出单份联合时间线与跨卡 `straggler_ratio` 报表！
+- **`aiket.load_trace(trace_dir, cta=..., sm=..., warps=..., include_events=...)`**（[decode.py:444-453](../../aiket/decode.py#L444-L453)）：从首个 capture 按需加载校准后明细，其中 `warps` 是 **CTA 内局部 warp 编号**；
+- **`aiket show <trace_dir | file>`**（[show.py:116-236](../../aiket/show.py#L116-L236)）：传入目录时优先读 `summary.json`，其次扫 `ranks/`，最后回退到 `trace.bin`（也支持显式传入原始 `.bin` / `.bin.gz` 配合元数据解码），输出终端分位数表、`Top K Slowest Instances` 与 2 的幂推荐 `--capacity`；
+- **`aiket export <trace_dir> -o out.pftrace[.gz]`**（[__main__.py:201-225](../../aiket/__main__.py#L201-L225)）：按需导出完整或按 `--cta` / `--sm` / `--warps` 过滤后的 Perfetto 时间线；
+- **`aiket merge <dir0> <dir1> ... -o merged.pftrace [--summary FILE]`**（[pftrace.py:184-195](../../aiket/pftrace.py#L184-L195) & [__main__.py:77-90](../../aiket/__main__.py#L77-L90)）：汇总多卡目录，调用 `align_trace_clocks()` 输出单份联合时间线并在终端打印跨卡 `straggler_ratio` 报表（加 `--summary FILE` 才把合并 JSON 落盘）。
 
 ---
 
