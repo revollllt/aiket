@@ -11,7 +11,9 @@ from typing import cast
 from . import optimize, optimize_standalone
 from .calibration import DEFAULT_SM_CLOCK_MHZ
 from .decode import Capture, Dimensions, captures_from_dir, collect_trace, dimensions, load_trace, summarize_captures
+from .lineinfo import line_info_listing, parse_source_rows
 from .lines import (
+    audit_site_ranges,
     format_line_site_preview,
     parse_point_spec,
     parse_range_spec,
@@ -414,7 +416,8 @@ def _run_subcommand(argv: list[str]) -> None:
             sites_path.write_text(json.dumps(plan, indent=2) + '\n')
             print(format_line_site_preview(plan))
         elif options.marked is not None:
-            plan = match_cubin_files(options.cubin, options.marked, sites_path, kernel=options.kernel)
+            plan = match_cubin_files(options.cubin, options.marked, sites_path, kernel=options.kernel,
+                                     audit_ranges=options.dry_run)
             summary = plan['matching_summary']
             print(f'AIKET Matched Sites: {json.dumps(summary)}')
             matched_sites = cast(list[dict[str, object]], plan['sites'])
@@ -423,11 +426,22 @@ def _run_subcommand(argv: list[str]) -> None:
             ]
             for site in review_sites:
                 print(f'Site needs review: {json.dumps(site)}')
+            if options.dry_run:
+                print(format_line_site_preview(plan))
+            else:
+                pass
             if review_sites and not options.allow_review:
                 raise SystemExit(f'Inspect/edit {sites_path} and re-run with --sites {sites_path}, '
                                  'or pass --allow-review to splice the candidate sites.')
         else:
             sites_path = options.sites
+            if options.dry_run:
+                plan = json.loads(sites_path.read_text())
+                rows = parse_source_rows(line_info_listing(options.cubin), str(plan['kernel']))
+                audit_site_ranges(plan, rows)
+                print(format_line_site_preview(plan))
+            else:
+                pass
         patched_cubin = options.out_dir / 'patched.cubin'
         patched_meta = patched_cubin.with_suffix('.json')
         report = optimize_standalone(

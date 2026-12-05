@@ -165,12 +165,11 @@ def optimize(original: Path, marked: Path, sites: Path, output: Path) -> dict[st
 
 def infer_phase_and_name(entry: Mapping[str, object]) -> tuple[str, str]:
     """Infer (name, phase) from explicit site fields or an existing AIKET meaning string."""
-    meaning = str(entry['meaning'])
     explicit_phase = entry.get('phase')
     explicit_name = entry.get('name')
     if isinstance(explicit_phase, str) and isinstance(explicit_name, str):
         return explicit_name, explicit_phase
-    head = meaning.split(';', 1)[0].strip()
+    head = str(entry.get('meaning', '')).split(';', 1)[0].strip()
     lower = head.lower()
     for suffix, phase in (
         (' named start', 'start'),

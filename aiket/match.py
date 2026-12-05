@@ -17,6 +17,7 @@ import re
 
 from .elf import Cubin, discover_single_kernel
 from .lineinfo import line_info_listing, parse_source_rows
+from .lines import audit_site_ranges
 
 AIKET_PMTRIG_BASE = 0x100
 AIKET_PAYLOAD_MAGIC_BASE = 0x5A1E7000
@@ -737,6 +738,7 @@ def match_cubin_files(
     output: Path,
     *,
     kernel: str | None = None,
+    audit_ranges: bool = False,
 ) -> dict[str, object]:
     """Run nvdisasm on U and M, match all sites, and write sites.json."""
     u_bytes = u_cubin.read_bytes()
@@ -748,5 +750,9 @@ def match_cubin_files(
     u_listing = line_info_listing(u_cubin)
     m_listing = line_info_listing(m_cubin)
     plan = match_sites_between_cubins(u_listing, m_listing, m_bytes, kernel_name)
+    if audit_ranges:
+        audit_site_ranges(plan, parse_source_rows(u_listing, kernel_name))
+    else:
+        pass
     output.write_text(json.dumps(plan, indent=2) + '\n')
     return plan

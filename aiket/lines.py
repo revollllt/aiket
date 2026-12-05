@@ -7,14 +7,17 @@ Source<->SASS placement preview with explicit reordering/loop/ambiguity checks.
 """
 from __future__ import annotations
 
+from collections import Counter, defaultdict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 import re
+from typing import TypedDict, cast
 
 from .elf import Cubin, discover_single_kernel
 from .isa import arch_spec, branch_target
 from .lineinfo import SourceRow, line_info_listing, parse_source_rows
+from .pipeline import infer_phase_and_name
 
 RANGE_SPEC_RE = re.compile(
     r'^([^=]+)=(?:([^:]+):)?(\d+)(?:@(\d+))?-(\d+)(?:@(\d+))?$'
@@ -611,6 +614,71 @@ def _apply_payload_binding(
         )
 
 
+class RangeAudit(TypedDict):
+    name: str
+    start_pc: int
+    end_pc: int
+    non_increasing: bool
+    instruction_count: int
+    opcode_counts: dict[str, int]
+    warnings: list[str]
+
+
+def audit_site_ranges(plan: dict[str, object], rows: Sequence[SourceRow]) -> None:
+    """Pair sites in declaration order and audit the original SASS in [start_pc, end_pc)."""
+    async_families = {'HGMMA', 'QGMMA', 'UTMALDG', 'UTMASTG', 'UTMAREDG', 'UBLKCP', 'UBLKRED', 'LDGSTS'}
+    sync_families = {'BAR', 'BSYNC', 'WARPSYNC', 'SYNCS', 'DEPBAR', 'LDGDEPBAR', 'MEMBAR', 'FENCE',
+                     'UCGABAR_WAIT', 'ACQBULK'}
+    named_starts: defaultdict[str, deque[int]] = defaultdict(deque)
+    push_stack: list[tuple[str, int]] = []
+    audits: list[RangeAudit] = []
+    warning_count = 0
+    for site in cast(Sequence[Mapping[str, object]], plan['sites']):
+        resolution = site.get('source_resolution')
+        site_warnings = resolution.get('warnings', ()) if isinstance(resolution, Mapping) else ()
+        warning_count += len(site_warnings)
+        name, phase = infer_phase_and_name(site)
+        pc = int(cast(int | str, site['original_pc']))
+        if phase == 'start':
+            named_starts[name].append(pc)
+            continue
+        elif phase == 'push':
+            push_stack.append((name, pc))
+            continue
+        elif phase == 'end' and named_starts[name]:
+            start_pc = named_starts[name].popleft()
+        elif phase == 'pop' and push_stack:
+            name, start_pc = push_stack.pop()
+        else:
+            continue
+
+        opcodes = Counter(row.opcode for row in rows if start_pc <= row.pc < pc)
+        counts: Counter[str] = Counter()
+        has_wait = False
+        for opcode, count in opcodes.items():
+            family, _, modifiers = opcode.partition('.')
+            if family in sync_families or (family == 'WARPGROUP' and modifiers.partition('.')[0] == 'DEPBAR'):
+                has_wait = True
+                counts[opcode if family == 'WARPGROUP' else family] += count
+            elif family == 'MUFU':
+                counts['.'.join(opcode.split('.')[:2])] += count
+            elif family in async_families or family in ('QMMA', 'HMMA'):
+                counts[family] += count
+            else:
+                continue
+        warnings: list[str] = []
+        if async_families.intersection(counts) and not has_wait:
+            warnings.append('Static range contains async issue instructions with no synchronization or wait. '
+                            'Timing may capture only issue latency, before the operations complete.')
+        else:
+            pass
+        audits.append(RangeAudit(name=name, start_pc=start_pc, end_pc=pc, non_increasing=pc <= start_pc,
+                                 instruction_count=opcodes.total(), opcode_counts=dict(counts), warnings=warnings))
+        warning_count += len(warnings)
+    plan['range_audits'] = audits
+    plan['warning_count'] = warning_count
+
+
 def resolve_line_sites_from_listing(
     listing: str,
     kernel: str,
@@ -719,21 +787,16 @@ def resolve_line_sites_from_listing(
         else:
             pass
         sites.append(psite)
-    warning_count = 0
     for idx, site in enumerate(sites, start=1):
         site['site_id'] = idx
-        res = site['source_resolution']
-        assert isinstance(res, dict)
-        wlist = res['warnings']
-        assert isinstance(wlist, list)
-        warning_count += len(wlist)
-    return {
+    plan: dict[str, object] = {
         'kernel': kernel,
         'extra_registers': 0,
         'resolution_mode': 'lineinfo',
-        'warning_count': warning_count,
         'sites': sites,
     }
+    audit_site_ranges(plan, rows)
+    return plan
 
 
 def resolve_line_sites(
@@ -1057,12 +1120,11 @@ def format_line_site_preview(plan: Mapping[str, object]) -> str:
         '=' * 78,
         f'Kernel : {short_kernel}   Sites : {len(sites_obj)}',
     ]
-    for site in sites_obj:
+    for index, site in enumerate(sites_obj, start=1):
         if not isinstance(site, Mapping):
             continue
-        sid = site.get('site_id', '?')
-        name = str(site.get('name', site.get('meaning', '')))
-        phase = str(site.get('phase', 'mark'))
+        sid = site.get('site_id', index)
+        name, phase = infer_phase_and_name(site)
         pc = int(site['original_pc'])  # type: ignore[arg-type]
         res = site.get('source_resolution')
         lines.append('')
@@ -1117,4 +1179,15 @@ def format_line_site_preview(plan: Mapping[str, object]) -> str:
                 pass
         else:
             lines.append(f'[{sid}] {name} {phase}  ->  PC {pc:#06x}')
+    audits = cast(Sequence[RangeAudit], plan.get('range_audits', ()))
+    if audits:
+        lines.extend(('', 'Static SASS ranges [start_pc, end_pc)'))
+    else:
+        return '\n'.join(lines)
+    for audit in audits:
+        counts = ' '.join(f'{opcode}={count}' for opcode, count in sorted(audit['opcode_counts'].items()))
+        status = ' (non-increasing, empty)' if audit['non_increasing'] else ''
+        lines.append(f"  {audit['name']} [{audit['start_pc']:#x}, {audit['end_pc']:#x}){status}  "
+                     f"instructions={audit['instruction_count']}  {counts}".rstrip())
+        lines.extend(f'    WARNING : {warning}' for warning in audit['warnings'])
     return '\n'.join(lines)

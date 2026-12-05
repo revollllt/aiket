@@ -1,18 +1,24 @@
 """CPU unit tests for -lineinfo site resolution, preview rendering, and overflow advice."""
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 import json
 import struct
 import tempfile
 import unittest
+from typing import cast
 from unittest import mock
 
 from aiket import optimize_standalone
 from aiket.isa import UnsupportedStaticDecodeError
 from aiket.operands import decode_register_instruction
 from aiket.__main__ import _run_subcommand
+from aiket.lineinfo import SourceRow
 from aiket.lines import (
+    RangeAudit,
+    audit_site_ranges,
     format_line_site_preview,
     parse_payload_override,
     parse_point_spec,
@@ -27,6 +33,113 @@ from aiket.isa.emit import encode_bra
 
 
 class LinesAndTraceTests(unittest.TestCase):
+    def test_range_audit_counts_static_instructions_at_half_open_pcs(self) -> None:
+        listing = """
+.text.kernel:
+        /*0000*/ BAR.SYNC 0x0 ;
+        //## File "demo.cu", line 10
+        /*0010*/ @P0 HGMMA.64x64x16.F32.BF16 R4, gdesc[UR4], RZ, !UPT, gsb0 ;
+        /*0020*/ QGMMA.64x128x32.F32.E4M3.E4M3 R4, desc[UR4], desc[UR8] ;
+        /*0030*/ QMMA.16832.F32.E4M3.E4M3 R0, R4, R8, R0 ;
+        /*0040*/ HMMA.16816.F32 R0, R4, R8, R0 ;
+        /*0050*/ MUFU.EX2 R0, R0 ;
+        /*0060*/ MUFU.RCP R1, R1 ;
+        /*0070*/ MUFU.EX2 R2, R2 ;
+        /*0080*/ WARPGROUP.ARRIVE ;
+        //## File "demo.cu", line 11
+        /*0090*/ WARPGROUP.DEPBAR.LE gsb0, 0x0 ;
+        /*00a0*/ EXIT ;
+"""
+        plan = resolve_line_sites_from_listing(listing, 'kernel', b'', ranges=[parse_range_spec('work=9-10')])
+        audit, = cast(list[RangeAudit], plan['range_audits'])
+        self.assertEqual((audit['start_pc'], audit['end_pc'], audit['instruction_count']), (0x10, 0x90, 8))
+        self.assertEqual(audit['opcode_counts'],
+                         {'HGMMA': 1, 'QGMMA': 1, 'QMMA': 1, 'HMMA': 1, 'MUFU.EX2': 2, 'MUFU.RCP': 1})
+        self.assertEqual((len(audit['warnings']), plan['warning_count']), (1, 2))  # line 9 also snaps to line 10
+        preview = format_line_site_preview(plan)
+        self.assertIn('work [0x10, 0x90)  instructions=8', preview)
+        self.assertIn('MUFU.EX2=2', preview)
+        self.assertIn('only issue latency', preview)
+
+    def test_range_audit_async_issue_and_wait_families(self) -> None:
+        plan: dict[str, object] = {'sites': [
+            {'name': 'work', 'phase': 'start', 'original_pc': 0},
+            {'name': 'work', 'phase': 'end', 'original_pc': 32},
+        ]}
+        for issue in ('HGMMA', 'QGMMA', 'UTMALDG.5D', 'UTMASTG.2D', 'UTMAREDG.4D.ADD',
+                      'UBLKCP.G.S', 'UBLKRED.G.S.ADD.F32.RN', 'LDGSTS.E'):
+            with self.subTest(issue=issue):
+                audit_site_ranges(plan, [SourceRow(0, issue, None, '', ())])
+                audit, = cast(list[RangeAudit], plan['range_audits'])
+                self.assertEqual(audit['opcode_counts'], {issue.partition('.')[0]: 1})
+                self.assertEqual(len(audit['warnings']), 1)
+        for wait in ('WARPGROUP.DEPBAR.LE', 'BAR.SYNC', 'BSYNC', 'WARPSYNC', 'SYNCS.PHASECHK.TRANS64.TRYWAIT',
+                     'DEPBAR.LE', 'LDGDEPBAR', 'MEMBAR.CTA', 'FENCE.VIEW.ASYNC.S', 'UCGABAR_WAIT', 'ACQBULK'):
+            with self.subTest(wait=wait):
+                audit_site_ranges(plan, [SourceRow(0, 'LDGSTS', None, '', ()), SourceRow(16, wait, None, '', ())])
+                audit, = cast(list[RangeAudit], plan['range_audits'])
+                key = wait if wait == 'WARPGROUP.DEPBAR.LE' else wait.partition('.')[0]
+                self.assertEqual(audit['opcode_counts'], {'LDGSTS': 1, key: 1})
+                self.assertEqual((audit['warnings'], plan['warning_count']), ([], 0))
+        audit_site_ranges(plan, [SourceRow(0, 'QMMA', None, '', ()), SourceRow(16, 'HMMA', None, '', ())])
+        self.assertEqual(plan['warning_count'], 0)
+
+    def test_range_audit_pairing_order_and_non_increasing_pcs(self) -> None:
+        markers = [('work', 'start', 64), ('outer', 'push', 0), ('work', 'start', 16), ('inner', 'push', 32),
+                   ('point', 'mark', 48), ('work', 'end', 48), ('', 'pop', 32), ('work', 'end', 64), ('', 'pop', 80)]
+        plan: dict[str, object] = {'sites': [{'name': name, 'phase': phase, 'original_pc': pc}
+                                              for name, phase, pc in markers]}
+        audit_site_ranges(plan, [SourceRow(pc, 'NOP', None, '', ()) for pc in range(0, 96, 16)])
+        audits = cast(list[RangeAudit], plan['range_audits'])
+        self.assertEqual([(audit['name'], audit['start_pc'], audit['end_pc'],
+                           audit['instruction_count'], audit['non_increasing']) for audit in audits],
+                         [('work', 64, 48, 0, True), ('inner', 32, 32, 0, True),
+                          ('work', 16, 64, 3, False), ('outer', 0, 80, 5, False)])
+        self.assertEqual(format_line_site_preview(plan).count('(non-increasing, empty)'), 2)
+
+    def test_sites_and_marked_dry_run_preview_original_sass(self) -> None:
+        listing = """
+.text.kernel:
+        //## File "kernel.cu", line 1
+        /*0000*/ MOV R0, RZ ;
+        //## File "kernel.cu", line 2
+        /*0010*/ LDGSTS.E [R0], [R2] ;
+        //## File "kernel.cu", line 3
+        /*0020*/ EXIT ;
+"""
+        marked_listing = listing.replace('/*0010*/ LDGSTS', '/*0010*/ PMTRIG 0x101 ;\n        /*0020*/ LDGSTS')
+        marked_listing = marked_listing.replace('/*0020*/ EXIT', '/*0030*/ PMTRIG 0x102 ;\n        /*0040*/ EXIT')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original, marked, sites = root / 'U.cubin', root / 'M.cubin', root / 'input.json'
+            original.touch()
+            marked.write_bytes(b'AIKET_SITE:1:start:copy\x00AIKET_SITE:2:end:copy\x00')
+            plan = {'kernel': 'kernel', 'sites': [{'meaning': 'copy named start', 'original_pc': 16},
+                                                  {'meaning': 'copy named end', 'original_pc': 32}],
+                    'range_audits': [], 'warning_count': 0}
+            sites.write_text(json.dumps(plan))
+            report = dict(original_slots=2, new_slots=4, original_register_count=4,
+                          candidate_register_count=4, warp_slab_bytes=64)
+            command = ['trace', '--kernel', 'kernel', '--cubin', str(original), '--dry-run', '--out-dir', directory]
+            with (mock.patch('aiket.__main__.optimize_standalone', return_value=report),
+                  mock.patch('aiket.__main__.line_info_listing', return_value=listing) as disassemble,
+                  redirect_stdout(StringIO()) as sites_output):
+                _run_subcommand([*command, '--sites', str(sites)])
+            disassemble.assert_called_once_with(original)
+            self.assertEqual(json.loads(sites.read_text())['range_audits'], [])
+            self.assertIn('copy [0x10, 0x20)  instructions=1  LDGSTS=1', sites_output.getvalue())
+            self.assertIn('only issue latency', sites_output.getvalue())
+
+            with (mock.patch('aiket.__main__.optimize_standalone', return_value=report),
+                  mock.patch('aiket.match.Cubin.parse'),
+                  mock.patch('aiket.match.line_info_listing', side_effect=[listing, marked_listing]),
+                  redirect_stdout(StringIO()) as marked_output):
+                _run_subcommand([*command, '--marked', str(marked)])
+            sites_summary = sites_output.getvalue().split('Static SASS ranges', 1)[1].split('\nSpliced', 1)[0]
+            marked_summary = marked_output.getvalue().split('Static SASS ranges', 1)[1].split('\nSpliced', 1)[0]
+            self.assertEqual(sites_summary, marked_summary)
+            self.assertEqual(json.loads((root / 'sites.json').read_text())['warning_count'], 1)
+
     def test_parse_range_and_point_specs(self) -> None:
         r1 = parse_range_spec('softmax=tiled_softmax.cu:24-31')
         self.assertEqual((r1.name, r1.file_hint, r1.start_line, r1.end_line, r1.start_occ, r1.end_occ),
