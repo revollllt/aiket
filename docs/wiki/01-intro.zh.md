@@ -55,17 +55,17 @@
 
 1. **编译器优化被硬生生打断**：为了保证你的计时点不被乱序移动，源码宏必须包含 `asm volatile` 屏障。编译器（`ptxas`）看到这道墙后，不能再把屏障前后的访存和计算交错隐藏延迟。
 2. **寄存器压力上升甚至溢出（Spill）**：每个插桩点都要保存时间戳、事件 ID、写缓冲区地址，多占几个通用寄存器（GPR）就可能突破硬件配额（例如 H100 上 `168` 或 `240` 个寄存器），迫使编译器把寄存器溢写到慢速 Local Memory（栈溢出），直接改变内核原有的执行形态。
-3. **全局时钟量化台阶**：如果在每个记录点都直接读 GPU 全局时钟 `SR_GLOBALTIMERLO`，在 Hopper（SM90）上该计数器的硬件步进粒度是 **`32 ns`**。对于 `softmax_exp` 这样只有 `116 ns` 的微阶段，时间读数会被粗糙地量化为 `96 ns` / `128 ns`，误差高达 20% 以上。
+3. **全局时钟量化台阶**：如果在每个记录点都直接读 GPU 全局时钟 `SR_GLOBALTIMERLO`，在 Hopper（SM90）上该计数器的硬件步进粒度是 **`32 ns`**。对于 `softmax_exp` 这样只有 `~190 ns` 的微阶段，时间读数会被粗糙地量化为 `192 ns` / `224 ns`，带来明显的台阶量化误差。
 
-我们在同一张 **NVIDIA H100 80GB HBM3（132 个 SM）** 上，对生产级 **FlashAttention-3 Forward**（`B=1, S=4096, H=64, D=128`, Causal BF16，覆盖全部 12 个 warp = `1,584` 个活跃 warp）做了完全同口径的对照实测：
+我们在 **NVIDIA H100 80GB HBM3（132 个 SM）** 上，对生产级 **FlashAttention-3 Forward**（`B=1, S=4096, H=64, D=128`, Causal BF16，覆盖全部 12 个 warp = `1,584` 个活跃 warp）做了实测对比（Stock `U` 为 30 次热身 CUPTI 中位数，AIKET 为同轮热身单次采集的 GPU `clock_bounds.kernel_span_ns`，Official IKET 为源码插宏 `M.cubin` 的对照采集，两者阶段划分边界不同）：
 
-| 方案 | 构建与工作流 | GPR / Spill | 时间戳分辨率 | H100 内核耗时 | 相对原版 `U` 开销 |
+| 方案 | 构建与工作流 | GPR / Spill | 时间戳分辨率 | H100 内核耗时 | 相对原版 `U` |
 | :--- | :--- | :---: | :---: | ---: | ---: |
-| **原版 `U`**（CUPTI 基准） | 未修改的 `U.cubin` | `168` / `0 B` | — | `393.8 µs` | `0.0%` |
-| **AIKET**（standalone） | 零源码改动，单份 `U.cubin` | `168 → 168 (+0)` / `0 B` | `~0.57 ns`（1 个 SM 周期） | **`417.2 µs`** | **`+5.9%`** |
-| **Official IKET** | 源码插宏重编 `M.cubin` + 两遍 `run-iket` | `168` / `0 B`（`+208` 条指令槽） | `32 ns`（`globaltimer` 台阶） | **`469.4 µs`** | **`+19.2%`**（扰动为 AIKET 的 `3.2×`） |
+| **原版 `U`**（CUPTI 中位数） | 未修改的 `U.cubin` | `168` / `0 B` | — | `394.4 µs` | `0.0%` |
+| **AIKET**（standalone span） | 零源码改动，单份 `U.cubin` | `168 → 168 (+0)` / `0 B` | `~0.60 ns`（1 个 SM 周期） | **`409.9 µs`** | **`+3.9%`** |
+| **Official IKET**（参考采集） | 源码插宏重编 `M.cubin` + 两遍 `run-iket` | `168` / `0 B`（`+208` 条指令槽） | `32 ns`（`globaltimer` 台阶） | **`469.4 µs`** | **`+19.0%`** |
 
-下面这张实测对比图把同一个 CTA 执行 16 个 causal Q-tile 的时间轴放在完全相同的 `0..476 µs` 横轴上，能一眼看出差异：
+下面这张实测对比图把两份采集的代表 CTA（AIKET `SM71 CTA #33` 15 个动态 causal tile；Official IKET `SM87 CTA #35` 16 个 tile）放在完全相同的 `0..476 µs` 横轴上，能一眼看出扰动与分辨率差异：
 
 ![AIKET 与 Official IKET 在 H100 FlashAttention-3 上的同口径对比](../images/aiket_vs_iket_fa3_h100.png)
 

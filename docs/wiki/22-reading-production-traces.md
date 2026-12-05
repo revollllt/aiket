@@ -23,40 +23,40 @@ Let's apply these four steps to four real production LLM kernels in this reposit
 
 ## 22.2 Case 1: H100 FlashAttention-3 Forward (`H=64, D=128`, Causal BF16)
 
-A canonical Llama-3 70B / Qwen-72B prefill shape (`B=1, S=4096, H=64, D=128`, 2,048 dynamic causal Q-tiles saturating all 132 H100 SMs, 12 warps per CTA = 1,584 active warps). AIKET captured all 6 phases with **`GPR 168 → 168 (+0)`, `Unmatched = 0`, `max_abs_diff = 0.0`** (whole-kernel latency `417.2 µs` vs. Stock `U` `393.8 µs`, only `+5.9%`):
+A canonical Llama-3 70B / Qwen-72B prefill shape (`B=1, S=4096, H=64, D=128`, 2,048 dynamic causal Q-tiles saturating all 132 H100 SMs, 12 warps per CTA = 1,584 active warps). AIKET captured all 5 statically audited phases with **`GPR 168 → 168 (+0)`, `Unmatched = 0`, `max_abs_diff = 0.0`** (single-capture GPU kernel span `409.9 µs` vs. Stock `U` 30-iter CUPTI median `394.4 µs`, `+3.9%`; `Effective SM clock = 1679.7 MHz`, with per-phase cycle-vs-ns median internal agreement within `≤ 0.34%`):
 
 ![H100 FlashAttention-3 Forward All-12-Warp Timeline](../images/trace_fa3_fwd_h100.png)
 
 Three textbook microarchitectural phenomena jump off the screen:
 
-1. **Producer warpgroup (`WG0 W0–W3`) structure**: After executing `USETMAXREG.DEALLOC 24` (Chapter 12) to shed registers, `W1–W3` exit early (leaving `W1–W3` nearly blank), leaving **`W0` alone dedicated to issuing async TMA K/V loads** (slate-blue bars, median `1,327 ns`).
-2. **Variable lengths across 16 dynamic causal Q-tiles**: Sixteen magenta vertical bands (`final_rescale`, median `938 ns`) are clearly visible, each marking a Q-tile completing `1/L` normalization and TMA-O writeback; because of the causal mask, KV block counts vary dynamically per Q-tile, producing widely varying tile durations.
-3. **Clean 2-WG ping-pong staggering (bottom zoom `180..189 µs`)**: While `WG1` (`W4–W7`) runs `softmax_max` (purple `199 ns`) + `softmax_exp` (orange `116 ns`) + `pv_wait_rescale` (blue `491 ns`), `WG2` (`W8–W11`) executes `qk_pv_wgmma` on Tensor Cores (teal `566 ns`); on the next beat they swap roles cleanly. Meanwhile, right after Tile #5's pink `final_rescale` finishes around `184.8 µs`, `W0` launches TMA K/V prefetch for Tile #6 around `186 µs`.
+1. **Producer warpgroup (`WG0 W0–W3`) structure**: After executing `USETMAXREG.DEALLOC 24` (Chapter 12) to shed registers, `W1–W3` exit early (leaving `W1–W3` nearly blank), leaving **`W0` alone dedicated to issuing async TMA K/V loads** (slate-blue bars, median `1,310 ns` / `2,200 cyc`, anchored inside Lane-0-only blocks to avoid `W0` sub-warp divergence).
+2. **Variable lengths across dynamic causal Q-tiles**: Representative CTA `#33` (`SM71`) clearly shows 15 magenta vertical bands (`final_rescale`, launch-wide p50 `862 ns` / `1,443 cyc`), each marking a Q-tile completing `1/L` normalization and TMA-O writeback; because of the causal mask, KV block counts vary dynamically per Q-tile, producing widely varying tile durations.
+3. **Clean 2-WG ping-pong staggering and cross-barrier `MUFU.EX2` pipelining (bottom zoom `175.0..184.8 µs`)**: In clean `U.cubin`, `nvcc` software-pipelines the 66 steady-state `MUFU.EX2` instructions across `WARPGROUP.DEPBAR.LE` (`13` inside `softmax_max_early_exp`, orange `302 ns` / `508 cyc ≥ 104` floor; `53` inside `pv_wait_exp_rescale`, blue `484 ns` / `814 cyc ≥ 424` floor). While `WG1` (`W4–W7`) runs those two softmax/rescale phases, `WG2` (`W8–W11`) executes `qk_pv_wgmma` on Tensor Cores (teal `556 ns` / `933 cyc`), swapping roles cleanly on the next beat. Right after Tile #4's pink `final_rescale` finishes around `180.3 µs`, `W0` launches TMA K/V prefetch for Tile #5 around `181.4 µs`.
 
 ---
 
 ## 22.3 Case 2: H100 FlashMLA Dense Decode (`B=32, Q=1, H=128, KV=8192`)
 
-A typical DeepSeek-V3/R1 serving decode batch (4,096 64-token KV blocks saturating 132 H100 SMs, 8 warps per CTA = `WG0 W0–W3` + `WG1 W4–W7`). AIKET captured 128,000 fine-grained intervals at **`GPR 240 → 240 (+0)`, `+4.7%` overhead (`130.3 µs` vs. `124.5 µs`), `Unmatched = 0`**:
+A typical DeepSeek-V3/R1 serving decode batch (4,096 64-token KV blocks saturating 132 H100 SMs, 8 warps per CTA = `WG0 W0–W3` + `WG1 W4–W7`). AIKET captured 128,000 fine-grained intervals at **`GPR 240 → 240 (+0)`, `+3.5%` (`128.5 µs` GPU span vs. `124.1 µs` Stock `U` CUPTI), `Unmatched = 0`, `Effective SM clock = 1756.1 MHz`**:
 
 ![H100 FlashMLA Dense All-8-Warp Timeline](../images/trace_flashmla_dense_h100.png)
 
-The bottom representative-CTA zoom (`111.5..125.8 µs`, final 3 KV iterations + epilogue) shows:
-- **Tight dual-WG steady-state cadence**: This representative CTA runs 31 KV rounds (`~3.6 µs` each). Both `WG0` and `WG1` cycle through `QK WGMMA` (`1.82 / 2.04 µs`) → `softmax_max` (`233 / 230 ns`) → `softmax_exp` (`205 / 293 ns`) → `PV WGMMA + rescale` (blue, `1.07 / 0.71 µs`), with `WG1`'s `softmax_exp` overlapping `WG0`'s `PV WGMMA + rescale` cleanly.
-- **Split-KV epilogue role divergence**: At `122.1 µs` both warpgroups enter `final_rescale` (magenta; launch-wide p50 is `866 ns`). In the shown representative CTA, `WG1` finishes register normalization in ~`862 ns`, while `WG0 W0–W1` additionally handle split-KV partial output and LSE writeback, lasting ~`3.23 µs`.
+The bottom representative-CTA `(1,0,54)` zoom (`110.5..124.7 µs`, final 3 KV iterations + epilogue) shows:
+- **Tight dual-WG steady-state cadence**: This representative CTA runs 31 KV rounds (`~3.6 µs` each). Both `WG0` and `WG1` cycle through `QK WGMMA` (`1.84 / 2.14 µs`) → `softmax_max` (`185 / 247 ns`) → `softmax_exp` (`193 / 236 ns`, `339 / 416 cyc`, both passing the `34 × 8 = 272 cyc` H100 SFU floor) → `PV WGMMA` (blue, `395 / 647 ns`), with `WG1`'s `softmax_exp` overlapping `WG0`'s `PV WGMMA` and barrier sync cleanly.
+- **Split-KV epilogue role divergence**: At `120.6 µs` both warpgroups enter `final_rescale` (magenta; launch-wide p50 is `1,351 ns`). In the shown representative CTA, `WG1` finishes register normalization in ~`0.98 µs`, while `WG0 W0–W1` additionally handle split-KV partial output and LSE writeback, lasting ~`3.76 µs`.
 
 ---
 
 ## 22.4 Case 3: H100 FlashMLA Sparse FP8 (`B=16, Q=1, S=32768, top-k=2048`)
 
-DeepSeek-V3.2 `2×1`-Cluster sparse FP8 decode kernel (132 SMs × 12 warps = 1,584 warps, `GPR 168 → 168 (+0)`, `+2.9%` overhead `35.3 µs` vs. `34.3 µs`, `Unmatched = 0`):
+DeepSeek-V3.2 `2×1`-Cluster sparse FP8 decode kernel (132 SMs × 12 warps = 1,584 warps, `GPR 168 → 168 (+0)`, single-capture GPU span `35.2 µs` vs. `34.4 µs` Stock `U` CUPTI median `+2.6%`, `Unmatched = 0`, `Effective SM clock = 1811.5 MHz`, per-phase cycle-vs-ns median internal agreement within `≤ 0.33%`):
 
 ![H100 FlashMLA Sparse FP8 All-12-Warp Timeline](../images/trace_flashmla_sparse_h100.png)
 
 This trace is a textbook illustration of **forming a primary bottleneck hypothesis quickly**:
-- **`WG2` (`W8–W11`) `wg2_prepare_kv` runs back to back**: Slate-blue `wg2_prepare_kv` blocks (FP8 sparse-index gather + dequantization) tile continuously at a median of `2.56 µs` per block, dominating almost the entire iteration cadence.
-- **`WG0` (`W0–W3`) and `WG1` (`W4–W7`) show wide gray gaps**: `WG0`'s marked phases (`QK 709 ns` + `max 175 ns` + `exp 289 ns` + `PV 275 ns`) sum to ~`1.45 µs`, leaving roughly **`1.1 µs`** of gap per round around `bar_k_local_ready`; `WG1` spends only ~`511 ns` in `peer_pv`, with the remaining ~79% in unmarked gaps.
-- **Actionable optimization hypothesis**: Combined with the source-level producer-consumer dependency where `WG0`/`WG1` wait on `WG2` for KV data, this timeline pins `WG2`'s FP8 gather/dequant path (alongside the trailing `3.31 µs` split-KV `final_rescale`) as the **highest-leverage optimization candidate** for this workload—far more promising than micro-tuning `WG0` softmax or `WG1` PV first (net speedup must still be confirmed via matched A/B benchmarks).
+- **`WG2` (`W8–W11`) `wg2_prepare_kv` runs back to back**: Slate-blue `wg2_prepare_kv` blocks (from the 6 `LDG.E.128` sparse gathers through FP8 dequantization and SMEM write) tile continuously at a median of `2.64 µs` per block, dominating almost the entire iteration cadence.
+- **`WG0` (`W0–W3`) and `WG1` (`W4–W7`) show wide gray gaps**: `WG0`'s marked phase medians (`QK 707 ns` + `max 185 ns` + `exp 191 ns` [`346 cyc ≥ 272` floor] + `PV 343 ns`) sum to ~`1.43 µs`, leaving an estimated **`~1.2 µs`** unmarked gap against `WG2`'s cadence (consistent with waiting on `bar_k_local_ready`); `WG1`'s marked `peer_pv` takes ~`506 ns`, with the remaining ~81% falling in unmarked gaps.
+- **Actionable optimization hypothesis**: Combined with the source-level producer-consumer dependency where `WG0`/`WG1` wait on `WG2` for KV data, this timeline pins `WG2`'s FP8 gather/dequant path (alongside the trailing `3.46 / 2.55 µs` split-KV `final_rescale`) as the **highest-leverage optimization candidate** for this workload—far more promising than micro-tuning `WG0` softmax or `WG1` PV first (net speedup must still be confirmed via matched A/B benchmarks).
 
 ---
 
@@ -103,6 +103,8 @@ Once GPU capture finishes, cross-check each phase's measured `p50_cycles` (from 
   2. **Wrong `@OCC` region**: a source line split into multiple unrolled/inlined regions and the selected one contains only scalar/address setup;
   3. **Issue measured instead of completion**: async Tensor Core / TMA instructions lack their matching `WARPGROUP.DEPBAR.LE` / barrier wait inside `[start_pc, end_pc)`;
   4. **SM clock-counter wrap or cycle-to-ns calibration error**: if raw `p50_cycles` is implausibly low, check whether an ultra-long span wrapped the 26-bit SM counter without `--sync` anchors; if `p50_cycles` is sound while converted `ns` looks off, inspect `effective_sm_clock_mhz`.
+
+> **Real H100 Audit Lessons (`MUFU.EX2` Pipelining & `BAR.SYNC.DEFER_BLOCKING`)**: Auditing our own H100 production traces immediately caught two subtle site-boundary pitfalls: (1) FA3 `U.cubin` software-pipelines its 66 `MUFU.EX2` ops across `WARPGROUP.DEPBAR.LE` as `13 + 53`; stopping `softmax_exp` at `DEPBAR` yielded only `~195 cyc` (violating `64 × 8 = 512 cyc`), exposing that `80%` of `exp2` actually lived in the downstream phase; (2) in FlashMLA Sparse, starting `wg1_peer_pv` right after `BAR.SYNC.DEFER_BLOCKING` (before the subsequent `LDS`) yielded a `2.74 µs` median, whereas moving the start past the `LDS` consumer yielded `506 ns`—consistent with `BAR.SYNC.DEFER_BLOCKING` deferring barrier blocking until the shared-memory access rather than stalling at the barrier PC itself.
 
 ---
 

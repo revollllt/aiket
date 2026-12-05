@@ -23,40 +23,40 @@
 
 ## 22.2 案例一：H100 FlashAttention-3 Forward（`H=64, D=128`, Causal BF16）
 
-这是 Llama-3 70B / Qwen-72B prefill 的典型形状（`B=1, S=4096, H=64, D=128`，2,048 个动态 causal Q-tile 铺满 H100 全部 132 个 SM，每 CTA 12 个 warp = 1,584 个活跃 warp）。AIKET 以 **`GPR 168 → 168 (+0)`、`Unmatched = 0`、`max_abs_diff = 0.0`** 录下了全部 6 个阶段（整次 kernel 耗时 `417.2 µs` vs. Stock `U` `393.8 µs`，仅 `+5.9%`）：
+这是 Llama-3 70B / Qwen-72B prefill 的典型形状（`B=1, S=4096, H=64, D=128`，2,048 个动态 causal Q-tile 铺满 H100 全部 132 个 SM，每 CTA 12 个 warp = 1,584 个活跃 warp）。AIKET 以 **`GPR 168 → 168 (+0)`、`Unmatched = 0`、`max_abs_diff = 0.0`** 录下了全部 5 个经静态指令审计校验的阶段（单次采集 GPU 全核跨度 `409.9 µs` vs. Stock `U` 30 次 CUPTI 中位数 `394.4 µs`，`+3.9%`；有效 SM 频率 `1679.7 MHz`，各阶段周期中位数与纳秒中位数的内部一致性偏差均 `≤ 0.34%`）：
 
 ![H100 FlashAttention-3 Forward 全 12 Warp 时间线](../images/trace_fa3_fwd_h100.png)
 
 用四步读图法立刻能看到三个教科书级微架构现象：
 
-1. **生产者班组（`WG0 W0–W3`）的真实形态**：`W1–W3` 在执行第 12 章讲过的 `USETMAXREG.DEALLOC 24` 释放寄存器后立刻提前退出（因此 `W1–W3` 几乎空白），只留下 **`W0` 单个 warp 专职发异步 TMA K/V 加载**（灰蓝色块，中位数 `1,327 ns`）；
-2. **16 个动态 Causal Q-Tile 的长短变化**：全图能清晰数出 16 条玫红色竖带（`final_rescale`，中位数 `938 ns`），每条竖带代表一个 Q-tile 完成 `1/L` 归一化与 TMA-O 写回；因为是 causal mask，不同 Q-tile 的 KV 块数随位置动态变化，持续长度差异显著；
-3. **2-WG Ping-Pong 完美错峰（看底部放大图 `180..189 µs`）**：当 `WG1`（`W4–W7`）正在做 `softmax_max`（紫色 `199 ns`）+ `softmax_exp`（橙色 `116 ns`）+ `pv_wait_rescale`（蓝色 `491 ns`）时，`WG2`（`W8–W11`）恰好正在 Tensor Core 上执行 `qk_pv_wgmma`（青色 `566 ns`）；下一拍两者精准互换角色。同时在 Tile #5 的粉色 `final_rescale` 于约 `184.8 µs` 结束后，约 `186 µs` 处 `W0` 开启下一轮 Tile #6 的 TMA K/V 预取。
+1. **生产者班组（`WG0 W0–W3`）的真实形态**：`W1–W3` 在执行第 12 章讲过的 `USETMAXREG.DEALLOC 24` 释放寄存器后立刻提前退出（因此 `W1–W3` 几乎空白），只留下 **`W0` 单个 warp 专职发异步 TMA K/V 加载**（灰蓝色块，中位数 `1,310 ns` / `2,200 cyc`，须落在 Lane-0 专属块内以避开 `W0` 子 warp 分叉）；
+2. **动态 Causal Q-Tile 的长短变化**：代表 CTA `#33`（`SM71`）清晰可见 15 条玫红色竖带（`final_rescale`，全采集 p50 `862 ns` / `1,443 cyc`），每条竖带代表一个 Q-tile 完成 `1/L` 归一化与 TMA-O 写回；因为是 causal mask，不同 Q-tile 的 KV 块数随位置动态变化，持续长度差异显著；
+3. **2-WG Ping-Pong 完美错峰与 `MUFU.EX2` 跨屏障流水（看底部放大图 `175.0..184.8 µs`）**：在干净 `U.cubin` 中，`nvcc` 将稳态循环的 `66` 条 `MUFU.EX2` 跨 `WARPGROUP.DEPBAR.LE` 软流水拆分（`13` 条落在 `softmax_max_early_exp`，橙色 `302 ns` / `508 cyc ≥ 104` 下界；`53` 条落在 `pv_wait_exp_rescale`，蓝色 `484 ns` / `814 cyc ≥ 424` 下界）。当 `WG1`（`W4–W7`）执行这两段 softmax/rescale 时，`WG2`（`W8–W11`）恰好在 Tensor Core 上执行 `qk_pv_wgmma`（青色 `556 ns` / `933 cyc`），下一拍精准互换角色；在 Tile #4 的粉色 `final_rescale` 于约 `180.3 µs` 结束后，约 `181.4 µs` 处 `W0` 开启下一轮 Tile #5 的 TMA K/V 预取。
 
 ---
 
 ## 22.3 案例二：H100 FlashMLA Dense Decode（`B=32, Q=1, H=128, KV=8192`）
 
-DeepSeek-V3/R1 解码服务典型 batch（4,096 个 64-token KV 块打满 132 个 H100 SM，每 CTA 8 个 warp = `WG0 W0–W3` + `WG1 W4–W7`）。AIKET 以 **`GPR 240 → 240 (+0)`、`+4.7%` 开销（`130.3 µs` vs. `124.5 µs`）、`Unmatched = 0`** 捕获了 128,000 个细粒度区间：
+DeepSeek-V3/R1 解码服务典型 batch（4,096 个 64-token KV 块打满 132 个 H100 SM，每 CTA 8 个 warp = `WG0 W0–W3` + `WG1 W4–W7`）。AIKET 以 **`GPR 240 → 240 (+0)`、`+3.5%`（`128.5 µs` GPU 跨度 vs. `124.1 µs` Stock `U` CUPTI）、`Unmatched = 0`、`Effective SM clock = 1756.1 MHz`** 捕获了 128,000 个细粒度区间：
 
 ![H100 FlashMLA Dense 全 8 Warp 时间线](../images/trace_flashmla_dense_h100.png)
 
-从底部代表 CTA 放大图（`111.5..125.8 µs`，最后 3 轮 KV 迭代 + epilogue）可以看到：
-- **双 WG 紧密协作的稳态节拍**：该代表 CTA 跑 31 轮 KV 块（每轮 `~3.6 µs`），`WG0` 与 `WG1` 各自执行 `QK WGMMA`（`1.82 / 2.04 µs`）→ `softmax_max`（`233 / 230 ns`）→ `softmax_exp`（`205 / 293 ns`）→ `PV WGMMA + rescale`（蓝色，`1.07 / 0.71 µs`），并且 `WG1` 的 `softmax_exp` 与 `WG0` 的 `PV WGMMA + rescale` 精准重叠；
-- **Split-KV Epilogue 角色分化**：最后 `122.1 µs` 进入 `final_rescale`（玫红色，全采集汇总 p50 为 `866 ns`），图示代表 CTA 中 `WG1` 约 `862 ns` 完成寄存器归一化，而图示 `WG0 W0–W1` 额外承担 split-KV 部分结果与 LSE 写回，持续约 `3.23 µs`。
+从底部代表 CTA `(1,0,54)` 放大图（`110.5..124.7 µs`，最后 3 轮 KV 迭代 + epilogue）可以看到：
+- **双 WG 紧密协作的稳态节拍**：该代表 CTA 跑 31 轮 KV 块（每轮 `~3.6 µs`），`WG0` 与 `WG1` 各自执行 `QK WGMMA`（`1.84 / 2.14 µs`）→ `softmax_max`（`185 / 247 ns`）→ `softmax_exp`（`193 / 236 ns`，`339 / 416 cyc`，均通过 `34 × 8 = 272 cyc` 的 H100 SFU 下界）→ `PV WGMMA`（蓝色，`395 / 647 ns`），并且 `WG1` 的 `softmax_exp` 与 `WG0` 的 `PV WGMMA` 及屏障同步精准重叠；
+- **Split-KV Epilogue 角色分化**：最后 `120.6 µs` 进入 `final_rescale`（玫红色，全采集汇总 p50 为 `1,351 ns`），图示代表 CTA 中 `WG1` 约 `0.98 µs` 完成寄存器归一化，而 `WG0 W0–W1` 额外承担 split-KV 部分结果与 LSE 写回，持续约 `3.76 µs`。
 
 ---
 
 ## 22.4 案例三：H100 FlashMLA Sparse FP8（`B=16, Q=1, S=32768, top-k=2048`）
 
-DeepSeek-V3.2 Cluster `2×1` 稀疏 FP8 解码内核（132 个 SM × 12 warp = 1,584 warps，`GPR 168 → 168 (+0)`，`+2.9%` 开销 `35.3 µs` vs. `34.3 µs`，`Unmatched = 0`）：
+DeepSeek-V3.2 Cluster `2×1` 稀疏 FP8 解码内核（132 个 SM × 12 warp = 1,584 warps，`GPR 168 → 168 (+0)`，单次采集 GPU 跨度 `35.2 µs` vs. `34.4 µs` Stock `U` CUPTI 中位数 `+2.6%`，`Unmatched = 0`，`Effective SM clock = 1811.5 MHz`，各阶段周期与纳秒中位数内部一致性偏差 `≤ 0.33%`）：
 
 ![H100 FlashMLA Sparse FP8 全 12 Warp 时间线](../images/trace_flashmla_sparse_h100.png)
 
 这张图是**「快速建立首要瓶颈假设」**的最佳教材：
-- **`WG2`（`W8–W11`）的 `wg2_prepare_kv` 连续铺满**：灰蓝色的 `wg2_prepare_kv`（FP8 稀疏索引 gather + 反量化）背靠背连着跑，每块中位数耗时 `2.56 µs`（覆盖了整轮节拍的大部分时间）；
-- **`WG0`（`W0–W3`）和 `WG1`（`W4–W7`）大片留灰**：`WG0` 已标记阶段（`QK 709 ns` + `max 175 ns` + `exp 289 ns` + `PV 275 ns`）合计约 `1.45 µs`，每轮在 `bar_k_local_ready` 附近留出约 **`1.1 µs`** 间隙；`WG1` 仅约 `511 ns` 处于 `peer_pv` 区间，其余约 79% 的时间位于未标记间隙中；
-- **优化假设落地**：结合源码里 `WG0`/`WG1` 等待 `WG2` 供给 KV 的生产者-消费者依赖，该图将 `WG2` 的 FP8 访存与反量化路径（以及收尾 `3.31 µs` 的 split-KV `final_rescale`）锁定为该 workload 的**首要优化候选**（比先微调 `WG0` softmax 或 `WG1` PV 的收益预期高得多；最终净收益仍以同口径 A/B 实测为准）。
+- **`WG2`（`W8–W11`）的 `wg2_prepare_kv` 连续铺满**：灰蓝色的 `wg2_prepare_kv`（从 6 条 `LDG.E.128` 稀疏 gather 到反量化写 SMEM）背靠背连着跑，每块中位数耗时 `2.64 µs`（覆盖了整轮节拍的大部分时间）；
+- **`WG0`（`W0–W3`）和 `WG1`（`W4–W7`）大片留灰**：`WG0` 已标记阶段中位数之和（`QK 707 ns` + `max 185 ns` + `exp 191 ns` [`346 cyc ≥ 272` 下界] + `PV 343 ns`）约 `1.43 µs`，与 `WG2` 节拍差出约 **`1.2 µs`** 的未标记间隙（与源码中等待 `bar_k_local_ready` 吻合）；`WG1` 已标记 `peer_pv` 约 `506 ns`，其余约 81% 位于未标记间隙中；
+- **优化假设落地**：结合源码里 `WG0`/`WG1` 等待 `WG2` 供给 KV 的生产者-消费者依赖，该图将 `WG2` 的 FP8 访存与反量化路径（以及收尾 `3.46 / 2.55 µs` 的 split-KV `final_rescale`）锁定为该 workload 的**首要优化候选**（比先微调 `WG0` softmax 或 `WG1` PV 的收益预期高得多；最终净收益仍以同口径 A/B 实测为准）。
 
 ---
 
@@ -103,6 +103,8 @@ Static SASS ranges [start_pc, end_pc)
   2. **选错 `@OCC` 区域**：同一源码行有多份展开/内联副本，实际圈住的只是少量标量或地址指令；
   3. **测成发射而非完成**：异步 Tensor Core / TMA 区间未把对应的 `WARPGROUP.DEPBAR.LE` / barrier wait 包进 `[start_pc, end_pc)`；
   4. **SM 周期计数器回绕或时钟换算异常**：若原始 `p50_cycles` 异常偏低，排查超长区间是否跨 26-bit SM 计数器回绕而缺少 `--sync` 锚点；若 `p50_cycles` 正常但折算出的 `ns` 异常，再排查 `effective_sm_clock_mhz` 校准斜率。
+
+> **真实 H100 审计教训（`MUFU.EX2` 拆分与 `BAR.SYNC.DEFER_BLOCKING`）**：在 H100 生产内核复核中，这套闭环直接揪出了两类肉眼极难发现的选点陷阱：(1) FA3 `U.cubin` 将 66 条 `MUFU.EX2` 跨 `WARPGROUP.DEPBAR.LE` 拆成 `13 + 53`，若把 `softmax_exp` 终点止于 `DEPBAR`，实测仅 `~195 cyc`（远低于 `64 × 8 = 512 cyc`），静态审计立即暴露出 `80%` 的 `exp2` 被归进了下游阶段；(2) 在 FlashMLA Sparse 中，把 `wg1_peer_pv` 起点紧贴 `BAR.SYNC.DEFER_BLOCKING` 之后（位于后续 `LDS` 之前）时，实测区间中位数高达 `2.74 µs`，把起点后移到 `LDS` 消费指令之后则降为 `506 ns`——这一现象与 `BAR.SYNC.DEFER_BLOCKING` 将屏障阻塞推迟到共享内存访存处生效的行为一致，提醒我们在该指令附近选点时务必核对同步生效位置。
 
 ---
 

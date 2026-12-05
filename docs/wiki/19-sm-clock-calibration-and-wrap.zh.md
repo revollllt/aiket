@@ -50,35 +50,36 @@ def s32_delta(reference: int, sample: int) -> int:
 
 同一个 SM 上，可能运行着几十个 warp，每个 warp 在 `INIT`、`SYNC`、`EXIT` 都会贡献 `(sm_clock, global_ns)` 锚点——合起来就是一条覆盖整个核函数生命周期的密集采样轨迹。
 
-打开 [aiket/calibration.py](../../aiket/calibration.py#L59-L152)，`AnchorCalibrator` 按 4 步完成校准建模：
+打开 [aiket/calibration.py](../../aiket/calibration.py#L61-L193)，`AnchorCalibrator` 按 4 步完成校准建模：
 
-### 第 1 步：去重排序与 32-bit 锚点解卷（`L75-L91`）
-按 `global_ns` 升序排列该 SM 的全部锚点；丢弃 `global_ns <= prev_gt` 的非单调重复项；相邻锚点用 `delta_sm = u32_delta(prev_sm & MASK32, anchor.sm_clock & MASK32)` 累加成非递减的绝对周期轴 `unwrapped = [(sm_abs, gt_ns), ...]`（当两个锚点共享同一 `sm_clock` 时 `delta_sm == 0`，相邻锚点间隔须 `< 2^32` 周期）。同时用 `setdefault` 记录每个原始 32-bit 值**首次出现**的绝对周期 `first_clock` 并排序 `raw_clocks`，为后续二分查找做准备。
+### 第 1 步：去重排序、防偏斜回绕与 32-bit 锚点解卷（`L93-L112`）
+按 `(global_ns, sm_clock)` 升序排列该 SM 的全部锚点；丢弃 `delta_gt <= 0` 的重复项，并且当相邻 `globaltimer` 跨度较短（`delta_gt < HALF32 * MIN_NS_PER_CYCLE`）而跨 warp 偏斜导致 `s32_delta(prev_sm, anchor.sm_clock) <= 0` 时一并跳过，防止把微小乱序误判成一整圈 `2^32` 回绕。其余相邻锚点用 `u32_delta(prev_sm, anchor.sm_clock)` 累加成单调递增的绝对周期轴 `unwrapped = [(sm_abs, gt_ns), ...]`（相邻锚点间隔须 `< 2^32` 周期）。同时用 `setdefault` 记录每个原始 32-bit 值**首次出现**的绝对周期 `first_clock` 并排序 `raw_clocks`，为后续二分查找做准备。
 
-### 第 2 步：构造分段斜率与物理合法性过滤（`L93-L106`）
+### 第 2 步：构造分段斜率、跨度合并与单刻度量化限幅（`L114-L152`）
 相邻两个解卷后的锚点 `(sm0, gt0)`、`(sm1, gt1)` 构成一个 `CalibratedSegment`：
 
 $$\text{rate} = \frac{\text{gt}_1 - \text{gt}_0}{\text{sm}_1 - \text{sm}_0} \quad (\text{ns / cycle})$$
 
-为了防止两个紧挨着的锚点因为 `globaltimer` 量化步长抖动算出离谱斜率，AIKET 用物理边界 **`valid_rate(rate): 0.1 <= rate <= 5.0`**（对应 **200 MHz ~ 10 GHz** 的 SM 频率）做守门员：
-- 落在合法区间内的斜率记入 `measured_rates`；
-- 越界或零差分的退化段回退使用 `fallback_ns_per_cycle`（注意局限性：退化段从 `gt_start` 按 `fallback` 外推而下一段仍从观测 `gt_start` 重新起算，若 `fallback` 与该段实际 `delta_gt/delta_sm` 偏离很大，跨段边界可能出现倒跳甚至负时长，会被下游 `pftrace.py` 拒绝）。
+为了防止入口/出口紧挨着的 warp 锚点或密集 `32 ns` 刻度因 `SR_GLOBALTIMER` 硬件量化步长扭曲频率估计，AIKET 实施三层机制：
+- **物理边界过滤**：`valid_rate(rate): 0.1 <= rate <= 5.0`（对应 **200 MHz ~ 10 GHz** SM 频率）；合法相邻斜率记入 `measured_rates`，越界或零差分的退化段回退使用 `fallback_ns_per_cycle`；
+- **长跨度合并与周期加权中位数（`MIN_RATE_SPAN_NS = 1000`）**：对于 `delta_gt >= 1000 ns` 的长段直接独立采样（避免邻近入口/出口头锚点污染主体段）；较短的相邻段则向后累加合并，直到跨度达到 `min_span_ns = min(1000, total_gt_span)`（总跨度不足 `1000 ns` 的短内核合并为整条 SM 全跨度）。所有合法合并跨度 `rate_spans` 用 **`cycle_weighted_median()`**（按 SM 周期数加权的中位数）算出 `measured_ns_per_cycle`；
+- **单刻度量化段单向下调（`GLOBALTIMER_TICK_NS = 32`）**：若某段恰好只跨 1 个 `32 ns` 硬件刻度且其原始斜率高于 `measured_ns_per_cycle`，仅将其斜率**向下**替换为 `measured_ns_per_cycle`（绝不向上拉陡，也不改动多刻度有效段，从而既消除单刻度夸大、又不导致有效短区间塌缩为 `0 ns`）。
 
 在 `StandaloneScan.__init__()`（[decode.py:140-153](../../aiket/decode.py#L140-L153)）里，实现了**三级斜率回退**：
-1. 优先用本 SM 自己测得的相邻段斜率；
-2. 若某些 SM 存在退化段或单锚点，先取**「各 SM 有效段斜率中位数」的中位数**作为全 Launch 回退斜率，并重建这些 SM 的校准器；
-3. 若整个 Launch 都没有有效实测段，才退回名义默认频率 `DEFAULT_SM_CLOCK_MHZ = 1800.0`。
+1. 优先用本 SM 自己测得的 `measured_ns_per_cycle` 与分段斜率；
+2. 取全部存在有效 `measured_ns_per_cycle` 的 SM 的中位数作为全 Launch 回退斜率 `fallback`：当 `fallback != nominal` 时，所有段均有效（包括无分段的单锚点 SM）的校准器会直接就地更新 `cal.fallback_rate = fallback`，含退化段的 SM 则用 `fallback` 重建校准器；
+3. 若整个 Launch 都没有有效实测段，才退回调用方传入的 `sm_clock_mhz`（默认 `DEFAULT_SM_CLOCK_MHZ = 1800.0`）。
 
 > 顺带一提，[aiket/clock_sync.py](../../aiket/clock_sync.py)（调用 `calibration.py:calibrate_decoded_results()`）是另一条独立入口，用于对已解码的官方 IKET JSON 做离线校准：按每个 warp（`locIdx`）优先建独立 `AnchorCalibrator`，缺失时再回退到同 SM 校准器。
 
-### 第 3 步：任意 32-bit 采样解卷（`unwrap_sample`，`L119-L129`）
+### 第 3 步：任意 32-bit 采样解卷（`unwrap_sample`，`L159-L169`）
 - 如果调用方给了 `hint_unwrapped_sm`，直接 `hint + s32_delta(hint & MASK32, raw)`；
 - 否则在排好序的环形 `raw_clocks` 里做 `bisect_left`，只比对左右两个环形紧邻锚点，挑出 **`abs(s32_delta(c, raw))` 最小**（平手取更早的 `c`）的锚点作基准（注意若总跨度超过一圈 32-bit 且未传 `hint_unwrapped_sm`，`first_clock` 只保留首次出现值，重复 raw clock 会落到更早一圈）。
 
-### 第 4 步：分段线性插值与首尾外推（`unwrapped_to_ns`，`L131-L144`）
-- 若 `unwrapped_sm` 落在 `[first.sm_start, last.sm_end]` 内，用 `bisect_left(self.segment_ends, unwrapped_sm)` 在 $O(\log M)$ 时间内定位所属区间 `segment`，线性插值：
-  $$\text{ns} = \text{gt}_{\text{start}} + \operatorname{round}\!\bigl((\text{sm} - \text{sm}_{\text{start}}) \cdot \text{rate}\bigr)$$
-- 若落在首锚点之前，沿 `first` 段的斜率（若首段退化则为其回退斜率）以 `first.gt_start` 为原点外推；落在末锚点之后，沿 `last` 段的斜率以 **`last.gt_end`** 为原点外推；
+### 第 4 步：分段线性插值、单调钳制与首尾外推（`unwrapped_to_ns`，`L171-L185`）
+- 若 `unwrapped_sm` 落在 `[first.sm_start, last.sm_end)` 内，用 `bisect_right(self.segment_ends, unwrapped_sm)` 在 $O(\log M)$ 时间内定位所属区间 `segment`，线性插值并用 `min(segment.gt_end, ...)` 钳制上界（防止非法锚点对回退到 `fallback_ns_per_cycle` 时越过段末 `gt_end` 破坏跨段单调性）：
+  $$\text{ns} = \min\!\Bigl(\text{gt}_{\text{end}},\; \text{gt}_{\text{start}} + \operatorname{round}\!\bigl((\text{sm} - \text{sm}_{\text{start}}) \cdot \text{rate}\bigr)\Bigr)$$
+- 若落在首锚点之前，沿 `first` 段的斜率以 `first.gt_start` 为原点外推；落在末锚点及之后（含正好等于 `last.sm_end`），沿 `last` 段的斜率以 **`last.gt_end`** 为原点外推；
 - 若全 SM 仅 1 个锚点（无分段），以该锚点为原点按 `fallback_rate` 外推。
 
 ---

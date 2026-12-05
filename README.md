@@ -44,19 +44,21 @@ Works across **CUDA C++**, **CUTLASS / CuTe C++**, **Triton**, **CuTe DSL (Pytho
 
 ### AIKET vs. Official IKET on H100 FlashAttention-3 Forward
 
-Measured on **NVIDIA H100 80GB HBM3** (`132` SMs, CUDA 13.1) running Dao-AILab's production causal **FlashAttention-3 forward** kernel (`B=1, S=4096, H=64, D=128`, BF16 — Llama-3 70B / Qwen-72B prefill, all `12` warps/CTA = `1,584` active warps), tracing `tma_kv_load`, `qk_pv_wgmma`, `softmax_max`, `softmax_exp`, `pv_wait_rescale`, and `final_rescale` (`max_abs_diff = 0.0` vs. Stock `U`):
+Measured on **NVIDIA H100 80GB HBM3** (`132` SMs, CUDA 13.1) running Dao-AILab's production causal **FlashAttention-3 forward** kernel (`B=1, S=4096, H=64, D=128`, BF16 — Llama-3 70B / Qwen-72B prefill, all `12` warps/CTA = `1,584` active warps), tracing `tma_kv_load`, `qk_pv_wgmma`, `softmax_max_early_exp` (`13×MUFU.EX2`), `pv_wait_exp_rescale` (`53×MUFU.EX2`), and `final_rescale` (`max_abs_diff = 0.0` vs. Stock `U`):
 
-| Mode | Workflow | GPR / Spills | Resolution | H100 Duration | Overhead vs. Stock `U` |
+| Mode | Workflow | GPR / Spills | Resolution | H100 Duration | vs. Stock `U` |
 | :--- | :--- | :---: | :---: | ---: | ---: |
-| **Stock `U`** (CUPTI) | Unmodified `U.cubin` | `168` / `0 B` | — | `393.8 µs` | `0.0%` |
-| **AIKET** (standalone) | Zero source edits, single `U.cubin` | `168 → 168 (+0)` / `0 B` | `~0.57 ns` (1 SM cycle) | **`417.2 µs`** | **`+5.9%`** |
-| **Official IKET** | Source macros `M.cubin` + 2-pass `run-iket` | `168` / `0 B` (`+208` slots) | `32 ns` (`globaltimer`) | **`469.4 µs`** | **`+19.2%`** (`3.2×` AIKET) |
+| **Stock `U`** (CUPTI median) | Unmodified `U.cubin` | `168` / `0 B` | — | `394.4 µs` | `0.0%` |
+| **AIKET** (standalone span) | Zero source edits, single `U.cubin` | `168 → 168 (+0)` / `0 B` | `~0.60 ns` (1 SM cycle) | **`409.9 µs`** | **`+3.9%`** |
+| **Official IKET** (reference run) | Source macros `M.cubin` + 2-pass `run-iket` | `168` / `0 B` (`+208` slots) | `32 ns` (`globaltimer`) | **`469.4 µs`** | **`+19.0%`** |
+
+> *Measurement note:* Stock `U` (`394.4 µs`) is the warmed-up 30-iteration CUPTI median; AIKET (`409.9 µs`) is the single-capture on-GPU `clock_bounds.kernel_span_ns` from the same warmed-up H100 run; Official IKET (`469.4 µs`) is from the macro-instrumented `M.cubin` H100 run with Official IKET's phase boundaries (`softmax_max` / `softmax_exp` / `softmax_sum`).
 
 ![AIKET vs Official IKET on H100 FlashAttention-3 forward](docs/images/aiket_vs_iket_fa3_h100.png)
 
 ### More Live All-Warp Production Traces
 
-| H100 FlashMLA Dense (`B=32, H=128, KV=8192`, `+4.7%`, `240 → 240` GPR) | H100 FlashMLA Sparse FP8 (`B=16, S=32768, top-k=2048`, `+2.9%`, `168 → 168` GPR) |
+| H100 FlashMLA Dense (`B=32, H=128, KV=8192`, `+3.5%` span, `240 → 240` GPR) | H100 FlashMLA Sparse FP8 (`B=16, S=32768, top-k=2048`, `+2.6%` span, `168 → 168` GPR) |
 | :---: | :---: |
 | [![H100 FlashMLA Dense timeline](docs/images/trace_flashmla_dense_h100.png)](docs/images/trace_flashmla_dense_h100.png) | [![H100 FlashMLA Sparse FP8 timeline](docs/images/trace_flashmla_sparse_h100.png)](docs/images/trace_flashmla_sparse_h100.png) |
 

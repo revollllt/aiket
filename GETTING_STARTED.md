@@ -414,9 +414,9 @@ on H100 (SM90), and the Kimi KDA Triton kernel ran on RTX PRO 6000D (SM120).
 All three H100 examples below were captured live on an **NVIDIA H100 80GB HBM3**
 (132 SMs, CUDA 13.1) using realistic LLM serving/prefill workloads that saturate
 all **132 SMs** and profile **every warp** (producer and consumer) with
-fine-grained `QK`, `softmax_max`, `softmax_exp`, `PV`, and `final_rescale`
-phases—at `+0` GPRs, `0` unmatched events, `0` overflow warps, and `0.0` max
-numerical error against unmodified Stock `U`.
+fine-grained `QK`, `softmax` (split or combined per compiler schedule), `PV`,
+and `final_rescale` phases—at `+0` GPRs, `0` unmatched events, `0` overflow
+warps, and `0.0` max numerical error against unmodified Stock `U`.
 
 #### 1. FlashAttention-3 Forward (`B=1, S=4096, H=64, D=128`, Causal BF16, All 12 Warps + Official IKET Comparison)
 
@@ -439,40 +439,42 @@ python3 -m aiket profile \
 Actual terminal output:
 
 ```text
-{"backend": "standalone", "original_slots": 3216, "new_slots": 3384,
+{"backend": "standalone", "original_slots": 3216, "new_slots": 3320,
  "original_register_count": 168, "candidate_register_count": 168, "warp_slab_bytes": 32800}
 AIKET Standalone Trace Summary
 ==============================================================================
 Kernel         : _ZN7cutlass13device_kernelIN5flash11enable_sm90INS1_16FlashAttnFwdSm90INS1_...
-Active warps   : 1584   Anchored SMs : 132   Effective SM clock : 1744.93 MHz
-Events / Ranges: 2127872 / 1063936   Unmatched : 0   Overflow warps : 0
+Active warps   : 1584   Anchored SMs : 132   Effective SM clock : 1679.69 MHz
+Events / Ranges: 1617920 / 808960   Unmatched : 0   Overflow warps : 0
 
 Phase Latencies (calibrated SM clock -> ns)
 Phase                      Count        Min        p50        p95        Max   p50 cyc
 --------------------------------------------------------------------------------------
-tma_kv_load                31744     116 ns    1327 ns    1451 ns    6969 ns      2226
-final_rescale              16384     626 ns     938 ns    1180 ns    1657 ns      1575
-qk_pv_wgmma               253952     395 ns     566 ns     706 ns    3690 ns       949
-pv_wait_rescale           253952     285 ns     491 ns     518 ns     614 ns       825
-softmax_max               253952     146 ns     199 ns     225 ns     387 ns       334
-softmax_exp               253952      89 ns     116 ns     155 ns     196 ns       195
+tma_kv_load                30720     116 ns    1310 ns    1479 ns    8105 ns      2200
+final_rescale              16384     422 ns     862 ns    1340 ns    1496 ns      1443
+qk_pv_wgmma               253952     370 ns     556 ns     748 ns    3159 ns       933
+pv_wait_exp_rescale       253952     286 ns     484 ns     514 ns     597 ns       814
+softmax_max_early_exp     253952     249 ns     302 ns     331 ns     513 ns       508
 
 Top 5 Slowest Instances
 Phase                    Duration   Cycles   SM CTA          Warp  Payload
 --------------------------------------------------------------------------
-tma_kv_load               6969 ns    11702   46 62,0,0          0        0
-tma_kv_load               6872 ns    11528   47 63,0,0          0        0
-tma_kv_load               6683 ns    11215  123 75,0,0          0        0
-tma_kv_load               6625 ns    11117   91 69,0,0          0        0
-tma_kv_load               6571 ns    11086   86 34,0,0          0        0
+tma_kv_load               8105 ns    13478  130 6,0,0           0        0
+tma_kv_load               7993 ns    13426   62 80,0,0          0        0
+tma_kv_load               7842 ns    13178  119 89,0,0          0        0
+tma_kv_load               7841 ns    13175  118 88,0,0          0        0
+tma_kv_load               7840 ns    13300   28 58,0,0          0        0
 ```
 
 Export the timeline with `aiket export fa3_out -o fa3.pftrace`.
-Across all 12 warps (`WG0 W0` TMA producer,
-`W1–W3` early-exit producer warps, and `WG1`/`WG2` ping-pong consumers), the
-trace captures all 16 causal persistent Q-tiles per CTA (`393.8 µs` Stock `U`
-CUPTI vs. `417.2 µs` AIKET, `+5.9%` overhead vs. `+19.2%` / `469.4 µs` for
-Official IKET on the exact same H100; see the
+Across all 12 warps (`WG0 W0` Lane-0 TMA producer,
+`W1–W3` early-exit producer warps, and `WG1`/`WG2` ping-pong consumers),
+`nvcc` software-pipelines the 66 `MUFU.EX2` instructions across
+`WARPGROUP.DEPBAR.LE` (`13` inside `softmax_max_early_exp`, `p50 = 508 cyc ≥ 104`
+floor, and `53` inside `pv_wait_exp_rescale`, `p50 = 814 cyc ≥ 424` floor).
+The trace captures all causal persistent Q-tiles (`394.4 µs` Stock `U`
+CUPTI median vs. `409.9 µs` AIKET GPU span, `+3.9%`, vs. `+19.0%` / `469.4 µs`
+for Official IKET on H100; see the
 [AIKET vs. Official IKET comparison](docs/images/aiket_vs_iket_fa3_h100.png) in
 [README.md](README.md)):
 
@@ -498,35 +500,37 @@ python3 -m aiket profile \
 Actual terminal output:
 
 ```text
-{"backend": "standalone", "original_slots": 7496, "new_slots": 7648,
+{"backend": "standalone", "original_slots": 7496, "new_slots": 7640,
  "original_register_count": 240, "candidate_register_count": 240, "warp_slab_bytes": 4128}
 AIKET Standalone Trace Summary
 ==============================================================================
 Kernel         : _ZN4sm906decode5dense28flash_fwd_splitkv_mla_kernelINS1_6TraitsIN7cutlass10...
-Active warps   : 1056   Anchored SMs : 132   Effective SM clock : 1721.45 MHz
+Active warps   : 1056   Anchored SMs : 132   Effective SM clock : 1756.08 MHz
 Events / Ranges: 256000 / 128000   Unmatched : 0   Overflow warps : 0
 
 Phase Latencies (calibrated SM clock -> ns)
 Phase                      Count        Min        p50        p95        Max   p50 cyc
 --------------------------------------------------------------------------------------
-wg1_qk_gemm                15616    1400 ns    2041 ns    2935 ns    4218 ns      3417
-wg0_qk_gemm                16128    1114 ns    1821 ns    2376 ns    3045 ns      3051
-wg0_pv_gemm                16128    1027 ns    1067 ns    1640 ns    2310 ns      1788
-final_rescale               1024     837 ns     866 ns    3266 ns    3358 ns      1452
-wg1_pv_gemm                15616     677 ns     706 ns     935 ns    1640 ns      1181
-wg1_softmax_exp            15616     211 ns     293 ns     304 ns     412 ns       490
-wg0_softmax_max            16128     119 ns     233 ns     347 ns     414 ns       390
-wg1_softmax_max            15616      82 ns     230 ns     380 ns    1245 ns       384
-wg0_softmax_exp            16128     192 ns     205 ns     270 ns     412 ns       344
+wg1_qk_gemm                15616    1345 ns    2144 ns    2945 ns    3901 ns      3762
+wg0_qk_gemm                16128    1101 ns    1835 ns    2418 ns    3431 ns      3220
+final_rescale               1024     961 ns    1351 ns    3845 ns    4149 ns      2377
+wg1_pv_gemm                15616     618 ns     647 ns     691 ns     838 ns      1137
+wg0_pv_gemm                16128     339 ns     395 ns     431 ns     636 ns       693
+wg1_softmax_max            15616     137 ns     247 ns     493 ns    1331 ns       433
+wg1_softmax_exp            15616     190 ns     236 ns     249 ns     393 ns       416
+wg0_softmax_exp            16128     174 ns     193 ns     242 ns     347 ns       339
+wg0_softmax_max            16128     117 ns     185 ns     324 ns     400 ns       324
 ```
 
-At `GPR=240->240 (+0)` (`124.5 µs` Stock `U` CUPTI vs. `130.3 µs` AIKET,
-`+4.7%` overhead, `out/lse max_abs_diff = 0.0`), the timeline exported with
-`aiket export flashmla_dense_out -o dense.pftrace` shows all 31 KV turns per CTA (`~3.6 µs/turn`),
-the fine-grained `QK` → `softmax_max` (`233 ns`) → `softmax_exp` (`205/293 ns`)
-→ `PV` overlap between `WG0` and `WG1`, and the split-KV `final_rescale`
-epilogue (`866 ns` on `WG1`, `3.23 µs` including partial-O/LSE writeback on
-`WG0 W0–W1`):
+At `GPR=240->240 (+0)` (`124.1 µs` Stock `U` CUPTI median vs. `128.5 µs` AIKET
+GPU span, `+3.5%`, `out/lse max_abs_diff = 0.0`, both `softmax_exp` stages
+passing the `34×8 = 272 cyc` H100 SFU floor at `339/416 cyc`), the timeline
+exported with `aiket export flashmla_dense_out -o dense.pftrace` shows the
+median CTA `(1,0,54)` executing 31 KV turns (`~3.6 µs/turn`), the fine-grained
+`QK` → `softmax_max` (`185/247 ns`) → `softmax_exp` (`193/236 ns`) → `PV`
+(`395/647 ns`) overlap between `WG0` and `WG1`, and the split-KV `final_rescale`
+epilogue (`1.35 µs` launch-wide p50, `~0.98 µs` on `WG1`, `~3.76 µs` including
+partial-O/LSE writeback on `WG0 W0–W1`):
 
 ![SM90 H100 FlashMLA dense intra-kernel trace timeline](docs/images/trace_flashmla_dense_h100.png)
 
@@ -556,31 +560,33 @@ Actual terminal output:
 AIKET Standalone Trace Summary
 ==============================================================================
 Kernel         : _ZN4sm906decode6sparse39flash_fwd_splitkv_mla_fp8_sparse_kernelINS1_14Kerne...
-Active warps   : 1584   Anchored SMs : 132   Effective SM clock : 1406.07 MHz
+Active warps   : 1584   Anchored SMs : 132   Effective SM clock : 1811.49 MHz
 Events / Ranges: 51200 / 25600   Unmatched : 0   Overflow warps : 0
 
 Phase Latencies (calibrated SM clock -> ns)
 Phase                      Count        Min        p50        p95        Max   p50 cyc
 --------------------------------------------------------------------------------------
-wg1_final_rescale            512    2549 ns    3326 ns    4312 ns    4723 ns      5981
-wg0_final_rescale            512    2838 ns    3300 ns    4464 ns    4752 ns      5962
-wg2_prepare_kv              4096    1929 ns    2561 ns    3086 ns    3762 ns      4629
-wg0_qk_gemm                 4096     683 ns     709 ns     736 ns     756 ns      1281
-wg1_peer_pv                 4096     450 ns     511 ns     543 ns     615 ns       925
-wg0_softmax_exp             4096     251 ns     289 ns     387 ns     469 ns       524
-wg0_pv_gemm                 4096     205 ns     275 ns     315 ns     355 ns       498
-wg0_softmax_max             4096     146 ns     175 ns     213 ns     288 ns       316
+wg0_final_rescale            512    3041 ns    3457 ns    4572 ns    5014 ns      6256
+wg2_prepare_kv              4096    1880 ns    2642 ns    3130 ns    3722 ns      4777
+wg1_final_rescale            512    2234 ns    2550 ns    3761 ns    4093 ns      4604
+wg0_qk_gemm                 4096     682 ns     707 ns     732 ns     757 ns      1280
+wg1_peer_pv                 4096     459 ns     506 ns     530 ns     574 ns       914
+wg0_pv_gemm                 4096     317 ns     343 ns     400 ns     534 ns       621
+wg0_softmax_exp             4096     179 ns     191 ns     254 ns     348 ns       346
+wg0_softmax_max             4096     155 ns     185 ns     217 ns     302 ns       335
 ```
 
-At `GPR=168->168 (+0)` (`34.3 µs` Stock `U` CUPTI vs. `35.3 µs` AIKET, `+2.9%`
-overhead, `Unmatched: 0`, `out/lse max_abs_diff = 0.0`), the all-12-warp
+At `GPR=168->168 (+0)` (`34.4 µs` Stock `U` CUPTI median vs. `35.2 µs` AIKET
+GPU span, `+2.6%`, `Unmatched: 0`, `out/lse max_abs_diff = 0.0`,
+`wg0_softmax_exp = 346 cyc ≥ 272` floor), the all-12-warp
 timeline exported with `aiket export flashmla_sparse_out -o sparse.pftrace`
-shows the throughput bottleneck: `WG2` FP8 gather
-+ dequantization (`2.56 µs/block`) runs saturated back-to-back, leaving `WG0`
-(`QK 709 ns` + `max 175 ns` + `exp 289 ns` + `PV 275 ns` = `1.45 µs/block`)
-stalled ~`1.1 µs/block` on `bar_k_local_ready` and `WG1` peer PV (`511 ns/block`)
-idle ~79% of each turn, followed by the `3.31 µs` split-KV `final_rescale`
-epilogue across `WG0` and `WG1`:
+highlights the primary bottleneck hypothesis: `WG2` FP8 gather
++ dequantization (`2.64 µs/block`) runs nearly back-to-back, whereas `WG0`'s
+marked phases (`QK 707 ns` + `max 185 ns` + `exp 191 ns` + `PV 343 ns` =
+`1.43 µs/block`) leave ~`1.2 µs/block` of unmarked gap (consistent with waiting
+on `bar_k_local_ready`) and `WG1`'s marked `peer_pv` (`506 ns/block`) accounts
+for ~19% of each turn (~81% unmarked gap), followed by the `3.46 / 2.55 µs`
+split-KV `final_rescale` epilogue across `WG0` and `WG1`:
 
 ![SM90 H100 FlashMLA sparse FP8 intra-kernel trace timeline](docs/images/trace_flashmla_sparse_h100.png)
 
