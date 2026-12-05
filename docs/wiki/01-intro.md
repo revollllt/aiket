@@ -110,7 +110,7 @@ Think of instrumenting an already-tuned Formula 1 car for telemetry:
 
 The **AI** in AIKET does *not* mean having an LLM hand-write placeholder SASS per kernel—generating ad-hoc machine code per kernel is slow and brittle, and one missed branch offset or scoreboard hazard crashes on silicon.
 
-Instead, AIKET follows a strict **Code-as-Policy** split (see [AGENTS.md](../../AGENTS.md) and [Chapter 14](14-agent-optimization-loop.md)):
+Instead, AIKET follows a strict **Code-as-Policy** split (see [AGENTS.md](../../AGENTS.md) and [Chapter 23](23-agent-optimization-loop.md)):
 - **Agents handle semantic discovery and edge cases**: reading source and disassembly to resolve observation boundaries, interpreting bottlenecks from `summary.json`, and proposing kernel optimizations.
 - **Deterministic code executes validated general rules**: liveness analysis, hazard checking, instruction encoding, branch relocation, and clock calibration all live in reusable `aiket/` modules guarded by pure-CPU unit tests.
 - **Explicit refusal when unsafe**: whenever AIKET encounters unmodeled indirect branches (such as `BRXU`/`JMX`) or external device calls, it fails fast rather than silently emitting a corrupt binary.

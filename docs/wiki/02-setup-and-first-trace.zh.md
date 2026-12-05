@@ -134,7 +134,7 @@ Spliced mla_trace_out/patched.cubin (mode=native_effects, slots=168->248, GPR=30
 
 看懂这几行输出就等于掌握了一半 AIKET：
 - **`GPR=30->30`**：插了 7 个记录点（含 3 个带 payload 的区间和 1 个单点），通用寄存器数量一点没涨。
-- **`Payload: UR4` 与 `UR4 -1`**：编译器在 `0x210` 处提前把循环计数器 `UR4`（即 `kv`）加了 1，所以 `0x180` 处直接读 `UR4`，而在 `0x660`、`0x730` 处 AIKET 自动记下「解码时减 1」，确保三段区间拿到的 `kv` 都是 `0..7`（详细原理见 [第 05 章](05-line-mapping-and-payloads.zh.md)）。
+- **`Payload: UR4` 与 `UR4 -1`**：编译器在 `0x210` 处提前把循环计数器 `UR4`（即 `kv`）加了 1，所以 `0x180` 处直接读 `UR4`，而在 `0x660`、`0x730` 处 AIKET 自动记下「解码时减 1」，确保三段区间拿到的 `kv` 都是 `0..7`（详细原理见 [第 06 章](06-macro-scan-and-loop-payloads.zh.md)）。
 
 ---
 
@@ -200,7 +200,7 @@ mla_trace_out/
 └── summary.json    # 仅 2–4 KB 的结构化摘要（phase_stats / top_slowest / median_cta）
 ```
 
-> 为什么默认不写全量明文事件 JSON？在 H100 FA3 200 万事件规模下，把每条事件展开成缩进 JSON 会膨胀到约 1 GB 文本、耗时 30 秒以上；而保留 `trace.bin` + `launch.json` + `patched.json` + 几 KB 的 `summary.json` 做到 **0 信息损失、体积缩小 24×–35×、后处理提速 17× 以上**（详见 [第 11 章](11-clock-calibration-and-pftrace.zh.md)）。
+> 为什么默认不写全量明文事件 JSON？在 H100 FA3 200 万事件规模下，把每条事件展开成缩进 JSON 会膨胀到约 1 GB 文本、耗时 30 秒以上；而保留 `trace.bin` + `launch.json` + `patched.json` + 几 KB 的 `summary.json` 做到 **0 信息损失、体积缩小 24×–35×、后处理提速 17× 以上**（详见 [第 20 章](20-compact-binary-pftrace-and-merge.zh.md)）。
 
 ---
 

@@ -41,7 +41,7 @@ aiket trace \
   -- python3 run_kda_decode.py
 ```
 
-运行时发生的事情（详见 [第 10 章](10-cupti-injection-and-cache.zh.md)）：CUPTI 在驱动加载 JIT 模块的瞬间截获原始 cubin 字节，调用 AIKET 现场完成行号解析与拼接，把补丁后的 cubin 缓存在 `~/.cache/aiket/spliced`，再无缝继续执行。第二次跑同一内核时直接命中缓存。
+运行时发生的事情（详见 [第 17 章](17-cupti-injection-and-cache.zh.md)）：CUPTI 在驱动加载 JIT 模块的瞬间截获原始 cubin 字节，调用 AIKET 现场完成行号解析与拼接，把补丁后的 cubin 缓存在 `~/.cache/aiket/spliced`，再无缝继续执行。第二次跑同一内核时直接命中缓存。
 
 ### 场景 B：离线 cubin + 行号范围
 
@@ -68,7 +68,7 @@ aiket trace \
 | `--sync` | `NAME=[FILE:]LINE[@OCC]` | 在 `LINE` 处插入中段 `(globaltimer64, sm_clock32)` 校准锚点（消耗 2 个槽位，适合超长/跨 26-bit wrap/DVFS 内核） |
 | `--payload` | `NAME=UR4` 或 `NAME=UR4-1` 或 `NAME=R12+0` | 为指定站点显式绑定 32-bit 寄存器 payload（支持常量加减偏移） |
 
-> 为什么会有 `@4`、`@3` 这种后缀？当编译器把一段循环展开成多份副本，或将一条 Python/CUDA 语句拆散调度到多个基本块时，同一行源码在反汇编里会出现多次。用 `--dry-run` 预览时，AIKET 会把所有候选区域（`@1=0x...`, `@2=0x...`）列出来，让你用 `@OCC` 精确指定目标区域（原理见 [第 04 章](04-cubin-and-lineinfo.zh.md)）。
+> 为什么会有 `@4`、`@3` 这种后缀？当编译器把一段循环展开成多份副本，或将一条 Python/CUDA 语句拆散调度到多个基本块时，同一行源码在反汇编里会出现多次。用 `--dry-run` 预览时，AIKET 会把所有候选区域（`@1=0x...`, `@2=0x...`）列出来，让你用 `@OCC` 精确指定目标区域（原理见 [第 05 章](05-lineinfo-and-occ-regions.zh.md)）。
 
 ---
 
@@ -161,11 +161,11 @@ __global__ void attention_kernel(/* ... */) {
 | **CUDA C++** | 方式 2（或方式 1） | 编译加 `-lineinfo`；离线 cubin 用 `--cubin`，内嵌在可执行文件/`.so` 里用 `--kernel` |
 | **CUTLASS / CuTe C++** | 方式 2 / 方式 1（已有宏用方式 3） | 本质仍是 `nvcc` 编译的 CUDA C++；模板深层内联或循环展开易产生多份 `@OCC` 区域，先用 `--dry-run` 核对落点；复杂 `cute` 坐标 payload 可用 `--payload` 或方式 3 双编译补绑 |
 | **Triton（Python）** | 方式 1（`--kernel` + `--range`/`--mark`） | Triton 默认带 `-lineinfo`，直接按 `.py` 行号追踪，CUPTI 自动拦截 JIT cubin |
-| **CuTe DSL（Python）** | 方式 1（`--kernel` + `--range`/`--mark`） | Python JIT 走 CUPTI 自动拦截；若需在 Python 侧显式替换（例如对接官方 IKET 后端），编译加 `--keep-cubin` 后用 [aiket/cute.py](../../aiket/cute.py) 的 `bind_transformed_cute()`（见 [第 10 章](10-cupti-injection-and-cache.zh.md)） |
+| **CuTe DSL（Python）** | 方式 1（`--kernel` + `--range`/`--mark`） | Python JIT 走 CUPTI 自动拦截；若需在 Python 侧显式替换（例如对接官方 IKET 后端），编译加 `--keep-cubin` 后用 [aiket/cute.py](../../aiket/cute.py) 的 `bind_transformed_cute()`（见 [第 18 章](18-jit-cuda-graph-and-cute.zh.md)） |
 | **TileLang（Python → CUDA）** | 方式 1（`--kernel` + `--range`/`--mark`） | 编译参数需确保开启 `-lineinfo`；先检查目标 cubin 的 `-lineinfo` 指向生成后的 CUDA 文件还是源码行，再用 `--dry-run` 确认起止 PC 后上卡采集 |
 
 ---
 
 ## 小结与下一章
 
-本章梳理了 AIKET 三种接入模式的用法、payload 捕获能力与适用边界。从下一章开始，我们正式掀开引擎盖，进入 Part 2——首先在 [04 Cubin ELF 结构与 `-lineinfo` 解析](04-cubin-and-lineinfo.zh.md) 中看看一个 `.cubin` 文件内部究竟长什么样，以及 AIKET 如何从二进制里准确读出内核代码段与源码行号表。
+本章梳理了 AIKET 三种接入模式的用法、payload 捕获能力与适用边界。从下一章开始，我们正式掀开引擎盖，进入 Part 2——首先在 [04 Cubin ELF 剖析、EIATTR 属性与内核参数追加](04-cubin-elf-and-params.zh.md) 中看看一个 `.cubin` 文件内部究竟长什么样，以及 AIKET 如何从二进制里准确读出内核代码段并安全追加隐藏追踪参数。

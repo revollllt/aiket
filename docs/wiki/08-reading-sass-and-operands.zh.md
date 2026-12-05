@@ -1,6 +1,6 @@
 # 08 读懂 NVIDIA SASS：128-bit 指令字、操作数与宽寄存器解码
 
-> 语言：**中文**（英文版待全书定稿后同步） | [目录首页](README.zh.md)
+> 语言：**中文** | [English](08-reading-sass-and-operands.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：零基础读懂 SM90 / SM120 的 NVIDIA SASS 汇编语法与四类寄存器文件（`R` / `UR` / `P` / `UP`），理解 AIKET 为什么把指令解码拆成「谓词/控制流投影」与「完整寄存器效应」两层，掌握宽寄存器与张量/TMA 操作数的真实展开宽度，并看懂静态解码器 `parse_listing()` 与 `--print-life-ranges` 原生生命表 `parse_life_listing()` 两条输入路径的取舍边界。
 >

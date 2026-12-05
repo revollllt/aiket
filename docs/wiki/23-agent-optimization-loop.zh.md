@@ -1,6 +1,6 @@
 # 23 Code-as-Policy：配合 Coding Agent 做自动化内核优化与规则沉淀闭环
 
-> 语言：**中文**（英文版待全书定稿后同步） | [目录首页](README.zh.md)
+> 语言：**中文** | [English](23-agent-optimization-loop.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：深入理解 AIKET 最核心的「Code-as-Policy」架构哲学——如何把 Coding Agent 的语义理解/探索能力与确定性 Python/C++ 规则引擎解耦协作，掌握面向 Agent 的三大低 Token 数据接口，跑通「优化业务算子」与「进化 AIKET 规则库」两条实战闭环，并牢记不造假、不硬编码、区分验证层级的五条工程铁律。
 >

@@ -1,6 +1,6 @@
 # 11 为什么「逻辑死 ≠ 物理可用」：OPEX 控制字、Scoreboard 6 号牌与异步 WGMMA 冒险
 
-> 语言：**中文**（英文版待全书定稿后同步） | [目录首页](README.zh.md)
+> 语言：**中文** | [English](11-opex-scoreboard-and-wgmma-hazards.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：彻底理解在异步发射的现代 GPU 上「逻辑死寄存器」为何仍可能是危险雷区，逐位解剖 SM90 / SM120 的 21-bit OPEX 调度控制字，掌握 AIKET 的四大硬件冒险模型——Scoreboard 6 组记分牌屏障（`SB0..SB5`）、异步 WGMMA `open`/`committed` 飞行窗口、极隐蔽的 `tensor_fence_uses()` 栅栏保护、以及无屏障异步加载与 `EXIT` 前未设读屏障的内存指令，最终看懂 `standalone.py` 的六路 `unavailable` 物理禁用并集。
 >

@@ -1,6 +1,6 @@
 # 17 零代码入侵的秘密：CUPTI C++ 注入器、参数追加改写与内容哈希自动缓存
 
-> 语言：**中文**（英文版待全书定稿后同步） | [目录首页](README.zh.md)
+> 语言：**中文** | [English](17-cupti-injection-and-cache.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：揭开 `aiket trace` / `aiket profile` 无需改动用户一行宿主代码即可拦截并替换 GPU 内核的底层机制——精读 `libaiket_inject.so` 的 CUPTI 回调链路、两套 CUDA 参数约定（`kernelParams` 与打包 `extra`）的透明追加改写、FNV-1a 内容哈希自动缓存与防递归 `fork`/`exec`，以及多 Rank / 多卡落盘流程。
 >

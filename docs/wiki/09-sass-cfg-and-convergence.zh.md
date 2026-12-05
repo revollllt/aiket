@@ -1,6 +1,6 @@
 # 09 SASS 控制流图（CFG）：分支、`BSSY`/`BSYNC`/`BREAK` 收敛栈与 `BRX`
 
-> 语言：**中文**（英文版待全书定稿后同步） | [目录首页](README.zh.md)
+> 语言：**中文** | [English](09-sass-cfg-and-convergence.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：理解如何把线性排列的 SASS 指令连接成保守完备的控制流图（CFG），掌握条件/无条件 `BRA`、`BRA.U`（统一谓词分支）、`.DIV` 发散分支、`EXIT`、`BRX` 间接跳表与内部子函数 `CALL.REL.NOINC`/`RET.REL.NODEC` 的连边规则，并彻底搞懂 GPU 独有的 `BSSY`/`BSYNC`/`BREAK` 显式收敛栈为何必须用**前向可达绑定数据流**追踪（以及如果偷懒按文本全局合并会怎样制造虚假死循环）。
 >

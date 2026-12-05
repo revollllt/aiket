@@ -1,6 +1,6 @@
 # 04 Cubin ELF64 结构、`.nv.info` 与常量参数区
 
-> 语言：**中文**（英文版待全书定稿后同步） | [目录首页](README.zh.md)
+> 语言：**中文** | [English](04-cubin-elf-and-params.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：彻底掀开 `.cubin` 文件的黑盒——理解 GPU 二进制里的五套坐标体系、ELF64 文件头与 CUDA ABI v7/v8 差异、`.nv.info`（`EIATTR`）二进制属性流、AIKET 如何在不重新编译的前提下往内核里「凭空追加」一个 64-bit `trace_buf` 参数，以及代码变长后调用方、`replace_text()` 与 `to_bytes()` 分别同步修补的全部 ELF 结构。
 >

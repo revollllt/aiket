@@ -1,6 +1,6 @@
 # 18 现代 AI 框架实战：Triton / DeepGEMM JIT、CUDA Graph 与 CuTe DSL 适配
 
-> 语言：**中文**（英文版待全书定稿后同步） | [目录首页](README.zh.md)
+> 语言：**中文** | [English](18-jit-cuda-graph-and-cute.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：理解 Triton / DeepGEMM 运行期 JIT 内核、CUDA Graph 静态图录制/回放，以及 CUTLASS CuTe DSL 主机 MLIR 内嵌二进制三大现代 AI 框架的加载机制，掌握 AIKET 为它们分别设计的三条精准介入通道（CUPTI 自动拼接、`include/aiket/graph.hpp` 图节点替换、以及 `aiket/cute.py` Host-only IR 替换）。
 >

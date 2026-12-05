@@ -1,6 +1,6 @@
 # 21 SM90（Hopper）与 SM120（Blackwell）微架构实测差异及新架构扩展指南
 
-> 语言：**中文**（英文版待全书定稿后同步） | [目录首页](README.zh.md)
+> 语言：**中文** | [English](21-sm90-vs-sm120-and-extending.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：系统梳理 AIKET 在 NVIDIA H100/H20（SM90）与 RTX 6000D（SM120）真卡上实证发现的六大编码、ABI、微架构冒险与工具链差异，理解为什么「`nvdisasm` 能反汇编通过 ≠ 真卡能安全跑通」，并掌握把 AIKET 扩展到下一代架构（如 SM100 / Blackwell B200）的 6 步验证清单。
 >

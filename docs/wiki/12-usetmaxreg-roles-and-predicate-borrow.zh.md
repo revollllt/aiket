@@ -1,6 +1,6 @@
 # 12 Hopper `USETMAXREG` Warp 角色配额、末尾保留 GPR 与全谓词借用
 
-> 语言：**中文**（英文版待全书定稿后同步） | [目录首页](README.zh.md)
+> 语言：**中文** | [English](12-usetmaxreg-roles-and-predicate-borrow.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：理解 Hopper（SM90）动态寄存器重分配（`USETMAXREG`）如何让同一内核里的不同 warpgroup 拥有截然不同的可用 GPR 上限，精读 `register_budgets()` 路径敏感有限状态机，搞懂 SM90/SM120 末尾 2 个硬件保留寄存器（`guaranteed_cap - 2`）的实证约束，并掌握 AIKET 在极端饱和点位依然保持 `+0 GPR` 的三大逃生阀——记分牌回收、7 谓词全活时的 `SEL`/`ISETP` 借用，以及不改变观测语义的 ±3 指令局部窗口微移。
 >
@@ -171,4 +171,4 @@ for r in rows:
 
 现在对每一个通过分析校验的站点 `pc`，我们手里都已经握着完全合法的 `r_clk`、`p_guard`、`sb_slot`、`ur_base_pair` 和 `ur_cursor_pair`（而任何无法满足物理与配额约束的站点均已 fail-closed 报错，绝不静默冒险）。下一步就是真正动手铸造机器码并把它们安全焊进 `.cubin`！
 
-下一部分 **Part 4（二进制拼接与重定位，第 13–16 章，即将编写）**将逐位拆解 128-bit SASS 编码、Standalone `INIT`/`EVENT`/`SYNC`/`EXIT`/`ring` 全套汇编探针、`BRA`/`CALL.REL`/`BRX` 重定位算例，以及官方 IKET 优化后端（当前分支可先参考旧版合并章节 [08-standalone-splicing.zh.md](08-standalone-splicing.zh.md) 与 [09-official-iket-backend.zh.md](09-official-iket-backend.zh.md)）。
+下一部分 **Part 4（二进制拼接与重定位，[第 13](13-encoding-128bit-sass.zh.md)–[16](16-official-iket-backend.zh.md) 章）**将逐位拆解 128-bit SASS 编码、Standalone `INIT`/`RECORD`/`SYNC`/`EXIT`/`ring` 全套汇编探针、`BRA`/`CALL.REL`/`BRX` 重定位算例，以及官方 IKET 优化后端。下一章直接从 [13 手搓 128-bit SM90 / SM120 SASS 机器码：`aiket/isa/emit.py` 编码器全解](13-encoding-128bit-sass.zh.md) 开干！

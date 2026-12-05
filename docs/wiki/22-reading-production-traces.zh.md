@@ -1,6 +1,6 @@
 # 22 实战案例拆解：像专家一样读懂 FA3 / FlashMLA / KDA 生产 Trace
 
-> 语言：**中文**（英文版待全书定稿后同步） | [目录首页](README.zh.md)
+> 语言：**中文** | [English](22-reading-production-traces.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：学会像 GPU 性能专家一样「看图说话」——结合仓库中 4 个真实生产 LLM 内核的实测时间线（H100 上的 FlashAttention-3、FlashMLA Dense、FlashMLA Sparse FP8，以及 SM120 上的 Kimi KDA Triton），掌握定位流水线错峰、生产者瓶颈、跨波次 HBM 读长尾、以及排查 `unmatched` / `overflow` 的完整实战方法，并用 Python 脚本自动量化空等气泡。
 >

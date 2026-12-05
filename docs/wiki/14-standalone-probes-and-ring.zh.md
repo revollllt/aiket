@@ -1,6 +1,6 @@
 # 14 Standalone 零原子无外部运行时探针：`INIT`、`RECORD`、`SYNC`、冷 `EXIT` 与环形缓冲
 
-> 语言：**中文**（英文版待全书定稿后同步） | [目录首页](README.zh.md)
+> 语言：**中文** | [English](14-standalone-probes-and-ring.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：完整掌握 AIKET Standalone 模式的 per-warp slab 二进制缓冲布局、`UR` 全局游标分配策略，逐指令拆解 `INIT`、`RECORD`（普通 / 64-bit 合并 / 零 payload 省略 / 借谓词）、内联 16 字节 `SYNC`、无条件与冷桩 `EXIT` 去重，以及无分支 3 指令 `ring` 环形缓冲防溢出机制。
 >

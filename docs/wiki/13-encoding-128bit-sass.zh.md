@@ -1,6 +1,6 @@
 # 13 手搓 128-bit SM90 / SM120 SASS 机器码：`aiket/isa/emit.py` 编码器全解
 
-> 语言：**中文**（英文版待全书定稿后同步） | [目录首页](README.zh.md)
+> 语言：**中文** | [English](13-encoding-128bit-sass.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：理解 AIKET 为何不经过 `ptxas` 重编译而直接拼装 128-bit SASS 机器字，逐位掌握 NVIDIA SM90 / SM120 机器字的三段布局，通览 `aiket/isa/emit.py` 中的全部 19 个最小完备编码器，以及 `ArchSpec` 抽象出的 SM90（Hopper）与 SM120（Blackwell）五大硬件编码与时序差异。
 >

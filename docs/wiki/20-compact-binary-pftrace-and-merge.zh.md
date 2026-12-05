@@ -1,6 +1,6 @@
 # 20 紧凑二进制存储、零依赖 Protobuf `.pftrace` 渲染与多卡合并
 
-> 语言：**中文**（英文版待全书定稿后同步） | [目录首页](README.zh.md)
+> 语言：**中文** | [English](20-compact-binary-pftrace-and-merge.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：理解 AIKET 为何以紧凑二进制 `trace.bin` + 轻量 `summary.json` 取代庞大的全量事件 JSON，精读 `StandaloneScan` 的 `mmap` 两遍扫描与 `ring` 环绕展开算法，掌握仅靠 Python 标准库 18 行代码手搓 Perfetto Protobuf `.pftrace` 编码器与交叉区间 LIFO 自动分道算法，以及 `aiket.load_trace()` / `aiket show` / `aiket merge` 的协作架构。
 >

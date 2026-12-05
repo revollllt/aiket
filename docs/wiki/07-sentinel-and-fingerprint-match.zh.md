@@ -1,6 +1,6 @@
 # 07 双编译 `pmevent.mask` 哨兵与 `U <-> M` 上下文指纹匹配
 
-> 语言：**中文**（英文版待全书定稿后同步） | [目录首页](README.zh.md)
+> 语言：**中文** | [English](07-sentinel-and-fingerprint-match.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：理解单编译 `-lineinfo` 推断何时到达边界，掌握最小双编译配方（`U.cubin` + `M.cubin`）与 `pmevent.mask` 哨兵的工作机制（包括它能恢复和不能恢复的 payload 边界），逐项手算 `match.py` 的四阶段确定性匹配公式，通过两轮 CPU 实验亲眼看到「寄存器重命名投票」「魔数错配静默丢 payload」以及「重复副本触发 `needs_review=True`」，并认识前端交给 Part 3 拼接器的标准 `sites.json` 契约。
 >
@@ -286,4 +286,4 @@ Round 3 (wrong magic) : PC=0x0030 payload=None conf=0.8648 margin=0.1517 review=
 
 至此，**Part 2（前端定位，第 04–07 章）**全部完结！我们从 `.cubin` ELF64 容器出发，走通了 `-lineinfo` 行表、零侵入宏扫描与循环归纳变量推导、以及双编译哨兵与指纹匹配，最终全部收敛到同一份 `sites.json` 契约。
 
-接下来进入 **Part 3（SASS 静态分析，第 08–12 章，即将编写）**——彻底拆解 NVIDIA 128-bit SASS 指令解码、CFG 与 `BSSY`/`BSYNC`/`BREAK` 收敛栈、多轮活性分析不动点、OPEX 控制字与 Scoreboard / 异步 WGMMA 硬件冒险，以及 Hopper `USETMAXREG` 动态配额与全谓词借用（当前分支的旧版合并章节可先参考 [06-sass-cfg-and-liveness.zh.md](06-sass-cfg-and-liveness.zh.md) 与 [07-hazards-roles-and-zero-gpr.zh.md](07-hazards-roles-and-zero-gpr.zh.md)）。
+接下来进入 **Part 3（SASS 静态分析，[第 08](08-reading-sass-and-operands.zh.md)–[12](12-usetmaxreg-roles-and-predicate-borrow.zh.md) 章）**——彻底拆解 NVIDIA 128-bit SASS 指令解码、CFG 与 `BSSY`/`BSYNC`/`BREAK` 收敛栈、多轮活性分析不动点、OPEX 控制字与 Scoreboard / 异步 WGMMA 硬件冒险，以及 Hopper `USETMAXREG` 动态配额与全谓词借用。下一章先从 [08 读懂 SASS 指令与宽操作数语义：`operands.py` 如何精确提取读写集](08-reading-sass-and-operands.zh.md) 开始！

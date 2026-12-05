@@ -60,7 +60,7 @@ Measured on **NVIDIA H100 80GB HBM3** (`132` SMs, CUDA 13.1) running Dao-AILab's
 | :---: | :---: |
 | [![H100 FlashMLA Dense timeline](docs/images/trace_flashmla_dense_h100.png)](docs/images/trace_flashmla_dense_h100.png) | [![H100 FlashMLA Sparse FP8 timeline](docs/images/trace_flashmla_sparse_h100.png)](docs/images/trace_flashmla_sparse_h100.png) |
 
-See [Getting Started](GETTING_STARTED.md#measured-production-kernel-showcases) and [Chapter 13: Reading Production Traces](docs/wiki/13-reading-production-traces.md) for full breakdowns including **SM120 255-GPR Triton (Kimi KDA)** and **MLA Decode**.
+See [Getting Started](GETTING_STARTED.md#measured-production-kernel-showcases) and [Chapter 22: Reading Production Traces](docs/wiki/22-reading-production-traces.md) for full breakdowns including **SM120 255-GPR Triton (Kimi KDA)** and **MLA Decode**.
 
 ---
 
@@ -161,7 +161,7 @@ AIKET also optimizes binaries that collect through the official IKET runtime (`r
 aiket U.cubin M.cubin sites.json -o A.cubin
 ```
 
-See [examples/affine/README.md](examples/affine/README.md), [examples/flashmla/README.md](examples/flashmla/README.md), and [Chapter 09](docs/wiki/09-official-iket-backend.md) for full walkthroughs.
+See [examples/affine/README.md](examples/affine/README.md), [examples/flashmla/README.md](examples/flashmla/README.md), and [Chapter 16](docs/wiki/16-official-iket-backend.md) for full walkthroughs.
 
 </details>
 
@@ -172,8 +172,8 @@ See [examples/affine/README.md](examples/affine/README.md), [examples/flashmla/R
 | Resource | Description |
 | :--- | :--- |
 | **[Getting Started](GETTING_STARTED.md)** | Day-to-day CLI quick reference, all three tracing modes, and runnable examples |
-| **[Technical Handbook (English)](docs/wiki/README.md)** | 14-chapter deep dive from GPU basics & ELF/`-lineinfo` to SASS liveness, hazards, CUPTI injection, `.pftrace`, and Coding Agent loops |
-| **[中文技术手册](docs/wiki/README.zh.md)** | 14 章完整中文版原理教程、真实内核读图实战与术语速查表 |
+| **[Technical Handbook (English)](docs/wiki/README.md)** | 23-chapter deep dive with runnable CPU labs: ELF/`-lineinfo`, SASS CFG/liveness/OPEX/WGMMA, 128-bit encoding, CUPTI injection, `.pftrace`, and Coding Agent loops |
+| **[中文技术手册](docs/wiki/README.zh.md)** | 23 章完整中文版原理教程（全章配纯 CPU 动手实验）、真实内核读图实战与术语速查表 |
 | **[ISA Notes](docs/isa_notes/README.md)** | Silicon-verified SM90 & SM120 instruction encodings, ABI offsets, and hardware hazards |
 | **[Agent Skill](.agents/skills/optimize-iket/SKILL.md)** | Reusable Code-as-Policy workflow for Coding Agents (see [AGENTS.md](AGENTS.md)) |
 

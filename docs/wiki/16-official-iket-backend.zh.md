@@ -1,6 +1,6 @@
 # 16 官方 IKET 兼容后端：`restore_original_compute()` 如何把 `U` 的计算流装回 `M` 的躯壳
 
-> 语言：**中文**（英文版待全书定稿后同步） | [目录首页](README.zh.md)
+> 语言：**中文** | [English](16-official-iket-backend.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：理解官方 IKET 兼容后端与 Standalone 后端的本质分工，掌握 `restore_original_compute()` 如何把未插桩生产内核 `U` 的原生计算流装回普通 IKET 产物 `M` 的 ELF 躯壳，精读占位地址复用（`UR` 缓存 vs `R` 簇地址搬运）、观测态 `ELECT` 13 周期守卫间隔、`store_retirement_frontier()` 延迟退休前沿，以及 `iket.Context` 元数据守恒验收。
 >

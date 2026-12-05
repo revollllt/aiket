@@ -1,6 +1,6 @@
 # 19 多 SM 时钟同步与 26-bit / 32-bit 计数器回绕还原：`AnchorCalibrator` 数学全解
 
-> 语言：**中文**（英文版待全书定稿后同步） | [目录首页](README.zh.md)
+> 语言：**中文** | [English](19-sm-clock-calibration-and-wrap.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：理解为何热路径优先采 32-bit SM 本地时钟 `SR_CLOCKLO` 而非 64-bit `SR_GLOBALTIMER`，彻底掌握 `u32_delta` / `s32_delta` 与 26-bit 增量解卷算术，精读 `AnchorCalibrator` 分段线性校准模型（自动跟踪 DVFS 漂移与跨回绕插值），以及多卡 / 跨节点 `align_trace_clocks()` 的四级时间轴对齐策略。
 >

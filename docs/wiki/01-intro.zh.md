@@ -110,7 +110,7 @@
 
 名字里的 **AI** 并不是让大模型去「逐条手写或猜 SASS 机器码」——让 Agent 为每个内核临场拼汇编既慢又脆，一旦漏掉一个分支偏移或 scoreboard 依赖就会在真卡上崩溃。
 
-AIKET 坚持 **Code-as-Policy（代码即策略）** 分工（详见 [AGENTS.md](../../AGENTS.md) 与 [第 14 章](14-agent-optimization-loop.zh.md)）：
+AIKET 坚持 **Code-as-Policy（代码即策略）** 分工（详见 [AGENTS.md](../../AGENTS.md) 与 [第 23 章](23-agent-optimization-loop.zh.md)）：
 - **Agent 负责语义发现与边角问题**：读源码与反汇编确定观测边界、解读 `summary.json` 里的瓶颈、提出新优化假设；
 - **确定性代码负责执行已验证的通用规则**：所有活变量分析、冒险检查、机器码编码、重定位与时钟校准全部沉淀在 `aiket/` 可复用代码中，由纯 CPU 单元测试严密守卫；
 - **不安全或无收益时明确拒绝**：遇到未建模的间接跳转（如 `BRXU`/`JMX`）或外部设备调用，AIKET 会显式报错，绝不静默产出错误二进制。

@@ -41,7 +41,7 @@ aiket trace \
   -- python3 run_kda_decode.py
 ```
 
-What happens under the hood (see [Chapter 10](10-cupti-injection-and-cache.md)): CUPTI intercepts the raw JIT cubin bytes as the CUDA driver loads the module, invokes AIKET on the fly to resolve lines and splice probes, caches the patched binary in `~/.cache/aiket/spliced`, and resumes execution seamlessly. Subsequent runs hit the cache immediately.
+What happens under the hood (see [Chapter 17](17-cupti-injection-and-cache.md)): CUPTI intercepts the raw JIT cubin bytes as the CUDA driver loads the module, invokes AIKET on the fly to resolve lines and splice probes, caches the patched binary in `~/.cache/aiket/spliced`, and resumes execution seamlessly. Subsequent runs hit the cache immediately.
 
 ### Scenario B: Offline Cubin + Line Ranges
 
@@ -68,7 +68,7 @@ aiket trace \
 | `--sync` | `NAME=[FILE:]LINE[@OCC]` | Insert a mid-kernel `(globaltimer64, sm_clock32)` calibration anchor at `LINE` (uses 2 slots; useful for ultra-long / 26-bit wrap / DVFS kernels) |
 | `--payload` | `NAME=UR4`, `NAME=UR4-1`, or `NAME=R12+0` | Explicitly bind a 32-bit register payload (with optional constant delta) to a site |
 
-> Why suffixes like `@4` or `@3`? When the compiler unrolls a loop into multiple copies or splits a Python/CUDA statement across multiple basic blocks, the same source line appears multiple times in disassembly. Running `--dry-run` lists every candidate region (`@1=0x...`, `@2=0x...`) so you can select the exact occurrence with `@OCC` (see [Chapter 04](04-cubin-and-lineinfo.md)).
+> Why suffixes like `@4` or `@3`? When the compiler unrolls a loop into multiple copies or splits a Python/CUDA statement across multiple basic blocks, the same source line appears multiple times in disassembly. Running `--dry-run` lists every candidate region (`@1=0x...`, `@2=0x...`) so you can select the exact occurrence with `@OCC` (see [Chapter 05](05-lineinfo-and-occ-regions.md)).
 
 ---
 
@@ -161,11 +161,11 @@ Practical checklist across GPU kernel ecosystems:
 | **CUDA C++** | Option 2 (or Option 1) | Compile with `-lineinfo`; pass `--cubin` for standalone cubins or `--kernel` for binaries embedded in executables / `.so` files |
 | **CUTLASS / CuTe C++** | Option 2 / Option 1 (Option 3 if already using `iket-cuda`) | Still compiled by `nvcc` as CUDA C++; deep template inlining and loop unrolling often produce multiple `@OCC` regions—always preview with `--dry-run`; bind complex `cute` coordinate payloads via `--payload` or Option 3 dual-build |
 | **Triton (Python)** | Option 1 (`--kernel` + `--range`/`--mark`) | Triton emits `-lineinfo` by default; trace directly by `.py` line numbers while CUPTI intercepts the JIT cubin |
-| **CuTe DSL (Python)** | Option 1 (`--kernel` + `--range`/`--mark`) | Python JIT kernels use CUPTI auto-interception; for explicit Python-side cubin replacement (e.g., official IKET backend), compile with `--keep-cubin` and call `bind_transformed_cute()` in [aiket/cute.py](../../aiket/cute.py) (see [Chapter 10](10-cupti-injection-and-cache.md)) |
+| **CuTe DSL (Python)** | Option 1 (`--kernel` + `--range`/`--mark`) | Python JIT kernels use CUPTI auto-interception; for explicit Python-side cubin replacement (e.g., official IKET backend), compile with `--keep-cubin` and call `bind_transformed_cute()` in [aiket/cute.py](../../aiket/cute.py) (see [Chapter 18](18-jit-cuda-graph-and-cute.md)) |
 | **TileLang (Python → CUDA)** | Option 1 (`--kernel` + `--range`/`--mark`) | Ensure `-lineinfo` is enabled in compilation flags; inspect whether `-lineinfo` points to generated CUDA files or frontend lines, then confirm start/end PCs with `--dry-run` before capturing |
 
 ---
 
 ## Summary & Next Chapter
 
-This chapter mapped AIKET's three tracing modes, payload capabilities, and ecosystem boundaries. Starting in Part 2, we open the hood—beginning with [Chapter 04: Cubin ELF Layout & `-lineinfo` Parsing](04-cubin-and-lineinfo.md), which shows what lives inside a `.cubin` binary and how AIKET extracts kernel code sections and source-line tables.
+This chapter mapped AIKET's three tracing modes, payload capabilities, and ecosystem boundaries. Starting in Part 2, we open the hood—beginning with [Chapter 04: Cubin ELF Anatomy, EIATTR Attributes & Parameter Appending](04-cubin-elf-and-params.md), which shows what lives inside a `.cubin` binary and how AIKET parses kernel sections and safely appends a hidden trace-buffer parameter.

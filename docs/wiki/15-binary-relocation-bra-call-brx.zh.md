@@ -1,6 +1,6 @@
 # 15 二进制重定位全解析：`pc_map` / `branch_entry_map`、`BRA` / `BSSY`、`CALL.REL` 与 `BRX` 跳转表
 
-> 语言：**中文**（英文版待全书定稿后同步） | [目录首页](README.zh.md)
+> 语言：**中文** | [English](15-binary-relocation-bra-call-brx.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：彻底搞清插桩后为何必须同时维护 `pc_map` 与 `branch_entry_map` 两张地址映射表，逐位掌握四类 SM90/SM120 控制流指令（`BRA`、`BSSY`、`CALL.REL`/`MOV`/`RET.REL`、`BRX` + `.nv.constant2` 跳转表）的重定位公式与 fail-closed 准入条件，以及 `.text` 128 字节对齐与 ELF 元数据同步收尾。
 >

@@ -134,7 +134,7 @@ Spliced mla_trace_out/patched.cubin (mode=native_effects, slots=168->248, GPR=30
 
 Reading those few lines unlocks half of AIKET:
 - **`GPR=30->30`**: Seven instrumentation sites (three payload-bearing ranges plus one instant mark) were spliced in with **zero extra GPRs**.
-- **`Payload: UR4` vs. `UR4 -1`**: The compiler incremented loop counter `UR4` (`kv`) early at `0x210`, so `0x180` reads `UR4` directly while `0x660` and `0x730` automatically record a `-1` decode adjustment so all three phases report `kv = 0..7` (see [Chapter 05](05-line-mapping-and-payloads.md)).
+- **`Payload: UR4` vs. `UR4 -1`**: The compiler incremented loop counter `UR4` (`kv`) early at `0x210`, so `0x180` reads `UR4` directly while `0x660` and `0x730` automatically record a `-1` decode adjustment so all three phases report `kv = 0..7` (see [Chapter 06](06-macro-scan-and-loop-payloads.md)).
 
 ---
 
@@ -200,7 +200,7 @@ mla_trace_out/
 └── summary.json    # Tiny 2–4 KB structured summary (phase_stats / top_slowest / median_cta)
 ```
 
-> Why doesn't AIKET write full text-JSON event dumps by default? At H100 FA3 scale (~2M events), expanding every record to text JSON balloons to ~1 GB and takes over 30 seconds. Keeping `trace.bin` + `launch.json` + `patched.json` + a few-KB `summary.json` loses **zero information**, shrinks disk footprint by **24×–35×**, and cuts post-processing time by **17×+** (see [Chapter 11](11-clock-calibration-and-pftrace.md)).
+> Why doesn't AIKET write full text-JSON event dumps by default? At H100 FA3 scale (~2M events), expanding every record to text JSON balloons to ~1 GB and takes over 30 seconds. Keeping `trace.bin` + `launch.json` + `patched.json` + a few-KB `summary.json` loses **zero information**, shrinks disk footprint by **24×–35×**, and cuts post-processing time by **17×+** (see [Chapter 20](20-compact-binary-pftrace-and-merge.md)).
 
 ---
 
