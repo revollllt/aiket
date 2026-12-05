@@ -6,7 +6,7 @@ import shutil
 import subprocess
 
 LINE_INFO_RE = re.compile(r'//##\s+File\s+"([^"]+)",\s+line\s+(\d+)(?:\s+inlined\s+at\s+"([^"]+)",\s+line\s+(\d+))?')
-INSN_RE = re.compile(r'/\*([0-9a-fA-F]+)\*/\s+(?:(@!?P[0-6]|@!?PT)\s+)?([A-Z0-9_.]+)(?:\s+(.*?))?\s*;')
+INSN_RE = re.compile(r'/\*([0-9a-fA-F]+)\*/\s+(?:(@!?U?P[0-6]|@!?U?PT)\s+)?([A-Z][A-Za-z0-9_.]*)(?:\s+(.*?))?\s*;')
 
 
 @dataclass(frozen=True)

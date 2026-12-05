@@ -478,6 +478,29 @@ __global__ void k(float* x) {
         holds = pending_register_holds([ui2fp_inst])
         self.assertIn(0x0, holds)
 
+    def test_parse_source_rows_wgmma_lowercase_shape_and_uniform_predicates(self) -> None:
+        from aiket.lineinfo import parse_source_rows
+
+        listing = """
+        .section .text.wgmma_kernel,"ax",@progbits
+wgmma_kernel:
+        //## File "/work/fa3.cu", line 42
+        /*0000*/                   HGMMA.64x64x16.F32.BF16 R24, gdesc[UR4], RZ, !UPT, gsb0 ;
+        /*0010*/                   QGMMA.64x128x32.F32.E4M3.E4M3 R32, desc[UR6], desc[UR8] ;
+        /*0020*/              @UP0 UMOV UR4, 0x1 ;
+        /*0030*/             @!UP1 UBRA `(.L_x_1) ;
+        /*0040*/              @!P0 EXIT ;
+//---------------------
+"""
+        rows = parse_source_rows(listing, 'wgmma_kernel')
+        self.assertEqual([r.pc for r in rows], [0x0, 0x10, 0x20, 0x30, 0x40])
+        self.assertEqual(rows[0].opcode, 'HGMMA.64x64x16.F32.BF16')
+        self.assertIsNone(rows[0].predicate)
+        self.assertEqual(rows[1].opcode, 'QGMMA.64x128x32.F32.E4M3.E4M3')
+        self.assertEqual((rows[2].predicate, rows[2].opcode), ('@UP0', 'UMOV'))
+        self.assertEqual((rows[3].predicate, rows[3].opcode), ('@!UP1', 'UBRA'))
+        self.assertEqual((rows[4].predicate, rows[4].opcode), ('@!P0', 'EXIT'))
+
 
 if __name__ == '__main__':
     unittest.main()
