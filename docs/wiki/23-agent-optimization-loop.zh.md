@@ -42,12 +42,12 @@ AIKET 的 **Code-as-Policy** 分工正好把两者各自最擅长的事拆开：
 
 AIKET 把「机器可读、体积极小、按需下钻」做成了默认契约：
 
-1. **`summary.json`（约 3 KB，~800–1,000 tokens）**：
-   每次 `aiket trace` / `aiket profile` 自动落盘，直接塞进 Agent 上下文即可获取：全局健康度（`active_warps`、`unmatched_events`、`overflow_warps`、`effective_sm_clock_mhz`）、按阶段分位数 `phase_stats`、代表 CTA 锚点 `cta_summary.median_cta`，以及长尾异常表 `top_slowest`；
-2. **`aiket.load_trace(out_dir, cta=..., sm=..., include_events=False)`（毫秒级局部下钻）**：
-   借助第 20 章的 `mmap` 切片，Agent 只需 5 行 Python 就能精准拉出 `median_cta` 或某个异常 SM 的全部区间，算出上一章演示的「生产者饱和度」与「消费者轮间气泡」，无需触碰全卡数百万条记录；
-3. **`aiket trace --dry-run`（零 GPU 消耗的源码 ↔ SASS 预审）**：
-   上卡前先在 CPU 上核对 `At PC`、`Prev`、`enclosing_loops` 与推断的 `Payload` 寄存器，提前避开跨分支 `Unmatched > 0` 或多 `@OCC` 选错区域。
+1. **`summary.json`（成功完成的单次 Standalone capture 约 3 KB / ~800–1,000 tokens）**：
+   单卡顶层直接包含全局健康度（`active_warps`、`unmatched_events`、`overflow_warps`、`effective_sm_clock_mhz`）、按阶段分位数 `phase_stats`、代表 CTA 锚点 `cta_summary.median_cta` 以及长尾异常表 `top_slowest`（多 rank 合并摘要中，逐卡明细位于 `ranks` 数组，跨卡统计位于 `combined_phase_stats`）；
+2. **`aiket.load_trace(out_dir, cta=..., sm=..., include_events=False)`（按需局部下钻）**：
+   未压缩 `trace.bin` 通过只读 `mmap` 映射（`.bin.gz` 会先整份解压）；校准阶段仍会扫描全设备 warp 头（含内联 `sync` 时也会扫描活跃 warp 记录），随后第二遍仅解码选中的 `cta` / `sm` 区间，便于 Agent 快速拉出 `median_cta` 或异常 SM 量化轮间间隙；
+3. **`aiket trace --cubin U.cubin <站点来源> --dry-run`（零 GPU 消耗的源码 ↔ SASS 预审）**：
+   上卡前先在 CPU 上核对 `At PC`、`Prev`、`enclosing_loops`、推断的 `Payload` 寄存器以及静态拼接报告中的寄存器声明（注意 `Unmatched` 属于运行期配对指标，需在实际采集后检查）。
 
 ---
 
@@ -60,23 +60,27 @@ AIKET 把「机器可读、体积极小、按需下钻」做成了默认契约�
 ```text
 目标：在不损失数值精度（max_abs_err <= 1e-3）的前提下降低 kernel 延迟。
 约束：
-1. 先用 `aiket trace --dry-run` 确认观测区间覆盖关键阶段，保证 Unmatched = 0 且 GPR +0。
-2. 跑一次基线采集，读取 `summary.json` 并用 `aiket.load_trace(cta=median_cta)` 量化 warp 空等，
-   先给出基于真实时间戳的瓶颈诊断，再提出改动方案。
+1. 先用 `aiket trace --cubin U.cubin --range ... --dry-run` 核对起止 PC 与静态 GPR 声明。
+2. 跑一次基线采集，确认 Unmatched = 0，再读取 `summary.json` 并用
+   `aiket.load_trace("out_dir", cta=median_cta)` 量化已标记区间覆盖率与轮间间隙，
+   给出基于时间戳证据的瓶颈假设与改动方案。
 3. 每次改动后在同一张 GPU 上跑同口径对比：
    - 数值校验（相对原版 Stock U）
    - 纯 GPU kernel 延迟（无注入 Stock U，预热后用 CUDA Event / CUPTI Activity 取中位数）
    - 若净收益未超过测量噪声，回滚该改动并如实记录负结果。
 ```
 
-### 闭环 B：Code-as-Policy——进化 AIKET 自身的通用拼接能力
+### 闭环 B：Code-as-Policy——进化 AIKET 自身的通用规则（含官方 IKET 验收路径）
 
-当 AIKET 在全新内核或新编译器版本上触发 fail-closed 报错时（例如 H100 FA3 `D=128` 实测曾触发 `ValueError: Unsupported predicate destination at 0x9fe0: VOTEU.ANY UR8, UPT, PT`，以及撰写本手册过程中由 Codex 审查揭露出的 `aiket/lineinfo.py` 小写 `HGMMA.64x64x16` 正则遗漏和 `aiket/standalone.py` 顺序边堵塞 `±window_shift` bug！），[AGENTS.md](../../AGENTS.md) 与 [.agents/skills/optimize-iket/SKILL.md](../../.agents/skills/optimize-iket/SKILL.md) 规定了标准四步演进纪律：
+当 AIKET 在新内核或新编译器版本上遇到 fail-closed 报错时（例如 H100 FA3 `D=128` 实测曾触发 `ValueError: Unsupported predicate destination at 0x9fe0: VOTEU.ANY UR8, UPT, PT`，以及编写本手册时通过 Codex 审查发现的 `aiket/lineinfo.py` 小写 `HGMMA.64x64x16` 正则与 `aiket/standalone.py` 顺序边堵塞 `±window_shift` bug），[AGENTS.md](../../AGENTS.md) 与 [.agents/skills/optimize-iket/SKILL.md](../../.agents/skills/optimize-iket/SKILL.md) 规定了严格的四步演进与验收纪律：
 
-1. **隔离最小复现**：用 `nvdisasm -c` 定位触发报错的真实指令或控制流形态，查清精确的寄存器读写与硬件冒险语义；
-2. **抽象为通用规则，严禁特化**：在 `aiket/isa/`、`aiket/operands.py`、`aiket/hazards.py` 或 `aiket/standalone.py` 中按指令族/结构规律实现，**严禁按内核名、固定 PC、输入 shape 或已知寄存器编号做分派**；
+1. **隔离最小复现**：从现有的人类命名观测点与原始内核出发，用 `nvdisasm -c` 定位触发报错的真实指令或控制流形态，核实寄存器读写与硬件冒险语义；
+2. **抽象为通用规则，严禁特化**：在 `aiket/isa/`、`aiket/operands.py`、`aiket/hazards.py`、`aiket/standalone.py` 或 `aiket/restore.py` 中按指令族/结构规律实现，**严禁按内核名、固定 PC、输入 shape 或已知寄存器编号做分派**；
 3. **固化纯 CPU 回归单测**：在 `tests/` 补充覆盖所有变体与反例的单元测试，确保未来永不回退；
-4. **真机全量验证与负结果清理**：在目标 GPU 上核对 `max_abs_diff = 0.0`、`Unmatched = 0`、`+0` GPR 及同口径延迟；任何无收益或仅单样本有效的探索性代码一律不留进产品仓！
+4. **真机全量与同口径验收（官方 IKET 路径 `U + M → A` vs `F(M)` / `F(A)`）**：
+   - 在官方 IKET 后端路径下，通过 `U + M → A` 生成候选镜像，先确认应用**实际加载了什么**，再对比经官方 collector 修补后的实际可执行态 **`F(M)` 与 `F(A)`**：逐项核对事件含义、参与 warp/lane、payload、逻辑访问次数、缓冲保证、完整官方记录与数值输出；
+   - 计时必须保留 **`U`、普通 IKET（`F(M)`）、候选（`F(A)`）三组**，在未改动负载上采用配对换序与 A/A 噪声基线测量，并明确标注量的是目标 kernel 还是完整调用；
+   - Standalone 路径同样需验证数值一致、完整记录（`Unmatched = 0`、`Overflow = 0`）及同口径延迟；任何无净收益或仅单样本有效的探索代码一律不留进产品仓！
 
 ---
 
@@ -96,7 +100,7 @@ AIKET 把「机器可读、体积极小、按需下钻」做成了默认契约�
 
 > 运行前提：从仓库根目录执行，Python `>= 3.10`。
 
-用 15 行 Python 直观感受 AIKET 的 **Fail-Closed + 通用规则** 边界：分别喂给 `decode_register_instruction()` 一条我们刚沉淀好的通用规则指令（`VOTEU.ANY UR8, UPT, PT` 与 `HGMMA.64x64x16.F32.BF16`）以及一条未知的假想未来指令（`FICTIONAL_OP R1, R2`），观察它如何对已建模指令给出完整精确的读写集、而对未建模指令立即抛出 `UnsupportedStaticDecodeError` 绝不静默返回空集！
+用 15 行 Python 直观感受 AIKET 的 **Fail-Closed + 通用规则** 边界（此处 `word=0` 仅演示支持形态的静态文本读写投影）：分别喂给 `decode_register_instruction()` 已建模的通用规则指令（`VOTEU.ANY UR8, UPT, PT` 与 `HGMMA.64x64x16.F32.BF16`）以及一条未知的假想指令（`FICTIONAL_OP R1, R2`），观察它如何对已建模指令给出精确读写集、而对未建模指令立即抛出 `UnsupportedStaticDecodeError`：
 
 ```python
 from aiket.isa import UnsupportedStaticDecodeError
@@ -124,7 +128,7 @@ OK   0x10 HGMMA.64x64x16.F32.BF16 R24, gdesc[UR4], RZ, !UPT, gsb0  -> reads= 4, 
 FAIL 0x20 FICTIONAL_OP R1, R2                                      -> UnsupportedStaticDecodeError: Unsupported predicate/control semantics at 0x20: FICTIONAL_OP
 ```
 
-看最后一行：遇到未知指令 `FICTIONAL_OP`，AIKET 宁可立刻抛 `UnsupportedStaticDecodeError`（外层 `optimize_standalone()` 会先尝试回退到 `nvdisasm --print-life-ranges`，若仍不安全则诚实中止），也绝不会假装它「不读不写寄存器」把你的生产内核改炸——这就是 Code-as-Policy 最硬核的安全底线！
+看最后一行：遇到未知指令 `FICTIONAL_OP`，AIKET 宁可立刻抛 `UnsupportedStaticDecodeError`（在 Standalone 路径 `optimize_standalone()` 中，仅当允许自动回退且捕获到 `UnsupportedStaticDecodeError` 时，才会切换至 `nvdisasm --print-life-ranges` 重试；若仍不安全则诚实中止），也绝不会假装它「不读不写寄存器」把生产内核改炸——这就是 Code-as-Policy 最硬核的安全底线！
 
 ---
 

@@ -12,18 +12,18 @@
 
 拿到一张多 warp 时间线（或在 Perfetto UI 打开 `trace.pftrace`）时，不要一上来就迷失在密密麻麻的色块里。养成从宏观到微观的 **四步读图法**：
 
-1. **先看最外层总跨度与灰色底条（`warp_lifetime`）**：哪几个 warp 活着、哪几个 warp 早早退出、整条波形总跨度与无插桩 `Stock U` 的偏差有多大（核实观测扰动在可控范围内）；
-2. **再看不同 Warpgroup（水平分割线上下）的忙闲比例**：有没有某个班组被色块填满（100% 饱和），而另一个班组大片留灰（说明正在等屏障或等数据）？**全满的那个班组才是决定端到端吞吐的关键路径！**
-3. **放大 3–5 个稳态迭代**：把相邻两个班组的颜色垂直对齐——Tensor Core 阶段（青色/蓝色）有没有和 ALU/SFU 阶段（紫色 `max`、橙色 `exp`）真正错峰重叠？每一拍的节拍周期由谁卡住？
-4. **最后看首尾与跨 SM 分布**：第 0 轮有没有冷缓存拉长，epilogue `final_rescale` 写回占了多少比例，不同 SM 之间是否存在长尾波次（Wave 0 → Wave 1 切换间隙或个别 SM HBM 读抖动）？
+1. **先看最外层总跨度与灰色底条（`warp_lifetime`）**：`warp_lifetime` 来自入口/出口锚点，用来观察哪几个 warp 活跃或提前退出；注意核实观测扰动时应使用**同口径的整次 kernel 计时**对比无插桩 `Stock U`（不要把单个代表 CTA 的生命周期直接拿去和整次 launch 耗时作比）；
+2. **再看不同 Warpgroup（水平分割线上下）的已标记区间覆盖比例**：色块反映的是**已标记观测区间**，灰色空隙既可能是等屏障/空闲，也可能包含未插桩的计算或同步。如果某个班组的标记区间几乎连续铺满、而依赖它的下游班组大片留灰，往往构成**首要瓶颈假设**（最终归因仍需结合源码依赖与同口径 A/B 改动验证）；
+3. **放大 3–5 个稳态迭代**：把相邻两个班组的颜色垂直对齐——Tensor Core 阶段（青色/蓝色）有没有和 ALU/SFU 阶段（紫色 `max`、橙色 `exp`）真正错峰重叠？每一拍的节拍周期由谁主导？
+4. **最后看首尾与跨 SM 分布**：第 0 轮有没有冷缓存拉长，epilogue `final_rescale` 写回占了多少比例，不同 SM 之间是否存在局部波次交接间隔或个别 SM 的长尾抖动？
 
-下面我们用这四步，逐一拆解仓库里的 4 个真实生产 LLM 内核案例。
+下面我们用这四步，逐一拆解仓库里的 4 个真实生产 LLM 内核案例（以下实测数字对应 [docs/images/](../images/) 截图与 [GETTING_STARTED.md](../../GETTING_STARTED.md) 留档摘要）。
 
 ---
 
 ## 22.2 案例一：H100 FlashAttention-3 Forward（`H=64, D=128`, Causal BF16）
 
-这是 Llama-3 70B / Qwen-72B prefill 的典型形状（`B=1, S=4096, H=64, D=128`，2,048 个动态 causal Q-tile 铺满 H100 全部 132 个 SM，每 CTA 12 个 warp = 1,584 个活跃 warp）。AIKET 以 **`GPR 168 → 168 (+0)`、`Unmatched = 0`、`max_abs_diff = 0.0`** 录下了全部 6 个阶段（总耗时 `417.2 µs` vs. Stock `U` `393.8 µs`，仅 `+5.9%`）：
+这是 Llama-3 70B / Qwen-72B prefill 的典型形状（`B=1, S=4096, H=64, D=128`，2,048 个动态 causal Q-tile 铺满 H100 全部 132 个 SM，每 CTA 12 个 warp = 1,584 个活跃 warp）。AIKET 以 **`GPR 168 → 168 (+0)`、`Unmatched = 0`、`max_abs_diff = 0.0`** 录下了全部 6 个阶段（整次 kernel 耗时 `417.2 µs` vs. Stock `U` `393.8 µs`，仅 `+5.9%`）：
 
 ![H100 FlashAttention-3 Forward 全 12 Warp 时间线](../images/trace_fa3_fwd_h100.png)
 
@@ -31,7 +31,7 @@
 
 1. **生产者班组（`WG0 W0–W3`）的真实形态**：`W1–W3` 在执行第 12 章讲过的 `USETMAXREG.DEALLOC 24` 释放寄存器后立刻提前退出（因此 `W1–W3` 几乎空白），只留下 **`W0` 单个 warp 专职发异步 TMA K/V 加载**（灰蓝色块，中位数 `1,327 ns`）；
 2. **16 个动态 Causal Q-Tile 的长短变化**：全图能清晰数出 16 条玫红色竖带（`final_rescale`，中位数 `938 ns`），每条竖带代表一个 Q-tile 完成 `1/L` 归一化与 TMA-O 写回；因为是 causal mask，不同 Q-tile 的 KV 块数随位置动态变化，持续长度差异显著；
-3. **2-WG Ping-Pong 完美错峰（看底部放大图 `180..189 µs`）**：当 `WG1`（`W4–W7`）正在做 `softmax_max`（紫色 `199 ns`）+ `softmax_exp`（橙色 `116 ns`）+ `pv_wait_rescale`（蓝色 `491 ns`）时，`WG2`（`W8–W11`）恰好正在 Tensor Core 上执行 `qk_pv_wgmma`（青色 `566 ns`）；下一拍两者精准互换角色。同时在 `186 µs` 处，Tile #5 刚做完 `final_rescale`，`W0` 立刻无缝开始为 Tile #6 预取 TMA K/V。
+3. **2-WG Ping-Pong 完美错峰（看底部放大图 `180..189 µs`）**：当 `WG1`（`W4–W7`）正在做 `softmax_max`（紫色 `199 ns`）+ `softmax_exp`（橙色 `116 ns`）+ `pv_wait_rescale`（蓝色 `491 ns`）时，`WG2`（`W8–W11`）恰好正在 Tensor Core 上执行 `qk_pv_wgmma`（青色 `566 ns`）；下一拍两者精准互换角色。同时在 Tile #5 的粉色 `final_rescale` 于约 `184.8 µs` 结束后，约 `186 µs` 处 `W0` 开启下一轮 Tile #6 的 TMA K/V 预取。
 
 ---
 
@@ -41,9 +41,9 @@ DeepSeek-V3/R1 解码服务典型 batch（4,096 个 64-token KV 块打满 132 �
 
 ![H100 FlashMLA Dense 全 8 Warp 时间线](../images/trace_flashmla_dense_h100.png)
 
-从底部放大图（`111.5..125.8 µs`，最后 3 轮 KV 迭代 + epilogue）可以看到：
-- **双 WG 紧密协作的稳态节拍**：每个 CTA 跑 31 轮 KV 块（每轮 `~3.6 µs`），`WG0` 与 `WG1` 各自执行 `QK WGMMA`（`1.82 / 2.04 µs`）→ `softmax_max`（`233 / 230 ns`）→ `softmax_exp`（`205 / 293 ns`）→ `PV WGMMA`（`1.07 / 0.71 µs`），并且 `WG1` 的 `softmax_exp` 与 `WG0` 的 `PV WGMMA` 精准重叠；
-- **Split-KV Epilogue 角色分化**：最后 `122.1 µs` 进入 `final_rescale`（玫红色），`WG1` 在 `862 ns` 完成寄存器归一化，而 `WG0 W0–W1` 额外承担了 split-KV 部分结果与 LSE 写回，持续 `3.23 µs`。
+从底部代表 CTA 放大图（`111.5..125.8 µs`，最后 3 轮 KV 迭代 + epilogue）可以看到：
+- **双 WG 紧密协作的稳态节拍**：该代表 CTA 跑 31 轮 KV 块（每轮 `~3.6 µs`），`WG0` 与 `WG1` 各自执行 `QK WGMMA`（`1.82 / 2.04 µs`）→ `softmax_max`（`233 / 230 ns`）→ `softmax_exp`（`205 / 293 ns`）→ `PV WGMMA + rescale`（蓝色，`1.07 / 0.71 µs`），并且 `WG1` 的 `softmax_exp` 与 `WG0` 的 `PV WGMMA + rescale` 精准重叠；
+- **Split-KV Epilogue 角色分化**：最后 `122.1 µs` 进入 `final_rescale`（玫红色，全采集汇总 p50 为 `866 ns`），图示代表 CTA 中 `WG1` 约 `862 ns` 完成寄存器归一化，而图示 `WG0 W0–W1` 额外承担 split-KV 部分结果与 LSE 写回，持续约 `3.23 µs`。
 
 ---
 
@@ -53,33 +53,34 @@ DeepSeek-V3.2 Cluster `2×1` 稀疏 FP8 解码内核（132 个 SM × 12 warp = 1
 
 ![H100 FlashMLA Sparse FP8 全 12 Warp 时间线](../images/trace_flashmla_sparse_h100.png)
 
-这张图是**「一眼定位结构性瓶颈」**的最佳教材：
-- **`WG2`（`W8–W11`）完全打满**：灰蓝色的 `wg2_prepare_kv`（FP8 稀疏索引 gather + 反量化）背靠背连着跑，每块耗时 `2.56 µs`（占满整轮节拍）；
-- **`WG0`（`W0–W3`）和 `WG1`（`W4–W7`）大片留灰**：`WG0` 整套计算（`QK 709 ns` + `max 175 ns` + `exp 289 ns` + `PV 275 ns`）加起来只要 `1.45 µs`，每轮被迫在 `bar_k_local_ready` 上干等 **`~1.1 µs`**；`WG1` 只跑 `511 ns` 的 `peer_pv`，**约 79% 的时间处于空等**；
-- **优化结论直接落地**：在这个 workload 下，继续微调 `WG0` 的 softmax 或 `WG1` 的 PV 对端到端延迟几乎没有帮助，唯一能撬动吞吐的是压缩 `WG2` 的 FP8 访存与反量化路径（以及收尾 `3.31 µs` 的 split-KV `final_rescale`）。
+这张图是**「快速建立首要瓶颈假设」**的最佳教材：
+- **`WG2`（`W8–W11`）的 `wg2_prepare_kv` 连续铺满**：灰蓝色的 `wg2_prepare_kv`（FP8 稀疏索引 gather + 反量化）背靠背连着跑，每块中位数耗时 `2.56 µs`（覆盖了整轮节拍的大部分时间）；
+- **`WG0`（`W0–W3`）和 `WG1`（`W4–W7`）大片留灰**：`WG0` 已标记阶段（`QK 709 ns` + `max 175 ns` + `exp 289 ns` + `PV 275 ns`）合计约 `1.45 µs`，每轮在 `bar_k_local_ready` 附近留出约 **`1.1 µs`** 间隙；`WG1` 仅约 `511 ns` 处于 `peer_pv` 区间，其余约 79% 的时间位于未标记间隙中；
+- **优化假设落地**：结合源码里 `WG0`/`WG1` 等待 `WG2` 供给 KV 的生产者-消费者依赖，该图将 `WG2` 的 FP8 访存与反量化路径（以及收尾 `3.31 µs` 的 split-KV `final_rescale`）锁定为该 workload 的**首要优化候选**（比先微调 `WG0` softmax 或 `WG1` PV 的收益预期高得多；最终净收益仍以同口径 A/B 实测为准）。
 
 ---
 
 ## 22.5 案例四：SM120 Kimi KDA Triton Decode（255 GPR 零源码修改）
 
-这个案例证明 AIKET 同样能一行源码不改直接切进 **255 GPR 硬件极限的 Triton 内核**（`B=64, H=8, HV=8, K=128, V=128`，2,048 个 warp 跑在 RTX PRO 6000D 的 156 个 SM 上，16,384 条事件、`0` unmatched）：
+这个案例证明 AIKET 同样能一行源码不改直接切进 **255 GPR 硬件上限的 Triton 解码特化**（`B=64, H=8, HV=8, K=128, V=128`，2,048 个 warp 跑在 RTX PRO 6000D 的 156 个 SM 上，16,384 条事件、`0` unmatched；注：第 21 章 ISA 笔记中的 `regs=238` 是另一编译特化的 KDA cubin 样本）：
 
 ![SM120 Kimi KDA Triton 时间线](../images/trace_kda_triton_sm120.png)
 
-这张图揭示了两个宏观 + 微观问题：
-- **2-Wave 驻留（Wave 0 → Wave 1）**：每个 SM 驻留 8 个 CTA，分两波调度，两波之间有约 `0.4 µs` 的启动切换间隔；
-- **严重的 HBM 读长尾**：`state_load`（青色）中位数 `3.54 µs`，但在 `SM17 S0` 上长尾飙到 **`9.36 µs`**（几乎是中位数的 2.7 倍），直接拖慢整波结束时间；相比之下写回 `state_store`（浅蓝）命中 L2 缓冲，仅 `622 ns`。
+这张图揭示了两个宏观 + 微观现象：
+- **多 CTA 驻留与局部交接间隔**：每个 SM 驻留多个 CTA，图示局部波次交接处可观察到约 `0.4 µs` 的启动间隔（注意图中部分后续 CTA 启动时，`SM17 S0` 的首个 CTA 仍在执行）；
+- **显著的 `state_load` 长尾**：采集摘要显示 `state_load`（青色）p50 为 `3.54 µs`，但在 `SM17 S0` 上最大值飙到 **`9.36 µs`**（约为中位数的 2.6 倍），而 `state_store`（浅蓝）p50 仅 `622 ns`（两者差异可能源于 HBM 读拥塞 vs L2 写缓冲命中，具体硬件级归因需结合硬件计数器进一步核实）。
 
 ---
 
 ## 22.6 实战排障速查：遇到异常指标怎么办？
 
-| 现象 | 常见根因 | 排查与修复步骤 |
+| 现象 | 常见根因与精确语义 | 排查与修复步骤 |
 | :--- | :--- | :--- |
-| **`Unmatched > 0`** | 起止点跨过了条件分支（例如 `start` 在 `if (cond)` 外、`end` 在 `if (cond)` 内），或环绕缓冲截断了某对区间 | 1. 跑 `aiket trace --dry-run` 检查起止 PC 所在的基本块与 `@OCC` 区域；<br>2. 把 `start` 和 `end` 放到同一分支内部或同一汇聚点之后；<br>3. 若开了 `--overflow-mode ring`，环绕边界截断的那 1 对属于正常现象 |
-| **`Overflow warps > 0`** | 默认 `--overflow-mode stop` 下单 warp 事件数超过了 `--capacity` | 估算单 warp 最大事件数 `2 × 迭代次数 + mark 数 + 2 × sync 数`，调大 `--capacity`（如 `512` / `4096`）；或对超长未知迭代循环改用 `--overflow-mode ring` |
+| **`Unmatched > 0`** | 起止点跨过了条件分支（例如 `start` 在 `if (cond)` 外、`end` 在 `if (cond)` 内），或 `ring` 环绕覆盖截断了已开区间（可能留下**多个**未配对端点） | 1. 跑 `aiket trace --dry-run` 检查起止 PC 所在的基本块与 `@OCC` 区域；<br>2. 把 `start` 和 `end` 放到同一分支内部或同一汇聚点之后；<br>3. 若需完整无截断对比，**绝不能把 `ring` 截断当成完整采集**，应改用 `stop` 并按实际总槽数扩大 `--capacity` 重采 |
+| **`Overflow warps > 0`** | `stop` 模式下单 warp 已用槽数 **`used >= capacity`**（包括恰好写满都会触发警告；注意设备端并不停写，超出 `capacity` 会写穿相邻 slab！） | 按每条普通区间端点 1 槽、每条 `mark` 1 槽、每条 `sync` **2 槽**核算单 warp 峰值槽数，留足余量调大 `--capacity`（如 `512` / `4096`）后重采 |
+| **`ring_wrapped_warps > 0`（即使 `overflow_warps == 0`）** | `ring` 模式下游标已绕满至少一圈并覆盖了最早历史记录 | 这说明仅保留了最近一圈窗口而非全程历史；若要对比全程事件总数或首尾迭代，应切回足够容量的 `stop` 模式 |
 | **某阶段耗时明显偏短或为 0** | 编译器把循环体代码提到了行号之前，或该行拆成了多个 `@OCC` 区域，你选中了只含地址计算的 `@1` | 看 `--dry-run` 输出的 `At PC` 与 `Prev` SASS 汇编，确认起止 PC 真正包裹了 `HGMMA` / `MUFU.EX2` / `UTMALDG` 等核心计算指令，用 `@OCC` 切到正确区域 |
-| **导出 `.pftrace` 文件过大拖动卡顿** | 132 SM × 全量数百万事件全部展开后浏览器压力大 | 先看 `summary.json` 里的 `cta_summary.median_cta`，再用 `aiket pftrace out_dir -o cta.pftrace --cta X,Y,Z` 只导出代表 CTA（几十毫秒、几十 KB 级，Perfetto UI 丝滑缩放） |
+| **导出 `.pftrace` 文件过大拖动卡顿** | 132 SM × 全量数百万事件全部展开后浏览器压力大 | 先看 `summary.json` 里的 `cta_summary.median_cta`，再用 `aiket export out_dir -o cta.pftrace --cta X,Y,Z` 只导出代表 CTA（体积大幅缩小，便于 Perfetto UI 缩放排查） |
 
 ---
 
@@ -87,25 +88,35 @@ DeepSeek-V3.2 Cluster `2×1` 稀疏 FP8 解码内核（132 个 SM × 12 warp = 1
 
 > 运行前提：从仓库根目录执行，Python `>= 3.10`。
 
-用 Python 写一段极短的「生产者-消费者空等气泡自动诊断脚本」：构造一个复现案例三（FlashMLA Sparse）结构的微型二进制 `trace.bin`（`W0` 消费者每轮干 `1,400 ns` 却要等 `1,100 ns` 气泡，`W1` 生产者连续跑 `2,500 ns` 无空等），调用 `StandaloneScan` 与 `collect_trace(detailed=True)` 自动计算每个 warp 的**有效工作占比（Busy %）与轮间气泡中位数**：
+用 Python 写一段极短的「已标记区间覆盖率与轮间间隙诊断脚本」：构造一个复现案例三结构的合成二进制 `trace.bin`（`W0` 消费者每轮干 `1,400 ns` 中间留 `1,100 ns` 间隙，`W1` 生产者连续运行 `2,500 ns` 间隙仅 `30 ns`），调用 `StandaloneScan` 与 `collect_trace(detailed=True)`，**先按起点排序并合并重叠区间**再计算每个 warp 的**已标记区间覆盖率（Marked Cov %）**与轮间间隙中位数（本实验仅验证合成数据上的统计计算逻辑）：
 
 ```python
+import statistics
 from aiket.decode import HEADER, RECORD, StandaloneScan, collect_trace
 
 def tag(clk: int, site_id: int) -> int:
     return ((clk << 6) & 0xFFFFFFFF) | site_id
 
+def merge_intervals(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for s, e in sorted(spans):
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
 cap = 8
 slab = HEADER.size + cap * RECORD.size
 buf = bytearray(2 * slab)  # 1 CTA × 2 warps: W0=consumer, W1=producer (1000 MHz -> 1 cyc = 1 ns)
 
-# W0 (consumer): 3 轮计算，每轮仅占 1400 ns，中间留出 1100 ns 空等气泡！
+# W0 (consumer): 3 轮已标记区间，每轮 1400 ns，中间留 1100 ns 间隙
 HEADER.pack_into(buf, 0, 1000, 1000, 0, 8600, 8600, 0)
 w0_events = [(1100, 1), (2500, 2), (3600, 1), (5000, 2), (6100, 1), (7500, 2)]
 for i, (t, sid) in enumerate(w0_events):
     RECORD.pack_into(buf, HEADER.size + i * RECORD.size, tag(t, sid), i // 2)
 
-# W1 (producer): 3 轮连续干活，每轮 2500 ns，几乎 0 气泡！
+# W1 (producer): 3 轮连续已标记区间，每轮 2500 ns，间隙仅 30 ns
 HEADER.pack_into(buf, slab, 1000, 1000, 0, 8600, 8600, 0)
 w1_events = [(1050, 3), (3550, 4), (3580, 3), (6080, 4), (6110, 3), (8580, 4)]
 for i, (t, sid) in enumerate(w1_events):
@@ -129,19 +140,21 @@ detailed = collect_trace(scan, detailed=True)
 for w in (0, 1):
     life = next(x for x in detailed["warp_lifetimes"] if x["warp_in_cta"] == w)["duration_ns"]
     rs = [r for r in detailed["ranges"] if r["warp_in_cta"] == w]
-    busy = sum(r["duration_ns"] for r in rs)
-    gaps = [b["start_ns"] - a["end_ns"] for a, b in zip(rs, rs[1:])]
-    print(f"W{w} ({rs[0]['name']:16s}) | busy={busy:4d}/{life} ns ({100*busy/life:5.1f}%) | inter-iter gaps={gaps} ns")
+    merged = merge_intervals([(r["start_ns"], r["end_ns"]) for r in rs])
+    covered = sum(e - s for s, e in merged)
+    gaps = [b[0] - a[1] for a, b in zip(merged, merged[1:])]
+    gap_p50 = int(statistics.median(gaps)) if gaps else 0
+    print(f"W{w} ({rs[0]['name']:16s}) | marked_cov={covered:4d}/{life} ns ({100*covered/life:5.1f}%) | gap_p50={gap_p50:4d} ns (gaps={gaps})")
 ```
 
 预期输出：
 
 ```text
-W0 (consumer_compute) | busy=4200/7600 ns ( 55.3%) | inter-iter gaps=[1100, 1100] ns
-W1 (producer_prepare) | busy=7470/7600 ns ( 98.3%) | inter-iter gaps=[30, 30] ns
+W0 (consumer_compute) | marked_cov=4200/7600 ns ( 55.3%) | gap_p50=1100 ns (gaps=[1100, 1100])
+W1 (producer_prepare) | marked_cov=7470/7600 ns ( 98.3%) | gap_p50=  30 ns (gaps=[30, 30])
 ```
 
-仅仅 10 行分析代码，不需要肉眼翻百万条日志，就已经用无可辩驳的数字证明：`W1` 生产者 `98.3%` 饱和是真正瓶颈，而 `W0` 消费者每轮白白卡住 `1,100 ns`！
+在这组合成数据上，短短几行脚本就合并区间并准确量化出：`W1` 的已标记区间覆盖率达 `98.3%`（`gap_p50 = 30 ns`），而 `W0` 每轮存在 `1,100 ns` 的未标记间隙！
 
 ---
 
