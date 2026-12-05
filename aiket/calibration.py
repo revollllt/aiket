@@ -10,13 +10,13 @@ wrap-around and SM boost / DVFS drift).
 
 from __future__ import annotations
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 import copy
 import re
 import statistics
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TypedDict
 
 DEFAULT_SYNC_EVENT_NAME = '__iket_clock_sync'
@@ -24,6 +24,8 @@ MASK32 = 0xFFFFFFFF
 HALF32 = 1 << 31
 MIN_NS_PER_CYCLE = 0.1
 MAX_NS_PER_CYCLE = 5.0
+GLOBALTIMER_TICK_NS = 32
+MIN_RATE_SPAN_NS = 1000  # One 32 ns GLOBALTIMER tick is at most 3.2% of this span.
 DEFAULT_SM_CLOCK_MHZ = 1800.0
 
 
@@ -56,6 +58,22 @@ def valid_rate(rate: float) -> bool:
     return MIN_NS_PER_CYCLE <= rate <= MAX_NS_PER_CYCLE
 
 
+def cycle_weighted_median(segments: Sequence[CalibratedSegment]) -> float | None:
+    """Take the median measured rate, counting each cycle once."""
+    ordered = sorted(segments, key=lambda segment: segment.ns_per_cycle)
+    total_cycles = sum(segment.sm_end - segment.sm_start for segment in ordered)
+    cumulative_cycles = 0
+    for index, segment in enumerate(ordered):
+        cumulative_cycles += segment.sm_end - segment.sm_start
+        if 2 * cumulative_cycles > total_cycles:
+            return segment.ns_per_cycle
+        elif 2 * cumulative_cycles == total_cycles:
+            return (segment.ns_per_cycle + ordered[index + 1].ns_per_cycle) / 2
+        else:
+            continue
+    return None
+
+
 class AnchorCalibrator:
     """Piecewise-linear SM-cycle to GPU-global-ns calibrator."""
 
@@ -72,16 +90,19 @@ class AnchorCalibrator:
                 f'fallback_ns_per_cycle={fallback_ns_per_cycle} outside '
                 f'[{MIN_NS_PER_CYCLE}, {MAX_NS_PER_CYCLE}]'
             )
-        ordered = sorted(anchors, key=lambda item: item.global_ns)
+        ordered = sorted(anchors, key=lambda item: (item.global_ns, item.sm_clock))
         self.fallback_rate = fallback_ns_per_cycle
 
         unwrapped: list[tuple[int, int]] = [(ordered[0].sm_clock & MASK32, ordered[0].global_ns)]
         for anchor in ordered[1:]:
             prev_sm, prev_gt = unwrapped[-1]
-            if anchor.global_ns <= prev_gt:
+            delta_gt = anchor.global_ns - prev_gt
+            # Inter-warp skew can reverse CLOCKLO across adjacent GLOBALTIMER ticks.
+            if delta_gt <= 0 or (delta_gt < HALF32 * MIN_NS_PER_CYCLE
+                                 and s32_delta(prev_sm, anchor.sm_clock) <= 0):
                 continue
-            delta_sm = u32_delta(prev_sm & MASK32, anchor.sm_clock & MASK32)
-            unwrapped.append((prev_sm + delta_sm, anchor.global_ns))
+            else:
+                unwrapped.append((prev_sm + u32_delta(prev_sm, anchor.sm_clock), anchor.global_ns))
         self.anchors = unwrapped
         # Each 32-bit sample maps to the earliest matching absolute clock, as in
         # the nearest-anchor search. Keep that tie rule across counter wraps.
@@ -91,25 +112,44 @@ class AnchorCalibrator:
         self.raw_clocks = sorted(self.first_clock)
 
         segments: list[CalibratedSegment] = []
-        measured_rates: list[float] = []
-        for (sm0, gt0), (sm1, gt1) in zip(unwrapped, unwrapped[1:]):
+        self.measured_rates: list[float] = []
+        rate_spans: list[CalibratedSegment] = []
+        span_start = unwrapped[0]
+        min_span_ns = min(MIN_RATE_SPAN_NS, unwrapped[-1][1] - span_start[1])
+        for start, end in zip(unwrapped, unwrapped[1:]):
+            sm0, gt0 = start
+            sm1, gt1 = end
             delta_sm = sm1 - sm0
             delta_gt = gt1 - gt0
-            rate = delta_gt / delta_sm if delta_sm > 0 and delta_gt > 0 else None
-            if rate is not None and valid_rate(rate):
-                measured_rates.append(rate)
+            if delta_sm > 0 and valid_rate(rate := delta_gt / delta_sm):
+                self.measured_rates.append(rate)
             else:
                 rate = fallback_ns_per_cycle
             segments.append(CalibratedSegment(sm0, sm1, gt0, gt1, rate))
-        self.segment_ends = [segment.sm_end for segment in segments]
-        self.segments = segments
-        self.measured_rates = measured_rates
 
-    @property
-    def measured_ns_per_cycle(self) -> float | None:
-        if not self.measured_rates:
-            return None
-        return statistics.median(self.measured_rates)
+            # Measure a long gap directly so nearby warp headers cannot bias it.
+            # Else accumulate adjacent gaps until timer quantization is small.
+            span_sm, span_gt = start if delta_gt >= MIN_RATE_SPAN_NS else span_start
+            if gt1 - span_gt < min_span_ns:
+                continue
+            else:
+                span_start = end
+                span_cycles = sm1 - span_sm
+            if span_cycles > 0 and valid_rate(span_rate := (gt1 - span_gt) / span_cycles):
+                rate_spans.append(CalibratedSegment(span_sm, sm1, span_gt, gt1, span_rate))
+            else:
+                continue
+        self.measured_ns_per_cycle = cycle_weighted_median(rate_spans)
+        self.segment_ends = [segment.sm_end for segment in segments]
+        # A single timer tick can exaggerate the time between warp headers.
+        # Only lower its slope: a steeper replacement would reach the end early.
+        body_rate = self.measured_ns_per_cycle
+        self.segments = [
+            replace(segment, ns_per_cycle=body_rate)
+            if body_rate is not None and segment.gt_end - segment.gt_start == GLOBALTIMER_TICK_NS
+            and body_rate < segment.ns_per_cycle else segment
+            for segment in segments
+        ]
 
     @property
     def effective_ns_per_cycle(self) -> float:
@@ -135,10 +175,12 @@ class AnchorCalibrator:
         first = self.segments[0]
         if unwrapped_sm <= first.sm_start:
             return first.gt_start + round((unwrapped_sm - first.sm_start) * first.ns_per_cycle)
-        pos = bisect_left(self.segment_ends, unwrapped_sm)
+        pos = bisect_right(self.segment_ends, unwrapped_sm)
         if pos < len(self.segments):
             segment = self.segments[pos]
-            return segment.gt_start + round((unwrapped_sm - segment.sm_start) * segment.ns_per_cycle)
+            # The fallback for an invalid anchor pair can overshoot its endpoint.
+            elapsed_ns = round((unwrapped_sm - segment.sm_start) * segment.ns_per_cycle)
+            return min(segment.gt_end, segment.gt_start + elapsed_ns)
         last = self.segments[-1]
         return last.gt_end + round((unwrapped_sm - last.sm_end) * last.ns_per_cycle)
 

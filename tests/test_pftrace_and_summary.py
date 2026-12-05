@@ -16,7 +16,8 @@ from typing import cast
 from unittest.mock import patch
 
 from aiket import load_trace, summarize_standalone_buffer
-from aiket.decode import decode_standalone_buffer
+from aiket.calibration import AnchorCalibrator, ClockAnchor
+from aiket.decode import StandaloneScan, decode_standalone_buffer
 from aiket.pftrace import write_merged_pftrace, write_pftrace_from_buffer, write_pftrace_from_dir
 from aiket.profile import _collect_and_write_outputs, run_standalone_profile
 from aiket.show import format_trace_summary
@@ -114,6 +115,80 @@ def cli(*args: str | Path) -> str:
 
 
 class BinaryTraceTests(unittest.TestCase):
+    def test_quantized_warp_headers_use_kernel_body_clock(self) -> None:
+        report = dict(kernel='clock', capacity_per_warp=1, warp_slab_bytes=40,
+                      warp_header_bytes=32, warp_record_bytes=8, sites=[])
+        raw = bytearray(2 * 8 * 40)
+        body_ns, body_cycles = 35_008, 63_294  # Whole 32 ns ticks at about 1808 MHz.
+        entry_ns, entry_clock = 1_000_000, 1000
+        first_exit_ns = entry_ns + 32 + body_ns
+        first_exit_clock = entry_clock + 8 + body_cycles
+        for warp in range(8):
+            tick, warp_in_tick = divmod(warp, 4)
+            # Reverse clock order within each tick to exercise same-tick sorting.
+            clock_offset = 8 * tick + (3 - warp_in_tick)
+            struct.pack_into('<QIIQII', raw, warp * 40, entry_ns + 32 * tick,
+                             entry_clock + clock_offset, 0, first_exit_ns + 32 * tick,
+                             first_exit_clock + clock_offset, 32)
+        # A second SM has only an invalid rate (32 ns / 2 cycles).
+        struct.pack_into('<QIIQII', raw, 8 * 40, entry_ns, 500, 1, entry_ns + 32, 502, 32)
+        scan = StandaloneScan(raw, report, grid=(2, 1, 1), block=(256, 1, 1), sm_clock_mhz=1000)
+        body_rate = body_ns / body_cycles
+        cal = scan.calibrators[0]
+        self.assertEqual(cal.measured_ns_per_cycle, body_rate)
+        self.assertEqual(scan.mhz, round(1000 / body_rate, 3))
+        self.assertEqual(cal.to_global_ns(entry_clock + 4), entry_ns + round(4 * body_rate))
+        self.assertEqual(cal.to_global_ns(entry_clock + 8), entry_ns + 32)
+        self.assertEqual(cal.to_global_ns(first_exit_clock + 4), first_exit_ns + round(4 * body_rate))
+        self.assertEqual(cal.to_global_ns(first_exit_clock + 8), first_exit_ns + 32)
+        self.assertIsNone(scan.calibrators[1].measured_ns_per_cycle)
+        self.assertEqual(scan.calibrators[1].segments[0].ns_per_cycle, body_rate)
+
+    def test_skewed_clock_does_not_advance_the_wrap_epoch(self) -> None:
+        cal = AnchorCalibrator([ClockAnchor(1000, 1024), ClockAnchor(990, 1056),
+                                ClockAnchor(1000, 1088), ClockAnchor(1512, 1280)])
+        self.assertEqual(cal.anchors, [(1000, 1024), (1512, 1280)])
+        self.assertEqual(cal.to_global_ns(1256), 1152)
+        # A genuine unsigned advance of more than half a counter is possible over a long gap.
+        cycles = (1 << 31) + 64
+        cal = AnchorCalibrator([ClockAnchor(0xffff_ff00, 1024),
+                                ClockAnchor(0x7fff_ff40, 1024 + cycles // 2)])
+        self.assertEqual(cal.anchors[-1][0], 0xffff_ff00 + cycles)
+        self.assertEqual(cal.measured_ns_per_cycle, 0.5)
+
+    def test_rate_median_weights_cycles_in_long_kernels_and_coalesces_short_kernels(self) -> None:
+        # At scale 1 the whole trace is 448 ns (< MIN_RATE_SPAN_NS), so adjacent
+        # ticks coalesce into the full-span rate 448 / 736. At scale 32 each
+        # segment exceeds MIN_RATE_SPAN_NS and the 640-cycle segment sets the median.
+        for scale, expected_rate in ((1, 448 / 736), (32, 0.5)):
+            with self.subTest(scale=scale):
+                cal = AnchorCalibrator([ClockAnchor(clock * scale, ns * scale)
+                                        for clock, ns in [(0, 0), (640, 320), (704, 384), (736, 448)]])
+                self.assertEqual(cal.measured_ns_per_cycle, expected_rate)
+                self.assertEqual(cal.to_global_ns(720 * scale), 416 * scale)
+
+    def test_long_measurement_takes_priority_over_short_segment_cycles(self) -> None:
+        cal = AnchorCalibrator([ClockAnchor(0, 0), ClockAnchor(2048, 512),
+                                ClockAnchor(3072, 1536)])
+        self.assertEqual(cal.measured_ns_per_cycle, 1.0)
+        self.assertEqual(cal.to_global_ns(128), 32)
+        self.assertLessEqual(cal.to_global_ns(2047), cal.to_global_ns(2049))
+
+    def test_valid_short_segment_preserves_range_duration(self) -> None:
+        cal = AnchorCalibrator([ClockAnchor(0, 1024), ClockAnchor(1536, 1792),
+                                ClockAnchor(3584, 3840)])
+        self.assertEqual(cal.calibrate_interval(800, 1400), (1424, 1724))
+
+    def test_dense_timer_ticks_measure_two_ghz(self) -> None:
+        for repetitions in (10, 32):  # 960 ns and 3072 ns at 2 GHz.
+            with self.subTest(repetitions=repetitions):
+                clock = 0
+                anchors = [ClockAnchor(clock, 0)]
+                for tick, cycle_gap in enumerate((8, 64, 120) * repetitions, start=1):
+                    clock += cycle_gap
+                    anchors.append(ClockAnchor(clock, tick * 32))
+                self.assertEqual(AnchorCalibrator(anchors).measured_ns_per_cycle, 0.5)
+
     def test_summary_statistics_match_independent_reductions(self) -> None:
         for mode in ('stop', 'ring'):
             with self.subTest(mode=mode):
