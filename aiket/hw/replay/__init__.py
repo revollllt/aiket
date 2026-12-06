@@ -1,4 +1,7 @@
-"""Trace-anchored replay and placement on individual SMs."""
+"""Trace-anchored SM replay, launch-wide placement, and memory accounting."""
+from .memory import (
+    DeviceMemorySeries, DeviceMemorySummary, TmaTrafficRow, compute_device_memory_series, summarize_launch_tma_memory,
+)
 from .placement import (
     CtaWindow, Dimensions, align_group_iterations, cluster_location, cluster_statistics,
     compute_wg_phase_skew, max_concurrent_ctas_from_spans, payloads_are_shared_iteration_keys,
@@ -19,6 +22,8 @@ from .pressure import (
 )
 
 __all__ = [
+    'DeviceMemorySeries', 'DeviceMemorySummary', 'TmaTrafficRow',
+    'compute_device_memory_series', 'summarize_launch_tma_memory',
     'CollectiveSpan', 'CtaWindow', 'Dimensions', 'FifoServicePolicy', 'GapAttribution',
     'IMBALANCE_EXPAND_THRESHOLD', 'PartitionMode', 'QueuedJobResult', 'ServicePlan',
     'ServicePolicy', 'ServiceRequest', 'SmPressureSeries', 'SmReplay', 'SpanDemandPolicy',

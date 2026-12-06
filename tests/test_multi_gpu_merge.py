@@ -8,10 +8,11 @@ import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from typing import cast
 import unittest
 
 from aiket.decode import Capture, align_trace_clocks, summarize_captures, summarize_standalone_buffer
-from aiket.pftrace import write_merged_pftrace
+from aiket.pftrace import write_aligned_captures, write_merged_pftrace
 
 
 class MultiGpuMergeTests(unittest.TestCase):
@@ -57,6 +58,26 @@ class MultiGpuMergeTests(unittest.TestCase):
             self.assertEqual(rank['total_ranges'], 1)
             self.assertEqual(rank['phase_stats'], source['phase_stats'])
             self.assertNotIn('ranges', rank)
+
+    def test_hardware_replay_keeps_rank_windows_and_work_separate(self) -> None:
+        captures: list[Capture] = []
+        for rank, capture in enumerate(self.captures):
+            profile = dict(name='comm', start_pc=0, end_pc=32, confidence='exact_bb', instruction_count=2,
+                           unit_work={'vec.fma': 8.0 * (rank + 1)})
+            captures.append(Capture(capture.path, dict(capture.report, span_profiles={'comm': profile}), capture.launch))
+        summary = summarize_captures(captures, include_hw=True)
+        output = self.root / 'merged-hw.pftrace'
+        write_aligned_captures(captures, summary, output, hw_view=True)
+        packets = output.read_bytes()
+        for rank, row in enumerate(cast(list[dict[str, object]], summary['ranks'])):
+            hw = cast(dict[str, object], row['hardware_analysis'])
+            sm = cast(dict[str, object], hw['representative_sm'])
+            units = cast(dict[str, dict[str, object]], sm['units'])
+            self.assertEqual((hw['analyzed_sms'], sm['sm_id'], sm['window_ns']), (1, 7, 100000 * (rank + 1)))
+            self.assertEqual(units['vec.fma']['total_work'], 8.0 * (rank + 1))
+            self.assertEqual(row['aligned_start_ns'], rank * 150000)
+            self.assertIn(f'Rank {rank} SM 7 [Hardware:'.encode(), packets)
+        self.assertEqual(packets.count(b'vec.fma (4-SMSP avg %)'), 2)
 
     def test_auto_clock_selection(self) -> None:
         first, second = [dict(summary['launch_meta']) for summary in self.summaries]

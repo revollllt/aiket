@@ -17,7 +17,8 @@ from unittest.mock import patch
 
 from aiket import load_trace, summarize_standalone_buffer
 from aiket.calibration import AnchorCalibrator, ClockAnchor
-from aiket.decode import StandaloneScan, decode_standalone_buffer
+from aiket.decode import StandaloneScan, collect_trace, decode_standalone_buffer
+from aiket.hw import DeviceMemorySummary, SpanWorkProfile, TmaOpRecord
 from aiket.pftrace import write_merged_pftrace, write_pftrace_from_buffer, write_pftrace_from_dir
 from aiket.profile import _collect_and_write_outputs, run_standalone_profile
 from aiket.show import format_trace_summary
@@ -74,7 +75,7 @@ WireFields = dict[int, list[int | bytes]]
 
 
 def fields(blob: bytes) -> WireFields:
-    """Read unsigned-varint and length-delimited fields without using writer code."""
+    """Read the wire types emitted by the trace writer independently."""
     position = 0
     result: WireFields = defaultdict(list)
 
@@ -94,8 +95,8 @@ def fields(blob: bytes) -> WireFields:
         number, wire = divmod(read_uint(), 8)
         if wire == 0:
             result[number].append(read_uint())
-        elif wire == 2:
-            length = read_uint()
+        elif wire in (1, 2):
+            length = 8 if wire == 1 else read_uint()
             end = position + length
             if end > len(blob):
                 raise ValueError('Truncated protobuf field')
@@ -276,6 +277,54 @@ class BinaryTraceTests(unittest.TestCase):
         self.assertEqual(summary['total_events'], 3)
         self.assertEqual(summary['phase_stats']['loop']['p50_ns'], 40)
         self.assertEqual(summary['ring_wrapped_warps'], 1)
+
+    def test_filtered_legacy_hardware_summary_and_counter_samples(self) -> None:
+        epoch = 2**56
+        raw = bytearray(128)
+        for cta in range(2):
+            struct.pack_into('<QIIQII', raw, 64 * cta, epoch, 1000, 7 + cta, epoch + 10000, 11000, 48)
+            struct.pack_into('<IIII', raw, 64 * cta + 32, (1100 << 6) | 1, 0, (1300 << 6) | 2, 0)
+        budget = TmaOpRecord(16, 'expect_tx', 'SYNCS.ARRIVE.TRANS64', 400, 'static_expect_tx', None, 'unconditional', 'read')
+        profile = SpanWorkProfile('fill', 0, 32, 'exact_bb', 2, {'vec.alu': 16.0}, {}, 1,
+                                  {'smem': 400}, 2, 1, {}, {}, tma_ops=(budget,))
+        report = dict(kernel='fill', capacity_per_warp=4, warp_slab_bytes=64, warp_header_bytes=32,
+                      warp_record_bytes=8, sites=[dict(site_id=1, name='fill', phase='start'),
+                                                  dict(site_id=2, name='fill', phase='end')],
+                      span_profiles={'fill': profile.to_dict()})
+        scan = StandaloneScan(raw, report, (2, 1, 1), (32, 1, 1))
+        summary = collect_trace(scan, cta_filter=(1, 0, 0), sm_filter={8}, include_hw=True)
+        hw = cast(dict[str, object], summary['hardware_analysis'])
+        sm = cast(dict[str, object], hw['representative_sm'])
+        memory = cast(DeviceMemorySummary, hw['device_memory'])
+        self.assertEqual((hw['cluster'], hw['cluster_source']), (None, 'unknown'))
+        self.assertEqual(sm['subcore_mapping'], 'assumed_mod4_single_cta')
+        self.assertEqual(memory['partial_observation_reasons'], ['cta_filtered', 'sm_filtered'])
+        self.assertEqual(memory['known_read_bytes'], 400)
+        self.assertNotIn('transition_coverage', hw)
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / 'filtered.pftrace'
+            write_pftrace_from_buffer(raw, report, out, grid=(2, 1, 1), block=(32, 1, 1),
+                                      cta_filter=(1, 0, 0), sm_filter={8}, hw_view=True)
+            packets = messages(fields(out.read_bytes()), 1)
+        units: dict[bytes, bytes] = {}
+        names: dict[int, bytes] = {}
+        samples: dict[bytes, list[tuple[int, float]]] = defaultdict(list)
+        for packet in packets:
+            for desc in messages(packet, 60):
+                for counter in messages(desc, 8):
+                    name = cast(bytes, desc[2][0])
+                    names[cast(int, desc[1][0])] = name
+                    units[name] = cast(bytes, counter[6][0])
+            for event in messages(packet, 11):
+                if event[9] != [4]:
+                    continue
+                value = struct.unpack('<d', cast(bytes, event[44][0]))[0] if 44 in event else cast(int, event[30][0])
+                samples[names[cast(int, event[11][0])]].append((cast(int, packet[8][0]) - epoch, value))
+        fill = b'Device TMA destination fill (GB/s) [partial]'
+        alu = b'vec.alu (4-SMSP avg %)'
+        self.assertEqual((units[fill], units[alu]), (b'GB/s', b'%'))
+        self.assertEqual(samples[fill], [(t, 2.0 if t in (100, 200) else 0.0) for t in range(0, 10001, 100)])
+        self.assertEqual(samples[alu], [(100, 4), (200, 4), (300, 0)])
 
     def test_pftrace_wire_slices_instants_and_hierarchy(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

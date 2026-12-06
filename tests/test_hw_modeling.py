@@ -5,6 +5,7 @@ import ast
 from collections import defaultdict
 from collections.abc import MutableMapping
 from dataclasses import replace
+from graphlib import TopologicalSorter
 from importlib.util import resolve_name
 import json
 from pathlib import Path
@@ -21,6 +22,7 @@ from aiket.decode import StandaloneScan, collect_trace
 from aiket.hw import analyze, machine, profiles, sm90_work, spec as legacy_spec
 from aiket.hw import (
     DEFAULT_SM90_SPEC,
+    GpuReplay,
     MachineSpec,
     MeasuredSpan,
     MeasuredTransition,
@@ -547,26 +549,38 @@ class CompiledPcTests(unittest.TestCase):
 
     def test_hardware_import_direction(self) -> None:
         root = Path(sm90_work.__file__).parent
-        for path in root.rglob('*.py'):
-            module = 'aiket.hw.' + '.'.join(path.relative_to(root).with_suffix('').parts)
-            package = module.rpartition('.')[0]
+        modules = {
+            '.'.join((path.parent if path.stem == '__init__' else path.with_suffix('')).relative_to(root.parent.parent).parts): path
+            for path in root.rglob('*.py')
+        }
+        dependencies: dict[str, set[str]] = {}
+        for module, path in modules.items():
+            package = module if path.stem == '__init__' else module.rpartition('.')[0]
             forbidden = {'aiket.pipeline', 'aiket.standalone'}
-            if path.parent.name == 'static':
-                forbidden.add('aiket.hw.analyze')
-            elif 'replay' in path.relative_to(root).parts:
+            if module.startswith('aiket.hw.static'):
+                forbidden.update(('aiket.hw.analyze', 'aiket.hw.replay', 'aiket.hw.sm90_work'))
+            elif module.startswith('aiket.hw.replay'):
                 forbidden.update(('aiket.hw.analyze', 'aiket.hw.static', 'aiket.hw.sm90_work'))
             else:
                 pass
+            imports: set[str] = set()
             for node in ast.walk(ast.parse(path.read_text())):
                 if isinstance(node, ast.ImportFrom):
                     parent = resolve_name('.' * node.level + (node.module or ''), package)
-                    imports = {parent, *(f'{parent}.{alias.name}' for alias in node.names)}
+                    imports.update(f'{parent}.{alias.name}' for alias in node.names)
+                    if parent != module:
+                        imports.add(parent)
+                    else:
+                        continue
                 elif isinstance(node, ast.Import):
-                    imports = {alias.name for alias in node.names}
+                    imports.update(alias.name for alias in node.names)
                 else:
                     continue
-                violations = {name for name in imports if any(name == f or name.startswith(f + '.') for f in forbidden)}
-                self.assertFalse(violations, (module, violations))
+            violations = {name for name in imports if any(name == f or name.startswith(f + '.') for f in forbidden)}
+            self.assertFalse(violations, (module, violations))
+            dependencies[module] = imports & modules.keys()
+        self.assertCountEqual(TopologicalSorter(dependencies).static_order(), modules)
+
 
 
 class TmaAccountingTests(unittest.TestCase):
@@ -1316,6 +1330,60 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
                 opcode_summary={'FFMA': 32, 'MUFU.RCP': 2}, latency_basis=lat_sig,
             ),
         }
+
+    def test_gpu_replay_shares_launch_attribution_and_plans(self) -> None:
+        spec = DEFAULT_SM90_SPEC
+        issue = self._fa3_profiles()['qk_pv_wgmma']
+        spans = [MeasuredSpan(sm, (sm, 0, 0), warp, issue.name, 1000, 3000, 2000, 0)
+                 for sm in (0, 1) for warp in range(4)]
+        op = TmaOpRecord(16, 'expect_tx', 'SYNCS.ARRIVE.TRANS64', 8192, 'static_expect_tx',
+                         None, 'unconditional', 'read')
+        gap = TransitionProfile('2:exit', 2, 0, False, {'vec.alu': 1.0}, {}, {}, (op,), ())
+        visits = [MeasuredTransition(sm, (sm, 0, 0), 0, gap.key, 3100, 3200, 100) for sm in (0, 2)]
+        windows = {(sm, 0, 0): CtaWindow(1000, 3200, sm, 4, True) for sm in (0, 1)}
+        with patch.object(SmReplay, 'series', side_effect=AssertionError('eager SM buckets')):
+            replay = GpuReplay(spans, {issue.name: issue}, clock_mhz=1000, cluster=(2, 1, 1),
+                               warps_per_cta=4, cta_windows=windows, transitions=visits, transition_profiles={gap.key: gap})
+            summary = replay.hardware_summary()
+        self.assertIs(replay.gpu, spec.gpu_model())
+        self.assertIs(replay.spec, spec)
+        self.assertIsInstance(replay.by_sm, MappingProxyType)
+        self.assertEqual(set(replay.by_sm), {0, 1, 2})
+        with self.assertRaises(TypeError):
+            cast(MutableMapping[int, SmReplay], replay.by_sm)[3] = replay.by_sm[0]
+        self.assertEqual(replay.gap_attribution.coverage['observed_visits'], 2)
+        self.assertEqual(replay.device_memory['known_read_bytes'], 16384)
+        self.assertEqual(sum(replay.device_memory['series']['read_bytes_per_bin']), 16384)
+        self.assertIs(summary['wg_phase_skew'], replay.wg_phase_skew)
+        self.assertIsNotNone(replay.cluster_analysis)
+        self.assertEqual(summary['cluster_analysis'], replay.cluster_analysis)
+        self.assertEqual(summary, analyze_hardware_trace(
+            spans, {issue.name: issue}, clock_mhz=1000, cluster=(2, 1, 1), warps_per_cta=4,
+            cta_windows=windows, transitions=visits, transition_profiles={gap.key: gap}))
+        with patch.object(FifoServicePolicy, 'plan', side_effect=AssertionError('replanned queues')):
+            self.assertEqual(replay.hardware_summary(), summary)
+            self.assertIn('tensor_core_queue_depth', replay.by_sm[1].series(bucket_ns=100).shared_metrics)
+            self.assertIn('vec.alu', replay.by_sm[2].series(bucket_ns=25).subcore_avg_pct)
+
+    def test_gpu_replay_legacy_sm_and_device_read_basis(self) -> None:
+        issue = TmaOpRecord(16, 'load', 'UTMALDG.4D', 128, 'override', None, 'unconditional', 'read',
+                            supplemental_read=True)
+        profile = SpanWorkProfile('load', 16, 32, 'exact_bb', 1, {'tma': 1.0}, {}, 1, {}, 1, 1, {}, {},
+                                  tma_ops=(issue,))
+        span = MeasuredSpan(0, (0, 0, 0), 0, profile.name, 1000, 1100, 100, 0)
+        gap = TransitionProfile('entry:1', 0, 0, False, {}, {}, {}, (), ())
+        for table in ({}, {gap.key: gap}):
+            with self.subTest(transition_profiles=bool(table)):
+                replay = GpuReplay([span], {profile.name: profile}, clock_mhz=1000, transition_profiles=table)
+                self.assertEqual(replay.device_memory['known_read_bytes'], 128)
+                summary = replay.hardware_summary()
+                tiers = cast(dict[str, dict[str, object]], replay.by_sm[0].summary()['memory_tiers'])
+                if table:
+                    self.assertEqual(tiers['smem']['static_bytes'], 128)
+                    self.assertIn('transition_coverage', summary)
+                else:
+                    self.assertEqual(tiers, {})
+                    self.assertNotIn('transition_coverage', summary)
 
     def test_service_policies_preserve_input_order_and_schedule_by_readiness(self) -> None:
         spec = DEFAULT_SM90_SPEC

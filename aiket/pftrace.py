@@ -13,8 +13,8 @@ from typing import BinaryIO, cast
 
 from .decode import (Buffer, Capture, Dimensions, Interval, StandaloneScan, captures_from_dir, dimensions,
                      memory_observation_reasons, summarize_captures)
-from .hw.analyze import (GapAttribution, IMBALANCE_EXPAND_THRESHOLD, compute_sm_pressure_series,
-                         compute_wg_phase_skew, summarize_launch_tma_memory)
+from .hw.replay import (GapAttribution, IMBALANCE_EXPAND_THRESHOLD, SmReplay,
+                        compute_wg_phase_skew, summarize_launch_tma_memory)
 from .hw.spec import DEFAULT_SM90_SPEC, MachineSpec, MeasuredSpan, MeasuredTransition
 
 
@@ -270,12 +270,12 @@ class TrackWriter:
     ) -> None:
         for sm in sorted(spans_by_sm):
             sm_spans = spans_by_sm[sm]
-            series = compute_sm_pressure_series(
+            series = SmReplay(
                 sm, sm_spans, scan.span_profiles, spec, clock_mhz=scan.mhz,
                 unfiltered_max_concurrent_ctas=sm_concurrent_ctas.get(sm),
                 profiles_by_site=scan.span_profiles_by_site,
                 block_is_1d=(scan.block[1] == 1 and scan.block[2] == 1), gap_attribution=gap_attribution,
-            )
+            ).series()
             skew = compute_wg_phase_skew(sm_spans, clock_mhz=scan.mhz, top_k=64)
             top_skews = cast(list[dict[str, object]], skew['top_stragglers'])
             nonzero_skews = [row for row in top_skews if int(cast(int, row['end_skew_ns'])) > 0]

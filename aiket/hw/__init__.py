@@ -1,6 +1,11 @@
 """Hardware-unit modeling, 4-SMSP pressure analysis, and WG skew diagnostics."""
-from .analyze import (analyze_hardware_trace, compute_device_memory_series, compute_wg_phase_skew,
-                      summarize_launch_tma_memory, summarize_sm_pressure)
+from .analyze import GpuReplay, analyze_hardware_trace
+from .replay import (
+    DeviceMemorySeries, DeviceMemorySummary, FifoServicePolicy, ServicePlan, ServicePolicy, ServiceRequest,
+    SmPressureSeries, SmReplay, SpanDemandPolicy, compute_device_memory_series, compute_wg_phase_skew,
+    summarize_launch_tma_memory, summarize_sm_pressure,
+)
+from .static import ArchWorkModel, CompiledKernel, PcOp, SyncAction, compile_sm90
 from .sm90_work import profile_site_pairs, profile_site_ranges, profile_site_transitions, profile_sm90_span
 from .machine import (
     DEFAULT_SM90_SPEC, SM90_H100_SXM5, ExecUnit, ExecutionModel, GpuModel, MachineSpec,
@@ -17,6 +22,9 @@ from .profiles import (
 )
 
 __all__ = [
+    'ArchWorkModel', 'CompiledKernel', 'DeviceMemorySeries', 'DeviceMemorySummary', 'FifoServicePolicy',
+    'GpuReplay', 'PcOp', 'ServicePlan', 'ServicePolicy', 'ServiceRequest', 'SmPressureSeries',
+    'SmReplay', 'SpanDemandPolicy', 'SyncAction', 'compile_sm90',
     'DEFAULT_SM90_SPEC',
     'ExecUnit',
     'ExecutionModel',
