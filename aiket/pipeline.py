@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 from typing import TypedDict
 
+from .sites import StandaloneSite, infer_phase_and_name as infer_phase_and_name
 from .isa import UnsupportedStaticDecodeError
 from .elf import Cubin
 from .restore import CLOCK_POLICIES, Site, restore_original_compute
@@ -163,29 +164,6 @@ def optimize(original: Path, marked: Path, sites: Path, output: Path) -> dict[st
     return report
 
 
-def infer_phase_and_name(entry: Mapping[str, object]) -> tuple[str, str]:
-    """Infer (name, phase) from explicit site fields or an existing AIKET meaning string."""
-    explicit_phase = entry.get('phase')
-    explicit_name = entry.get('name')
-    if isinstance(explicit_phase, str) and isinstance(explicit_name, str):
-        return explicit_name, explicit_phase
-    head = str(entry.get('meaning', '')).split(';', 1)[0].strip()
-    lower = head.lower()
-    for suffix, phase in (
-        (' named start', 'start'),
-        (' named end', 'end'),
-        (' start', 'start'),
-        (' end', 'end'),
-        (' push', 'push'),
-        (' pop', 'pop'),
-    ):
-        if lower.endswith(suffix):
-            return head[:-len(suffix)].strip(), phase
-    return (str(explicit_name) if isinstance(explicit_name, str) else head), (
-        str(explicit_phase) if isinstance(explicit_phase, str) else 'mark'
-    )
-
-
 def optimize_standalone(
     original: Path,
     sites: Path,
@@ -198,7 +176,7 @@ def optimize_standalone(
     pack_entry_warpid: bool = False,
 ) -> dict[str, object]:
     """Splice standalone SM-clock + guarded globaltimer-anchor recorder directly into U."""
-    from .standalone import StandaloneSite, splice_standalone_sm_clock
+    from .standalone import splice_standalone_sm_clock
 
     plan = json.loads(sites.read_text())
     kernel = str(plan['kernel'])

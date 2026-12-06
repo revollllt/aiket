@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import struct
 import unittest
+from typing import cast
+from unittest.mock import patch
 
 from aiket.decode import decode_standalone_buffer
 from aiket.elf import Cubin, NvAttribute, Section, encode_attributes
+from aiket.hw.static import ArchWorkModel, TmaKernelAnalysis
 from aiket.isa.sm90 import Control, branch_target, encode_nop, relocate_branch
 from aiket.isa.emit import (
     SR_CTAID_X,
@@ -77,6 +80,19 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(emitted.register_count, register_count)
         self.assertEqual(report['window_shifted_sites'], 0)
         return [int.from_bytes(emitted.text[i:i + 16], 'little') for i in range(0, len(emitted.text), 16)], report
+
+    def test_splice_compiles_original_pcs_once_for_all_profiles(self) -> None:
+        control = Control(stall=1, yield_flag=False)
+        body = [('NOP', encode_nop(control)), ('NOP', encode_nop(control)), ('EXIT', encode_exit(7, False, control))]
+        sites = [StandaloneSite(0, 'phase start', 'phase', 'start'), StandaloneSite(32, 'phase end', 'phase', 'end')]
+        with (patch.object(ArchWorkModel, 'decode', autospec=True, side_effect=ArchWorkModel.decode) as decode,
+              patch.object(TmaKernelAnalysis, 'build', wraps=TmaKernelAnalysis.build) as tma):
+            _, report = self.splice_kernel(90, body, sites)
+        self.assertEqual([call.args[1].pc for call in decode.call_args_list], [0, 16, 32])
+        tma.assert_called_once()
+        self.assertIn('phase', cast(dict[str, object], report['span_profiles']))
+        self.assertIn('1:2', cast(dict[str, object], report['span_profiles_by_site']))
+        self.assertIn('2:exit', cast(dict[str, object], report['transition_profiles']))
 
     def test_splice_reports_static_cluster_geometry(self) -> None:
         body = [('EXIT', encode_exit(7, False, Control(stall=1, yield_flag=False)))]

@@ -17,7 +17,7 @@ from typing import TypedDict, cast
 from .elf import Cubin, discover_single_kernel
 from .isa import arch_spec, branch_target
 from .lineinfo import SourceRow, line_info_listing, parse_source_rows
-from .pipeline import infer_phase_and_name
+from .sites import infer_phase_and_name
 
 RANGE_SPEC_RE = re.compile(
     r'^([^=]+)=(?:([^:]+):)?(\d+)(?:@(\d+))?-(\d+)(?:@(\d+))?$'
@@ -593,7 +593,7 @@ def _apply_payload_binding(
         return
     enc_raw = res.get('enclosing_loops', [])
     enc_loops = [(int(a), int(b)) for a, b in enc_raw] if isinstance(enc_raw, list) else []
-    inferred = _infer_loop_payload_register(rows, int(site['original_pc']), enc_loops, payload_expr)  # type: ignore[arg-type]
+    inferred = _infer_loop_payload_register(rows, int(cast(int | str, site['original_pc'])), enc_loops, payload_expr)
     if inferred is not None:
         kind, reg_num, addend, note = inferred
         if kind == 'UR':
@@ -740,8 +740,8 @@ def resolve_line_sites_from_listing(
             payload_expr=rspec.end_payload_expr,
             override=overrides_by_name.get(rspec.name),
         )
-        start_pc = int(start_site['original_pc'])  # type: ignore[arg-type]
-        end_pc = int(end_site['original_pc'])  # type: ignore[arg-type]
+        start_pc = int(cast(int | str, start_site['original_pc']))
+        end_pc = int(cast(int | str, end_site['original_pc']))
         start_res = start_site['source_resolution']
         end_res = end_site['source_resolution']
         assert isinstance(start_res, dict) and isinstance(end_res, dict)
@@ -1125,7 +1125,7 @@ def format_line_site_preview(plan: Mapping[str, object]) -> str:
             continue
         sid = site.get('site_id', index)
         name, phase = infer_phase_and_name(site)
-        pc = int(site['original_pc'])  # type: ignore[arg-type]
+        pc = int(cast(int | str, site['original_pc']))
         res = site.get('source_resolution')
         lines.append('')
         if isinstance(res, Mapping):

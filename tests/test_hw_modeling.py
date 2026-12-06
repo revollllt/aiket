@@ -5,6 +5,7 @@ import ast
 from collections import defaultdict
 from collections.abc import MutableMapping
 from dataclasses import replace
+from importlib.util import resolve_name
 import json
 from pathlib import Path
 import struct
@@ -37,6 +38,7 @@ from aiket.hw import (
 from aiket.hw.analyze import (CtaWindow, DeviceMemorySummary, resolve_cluster, summarize_clusters, compute_device_memory_series, compute_sm_pressure_series, deduplicate_collective_spans,
                               diagnose_phases, summarize_launch_tma_memory)
 from aiket.hw.sm90_work import TmaKernelAnalysis, classify_sm90_instruction, direct_transition_regions
+from aiket.hw.static import PcOp, SyncAction, compile_sm90
 from aiket.isa import Control, Instruction
 from aiket.isa.emit import SR_VIRTID, encode_lea_rr, encode_lop3_and_imm, encode_s2r
 from aiket.pftrace import write_pftrace_from_buffer, write_pftrace_from_dir
@@ -471,6 +473,95 @@ class ClusterModelTests(unittest.TestCase):
         span = MeasuredSpan(0, (0, 0, 0), 0, 'barrier', 0, 200, 200, 0)
         hw = analyze_hardware_trace([span], {'barrier': profile}, clock_mhz=1000)
         self.assertEqual(cast(dict[str, dict[str, object]], hw['phases'])['barrier']['diagnosis'], 'sync_wait:cluster')
+
+
+class CompiledPcTests(unittest.TestCase):
+    def test_immutable_pc_effects_and_sync_actions(self) -> None:
+        barrier = 'WARPGROUP.DEPBAR.LE'
+        rows = [
+            make_inst(0, 'UCGABAR_ARV'), make_inst(16, 'UCGABAR_WAIT'), make_inst(32, 'BAR.SYNC'),
+            make_inst(48, barrier, f'{barrier} gsb0, 0x1'), make_inst(64, 'MEMBAR.ALL.CLUSTER'),
+            make_inst(80, 'HFMA2.MMA.RN'), make_inst(96, 'HFMA2.MMAX'), make_inst(112, 'IMMA'),
+            make_inst(128, 'LDGSTS.128', stall=4, wait_mask=2, wb=3),
+            make_inst(144, 'HGMMA.64x8x16.F16', 'HGMMA.64x8x16.F16 RZ, gdesc[URZ], RZ, !UPT, gsb0'),
+        ]
+        edges = {row.pc: {row.pc + 16} for row in rows[:-1]}
+        edges[rows[-1].pc] = set()
+        kernel = compile_sm90('effects', rows, successors=edges)
+        self.assertEqual((kernel.kernel, kernel.arch), ('effects', 90))
+        self.assertIsInstance(kernel.by_pc, MappingProxyType)
+        self.assertIsInstance(kernel.successors, MappingProxyType)
+        edges[0].clear()
+        self.assertEqual(kernel.successors[0], frozenset({16}))
+        with self.assertRaises(TypeError):
+            cast(MutableMapping[int, PcOp], kernel.by_pc)[16] = kernel.by_pc[0]
+        for pc, expected in ((0, SyncAction('arrive', 'cluster')), (16, SyncAction('wait', 'cluster')),
+                             (32, SyncAction('wait', 'cta')), (48, SyncAction('wait_group', 'warpgroup', 1)),
+                             (64, SyncAction('fence', 'cluster')), (144, SyncAction('commit', 'warpgroup'))):
+            with self.subTest(pc=pc):
+                self.assertEqual(kernel.by_pc[pc].sync_actions, (expected,))
+        self.assertEqual(kernel.by_pc[64].effect.summary_key, 'MEMBAR.ALL.CLUSTER')
+        self.assertTrue(kernel.by_pc[80].effect.unbilled_data)
+        self.assertEqual(kernel.by_pc[96].effect.unit, 'vec.fma')
+        self.assertEqual(kernel.by_pc[112].effect.unmodeled_opcode, 'IMMA')
+        self.assertEqual(kernel.by_pc[128].effect.memory_transfers, (('l2', 512), ('smem', 512)))
+        self.assertEqual(kernel.by_pc[128].control, Control.from_word(rows[8].word))
+        self.assertEqual(kernel.by_pc[144].effect.work, 0.0)
+
+    def test_shared_pc_facts_across_scopes(self) -> None:
+        arrive = 'SYNCS.ARRIVE.TRANS64'
+        rows = [make_inst(0, 'MOV', 'MOV R8, 64', writes=frozenset({'R8'})),
+                make_inst(16, arrive, f'{arrive} RZ, [R12], R8'), make_inst(32, 'UTMALDG.2D'),
+                replace(make_inst(48, 'BRA', flow='branch', predicate='P0'), target=32),
+                make_inst(64, 'EXIT', flow='exit')]
+        sites = [{'site_id': 1, 'meaning': 'load start', 'original_pc': 32},
+                 {'site_id': 2, 'meaning': 'load end', 'original_pc': 48}]
+        analysis = TmaKernelAnalysis.build(rows, {32: 64})
+        kernel = compile_sm90('loop', rows, tma_analysis=analysis)
+        # A caller can provide resolved edges that differ from lexical fallthrough.
+        bypass = {**analysis.successors, 16: {64}}
+        bypass_analysis = TmaKernelAnalysis.build(rows, successors=bypass)
+        self.assertEqual(compile_sm90('bypass', rows, tma_analysis=bypass_analysis).successors, bypass)
+        original = kernel.by_pc[32].tma
+        self.assertIsNotNone(original)
+        assert original is not None
+        self.assertEqual((original.path_required, original.supplemental_read), (True, True))
+
+        for profiler in (profile_site_ranges, profile_site_pairs, profile_site_transitions):
+            with self.subTest(profiler=profiler.__name__):
+                shared = profiler(rows, sites, compiled=kernel)
+                direct = profiler(rows, sites, tma_analysis=analysis)
+                self.assertEqual({k: p.to_dict() for k, p in shared.items()}, {k: p.to_dict() for k, p in direct.items()})
+        by_name = profile_site_ranges(rows, sites, compiled=kernel)
+        self.assertEqual([(op.path_required, op.supplemental_read) for op in by_name['load'].tma_ops], [(True, False)])
+        wide = profile_sm90_span('loop', rows, 16, 64, compiled=kernel)
+        self.assertEqual([(op.pc, op.path_required) for op in wide.tma_ops], [(16, True), (32, False)])
+        gap = profile_site_transitions(rows, [], compiled=kernel)['entry:exit']
+        self.assertEqual([(op.pc, op.path_required) for op in gap.tma_ops], [(16, True), (32, False)])
+        self.assertIs(original, kernel.by_pc[32].tma)
+        self.assertEqual((original.path_required, original.supplemental_read), (True, True))
+        kernel.tma_read_summary['budget_pcs'].clear()
+        self.assertEqual(kernel.tma_read_summary['budget_pcs'], [16])
+
+    def test_hardware_import_direction(self) -> None:
+        root = Path(sm90_work.__file__).parent
+        for path in root.rglob('*.py'):
+            module = 'aiket.hw.' + '.'.join(path.relative_to(root).with_suffix('').parts)
+            package = module.rpartition('.')[0]
+            forbidden = {'aiket.pipeline', 'aiket.standalone'}
+            if path.parent.name == 'static':
+                forbidden.add('aiket.hw.analyze')
+            else:
+                pass
+            for node in ast.walk(ast.parse(path.read_text())):
+                if isinstance(node, ast.ImportFrom):
+                    parent = resolve_name('.' * node.level + (node.module or ''), package)
+                    imports = {parent, *(f'{parent}.{alias.name}' for alias in node.names)}
+                elif isinstance(node, ast.Import):
+                    imports = {alias.name for alias in node.names}
+                else:
+                    continue
+                self.assertFalse(imports & forbidden, (module, imports & forbidden))
 
 
 class TmaAccountingTests(unittest.TestCase):

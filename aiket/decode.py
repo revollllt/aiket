@@ -18,6 +18,7 @@ from typing import NamedTuple, TypeVar, cast
 from .calibration import AnchorCalibrator, ClockAnchor, DEFAULT_SM_CLOCK_MHZ
 from .hw.analyze import CtaWindow, Dimensions, analyze_hardware_trace, resolve_cluster
 from .hw.spec import DEFAULT_SM90_SPEC, MachineSpec, MeasuredSpan, MeasuredTransition, SpanWorkProfile, TmaReadSummary, TransitionProfile
+from .sites import normalize_range_name
 from .trace_format import SITE_ID_BITS, SITE_ID_MASK, WARP_HEADER_BYTES, WARP_RECORD_BYTES
 
 MASK26 = (1 << (32 - SITE_ID_BITS)) - 1
@@ -146,14 +147,7 @@ class StandaloneScan:
                 raise ValueError('Invalid site entry in report')
             site_id = int(info['site_id'])
             name = str(info.get('name', f'site_{site_id}'))
-            base = name.strip()
-            for suffix in (' named start', ' named end', ' start', ' end', ' push', ' pop', '_start', '_end'):
-                if base.lower().endswith(suffix):
-                    base = base[:-len(suffix)].strip()
-                    break
-                else:
-                    continue
-            self.sites[site_id] = Site(name, str(info.get('phase', 'mark')), base,
+            self.sites[site_id] = Site(name, str(info.get('phase', 'mark')), normalize_range_name(name),
                                        int(info.get('payload_addend', 0)),
                                        info.get('payload_register') is not None or info.get('payload_ur') is not None)
         self.sync_ids = {i for i, site in self.sites.items() if site.phase == 'sync'}

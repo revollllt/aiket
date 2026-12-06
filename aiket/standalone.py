@@ -23,8 +23,11 @@ import struct
 
 from .elf import Cubin, decode_attributes, encode_attributes
 from .flow import control_flow, register_liveness
+from .hw.sm90_work import profile_site_pairs, profile_site_ranges, profile_site_transitions
+from .hw.static import compile_sm90
 from .hazards import pending_register_holds, pending_tensor_holds, tensor_fence_uses
 from .operands import parse_life_listing, parse_listing
+from .sites import StandaloneSite as StandaloneSite
 from .roles import RoleFacts, register_budgets
 from .isa import (
     Control,
@@ -92,18 +95,6 @@ UR_DESC_RE = re.compile(r'g?desc\[UR(\d+)\]')
 C2_TABLE_LOAD_RE = re.compile(
     r'^(?:@\S+\s+)?LDC\s+R(\d+),\s*c\[0x2\]\[R\d+(?:\+(0x[0-9a-fA-F]+|\d+))?\]$'
 )
-
-
-@dataclass(frozen=True)
-class StandaloneSite:
-    original_pc: int
-    meaning: str
-    name: str = ''
-    phase: str = 'mark'  # 'start' | 'end' | 'push' | 'pop' | 'mark' | 'sync'
-    payload_register: int | None = None
-    payload_ur: int | None = None
-    payload_addend: int = 0
-    preserve_predicate: int | None = None
 
 
 def _select_unused_ur_pairs(
@@ -1321,16 +1312,14 @@ def splice_standalone_sm_clock(
     else:
         pass
 
-    from .hw.sm90_work import TmaKernelAnalysis, profile_site_pairs, profile_site_ranges, profile_site_transitions
-
     container.replace_text(b''.join(word.to_bytes(16, 'little') for word in emitted), pc_map, entry_map=branch_entry_map)
     output_bytes = container.to_bytes()
     emitted_cubin = Cubin.parse(output_bytes, original.kernel)
 
     if original.arch == 90:
-        tma_analysis = TmaKernelAnalysis.build(rows, tma_bytes_by_pc, successors=successors)
-        span_profiles = profile_site_ranges(rows, site_reports, tma_analysis=tma_analysis)
-        span_profiles_by_site = profile_site_pairs(rows, site_reports, tma_analysis=tma_analysis)
+        compiled = compile_sm90(original.kernel, rows, successors=successors, tma_bytes_by_pc=tma_bytes_by_pc)
+        span_profiles = profile_site_ranges(rows, site_reports, compiled=compiled)
+        span_profiles_by_site = profile_site_pairs(rows, site_reports, compiled=compiled)
     elif tma_bytes_by_pc:
         raise ValueError('TMA byte overrides require an SM90 work profile')
     else:
@@ -1390,8 +1379,8 @@ def splice_standalone_sm_clock(
     else:
         pass
     if original.arch == 90:
-        report['tma_read_summary'] = tma_analysis.read_summary
-        transitions = profile_site_transitions(rows, site_reports, successors=successors, tma_analysis=tma_analysis)
+        report['tma_read_summary'] = compiled.tma_read_summary
+        transitions = profile_site_transitions(rows, site_reports, compiled=compiled)
         report['transition_profiles'] = {key: profile.to_dict() for key, profile in transitions.items()}
     else:
         pass
