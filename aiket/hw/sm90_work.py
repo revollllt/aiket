@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 import re
-from typing import cast
+from typing import NamedTuple, TypeVar, cast
 
 from ..flow import control_flow
 from ..isa import Control, Instruction
@@ -84,87 +84,120 @@ def _parse_int_literal(token: str) -> int | None:
         return None
 
 
-def _propagate_single_lane_guards(
-    instructions: Sequence[Instruction],
-    successors: Mapping[int, set[int]],
-) -> dict[int, dict[str, tuple[str, int, int]]]:
-    """Forward CFG intersection pass proving ELECT and (SR_TID.X/SR_LANEID & mask == c) guards."""
+class TmaFacts(NamedTuple):
+    guards: dict[str, tuple[str, int, int]]
+    constants: dict[str, tuple[int, str | None]]
+
+
+def propagate_tma_facts(
+    instructions: Sequence[Instruction], successors: Mapping[int, set[int]],
+) -> dict[int, TmaFacts]:
+    """Compute must-facts at instruction entry, meeting only reachable predecessors."""
     if not instructions:
         return {}
     else:
         by_pc = {row.pc: row for row in instructions}
-    state: dict[int, dict[str, tuple[str, int, int]]] = {instructions[0].pc: {}}
-    queue: deque[int] = deque([instructions[0].pc])
-    in_queue: set[int] = {instructions[0].pc}
+    entry = instructions[0].pc
+    state = {entry: TmaFacts({}, {})}
+    queue = deque([entry])
+    in_queue = {entry}
     while queue:
         pc = queue.popleft()
         in_queue.remove(pc)
-        cur = state[pc]
+        incoming = state[pc]
         row = by_pc[pc]
-        nxt_state = dict(cur)
-        for reg in row.writes:
-            nxt_state.pop(reg, None)
-        if row.predicate is None:
-            opcode = row.opcode
-            ops = [op.strip() for op in row.text.partition(opcode)[2].strip(' ;').split(',')]
+        opcode = row.opcode
+        guard = row.predicate
+        ops = [op.strip() for op in row.text.partition(opcode)[2].strip(' ;').split(',')]
+        copy = ((opcode in ('MOV', 'UMOV') and len(ops) == 2)
+                or (opcode == 'IMAD.MOV.U32' and len(ops) == 4 and ops[1:3] == ['RZ', 'RZ']))
+
+        guards = {reg: fact for reg, fact in incoming.guards.items() if reg not in row.writes}
+        constants = {reg: (value, condition) for reg, (value, condition) in incoming.constants.items()
+                     if reg not in row.writes and (condition is None or condition.lstrip('!') not in row.writes)}
+        if copy and ops[0] not in ('RZ', 'URZ'):
+            value, writer_guard = incoming.constants.get(ops[-1], (None, None))
+            if ops[-1] in ('RZ', 'URZ'):
+                value = 0
+            elif value is None:
+                value = _parse_int_literal(ops[-1])
+            else:
+                pass
+            if value is not None and (guard is None or writer_guard in (None, guard)):
+                constants[ops[0]] = (value, guard or writer_guard)
+            else:
+                pass
+        else:
+            pass
+
+        if guard is None:
             if opcode == 'S2R' and len(ops) == 2:
                 if ops[1] == 'SR_TID.X':
-                    nxt_state[ops[0]] = ('tid_mask', 0xffffffff, 0)
+                    guards[ops[0]] = ('tid_mask', 0xffffffff, 0)
                 elif ops[1] == 'SR_LANEID':
-                    nxt_state[ops[0]] = ('tid_mask', 0x1f, 0)
+                    guards[ops[0]] = ('tid_mask', 0x1f, 0)
                 else:
                     pass
             elif opcode == 'LOP3.LUT' and len(ops) >= 5 and ops[4] == '0xc0' and ops[3] == 'RZ':
-                src_fact = cur.get(ops[1])
+                src_fact = incoming.guards.get(ops[1])
                 mask_lit = _parse_int_literal(ops[2])
                 if src_fact is not None and src_fact[0] == 'tid_mask' and mask_lit is not None and (mask_lit & 0x1f) == 0x1f:
-                    nxt_state[ops[0]] = ('tid_mask', src_fact[1] & mask_lit, 0)
+                    guards[ops[0]] = ('tid_mask', src_fact[1] & mask_lit, 0)
                 else:
                     pass
-            elif (opcode in ('MOV', 'UMOV') and len(ops) == 2) or (
-                opcode == 'IMAD.MOV.U32' and len(ops) == 4 and ops[1:3] == ['RZ', 'RZ']
-            ):
-                src_fact = cur.get(ops[-1])
+            elif copy:
+                src_fact = incoming.guards.get(ops[-1])
                 if src_fact is not None and src_fact[0] == 'tid_mask':
-                    nxt_state[ops[0]] = src_fact
+                    guards[ops[0]] = src_fact
                 else:
                     pass
             elif opcode.startswith('ISETP.') and '.AND' in opcode and len(ops) >= 5 and ops[1] == 'PT' and ops[4] == 'PT':
-                src_fact = cur.get(ops[2])
+                src_fact = incoming.guards.get(ops[2])
                 rhs = 0 if ops[3] == 'RZ' else _parse_int_literal(ops[3])
                 if src_fact is not None and src_fact[0] == 'tid_mask' and rhs is not None and 0 <= rhs <= src_fact[1]:
                     if '.NE.' in opcode:
-                        nxt_state[ops[0]] = ('tid_ne', src_fact[1], rhs)
+                        guards[ops[0]] = ('tid_ne', src_fact[1], rhs)
                     elif '.EQ.' in opcode:
-                        nxt_state[ops[0]] = ('tid_eq', src_fact[1], rhs)
+                        guards[ops[0]] = ('tid_eq', src_fact[1], rhs)
                     else:
                         pass
                 else:
                     pass
             elif opcode == 'ELECT' and ops[1:] == ['URZ', 'PT']:
-                nxt_state[ops[0]] = ('elected', 0, 0)
+                guards[ops[0]] = ('elected', 0, 0)
             else:
                 pass
         else:
             pass
+        outgoing = TmaFacts(guards, constants)
         for target in successors.get(pc, ()):
-            if target not in by_pc:
-                continue
+            if target == entry or target not in by_pc:
+                continue  # The implicit predecessor of kernel entry has no facts.
             elif target not in state:
-                state[target] = dict(nxt_state)
+                merged = outgoing
+            else:
+                prior = state[target]
+                common_guards = {reg: fact for reg, fact in prior.guards.items() if guards.get(reg) == fact}
+                common_constants: dict[str, tuple[int, str | None]] = {}
+                for reg, (prior_value, prior_guard) in prior.constants.items():
+                    fact = constants.get(reg)
+                    if fact is None or fact[0] != prior_value:
+                        continue
+                    elif prior_guard is None or fact[1] in (None, prior_guard):
+                        common_constants[reg] = (prior_value, prior_guard or fact[1])
+                    else:
+                        continue
+                merged = TmaFacts(common_guards, common_constants)
+                if merged == prior:
+                    continue
+                else:
+                    pass
+            state[target] = merged
+            if target not in in_queue:
                 queue.append(target)
                 in_queue.add(target)
             else:
-                merged = {reg: fact for reg, fact in state[target].items() if nxt_state.get(reg) == fact}
-                if merged != state[target]:
-                    state[target] = merged
-                    if target not in in_queue:
-                        queue.append(target)
-                        in_queue.add(target)
-                    else:
-                        pass
-                else:
-                    pass
+                continue
     return state
 
 
@@ -240,20 +273,11 @@ class TmaKernelAnalysis:
             successors = control_flow(instructions)
         else:
             pass
-        guard_facts = _propagate_single_lane_guards(instructions, successors)
-        incoming = Counter(target for targets in successors.values() for target in targets)
-        constants: dict[str, tuple[int, str | None]] = {}
-        elected: set[str] = set()
+        facts_by_pc = propagate_tma_facts(instructions, successors)
+        empty_facts = TmaFacts({}, {})
         ops: dict[int, TmaOpRecord] = {}
-        previous: Instruction | None = None
         for row in instructions:
-            if (previous is None or previous.pc + 16 != row.pc or previous.flow != 'fallthrough'
-                    or incoming[row.pc] != 1 or successors[previous.pc] != {row.pc}):
-                constants.clear()
-                elected.clear()
-            else:
-                pass
-            previous = row
+            facts = facts_by_pc.get(row.pc, empty_facts)
             opcode = row.opcode
             family = opcode.partition('.')[0]
             guard = row.predicate
@@ -270,7 +294,7 @@ class TmaKernelAnalysis:
                         or not re.fullmatch(r'R(?:Z|\d+)', operands[2])):
                     continue
                 else:
-                    value, writer_guard = constants.get(operands[2], (None, None))
+                    value, writer_guard = facts.constants.get(operands[2], (None, None))
                     amount = value if writer_guard in (None, guard) else None
                     kind = 'expect_tx'
                 if operands[2] == 'RZ' or amount == 0:
@@ -305,46 +329,16 @@ class TmaKernelAnalysis:
                 else:
                     source = 'override' if amount is not None else 'unknown'
             else:
-                # Evaluate source before killing the destination (MOV Rn, Rn is legal).
-                literal = operands[-1]
-                copy = ((opcode in ('MOV', 'UMOV') and len(operands) == 2)
-                        or (opcode == 'IMAD.MOV.U32' and len(operands) == 4 and operands[1:3] == ['RZ', 'RZ']))
-                value, writer_guard = constants.get(literal, (None, None))
-                if literal in ('RZ', 'URZ'):
-                    value = 0
-                elif copy and re.fullmatch(r'-?(?:0x[\da-fA-F]+|\d+)', literal):
-                    value = int(literal, 16 if '0x' in literal else 10) & 0xffffffff
-                else:
-                    pass
-                writes = row.writes
-                pred_writes = {reg for reg in writes if reg.startswith(('P', 'UP'))}
-                if pred_writes:
-                    constants = {reg: fact for reg, fact in constants.items()
-                                 if fact[1] is None or fact[1].lstrip('!') not in pred_writes}
-                    elected.difference_update(pred_writes)
-                else:
-                    pass
-                for reg in writes:
-                    constants.pop(reg, None)
-                if copy and value is not None and (writer_guard in (None, guard) or guard is None):
-                    # An unconditional copy of a conditional value retains the original condition.
-                    constants[operands[0]] = (value, guard or writer_guard)
-                elif opcode == 'ELECT' and guard is None and operands[1:] == ['URZ', 'PT']:
-                    elected.add(operands[0])
-                else:
-                    pass
                 continue
 
             tid_match: tuple[int, int] | None = None
             if guard is None:
                 status: TmaGuard = 'unconditional'
-            elif guard in elected:
-                status = 'elected_single_lane'
             else:
                 negated = guard.startswith('!')
                 base_pred = guard[1:] if negated else guard
-                fact = guard_facts.get(row.pc, {}).get(base_pred)
-                if not negated and fact == ('elected', 0, 0):
+                fact = facts.guards.get(base_pred)
+                if not negated and fact is not None and fact[0] == 'elected':
                     status = 'elected_single_lane'
                 elif fact is not None and ((not negated and fact[0] == 'tid_eq') or (negated and fact[0] == 'tid_ne')):
                     status = 'tid_single_lane'
@@ -510,6 +504,80 @@ def classify_sm90_instruction(instruction: Instruction, spec: MachineSpec) -> In
     else:
         # Fail closed on unrecognized opcodes (e.g., IMMA/BMMA/custom forms) instead of billing vec.alu.
         return InstructionEffect(None, 0.0, 1.0, 1, (), False, None, None, unmodeled_opcode=opcode)
+
+
+GraphNode = TypeVar('GraphNode', bound=int | str)
+
+
+def reaches_node(
+    sources: Collection[GraphNode], target: GraphNode, graph: Mapping[GraphNode, Collection[GraphNode]],
+    allowed: Collection[GraphNode],
+) -> bool:
+    pending = list(sources)
+    seen: set[GraphNode] = set()
+    while pending:
+        node = pending.pop()
+        if node not in allowed or node in seen:
+            continue
+        elif node == target:
+            return True
+        else:
+            seen.add(node)
+            pending.extend(graph[node])
+    return False
+
+
+def can_revisit(
+    pc: GraphNode, graph: Mapping[GraphNode, Collection[GraphNode]], allowed: Collection[GraphNode],
+) -> bool:
+    return reaches_node(graph[pc], pc, graph, allowed)
+
+
+def exactly_once_span_pcs(
+    instructions: Sequence[Instruction], successors: Mapping[int, set[int]],
+    start_pc: int, end_pc: int, candidates: Collection[int],
+) -> set[int]:
+    """Prove visit counts on completed paths, stopping before the first end instruction."""
+    if not candidates or start_pc not in successors or start_pc == end_pc:
+        return set()
+    else:
+        last = instructions[-1]
+    falls_through = (last.flow in ('fallthrough', 'reconverge', 'warpsync') or last.predicate is not None
+                     or (last.flow == 'branch' and '.DIV' in last.opcode))
+    virtual_end = end_pc not in successors and end_pc == last.pc + 16 and falls_through
+    graph: dict[int, Collection[int]] = {}
+    parents: dict[int, list[int]] = defaultdict(list)
+    pending = [start_pc]
+    while pending:
+        pc = pending.pop()
+        if pc in graph:
+            continue
+        elif pc == end_pc:
+            graph[pc] = ()
+        elif pc == last.pc and virtual_end:
+            graph[pc] = (*successors[pc], end_pc)
+        else:
+            graph[pc] = successors[pc]
+        for child in graph[pc]:
+            parents[child].append(pc)
+            pending.append(child)
+    if end_pc not in graph:
+        return set()
+    else:
+        corridor = {end_pc}
+        pending = [end_pc]
+    while pending:
+        for parent in parents[pending.pop()]:
+            if parent in corridor:
+                continue
+            else:
+                corridor.add(parent)
+                pending.append(parent)
+    if can_revisit(start_pc, graph, corridor):
+        return set()
+    else:
+        return {pc for pc in candidates if pc in corridor and not can_revisit(pc, graph, corridor)
+                and not reaches_node((start_pc,), end_pc, graph, corridor - {pc})}
 
 
 def profile_sm90_span(
@@ -713,17 +781,10 @@ def profile_sm90_span(
         else:
             pass
 
-    # A bypass or backedge can change a PC's visits per measured range. A branch
-    # outside the range can re-enter at a different PC, so leave multiplicity open.
-    edges = [(row.pc, target) for row in span_rows for target in tma_analysis.successors.get(row.pc, ())
-             if target != row.pc + 16]
-    tma_ops = tuple(
-        replace(op, path_required=False) if any(
-            target < start_pc or target > end_pc or origin < op.pc < target or target <= op.pc <= origin
-            for origin, target in edges
-        ) else op
-        for row in span_rows if (op := tma_analysis.ops.get(row.pc)) is not None
-    )
+    tma_pcs = [row.pc for row in span_rows if row.pc in tma_analysis.ops]
+    exactly_once = exactly_once_span_pcs(instructions, tma_analysis.successors, start_pc, end_pc, tma_pcs)
+    tma_ops = tuple(tma_analysis.ops[pc] if pc in exactly_once else replace(tma_analysis.ops[pc], path_required=False)
+                    for pc in tma_pcs)
     checks = [row for row in span_rows if row.opcode.startswith('SYNCS.PHASECHK.')]
     mbarrier_phase = None
     if checks and all(row.opcode.startswith('SYNCS.PHASECHK.')
@@ -999,6 +1060,15 @@ def direct_transition_regions(
     instructions: Sequence[Instruction], sites: Sequence[Mapping[str, object]], successors: Mapping[int, set[int]],
 ) -> Iterator[tuple[str, tuple[int, ...], int, bool]]:
     """Yield direct boundary pairs, their dominating original PCs, optional PC count and cycle flag."""
+    for key, mandatory, optional, cyclic, _ in transition_region_facts(instructions, sites, successors, ()):
+        yield key, mandatory, optional, cyclic
+
+
+def transition_region_facts(
+    instructions: Sequence[Instruction], sites: Sequence[Mapping[str, object]], successors: Mapping[int, set[int]],
+    revisit_candidates: Collection[int],
+) -> Iterator[tuple[str, tuple[int, ...], int, bool, set[int]]]:
+    """Include revisitable candidate PCs in the same boundary-cut graph as the dominance proof."""
     if not instructions:
         return
     else:
@@ -1104,7 +1174,10 @@ def direct_transition_regions(
                     pass
                 node = idom[node]
             optional = sum(isinstance(pc, int) for pc in ancestors) - len(mandatory)
-            yield f'{source}:{sink}', tuple(sorted(mandatory)), optional, indegree[sink] > 0
+            cyclic = indegree[sink] > 0
+            repeated = {pc for pc in mandatory if cyclic and pc in revisit_candidates
+                        and can_revisit(pc, local, ancestors)}
+            yield f'{source}:{sink}', tuple(sorted(mandatory)), optional, cyclic, repeated
             if sink != 'exit' and sink not in discovered:
                 sources.append(sink)
                 discovered.add(sink)
@@ -1125,7 +1198,8 @@ def profile_site_transitions(
         analysis = TmaKernelAnalysis.build(instructions, successors=cfg) if tma_analysis is None else tma_analysis
     by_pc = {row.pc: row for row in instructions}
     profiles: dict[str, TransitionProfile] = {}
-    for key, mandatory, optional, cyclic in direct_transition_regions(instructions, sites, cfg):
+    regions = transition_region_facts(instructions, sites, cfg, analysis.ops)
+    for key, mandatory, optional, cyclic, repeated in regions:
         unit_work: dict[str, float] = defaultdict(float)
         predicated: dict[str, float] = defaultdict(float)
         memory_bytes: Counter[str] = Counter()
@@ -1147,6 +1221,7 @@ def profile_site_transitions(
                 continue
         profiles[key] = TransitionProfile(
             key, len(mandatory), optional, cyclic, dict(unit_work), dict(predicated), dict(memory_bytes),
-            tuple(analysis.ops[pc] for pc in mandatory if pc in analysis.ops), tuple(collectives),
+            tuple(replace(analysis.ops[pc], path_required=False) if pc in repeated else analysis.ops[pc]
+                  for pc in mandatory if pc in analysis.ops), tuple(collectives),
         )
     return profiles

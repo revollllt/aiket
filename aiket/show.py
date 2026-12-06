@@ -12,6 +12,11 @@ from .hw.analyze import DeviceMemorySummary, TransitionCoverage
 from .hw.spec import MachineSpec
 
 
+def trace_int(value: object) -> int:
+    """Read an integer-valued field from decoded trace JSON."""
+    return int(cast(int | float | str, value))
+
+
 def format_ns(ns: int) -> str:
     if ns >= 1_000_000:
         return f'{ns / 1_000_000.0:.2f} ms'
@@ -29,7 +34,7 @@ def format_range_summary(decoded: Mapping[str, object], top_slowest: int) -> lis
         if typed_ranges:
             slowest = sorted(
                 typed_ranges,
-                key=lambda r: int(r['duration_ns']),  # type: ignore[arg-type]
+                key=lambda r: trace_int(r['duration_ns']),
                 reverse=True,
             )[:top_slowest]
             lines.append('')
@@ -42,9 +47,9 @@ def format_range_summary(decoded: Mapping[str, object], top_slowest: int) -> lis
                 pay = r.get('payload')
                 pay_str = '-' if pay is None else str(pay)
                 lines.append(
-                    f'{str(r["name"]):<22} {format_ns(int(r["duration_ns"])):>10} '  # type: ignore[arg-type]
-                    f'{int(r.get("cycles", r.get("duration_sm_cycles"))):>8} {int(r["sm_id"]):>4} '  # type: ignore[arg-type]
-                    f'{cta_str:<12} {int(r["warp_in_cta"]):>4} {pay_str:>8}'  # type: ignore[arg-type]
+                    f'{str(r["name"]):<22} {format_ns(trace_int(r["duration_ns"])):>10} '
+                    f'{trace_int(r.get("cycles", r.get("duration_sm_cycles"))):>8} {trace_int(r["sm_id"]):>4} '
+                    f'{cta_str:<12} {trace_int(r["warp_in_cta"]):>4} {pay_str:>8}'
                 )
         else:
             pass
@@ -56,7 +61,7 @@ def format_range_summary(decoded: Mapping[str, object], top_slowest: int) -> lis
         stats = payload
     else:
         rows = cast(list[dict[str, object]], decoded.get('ranges', []))
-        counts = Counter(int(r['payload']) for r in rows if r.get('payload') is not None)
+        counts = Counter(trace_int(r['payload']) for r in rows if r.get('payload') is not None)
         stats = dict(unique_count=len(counts), min=min(counts, default=None),
                      max=max(counts, default=None), total=sum(counts.values()))
     if stats['total']:
@@ -132,13 +137,13 @@ def format_trace_summary(decoded: Mapping[str, object], *, top_slowest: int = 5)
         pass
     kernel = str(decoded.get('kernel', '<unknown>'))
     short_kernel = kernel if len(kernel) <= 78 else f'{kernel[:75]}...'
-    active_warps = int(decoded['active_warps'])  # type: ignore[arg-type]
-    anchored_sms = int(decoded['anchored_sms'])  # type: ignore[arg-type]
-    eff_mhz = float(decoded['effective_sm_clock_mhz'])  # type: ignore[arg-type]
-    total_events = int(decoded['total_events'])  # type: ignore[arg-type]
-    total_ranges = int(decoded['total_ranges'])  # type: ignore[arg-type]
-    unmatched = int(decoded['unmatched_events'])  # type: ignore[arg-type]
-    overflow_warps = int(decoded['overflow_warps'])  # type: ignore[arg-type]
+    active_warps = trace_int(decoded['active_warps'])
+    anchored_sms = trace_int(decoded['anchored_sms'])
+    eff_mhz = float(cast(float, decoded['effective_sm_clock_mhz']))
+    total_events = trace_int(decoded['total_events'])
+    total_ranges = trace_int(decoded['total_ranges'])
+    unmatched = trace_int(decoded['unmatched_events'])
+    overflow_warps = trace_int(decoded['overflow_warps'])
 
     lines: list[str] = [
         'AIKET Standalone Trace Summary',
@@ -149,7 +154,7 @@ def format_trace_summary(decoded: Mapping[str, object], *, top_slowest: int = 5)
         f'Events / Ranges: {total_events} / {total_ranges}   '
         f'Unmatched : {unmatched}   Overflow warps : {overflow_warps}',
     ]
-    ring_wrapped = int(decoded.get('ring_wrapped_warps', 0))  # type: ignore[arg-type]
+    ring_wrapped = trace_int(decoded.get('ring_wrapped_warps', 0))
     if ring_wrapped > 0:
         raw_cap = decoded.get('capacity_per_warp')
         cap = int(raw_cap) if isinstance(raw_cap, int) and raw_cap > 0 else 64
@@ -186,14 +191,14 @@ def format_trace_summary(decoded: Mapping[str, object], *, top_slowest: int = 5)
                 items.append((str(name), stats))
             else:
                 pass
-        items.sort(key=lambda pair: int(pair[1].get('p50_ns', pair[1].get('median_ns'))), reverse=True)  # type: ignore[arg-type]
+        items.sort(key=lambda pair: trace_int(pair[1].get('p50_ns', pair[1].get('median_ns'))), reverse=True)
         for name, stats in items:
-            cnt = int(stats['count'])  # type: ignore[arg-type]
-            mn = int(stats['min_ns'])  # type: ignore[arg-type]
-            p50 = int(stats.get('p50_ns', stats.get('median_ns')))  # type: ignore[arg-type]
-            p95 = int(stats['p95_ns'])  # type: ignore[arg-type]
-            mx = int(stats['max_ns'])  # type: ignore[arg-type]
-            cyc = int(stats.get('p50_cycles', stats.get('median_sm_cycles')))  # type: ignore[arg-type]
+            cnt = trace_int(stats['count'])
+            mn = trace_int(stats['min_ns'])
+            p50 = trace_int(stats.get('p50_ns', stats.get('median_ns')))
+            p95 = trace_int(stats['p95_ns'])
+            mx = trace_int(stats['max_ns'])
+            cyc = trace_int(stats.get('p50_cycles', stats.get('median_sm_cycles')))
             lines.append(
                 f'{name:<24} {cnt:>7} {format_ns(mn):>10} {format_ns(p50):>10} '
                 f'{format_ns(p95):>10} {format_ns(mx):>10} {cyc:>9}'
@@ -305,7 +310,7 @@ def format_hardware_summary(hw: Mapping[str, object]) -> list[str]:
         reference = memory['l2_ref_gb_per_s']
         bandwidth = memory['read_gb_per_s'] + memory['write_gb_per_s']
         lines.extend(['', 'Memory & TMA Traffic Summary' + scope,
-                      f'  Known logical read {memory["known_read_bytes"] / 1e6:.3f} MB ({memory["read_gb_per_s"]:.2f} GB/s), '
+                      f'  Known logical TMA read (per-CTA fill) {memory["known_read_bytes"] / 1e6:.3f} MB ({memory["read_gb_per_s"]:.2f} GB/s), '
                       f'write {memory["known_write_bytes"] / 1e6:.3f} MB ({memory["write_gb_per_s"]:.2f} GB/s) '
                       f'over {memory["window_ns"]} ns'])
         if reference:

@@ -39,12 +39,7 @@ from aiket.pftrace import write_pftrace_from_buffer, write_pftrace_from_dir
 from aiket.show import format_hardware_summary, load_decoded_or_raw
 from aiket.standalone import _build_init_words
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT / 'tools' / 'calibrate_sm90') not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / 'tools' / 'calibrate_sm90'))
-else:
-    pass
-from run_calibrate import raw_calibration_to_machine_spec, summarize_warpid_probes  # type: ignore[import-not-found]
+from tools.calibrate_sm90.run_calibrate import raw_calibration_to_machine_spec, summarize_warpid_probes
 
 
 def make_inst(
@@ -232,9 +227,161 @@ class TmaAccountingTests(unittest.TestCase):
         ]
         ops = TmaKernelAnalysis.build(instructions).ops
         self.assertEqual(ops[32].logical_bytes, 64)
-        self.assertEqual((ops[80].logical_bytes, ops[80].byte_source), (None, 'unknown'))
+        self.assertEqual((ops[80].logical_bytes, ops[80].byte_source), (64, 'static_expect_tx'))
         for pc in (96, 112, 144):
             self.assertEqual((ops[pc].logical_bytes, ops[pc].byte_source, ops[pc].direction), (0, 'static_zero', 'none'))
+
+    def test_constant_intersection_at_branch_joins(self) -> None:
+        arrive = 'SYNCS.ARRIVE.TRANS64'
+        for left, right, consumer, expected in (
+            ((64, None), (64, None), None, 64),
+            ((64, None), (65, None), None, None),
+            ((64, None), None, None, None),
+            ((64, None), (64, '!P5'), '!P5', 64),
+            ((64, '!P5'), (64, None), '!P5', 64),
+            ((64, None), (64, '!P5'), None, None),
+            ((64, '!P5'), (64, '!P5'), '!P5', 64),
+            ((64, '!P5'), (64, 'P5'), '!P5', None),
+        ):
+            with self.subTest(left=left, right=right, consumer=consumer):
+                rows = [replace(make_inst(0, 'BRA', flow='branch', predicate='P1'), target=48)]
+                for pc, definition in ((16, left), (48, right)):
+                    if definition is None:
+                        rows.append(make_inst(pc, 'NOP'))
+                    else:
+                        value, guard = definition
+                        rows.append(make_inst(pc, 'MOV', f'MOV R8, {value}', predicate=guard, writes=frozenset({'R8'})))
+                rows.extend([replace(make_inst(32, 'BRA', flow='branch'), target=64),
+                             make_inst(64, arrive, f'{arrive} RZ, [R12], R8', predicate=consumer),
+                             make_inst(80, 'EXIT', flow='exit'),
+                             make_inst(96, 'MOV', 'MOV R8, 7', writes=frozenset({'R8'})),
+                             replace(make_inst(112, 'BRA', flow='branch'), target=64)])
+                op = TmaKernelAnalysis.build(sorted(rows, key=lambda row: row.pc)).ops[64]
+                self.assertEqual(op.logical_bytes, expected)
+                self.assertEqual(op.byte_source, 'static_expect_tx' if expected is not None else 'unknown')
+
+    def test_guarded_constant_copies_and_redefinitions(self) -> None:
+        arrive = 'SYNCS.ARRIVE.TRANS64'
+        for copy_guard, changed_reg, expected in (
+            ('!P5', 'P0', 8192), (None, 'P0', 8192), ('P5', 'P0', None), ('!P5', 'P5', None),
+        ):
+            with self.subTest(copy_guard=copy_guard, changed_reg=changed_reg):
+                rows = [make_inst(0, 'IMAD.MOV.U32', 'IMAD.MOV.U32 R3, RZ, RZ, 0x2000',
+                                  predicate='!P5', writes=frozenset({'R3'})),
+                        make_inst(16, 'MOV', 'MOV R4, R3', predicate=copy_guard, writes=frozenset({'R4'})),
+                        make_inst(32, 'MOV', 'MOV R4, R4', writes=frozenset({'R4'})),
+                        make_inst(48, 'ISETP.NE.AND', writes=frozenset({changed_reg})),
+                        make_inst(64, arrive, f'{arrive} RZ, [R12], R4', predicate='!P5')]
+                self.assertEqual(TmaKernelAnalysis.build(rows).ops[64].logical_bytes, expected)
+
+        rows = [make_inst(0, 'MOV', 'MOV R8, 64', predicate='P5', writes=frozenset({'R8'})),
+                make_inst(16, 'MOV', 'MOV R8, 32', predicate='!P5', writes=frozenset({'R8'})),
+                make_inst(32, arrive, f'{arrive} RZ, [R12], R8', predicate='P5'),
+                make_inst(48, arrive, f'{arrive} RZ, [R12], R8', predicate='!P5')]
+        ops = TmaKernelAnalysis.build(rows).ops
+        self.assertEqual((ops[32].logical_bytes, ops[48].logical_bytes), (None, 32))
+
+        for zero in ('RZ', 'URZ'):
+            with self.subTest(zero=zero):
+                rows = [make_inst(0, 'UMOV', f'UMOV UR4, {zero}', writes=frozenset({'UR4'})),
+                        make_inst(16, 'MOV', 'MOV R3, UR4', writes=frozenset({'R3'})),
+                        make_inst(32, arrive, f'{arrive} RZ, [R12], R3')]
+                self.assertEqual(TmaKernelAnalysis.build(rows).ops[32].byte_source, 'static_zero')
+
+    def test_loop_carried_constants_and_entry_predecessor(self) -> None:
+        arrive = 'SYNCS.ARRIVE.TRANS64'
+        use = make_inst(16, arrive, f'{arrive} RZ, [R12], R8')
+        define = make_inst(0, 'MOV', 'MOV R8, 0xc400', writes=frozenset({'R8'}))
+        repeat = replace(make_inst(48, 'BRA', flow='branch', predicate='P0'), target=16)
+        for action, expected in ((make_inst(32, 'NANOSLEEP'), 50176),
+                                 (make_inst(32, 'MOV', 'MOV R8, 1', writes=frozenset({'R8'})), None)):
+            with self.subTest(action=action.opcode):
+                self.assertEqual(TmaKernelAnalysis.build([define, use, action, repeat]).ops[16].logical_bytes, expected)
+        rows = [replace(use, pc=0, predicate='P5'), replace(define, pc=16),
+                make_inst(32, 'ELECT', 'ELECT P5, URZ, PT', writes=frozenset({'P5'})),
+                replace(repeat, target=0)]
+        op = TmaKernelAnalysis.build(rows).ops[0]
+        self.assertEqual((op.logical_bytes, op.guard_status), (None, 'predicated_unknown'))
+
+    def test_first_completion_tma_path_counts(self) -> None:
+        # Observe [0, 64); both 16 and 48 issue loads. The cold block starts at 80.
+        rows = [make_inst(pc, 'UTMALDG.4D' if pc in (16, 48) else 'NOP') for pc in range(0, 112, 16)]
+        straight = {row.pc: {row.pc + 16} for row in rows[:-1]}
+        straight[96] = set()
+        for case, edges, expected in (
+            ('cold retry rejoins hot path', {32: {80, 48}, 80: {80, 48}}, (True, True)),
+            ('bypass first load', {0: {16, 32}}, (False, True)),
+            ('load in multi-node cycle', {32: {16, 48}}, (False, True)),
+            ('load in self-loop', {48: {48, 64}}, (True, False)),
+            ('mandatory loads outside cycle', {32: {32, 48}}, (True, True)),
+            ('dead-end cycle', {0: {16, 80}, 80: {80}}, (True, True)),
+            ('backedge after end', {64: {16}}, (True, True)),
+            ('start may re-enter', {32: {0, 48}}, (False, False)),
+            ('end unreachable', {48: {80}, 80: {80}}, (False, False)),
+            ('unreachable operation', {0: {32}}, (False, True)),
+        ):
+            with self.subTest(case=case):
+                analysis = TmaKernelAnalysis.build(rows, successors={**straight, **edges})
+                span = profile_sm90_span('load', rows, 0, 64, tma_analysis=analysis)
+                self.assertEqual(tuple(op.path_required for op in span.tma_ops), expected)
+        self.assertFalse(profile_sm90_span('empty', rows, 16, 16).tma_ops)
+
+    def test_virtual_end_requires_genuine_fallthrough(self) -> None:
+        load = make_inst(0, 'UTMALDG.4D')
+        for final, reaches_end in (
+            (make_inst(16, 'NOP'), True), (make_inst(16, 'EXIT', predicate='P0', flow='exit'), True),
+            (make_inst(16, 'EXIT', flow='exit'), False),
+            (replace(make_inst(16, 'BRA', flow='branch'), target=16), False),
+        ):
+            with self.subTest(final=final):
+                op, = profile_sm90_span('load', [load, final], 0, 32).tma_ops
+                self.assertEqual(op.path_required, reaches_end)
+        self.assertFalse(profile_sm90_span('past_missing_end', [load], 0, 32).tma_ops[0].path_required)
+
+    def test_guarded_byte_budget_survives_out_of_line_retry(self) -> None:
+        arrive = 'SYNCS.ARRIVE.TRANS64'
+        rows = [make_inst(0, 'S2R', 'S2R R2, SR_LANEID', writes=frozenset({'R2'})),
+                make_inst(16, 'ISETP.NE.AND', 'ISETP.NE.AND P5, PT, R2, RZ, PT', writes=frozenset({'P5'})),
+                make_inst(32, 'MOV', 'MOV R3, 0x2000', predicate='!P5', writes=frozenset({'R3'})),
+                make_inst(48, arrive, f'{arrive} RZ, [R12], R3', predicate='!P5'),
+                make_inst(64, 'SYNCS.PHASECHK.TRANS64.TRYWAIT', writes=frozenset({'P0'})),
+                replace(make_inst(80, 'BRA', flow='branch', predicate='!P0'), target=128),
+                make_inst(96, arrive, f'{arrive} RZ, [R12], R3', predicate='!P5'),
+                make_inst(112, 'EXIT', flow='exit'),
+                make_inst(128, 'NANOSLEEP'),
+                make_inst(144, 'SYNCS.PHASECHK.TRANS64.TRYWAIT', writes=frozenset({'P0'})),
+                replace(make_inst(160, 'BRA', flow='branch', predicate='!P0'), target=128),
+                replace(make_inst(176, 'BRA', flow='branch'), target=96)]
+        profile = profile_sm90_span('producer', rows, 48, 112)
+        self.assertEqual([(op.pc, op.logical_bytes, op.guard_status, op.path_required) for op in profile.tma_ops],
+                         [(48, 8192, 'tid_single_lane', True), (96, 8192, 'tid_single_lane', True)])
+        self.assertEqual(profile.observed_memory_bytes['smem'], 16384)
+
+    def test_cyclic_gap_bills_only_exactly_once_tma_bytes(self) -> None:
+        arrive = 'SYNCS.ARRIVE.TRANS64'
+        rows = [make_inst(0, 'MOV', 'MOV R8, 0xc400', writes=frozenset({'R8'})),
+                make_inst(16, arrive, f'{arrive} RZ, [R12], R8'),
+                replace(make_inst(32, 'BRA', flow='branch', predicate='P0'), target=16),
+                make_inst(48, arrive, f'{arrive} RZ, [R12], R8'),
+                make_inst(64, 'UTMALDG.4D'), make_inst(80, 'EXIT', flow='exit')]
+        analysis = TmaKernelAnalysis.build(rows, {64: 50176})
+        gaps = profile_site_transitions(rows, [], tma_analysis=analysis)
+        gap = gaps['entry:exit']
+        self.assertTrue(gap.has_cycle)
+        self.assertEqual([(op.pc, op.path_required) for op in gap.tma_ops], [(16, False), (48, True), (64, True)])
+        visit = MeasuredTransition(0, (0, 0, 0), 0, gap.key, 100, 300, 200)
+        memory = summarize_launch_tma_memory({}, {}, transitions=[visit], transition_profiles=gaps, bucket_ns=100)
+        accounts = {row['pc']: row for row in memory['rows']}
+        self.assertEqual((accounts[16]['conditional_hits'], accounts[16]['unknown_hits'], accounts[16]['total_bytes']),
+                         (1, 1, 0))
+        self.assertEqual(accounts[48]['total_bytes'], 50176)
+        self.assertTrue(accounts[64]['supplemental_read'])
+        self.assertEqual((memory['known_read_bytes'], memory['known_expect_tx_bytes']), (50176, 50176))
+        self.assertEqual(memory['series']['read_bytes_per_bin'], [25088, 25088])
+
+        # Revisiting the same PC through a site starts another observation.
+        split = profile_site_transitions(rows, [{'site_id': 1, 'original_pc': 16}], tma_analysis=analysis)
+        self.assertTrue(split['1:1'].tma_ops[0].path_required)
 
     def test_split_credit_nested_ranges_and_store_path(self) -> None:
         arrive = 'SYNCS.ARRIVE.TRANS64'
@@ -1051,6 +1198,7 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
                 check=True, text=True, capture_output=True,
             ).stdout
             self.assertIn('Memory & TMA Traffic Summary', show_out)
+            self.assertIn('Known logical TMA read (per-CTA fill)', show_out)
             self.assertIn('prod/UTMASTG.5D', show_out)
             self.assertIn('write 0.016 MB', show_out)
             self.assertIn('Worst straggler: work on SM 5 CTA [0, 0, 0] WG1 W7 (+400 ns)', show_out)
@@ -1359,3 +1507,5 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+else:
+    pass
