@@ -1,7 +1,9 @@
 """CPU tests for Layer 1 hardware-unit modeling, 4-SMSP pressure, WG skew, and calibration."""
 from __future__ import annotations
 
+import ast
 from collections import defaultdict
+from collections.abc import MutableMapping
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -10,9 +12,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import MappingProxyType
 from typing import cast
 
 from aiket.decode import StandaloneScan, collect_trace
+from aiket.hw import analyze, machine, profiles, sm90_work, spec as legacy_spec
 from aiket.hw import (
     DEFAULT_SM90_SPEC,
     MachineSpec,
@@ -141,6 +145,84 @@ class MachineSpecAndCalibrationTests(unittest.TestCase):
                 'hbm_bw_gb_per_s_total': 2950.0,
             },
         }
+
+    def test_gpu_model_partitions_and_caches_calibrated_resources(self) -> None:
+        local_tier = replace(DEFAULT_SM90_SPEC.memory_tiers['smem'], name='local', scope='subcore')
+        spec = replace(DEFAULT_SM90_SPEC, memory_tiers={**DEFAULT_SM90_SPEC.memory_tiers, 'local': local_tier})
+        serialized = spec.to_dict()
+        gpu = spec.gpu_model()
+        self.assertIs(gpu, spec.gpu_model())
+        self.assertEqual((gpu.sm_count, gpu.sm.subcore_count), (spec.core_count, spec.subcore_count))
+        self.assertEqual(gpu.sm.units.keys(), {'tma'})
+        self.assertEqual(gpu.sm.subcore.units.keys(), spec.units.keys() - {'tma'})
+        self.assertEqual(gpu.sm.memory.keys(), {'smem', 'local'})
+        self.assertEqual(gpu.memory.keys(), {'l2', 'hbm'})
+        for units in (gpu.sm.subcore.units, gpu.sm.units):
+            for name, unit in units.items():
+                self.assertIs(unit, spec.units[name])
+        for tiers in (gpu.sm.memory, gpu.memory):
+            for name, tier in tiers.items():
+                self.assertIs(tier, spec.memory_tiers[name])
+        for resources in (gpu.sm.subcore.units, gpu.sm.units, gpu.sm.memory, gpu.memory):
+            self.assertIsInstance(resources, MappingProxyType)
+            with self.assertRaises(TypeError):
+                cast(MutableMapping[str, object], resources)['extra'] = local_tier
+        self.assertEqual(serialized, spec.to_dict())
+        changed = replace(spec, core_count=spec.core_count + 1)
+        self.assertEqual(changed.gpu_model().sm_count, gpu.sm_count + 1)
+
+    def test_blueprint_rejects_misplaced_resources(self) -> None:
+        gpu = DEFAULT_SM90_SPEC.gpu_model()
+        with self.assertRaisesRegex(ValueError, 'subcore scope'):
+            machine.SubcoreModel(gpu.sm.units)
+        with self.assertRaisesRegex(ValueError, 'core scope'):
+            replace(gpu.sm, units=gpu.sm.subcore.units)
+        with self.assertRaisesRegex(ValueError, 'core or subcore scope'):
+            replace(gpu.sm, memory=gpu.memory)
+        with self.assertRaisesRegex(ValueError, 'device scope'):
+            replace(gpu, memory=gpu.sm.memory)
+
+    def test_spec_compatibility_and_analysis_imports(self) -> None:
+        # The calibration CLI imports these four symbols through the original path.
+        from tools.calibrate_sm90 import run_calibrate
+
+        self.assertIs(run_calibrate.DEFAULT_SM90_SPEC, machine.DEFAULT_SM90_SPEC)
+        self.assertIs(run_calibrate.ExecUnit, machine.ExecUnit)
+        self.assertIs(run_calibrate.MachineSpec, machine.MachineSpec)
+        self.assertIs(run_calibrate.MemoryTier, machine.MemoryTier)
+        self.assertIs(legacy_spec.SpanWorkProfile, profiles.SpanWorkProfile)
+        self.assertIs(legacy_spec.TmaReadSummary, profiles.TmaReadSummary)
+        self.assertIs(sm90_work.select_profiled_read_basis, profiles.select_profiled_read_basis)
+        self.assertIs(analyze.select_profiled_read_basis, profiles.select_profiled_read_basis)
+        tree = ast.parse(Path(analyze.__file__).read_text())
+        imports = {alias.name for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
+                   for alias in node.names}
+        imports.update(node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module)
+        self.assertNotIn('sm90_work', {name.split('.')[-1] for name in imports})
+
+    def test_legacy_profile_and_calibration_defaults(self) -> None:
+        raw_profile = {
+            'name': 'load', 'start_pc': 16, 'end_pc': 32, 'confidence': 'exact_bb', 'instruction_count': 1,
+            'unit_work': {'lsu': 1.0}, 'memory_bytes': {'smem': 128}, 'critical_path_cycles': 30.1,
+        }
+        profile = legacy_spec.SpanWorkProfile.from_dict(raw_profile)
+        self.assertEqual(profile.tma_ops, ())
+        self.assertEqual(profile.observed_memory_bytes, {'smem': 128})
+        self.assertEqual(profiles.SpanWorkProfile.from_dict(json.loads(json.dumps(profile.to_dict()))), profile)
+
+        raw_unit = machine.DEFAULT_SM90_SPEC.units['lsu'].to_dict()
+        del raw_unit['execution_model']
+        raw_machine = machine.DEFAULT_SM90_SPEC.to_dict()
+        raw_machine['units'] = {'lsu': raw_unit}
+        del raw_machine['provenance']
+        del raw_machine['subcore_slot_rule']
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'h100_cal.json'
+            path.write_text(json.dumps(raw_machine))
+            loaded = legacy_spec.load_machine_spec(path)
+        self.assertEqual((loaded.provenance, loaded.subcore_slot_rule), ('calibrated_json', 'unverified'))
+        self.assertEqual(loaded.gpu_model().sm.subcore.units['lsu'], DEFAULT_SM90_SPEC.units['lsu'])
+        self.assertEqual(machine.MachineSpec.from_dict(json.loads(json.dumps(loaded.to_dict()))), loaded)
 
     def test_sm90_h100_service_and_bandwidth_rates(self) -> None:
         spec = DEFAULT_SM90_SPEC

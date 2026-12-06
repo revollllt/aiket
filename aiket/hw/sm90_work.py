@@ -10,8 +10,10 @@ from typing import NamedTuple, TypeVar, cast
 from ..flow import control_flow
 from ..isa import Control, Instruction
 from ..pipeline import infer_phase_and_name
-from .spec import (DEFAULT_SM90_SPEC, CollectiveCompletion, MachineSpec, SpanWorkProfile,
-                   TmaByteSource, TmaDirection, TmaGuard, TmaKind, TmaOpRecord, TmaReadSummary, TransitionProfile)
+from .machine import DEFAULT_SM90_SPEC, MachineSpec
+from .profiles import (CollectiveCompletion, ProfileConfidence, SpanWorkProfile, TmaByteSource, TmaDirection,
+                       TmaGuard, TmaKind, TmaOpRecord, TmaReadSummary, TransitionProfile,
+                       select_profiled_read_basis as select_profiled_read_basis)
 
 SYNC_FAMILIES = frozenset({
     'BAR', 'BSYNC', 'WARPSYNC', 'SYNCS', 'DEPBAR', 'LDGDEPBAR',
@@ -881,6 +883,7 @@ def profile_sm90_span(
         pass
 
     notes: list[str] = []
+    confidence: ProfileConfidence
     if unmodeled_opcodes:
         confidence = 'unmodeled_op'
         notes.append(f'unmodeled opcode(s): {", ".join(sorted(unmodeled_opcodes))}')
@@ -931,34 +934,6 @@ def profile_sm90_span(
         mbarrier_phase=mbarrier_phase, untracked_receiver_budget=untracked,
         notes=tuple(notes),
     )
-
-
-def select_profiled_read_basis(
-    profiles: dict[str, SpanWorkProfile], *, has_budget: bool | None = None,
-) -> dict[str, SpanWorkProfile]:
-    """Attribute overlapping read evidence once across the selected observations."""
-    if has_budget is None:
-        if any(p.confidence == 'ambiguous_duplicate_name' or any(op.kind == 'expect_tx' and op.logical_bytes
-                                                                for op in p.tma_ops) for p in profiles.values()):
-            return profiles
-        else:
-            has_budget = False
-    else:
-        pass
-    for key, profile in profiles.items():
-        ops = tuple(op.with_read_basis(has_budget) for op in profile.tma_ops)
-        if ops == profile.tma_ops:
-            continue
-        else:
-            delta = sum((int(old.supplemental_read) - int(new.supplemental_read)) * (old.logical_bytes or 0)
-                        for old, new in zip(profile.tma_ops, ops) if not old.is_multicast)
-            memory = dict(profile.memory_bytes)
-            if delta:
-                memory['smem'] = memory.get('smem', 0) + delta
-            else:
-                pass
-            profiles[key] = replace(profile, tma_ops=ops, memory_bytes=memory)
-    return profiles
 
 
 def profile_site_pairs(

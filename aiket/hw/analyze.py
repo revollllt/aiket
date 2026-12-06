@@ -9,8 +9,9 @@ import math
 import statistics
 from typing import TypedDict, cast
 
-from .spec import DEFAULT_SM90_SPEC, MachineSpec, MeasuredSpan, MeasuredTransition, SpanWorkProfile, TmaReadSummary, TransitionProfile
-from .sm90_work import select_profiled_read_basis
+from .machine import DEFAULT_SM90_SPEC, MachineSpec
+from .profiles import (MeasuredSpan, MeasuredTransition, SpanWorkProfile, TmaReadSummary, TransitionProfile,
+                       select_profiled_read_basis)
 
 IMBALANCE_EXPAND_THRESHOLD = 1.15
 
