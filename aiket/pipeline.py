@@ -195,6 +195,7 @@ def optimize_standalone(
     extra_registers: int = 0,
     native_effects: bool | None = None,
     overflow_mode: str = 'stop',
+    pack_entry_warpid: bool = False,
 ) -> dict[str, object]:
     """Splice standalone SM-clock + guarded globaltimer-anchor recorder directly into U."""
     from .standalone import StandaloneSite, splice_standalone_sm_clock
@@ -270,6 +271,7 @@ def optimize_standalone(
             native_effects=native_mode,
             role_facts=plan.get('role_facts'),
             overflow_mode=overflow_mode,
+            pack_entry_warpid=pack_entry_warpid,
         )
 
     used_native = use_native_effects

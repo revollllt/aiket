@@ -11,6 +11,7 @@ from typing import cast
 from . import optimize, optimize_standalone
 from .calibration import DEFAULT_SM_CLOCK_MHZ
 from .decode import Capture, Dimensions, captures_from_dir, collect_trace, dimensions, load_trace, summarize_captures
+from .hw.spec import MachineSpec, load_machine_spec
 from .lineinfo import line_info_listing, parse_source_rows
 from .lines import (
     audit_site_ranges,
@@ -77,10 +78,15 @@ def parse_cta(value: str) -> Dimensions:
 
 
 def merge_outputs(captures: list[Capture], align: str, pftrace: Path | None, summary_path: Path | None,
-                  *, cta: Dimensions | None = None, sms: set[int] | None = None) -> None:
-    summary = summarize_captures(captures, align)
+                  *, cta: Dimensions | None = None, sms: set[int] | None = None,
+                  include_hw: bool = False, hw_view: bool = False,
+                  machine_spec: MachineSpec | None = None, expand_smsp: bool = False) -> None:
+    summary = summarize_captures(captures, align, include_hw=include_hw, machine_spec=machine_spec)
     if pftrace is not None:
-        write_aligned_captures(captures, summary, pftrace, cta, sms)
+        write_aligned_captures(
+            captures, summary, pftrace, cta, sms,
+            hw_view=hw_view, machine_spec=machine_spec, expand_smsp=expand_smsp,
+        )
     else:
         pass
     if summary_path is not None:
@@ -93,6 +99,10 @@ def merge_outputs(captures: list[Capture], align: str, pftrace: Path | None, sum
 def export_capture(options: argparse.Namespace) -> None:
     path: Path = options.trace
     sms = None if options.sm is None else {options.sm}
+    hw_view = bool(options.hw_view)
+    include_hw = bool(options.hw) or hw_view
+    machine_spec = load_machine_spec(options.machine) if options.machine is not None else None
+    expand_smsp = bool(options.expand_smsp)
     if options.command == 'export' and options.pftrace is None and options.json is None:
         raise SystemExit('export requires -o FILE or --json FILE')
     if path.is_dir():
@@ -102,7 +112,8 @@ def export_capture(options: argparse.Namespace) -> None:
             raise SystemExit('Select one rank buffer with --meta and --launch for a clock override')
         if options.json is not None and (multi_rank or options.command == 'export'):
             write_json(options.json, load_trace(path, cta=options.cta, sm=options.sm,
-                                                include_events=options.include_events))
+                                                include_events=options.include_events,
+                                                include_hw=include_hw, machine_spec=machine_spec))
             if multi_rank:
                 print(f'Wrote debug JSON for {captures[0].path} to {options.json}')
             else:
@@ -111,13 +122,19 @@ def export_capture(options: argparse.Namespace) -> None:
             pass
         if multi_rank:
             if options.command == 'decode' or options.pftrace is not None:
-                merge_outputs(captures, 'auto', options.pftrace, options.summary, cta=options.cta, sms=sms)
+                merge_outputs(
+                    captures, 'auto', options.pftrace, options.summary, cta=options.cta, sms=sms,
+                    include_hw=include_hw, hw_view=hw_view, machine_spec=machine_spec, expand_smsp=expand_smsp,
+                )
             else:
                 pass
             return
         elif options.command == 'export':
             if options.pftrace is not None:
-                write_pftrace_from_dir(path, options.pftrace, cta=options.cta, sm=options.sm)
+                write_pftrace_from_dir(
+                    path, options.pftrace, cta=options.cta, sm=options.sm,
+                    hw_view=hw_view, machine_spec=machine_spec, expand_smsp=expand_smsp,
+                )
             else:
                 pass
             return
@@ -142,12 +159,16 @@ def export_capture(options: argparse.Namespace) -> None:
     with capture.scan(clock_mhz) as scan:
         if options.pftrace is not None:
             with packet_stream(options.pftrace) as stream:
-                TrackWriter(stream).scan(scan, options.cta, sms, None, 0, None)
+                TrackWriter(stream).scan(
+                    scan, options.cta, sms, None, 0, None,
+                    hw_view=hw_view, machine_spec=machine_spec, expand_smsp=expand_smsp,
+                )
         else:
             pass
         trace = collect_trace(scan, detailed=options.json is not None,
                               include_events=options.json is not None and options.include_events,
-                              launch_meta=capture.launch, cta_filter=options.cta, sm_filter=sms)
+                              launch_meta=capture.launch, cta_filter=options.cta, sm_filter=sms,
+                              include_hw=include_hw, machine_spec=machine_spec)
     if options.json is not None:
         write_json(options.json, trace)
     else:
@@ -182,6 +203,10 @@ def _run_subcommand(argv: list[str]) -> None:
                           help='Slab overflow policy: stop (linear) or ring (circular tail buffer)')
     p_splice.add_argument('--extra-registers', type=int, default=0, help='Optional static GPR increase')
     p_splice.add_argument('--native-effects', action='store_true', help='Use nvdisasm --print-life-ranges 4-bank table')
+    p_splice.add_argument(
+        '--hw-warpid', action='store_true',
+        help='Pack SM90 entry hardware %%warpid (SR_VIRTID) into warp header (+0 GPRs) for verified SMSP attribution',
+    )
 
     p_match = sub.add_parser('match', help='Deterministically match marker sites from M.cubin onto U.cubin')
     p_match.add_argument('original', type=Path, help='Unmarked clean cubin U')
@@ -209,6 +234,10 @@ def _run_subcommand(argv: list[str]) -> None:
         command.add_argument('--cta', type=parse_cta, metavar='X,Y,Z')
         command.add_argument('--sm', type=int)
         command.add_argument('--include-events', action='store_true', help='Include raw event rows in decoded JSON')
+        command.add_argument('--hw', action='store_true', help='Include Layer 1 hardware-unit and WG skew analysis')
+        command.add_argument('--hw-view', action='store_true', help='Emit hardware-unit counter and skew tracks in .pftrace')
+        command.add_argument('--machine', type=str, default=None, help='Machine preset name or calibrated MachineSpec JSON')
+        command.add_argument('--expand-smsp', action='store_true', help='Always expand all 4 SMSP counter tracks in --hw-view')
 
     p_show = sub.add_parser('show', help='Render terminal latency summary for a decoded or raw trace')
     p_show.add_argument('trace', type=Path, help='Decoded .json or raw .bin/.bin.gz trace')
@@ -216,6 +245,8 @@ def _run_subcommand(argv: list[str]) -> None:
     p_show.add_argument('--grid', type=int, nargs=3, default=None, metavar=('GX', 'GY', 'GZ'))
     p_show.add_argument('--block', type=int, nargs=3, default=None, metavar=('BX', 'BY', 'BZ'))
     p_show.add_argument('--top', type=int, default=5, help='Number of slowest range instances to display')
+    p_show.add_argument('--hw', action='store_true', help='Compute and print Layer 1 hardware-unit and WG skew tables')
+    p_show.add_argument('--machine', type=str, default=None, help='Machine preset name or calibrated MachineSpec JSON')
 
     p_merge = sub.add_parser('merge', help='Align binary captures on one multi-rank timeline')
     p_merge.add_argument('traces', type=Path, nargs='+', help='Binary capture directories')
@@ -257,6 +288,10 @@ def _run_subcommand(argv: list[str]) -> None:
     p_trace.add_argument('--extra-registers', type=int, default=0, help='Optional static GPR increase')
     p_trace.add_argument('--native-effects', action='store_true',
                          help='Force nvdisasm --print-life-ranges (auto-enabled on fallback if omitted)')
+    p_trace.add_argument(
+        '--hw-warpid', action='store_true',
+        help='Pack SM90 entry hardware %%warpid (SR_VIRTID) into warp header (+0 GPRs) for verified SMSP attribution',
+    )
     p_trace.add_argument('--cache-dir', type=Path, default=None,
                          help='Optional cache directory for libaiket_inject.so and runtime auto-spliced cubins')
     p_trace.add_argument('--out-dir', type=Path, default=Path('aiket_trace_out'), help='Output directory')
@@ -283,6 +318,7 @@ def _run_subcommand(argv: list[str]) -> None:
             extra_registers=options.extra_registers,
             native_effects=True if options.native_effects else None,
             overflow_mode=options.overflow_mode,
+            pack_entry_warpid=bool(options.hw_warpid),
         )
         print(json.dumps({
             'backend': 'standalone',
@@ -304,11 +340,14 @@ def _run_subcommand(argv: list[str]) -> None:
     elif options.command in ('decode', 'export'):
         export_capture(options)
     elif options.command == 'show':
+        machine_spec = load_machine_spec(options.machine) if options.machine is not None else None
         decoded = load_decoded_or_raw(
             options.trace,
             meta=options.meta,
             grid=tuple(options.grid) if options.grid is not None else None,
             block=tuple(options.block) if options.block is not None else None,
+            include_hw=bool(options.hw) or options.machine is not None,
+            machine_spec=machine_spec,
         )
         print(format_trace_summary(decoded, top_slowest=options.top))
     elif options.command == 'merge':
@@ -379,6 +418,7 @@ def _run_subcommand(argv: list[str]) -> None:
                         'overflow_mode': options.overflow_mode,
                         'extra_registers': options.extra_registers,
                         'native_effects': True if options.native_effects else None,
+                        'pack_entry_warpid': bool(options.hw_warpid),
                     }
                     run_runtime_trace(
                         options.kernel,
@@ -452,6 +492,7 @@ def _run_subcommand(argv: list[str]) -> None:
             extra_registers=options.extra_registers,
             native_effects=True if options.native_effects else None,
             overflow_mode=options.overflow_mode,
+            pack_entry_warpid=bool(options.hw_warpid),
         )
         print(
             f'\nSpliced {patched_cubin} '

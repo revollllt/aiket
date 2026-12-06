@@ -9,6 +9,7 @@ from __future__ import annotations
 from .arch import ArchSpec, arch_spec
 from .sm90 import Control, relocate_branch
 
+SR_VIRTID = 0x03
 SR_TID_X = 0x21
 SR_TID_Y = 0x22
 SR_TID_Z = 0x23
@@ -78,7 +79,7 @@ def encode_uldc_u64(ur_dst_pair: int, c0_offset: int, control: Control, *, arch:
 def encode_s2r(r_dst: int, sr_id: int, control: Control) -> int:
     """Encode `S2R Rd, SR_*`."""
     check_gpr(r_dst)
-    if sr_id not in {SR_TID_X, SR_TID_Y, SR_TID_Z, SR_CTAID_X, SR_CTAID_Y, SR_CTAID_Z, SR_VIRTUALSMID}:
+    if sr_id not in {SR_VIRTID, SR_TID_X, SR_TID_Y, SR_TID_Z, SR_CTAID_X, SR_CTAID_Y, SR_CTAID_Z, SR_VIRTUALSMID}:
         raise ValueError(f'Unsupported SM90 special register id: {sr_id:#x}')
     lo = (r_dst << 16) | 0x7919
     hi = sr_id << 8
@@ -216,6 +217,27 @@ def encode_lea_imm(r_dst: int, r_src: int, imm32: int, shift: int, control: Cont
         raise ValueError(f'Unsupported LEA shift amount: {shift}')
     lo = ((imm32 & 0xFFFFFFFF) << 32) | (r_src << 24) | (r_dst << 16) | 0x7811
     hi = 0x00000000078E00FF | (shift << 11)
+    return control.apply((hi << 64) | lo)
+
+
+def encode_lea_rr(r_dst: int, r_a: int, r_b: int, shift: int, control: Control) -> int:
+    """Encode `LEA Rd, Ra, Rb, shift` -> `(Ra << shift) + Rb` (verified SM90)."""
+    check_gpr(r_dst)
+    check_gpr(r_a, allow_rz=True)
+    check_gpr(r_b, allow_rz=True)
+    if not 0 <= shift <= 31:
+        raise ValueError(f'Unsupported LEA shift amount: {shift}')
+    lo = (r_b << 32) | (r_a << 24) | (r_dst << 16) | 0x7211
+    hi = 0x00000000078E00FF | (shift << 11)
+    return control.apply((hi << 64) | lo)
+
+
+def encode_lop3_and_imm(r_dst: int, r_src: int, imm32: int, control: Control) -> int:
+    """Encode `LOP3.LUT Rd, Rsrc, imm32, RZ, 0xC0, !PT` -> `Rsrc & imm32` (verified SM90)."""
+    check_gpr(r_dst)
+    check_gpr(r_src, allow_rz=True)
+    lo = ((imm32 & 0xFFFFFFFF) << 32) | (r_src << 24) | (r_dst << 16) | 0x7812
+    hi = 0x00000000078EC0FF
     return control.apply((hi << 64) | lo)
 
 

@@ -1,0 +1,1109 @@
+"""Accelerator-agnostic Layer 1 hardware pressure, WG skew, and bottleneck analyzer."""
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import math
+import statistics
+from typing import cast
+
+from .spec import DEFAULT_SM90_SPEC, MachineSpec, MeasuredSpan, SpanWorkProfile
+
+IMBALANCE_EXPAND_THRESHOLD = 1.15
+
+
+@dataclass(frozen=True)
+class SmPressureSeries:
+    """Bucketed hardware resource pressure time series for one physical core (SM)."""
+
+    core_id: int
+    subcore_mapping: str
+    aggregation_status: str
+    bucket_ns: int
+    window_end_ns: int
+    timestamps_ns: tuple[int, ...]
+    subcore_avg_pct: Mapping[str, tuple[int, ...]]
+    subcore_max_pct: Mapping[str, tuple[int, ...]]
+    subcore_per_partition_pct: Mapping[str, tuple[tuple[int, ...], ...]]
+    subcore_max_imbalance: Mapping[str, float | None]
+    shared_metrics: Mapping[str, tuple[str, tuple[int, ...]]]
+
+
+def percentile_int(sorted_vals: Sequence[int], frac: float) -> int:
+    if not sorted_vals:
+        return 0
+    else:
+        idx = min(len(sorted_vals) - 1, max(0, int(len(sorted_vals) * frac)))
+        return sorted_vals[idx]
+
+
+def payloads_are_shared_iteration_keys(ordered: Mapping[int, Sequence[MeasuredSpan]]) -> bool:
+    """Return True only when payloads are per-warp unique AND genuinely shared across warps."""
+    if len(ordered) < 2:
+        return False
+    else:
+        pass
+    per_warp_sets: list[set[int]] = []
+    for rows in ordered.values():
+        seen = {r.payload for r in rows}
+        if len(seen) != len(rows):
+            return False
+        else:
+            per_warp_sets.append(seen)
+    payload_warp_counts: dict[int, int] = defaultdict(int)
+    for seen in per_warp_sets:
+        for val in seen:
+            payload_warp_counts[val] += 1
+    shared_payloads = {val for val, cnt in payload_warp_counts.items() if cnt >= 2}
+    if not shared_payloads:
+        return False
+    elif max(len(s) for s in per_warp_sets) == 1:
+        # Single iteration: all warps sharing the same payload is valid (and matches temporal clustering).
+        return len(shared_payloads) == 1
+    else:
+        # Multi-iteration: require at least half of each warp's payloads to appear in another warp.
+        return all(len(s & shared_payloads) * 2 >= len(s) for s in per_warp_sets if s)
+
+
+def align_group_iterations(
+    members_by_warp: Mapping[int, Sequence[MeasuredSpan]],
+) -> tuple[list[tuple[int | str, list[MeasuredSpan]]], str, int]:
+    """Align dynamic executions of the same phase across warps in one WG.
+
+    1. Uses payload ONLY when payloads are unique within each warp AND shared across warps.
+    2. Otherwise aligns by temporal coherence (overlapping intervals or bounded inter-iter gap)
+       so ring-shifted warps never pair iteration k with iteration k+1 as fake skew.
+    """
+    ordered: dict[int, list[MeasuredSpan]] = {
+        warp: sorted(rows, key=lambda s: (s.start_ns, s.end_ns))
+        for warp, rows in members_by_warp.items()
+    }
+    if payloads_are_shared_iteration_keys(ordered):
+        by_payload: dict[int, list[MeasuredSpan]] = defaultdict(list)
+        for rows in ordered.values():
+            for row in rows:
+                by_payload[row.payload].append(row)
+        groups = [(key, by_payload[key]) for key in sorted(by_payload)]
+        unaligned = sum(1 for _k, mems in groups if len(mems) < len(ordered))
+        return groups, 'shared_payload', unaligned
+    else:
+        pass
+
+    # Compute minimum intra-warp inter-iteration gap to bound non-overlapping skew grouping.
+    gaps: list[int] = []
+    for rows in ordered.values():
+        for prev, nxt in zip(rows, rows[1:]):
+            gap = nxt.start_ns - prev.end_ns
+            if gap > 0:
+                gaps.append(gap)
+            else:
+                continue
+    max_join_gap = int(0.4 * min(gaps)) if gaps else None
+
+    all_spans = sorted(
+        (span for rows in ordered.values() for span in rows),
+        key=lambda s: (s.start_ns, s.end_ns, s.warp_in_cta),
+    )
+    target_warps = len(ordered)
+    closed_clusters: list[tuple[int, list[MeasuredSpan]]] = []
+    # Active clusters: (cluster_id, cluster_max_end, warps_in_cluster, members).
+    active_clusters: list[tuple[int, int, set[int], list[MeasuredSpan]]] = []
+    next_cluster_id = 0
+    for span in all_spans:
+        still_active: list[tuple[int, int, set[int], list[MeasuredSpan]]] = []
+        for item in active_clusters:
+            cid, c_end, c_warps, c_members = item
+            if len(c_warps) >= target_warps:
+                closed_clusters.append((cid, c_members))
+            elif max_join_gap is not None and span.start_ns > c_end and (span.start_ns - c_end) >= max_join_gap:
+                closed_clusters.append((cid, c_members))
+            else:
+                still_active.append(item)
+        active_clusters = still_active
+
+        best_idx: int | None = None
+        for idx in range(len(active_clusters) - 1, -1, -1):
+            _cid, cluster_max_end, warps_in_cluster, _members = active_clusters[idx]
+            if span.warp_in_cta in warps_in_cluster:
+                continue
+            elif span.start_ns <= cluster_max_end:
+                best_idx = idx
+                break
+            elif max_join_gap is not None and (span.start_ns - cluster_max_end) < max_join_gap:
+                best_idx = idx
+                break
+            elif max_join_gap is None:
+                best_idx = idx
+                break
+            else:
+                continue
+        if best_idx is not None:
+            cid, c_end, c_warps, c_members = active_clusters[best_idx]
+            c_warps.add(span.warp_in_cta)
+            c_members.append(span)
+            active_clusters[best_idx] = (cid, max(c_end, span.end_ns), c_warps, c_members)
+        else:
+            active_clusters.append((next_cluster_id, span.end_ns, {span.warp_in_cta}, [span]))
+            next_cluster_id += 1
+
+    all_clusters = closed_clusters + [(cid, members) for cid, _end, _warps, members in active_clusters]
+    all_clusters.sort(key=lambda item: item[0])
+    groups_out: list[tuple[int | str, list[MeasuredSpan]]] = [
+        (cid, members) for cid, members in all_clusters
+    ]
+    unaligned_count = sum(1 for _idx, members in groups_out if len(members) < target_warps)
+    mode = 'temporal_exact' if unaligned_count == 0 else 'temporal_partial'
+    return groups_out, mode, unaligned_count
+
+
+def compute_wg_phase_skew(
+    spans: Sequence[MeasuredSpan],
+    *,
+    clock_mhz: float,
+    group_size: int = 4,
+    top_k: int = 10,
+) -> dict[str, object]:
+    """Compute measured intra-warpgroup phase end/start skew without SMSP assumptions."""
+    if group_size <= 1:
+        raise ValueError(f'group_size must be >= 2, got {group_size}')
+    else:
+        pass
+
+    by_wg_phase: dict[tuple[int, tuple[int, int, int], int, str], dict[int, list[MeasuredSpan]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for span in spans:
+        wg_id = span.warp_in_cta // group_size
+        by_wg_phase[(span.core_id, span.cta, wg_id, span.name)][span.warp_in_cta].append(span)
+
+    per_phase_end_skews: dict[str, list[int]] = defaultdict(list)
+    per_phase_start_skews: dict[str, list[int]] = defaultdict(list)
+    per_phase_full_groups: dict[str, int] = defaultdict(int)
+    per_phase_unaligned: dict[str, int] = defaultdict(int)
+    per_phase_wrapped_groups: dict[str, int] = defaultdict(int)
+    per_phase_align_modes: dict[str, set[str]] = defaultdict(set)
+    stragglers: list[dict[str, object]] = []
+
+    for (sm_id, cta, wg_id, phase_name), warp_map in by_wg_phase.items():
+        if len(warp_map) < 2:
+            continue
+        else:
+            aligned, align_mode, unaligned = align_group_iterations(warp_map)
+        per_phase_align_modes[phase_name].add(align_mode)
+        per_phase_unaligned[phase_name] += unaligned
+        for iter_key, members in aligned:
+            if len(members) < 2:
+                continue
+            else:
+                min_start = min(m.start_ns for m in members)
+                max_start = max(m.start_ns for m in members)
+                min_end = min(m.end_ns for m in members)
+                max_end = max(m.end_ns for m in members)
+                end_skew_ns = max_end - min_end
+                start_skew_ns = max_start - min_start
+                any_wrapped = any(m.ring_wrapped for m in members)
+                straggler = max(members, key=lambda m: (m.end_ns, m.warp_in_cta))
+                per_phase_end_skews[phase_name].append(end_skew_ns)
+                per_phase_start_skews[phase_name].append(start_skew_ns)
+                if len(members) == group_size:
+                    per_phase_full_groups[phase_name] += 1
+                else:
+                    pass
+                if any_wrapped:
+                    per_phase_wrapped_groups[phase_name] += 1
+                else:
+                    pass
+                stragglers.append({
+                    'phase': phase_name,
+                    'sm_id': sm_id,
+                    'cta_id': list(cta),
+                    'wg_id': wg_id,
+                    'iter_key': iter_key,
+                    'participants': len(members),
+                    'straggler_warp': straggler.warp_in_cta,
+                    'end_skew_ns': end_skew_ns,
+                    'end_skew_cycles': int(round(end_skew_ns * clock_mhz / 1000.0)),
+                    'start_skew_ns': start_skew_ns,
+                    'min_end_ns': min_end,
+                    'max_end_ns': max_end,
+                    'ring_wrapped': any_wrapped,
+                })
+
+    phases_out: dict[str, dict[str, object]] = {}
+    for phase_name in sorted(per_phase_end_skews):
+        ends = sorted(per_phase_end_skews[phase_name])
+        starts = sorted(per_phase_start_skews[phase_name])
+        p50_end = ends[len(ends) // 2]
+        p95_end = percentile_int(ends, 0.95)
+        phases_out[phase_name] = {
+            'evidence': 'measured',
+            'group_size': group_size,
+            'group_count': len(ends),
+            'full_group_count': per_phase_full_groups[phase_name],
+            'unaligned_instances': per_phase_unaligned[phase_name],
+            'ring_wrapped_groups': per_phase_wrapped_groups[phase_name],
+            'alignment': sorted(per_phase_align_modes[phase_name]),
+            'p50_end_skew_ns': p50_end,
+            'p50_end_skew_cycles': int(round(p50_end * clock_mhz / 1000.0)),
+            'p95_end_skew_ns': p95_end,
+            'max_end_skew_ns': ends[-1],
+            'max_end_skew_cycles': int(round(ends[-1] * clock_mhz / 1000.0)),
+            'p50_start_skew_ns': starts[len(starts) // 2],
+            'max_start_skew_ns': starts[-1],
+        }
+
+    stragglers.sort(
+        key=lambda row: (int(cast(int, row['end_skew_ns'])), int(cast(int, row['max_end_ns']))),
+        reverse=True,
+    )
+    return {
+        'evidence': 'measured',
+        'group_size': group_size,
+        'phases': phases_out,
+        'top_stragglers': stragglers[:top_k],
+    }
+
+
+def max_concurrent_ctas_from_spans(spans: Sequence[MeasuredSpan]) -> int:
+    envelopes: dict[tuple[int, int, int], tuple[int, int]] = {}
+    for span in spans:
+        prev = envelopes.get(span.cta)
+        if prev is None:
+            envelopes[span.cta] = (span.start_ns, span.end_ns)
+        else:
+            envelopes[span.cta] = (min(prev[0], span.start_ns), max(prev[1], span.end_ns))
+    events: list[tuple[int, int]] = []
+    for start_ns, end_ns in envelopes.values():
+        events.append((start_ns, 1))
+        events.append((max(start_ns, end_ns), -1))
+    # Process exits (-1) before entries (+1) at equal timestamps so back-to-back CTAs don't falsely overlap.
+    events.sort(key=lambda item: (item[0], item[1]))
+    active = peak = 0
+    for _ts, delta in events:
+        active += delta
+        if active > peak:
+            peak = active
+        else:
+            continue
+    return peak
+
+
+def resolve_subcore_mapping(
+    spans: Sequence[MeasuredSpan],
+    spec: MachineSpec,
+    max_concurrent_ctas: int,
+) -> tuple[str, dict[tuple[tuple[int, int, int], int], int] | None]:
+    has_hw_slots = bool(spans) and all(s.entry_hw_warp_id is not None for s in spans)
+    if has_hw_slots and spec.subcore_slot_rule == 'mod4':
+        mapping = {
+            (s.cta, s.warp_in_cta): int(s.entry_hw_warp_id) % spec.subcore_count
+            for s in spans
+            if s.entry_hw_warp_id is not None
+        }
+        return 'verified_hw_slot', mapping
+    elif max_concurrent_ctas <= 1:
+        mapping = {(s.cta, s.warp_in_cta): s.warp_in_cta % spec.subcore_count for s in spans}
+        return 'assumed_mod4_single_cta', mapping
+    else:
+        return 'unmapped_multi_cta', None
+
+
+def resolve_span_profile(
+    span: MeasuredSpan,
+    profiles: Mapping[str, SpanWorkProfile],
+    profiles_by_site: Mapping[str, SpanWorkProfile] | None = None,
+) -> SpanWorkProfile | None:
+    """Resolve an unambiguous site-pair profile when available, falling back to name."""
+    if profiles_by_site is not None and span.profile_key is not None and span.profile_key in profiles_by_site:
+        return profiles_by_site[span.profile_key]
+    else:
+        return profiles.get(span.name)
+
+
+def filter_exclusive_sm_spans(
+    spans: Sequence[MeasuredSpan],
+    profiles: Mapping[str, SpanWorkProfile],
+    *,
+    profiles_by_site: Mapping[str, SpanWorkProfile] | None = None,
+) -> tuple[list[MeasuredSpan], str, int, list[str]]:
+    """Prevent nested or crossing instrumented PC ranges from double-counting SM totals.
+
+    - If an inner PC range is strictly contained inside a temporally overlapping outer range
+      on the same warp, drop the inner span from SM physical aggregation.
+    - If a phase has 'ambiguous_duplicate_name', exclude only that phase from SM totals
+      and report it in skipped_ambiguous_phases so cleanly profiled phases still aggregate.
+    - If two active profiled spans on the same warp partially cross in PC space (neither
+      contains the other), fail closed with status 'ambiguous_crossing_pc_ranges'.
+    """
+    by_warp: dict[tuple[tuple[int, int, int], int], list[MeasuredSpan]] = defaultdict(list)
+    for span in spans:
+        by_warp[(span.cta, span.warp_in_cta)].append(span)
+
+    kept: list[MeasuredSpan] = []
+    nested_dropped = 0
+    skipped_ambiguous: set[str] = set()
+    for warp_spans in by_warp.values():
+        ordered = sorted(warp_spans, key=lambda s: (s.start_ns, -(s.end_ns - s.start_ns), s.name))
+        active: list[tuple[MeasuredSpan, SpanWorkProfile]] = []
+        for cand in ordered:
+            # Sweep-line retirement: spans ending at or before cand.start_ns can never overlap cand or later spans.
+            if active:
+                next_active: list[tuple[MeasuredSpan, SpanWorkProfile]] = []
+                for ex_span, ex_prof in active:
+                    if ex_span.end_ns <= cand.start_ns:
+                        kept.append(ex_span)
+                    else:
+                        next_active.append((ex_span, ex_prof))
+                active = next_active
+            else:
+                pass
+            c_prof = resolve_span_profile(cand, profiles, profiles_by_site)
+            if c_prof is None or c_prof.confidence == 'empty':
+                kept.append(cand)
+                continue
+            elif c_prof.confidence == 'ambiguous_duplicate_name':
+                skipped_ambiguous.add(cand.name)
+                continue
+            else:
+                pass
+            drop_cand = False
+            replace_indices: list[int] = []
+            for idx, (existing, e_prof) in enumerate(active):
+                time_overlap = cand.start_ns < existing.end_ns and existing.start_ns < cand.end_ns
+                pc_overlap = max(c_prof.start_pc, e_prof.start_pc) < min(c_prof.end_pc, e_prof.end_pc)
+                if not (time_overlap and pc_overlap):
+                    continue
+                elif e_prof.start_pc <= c_prof.start_pc and c_prof.end_pc <= e_prof.end_pc:
+                    drop_cand = True
+                    nested_dropped += 1
+                    break
+                elif c_prof.start_pc <= e_prof.start_pc and e_prof.end_pc <= c_prof.end_pc:
+                    replace_indices.append(idx)
+                else:
+                    return [], 'ambiguous_crossing_pc_ranges', nested_dropped, sorted(skipped_ambiguous)
+            if drop_cand:
+                continue
+            else:
+                for idx in reversed(replace_indices):
+                    active.pop(idx)
+                    nested_dropped += 1
+                active.append((cand, c_prof))
+        for ex_span, _ex_prof in active:
+            kept.append(ex_span)
+    status = 'partial_ambiguous_phases_excluded' if skipped_ambiguous else 'ok'
+    return kept, status, nested_dropped, sorted(skipped_ambiguous)
+
+
+def deduplicate_collective_spans(
+    spans: Sequence[MeasuredSpan],
+    profiles: Mapping[str, SpanWorkProfile],
+    *,
+    profiles_by_site: Mapping[str, SpanWorkProfile] | None = None,
+) -> tuple[list[tuple[str, int, int, int, SpanWorkProfile]], int]:
+    """Deduplicate warpgroup collective executions so N warps bill 1 logical operation."""
+    grouped: dict[tuple[tuple[int, int, int], int, str], dict[int, list[MeasuredSpan]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    group_profiles: dict[tuple[tuple[int, int, int], int, str], SpanWorkProfile] = {}
+    for span in spans:
+        profile = resolve_span_profile(span, profiles, profiles_by_site)
+        if profile is None or not profile.collective_work or profile.collective_size <= 1:
+            continue
+        else:
+            wg_id = span.warp_in_cta // profile.collective_size
+            group_label = (
+                f'{span.name}@{span.profile_key}'
+                if profiles_by_site is not None and span.profile_key is not None and span.profile_key in profiles_by_site
+                else span.name
+            )
+            gkey = (span.cta, wg_id, group_label)
+            grouped[gkey][span.warp_in_cta].append(span)
+            group_profiles[gkey] = profile
+
+    logical_ops: list[tuple[str, int, int, int, SpanWorkProfile]] = []
+    partial_groups = 0
+    for gkey, warp_map in grouped.items():
+        profile = group_profiles[gkey]
+        aligned, _mode, unaligned = align_group_iterations(warp_map)
+        partial_groups += unaligned
+        for _iter_key, members in aligned:
+            if len(members) < profile.collective_size:
+                partial_groups += 1
+            else:
+                pass
+            logical_ops.append((
+                profile.name,
+                min(m.start_ns for m in members),
+                max(m.end_ns for m in members),
+                len(members),
+                profile,
+            ))
+    return logical_ops, partial_groups
+
+
+def summarize_sm_pressure(
+    core_id: int,
+    spans: Sequence[MeasuredSpan],
+    profiles: Mapping[str, SpanWorkProfile],
+    spec: MachineSpec,
+    *,
+    clock_mhz: float,
+    cta_filtered: bool = False,
+    unfiltered_max_concurrent_ctas: int | None = None,
+    profiles_by_site: Mapping[str, SpanWorkProfile] | None = None,
+) -> dict[str, object]:
+    """Compute per-SMSP and SM-shared service demand & capacity pressure for one physical SM."""
+    if not spans:
+        return {
+            'sm_id': core_id,
+            'window_ns': 0,
+            'window_cycles': 0.0,
+            'active_ctas': 0,
+            'max_concurrent_ctas': 0,
+            'subcore_mapping': 'empty',
+            'aggregation_status': 'empty',
+            'units': {},
+            'memory_tiers': {},
+        }
+    else:
+        pass
+
+    min_ts = min(s.start_ns for s in spans)
+    max_ts = max(s.end_ns for s in spans)
+    window_ns = max(1, max_ts - min_ts)
+    window_cycles = max(1.0, window_ns * clock_mhz / 1000.0)
+    unique_ctas = {s.cta for s in spans}
+    span_conc = max_concurrent_ctas_from_spans(spans)
+    max_conc = max(span_conc, unfiltered_max_concurrent_ctas) if unfiltered_max_concurrent_ctas is not None else span_conc
+    mapping_mode, subcore_map = resolve_subcore_mapping(spans, spec, max_conc)
+
+    unique_warps = {(s.cta, s.warp_in_cta) for s in spans}
+    if subcore_map is not None:
+        subcore_warps = [0] * spec.subcore_count
+        for key in unique_warps:
+            subcore_warps[subcore_map[key]] += 1
+    else:
+        subcore_warps = []
+
+    exclusive_spans, agg_status, nested_dedup, skipped_ambig = filter_exclusive_sm_spans(
+        spans, profiles, profiles_by_site=profiles_by_site,
+    )
+    if agg_status == 'ambiguous_crossing_pc_ranges':
+        return {
+            'sm_id': core_id,
+            'window_start_ns': min_ts,
+            'window_end_ns': max_ts,
+            'window_ns': window_ns,
+            'window_cycles': round(window_cycles, 2),
+            'active_ctas': len(unique_ctas),
+            'max_concurrent_ctas': max_conc,
+            'active_warps': len(unique_warps),
+            'subcore_mapping': mapping_mode,
+            'subcore_active_warps': subcore_warps if subcore_map is not None else None,
+            'cta_filtered_demand_only': cta_filtered,
+            'aggregation_status': agg_status,
+            'skipped_ambiguous_phases': skipped_ambig,
+            'nested_ranges_deduplicated': nested_dedup,
+            'units': {},
+            'memory_tiers': {},
+        }
+    else:
+        pass
+
+    subcore_work: list[dict[str, float]] = [defaultdict(float) for _ in range(spec.subcore_count)]
+    sm_total_work: dict[str, float] = defaultdict(float)
+    sm_mem_bytes: dict[str, float] = defaultdict(float)
+    unprofiled_spans = 0
+
+    for span in exclusive_spans:
+        profile = resolve_span_profile(span, profiles, profiles_by_site)
+        if profile is None:
+            unprofiled_spans += 1
+            continue
+        else:
+            pass
+        sc = subcore_map[(span.cta, span.warp_in_cta)] if subcore_map is not None else None
+        for unit_name, work in profile.unit_work.items():
+            sm_total_work[unit_name] += work
+            if sc is not None and unit_name in spec.units and spec.units[unit_name].scope == 'subcore':
+                subcore_work[sc][unit_name] += work
+            else:
+                continue
+        for tier_name, nbytes in profile.memory_bytes.items():
+            sm_mem_bytes[tier_name] += float(nbytes)
+
+    logical_collectives, partial_collective_groups = deduplicate_collective_spans(
+        exclusive_spans, profiles, profiles_by_site=profiles_by_site,
+    )
+    for _phase_name, _s_ns, _e_ns, _participants, profile in logical_collectives:
+        for unit_name, work in profile.collective_work.items():
+            sm_total_work[unit_name] += work
+            if unit_name in spec.units and spec.units[unit_name].scope == 'subcore':
+                share = work / float(spec.subcore_count)
+                for sc_idx in range(spec.subcore_count):
+                    subcore_work[sc_idx][unit_name] += share
+            else:
+                continue
+
+    units_out: dict[str, dict[str, object]] = {}
+    for unit_name, unit in spec.units.items():
+        total_w = sm_total_work.get(unit_name, 0.0)
+        if total_w <= 0.0:
+            continue
+        else:
+            pass
+        if unit.scope == 'subcore':
+            sm_service_cyc = total_w / (unit.rate_per_cycle * spec.subcore_count)
+            avg_p = sm_service_cyc / window_cycles
+            if subcore_map is not None:
+                part_cyc = [subcore_work[i].get(unit_name, 0.0) / unit.rate_per_cycle for i in range(spec.subcore_count)]
+                part_p = [c / window_cycles for c in part_cyc]
+                max_p = max(part_p)
+                imbalance: float | None = round(max_p / avg_p, 3) if avg_p > 0.0 else None
+                subcore_vals: list[float] | None = [round(p, 4) for p in part_p]
+                subcore_cyc_vals: list[float] | None = [round(c, 2) for c in part_cyc]
+            else:
+                max_p = avg_p
+                imbalance = None
+                subcore_vals = None
+                subcore_cyc_vals = None
+            units_out[unit_name] = {
+                'scope': 'subcore',
+                'work_unit': unit.work_unit,
+                'evidence': 'static_derived',
+                'total_work': round(total_w, 2),
+                'sm_avg_service_cycles': round(sm_service_cyc, 2),
+                'avg_pressure': round(avg_p, 4),
+                'max_pressure': round(max_p, 4) if subcore_map is not None else None,
+                'imbalance_ratio': imbalance,
+                'subcore_pressures': subcore_vals,
+                'subcore_service_cycles': subcore_cyc_vals,
+            }
+        else:
+            service_cyc = total_w / unit.rate_per_cycle
+            units_out[unit_name] = {
+                'scope': 'core',
+                'work_unit': unit.work_unit,
+                'evidence': 'static_derived',
+                'total_work': round(total_w, 2),
+                'service_cycles': round(service_cyc, 2),
+                'pressure': round(service_cyc / window_cycles, 4),
+            }
+
+    tiers_out: dict[str, dict[str, object]] = {}
+    for tier_name, tier in spec.memory_tiers.items():
+        nbytes = sm_mem_bytes.get(tier_name, 0.0)
+        if nbytes <= 0.0:
+            continue
+        else:
+            bw_bpc = tier.bytes_per_cycle_per_core(spec.core_count, clock_mhz)
+            bw_cyc = nbytes / bw_bpc
+            tiers_out[tier_name] = {
+                'scope': tier.scope,
+                'sharing_regime': tier.sharing_regime(),
+                'traffic_basis': 'static_requested_bytes',
+                'evidence': 'static_derived',
+                'static_bytes': int(round(nbytes)),
+                'bytes_per_cycle': round(nbytes / window_cycles, 3),
+                'tier_bw_bytes_per_cycle': round(bw_bpc, 3),
+                'bw_cycles': round(bw_cyc, 2),
+                'pressure': round(bw_cyc / window_cycles, 4),
+            }
+
+    return {
+        'sm_id': core_id,
+        'window_start_ns': min_ts,
+        'window_end_ns': max_ts,
+        'window_ns': window_ns,
+        'window_cycles': round(window_cycles, 2),
+        'active_ctas': len(unique_ctas),
+        'max_concurrent_ctas': max_conc,
+        'active_warps': len(unique_warps),
+        'subcore_mapping': mapping_mode,
+        'subcore_active_warps': subcore_warps if subcore_map is not None else None,
+        'cta_filtered_demand_only': cta_filtered,
+        'aggregation_status': agg_status,
+        'skipped_ambiguous_phases': skipped_ambig,
+        'nested_ranges_deduplicated': nested_dedup,
+        'logical_collective_ops': len(logical_collectives),
+        'partial_collective_groups': partial_collective_groups,
+        'unprofiled_spans': unprofiled_spans,
+        'units': units_out,
+        'memory_tiers': tiers_out,
+    }
+
+
+def round_conserving_counts(values: Sequence[float]) -> tuple[int, ...]:
+    """Round fractional bucket counts while conserving total count via cumulative sum."""
+    out: list[int] = []
+    cum = 0.0
+    prev_int = 0
+    for val in values:
+        cum += val
+        cur_int = int(round(cum))
+        out.append(max(0, cur_int - prev_int))
+        prev_int = cur_int
+    return tuple(out)
+
+
+def compute_sm_pressure_series(
+    core_id: int,
+    spans: Sequence[MeasuredSpan],
+    profiles: Mapping[str, SpanWorkProfile],
+    spec: MachineSpec,
+    *,
+    clock_mhz: float,
+    bucket_ns: int | None = None,
+    max_buckets: int = 240,
+    unfiltered_max_concurrent_ctas: int | None = None,
+    profiles_by_site: Mapping[str, SpanWorkProfile] | None = None,
+) -> SmPressureSeries:
+    """Compute time-windowed SMSP avg/max and SM-shared pressure counters for Perfetto."""
+    if not spans:
+        return SmPressureSeries(core_id, 'empty', 'empty', 1, 0, (), {}, {}, {}, {}, {})
+    else:
+        pass
+
+    min_ts = min(s.start_ns for s in spans)
+    max_ts = max(s.end_ns for s in spans)
+    total_ns = max(1, max_ts - min_ts)
+    if bucket_ns is None:
+        durs = sorted(max(1, s.end_ns - s.start_ns) for s in spans)
+        median_dur = durs[len(durs) // 2]
+        raw_bucket = max(100, median_dur // 2, int(math.ceil(total_ns / max_buckets)))
+        resolved_bucket = max(1, raw_bucket)
+    else:
+        resolved_bucket = max(1, bucket_ns)
+
+    num_buckets = max(1, int(math.ceil(total_ns / resolved_bucket)))
+    span_conc = max_concurrent_ctas_from_spans(spans)
+    max_conc = max(span_conc, unfiltered_max_concurrent_ctas) if unfiltered_max_concurrent_ctas is not None else span_conc
+    mapping_mode, subcore_map = resolve_subcore_mapping(spans, spec, max_conc)
+
+    exclusive_spans, agg_status, _nested, _skipped_ambig = filter_exclusive_sm_spans(
+        spans, profiles, profiles_by_site=profiles_by_site,
+    )
+    if agg_status == 'ambiguous_crossing_pc_ranges':
+        return SmPressureSeries(core_id, mapping_mode, agg_status, resolved_bucket, max_ts, (), {}, {}, {}, {}, {})
+    else:
+        pass
+
+    bucket_starts = [min_ts + b * resolved_bucket for b in range(num_buckets)]
+    bucket_cycles = [
+        max(1.0, (min(max_ts, bucket_starts[b] + resolved_bucket) - bucket_starts[b]) * clock_mhz / 1000.0)
+        for b in range(num_buckets)
+    ]
+
+    subcore_units = [name for name, unit in spec.units.items() if unit.scope == 'subcore']
+    subcore_acc: dict[str, list[list[float]]] = {
+        name: [[0.0] * num_buckets for _ in range(spec.subcore_count)] for name in subcore_units
+    }
+    sm_unit_acc: dict[str, list[float]] = {name: [0.0] * num_buckets for name in spec.units}
+    mem_acc: dict[str, list[float]] = {name: [0.0] * num_buckets for name in spec.memory_tiers}
+
+    def distribute_range(start_ns: int, end_ns: int) -> list[tuple[int, float]]:
+        span_dur = end_ns - start_ns
+        if span_dur <= 0:
+            idx = min(num_buckets - 1, max(0, (start_ns - min_ts) // resolved_bucket))
+            return [(idx, 1.0)]
+        else:
+            b0 = min(num_buckets - 1, max(0, (start_ns - min_ts) // resolved_bucket))
+            b1 = min(num_buckets - 1, max(0, (end_ns - 1 - min_ts) // resolved_bucket))
+            out: list[tuple[int, float]] = []
+            for b in range(b0, b1 + 1):
+                lo = max(start_ns, bucket_starts[b])
+                hi = min(end_ns, min(max_ts, bucket_starts[b] + resolved_bucket))
+                if hi > lo:
+                    out.append((b, (hi - lo) / float(span_dur)))
+                else:
+                    continue
+            return out
+
+    for span in exclusive_spans:
+        profile = resolve_span_profile(span, profiles, profiles_by_site)
+        if profile is None:
+            continue
+        else:
+            weights = distribute_range(span.start_ns, span.end_ns)
+            sc = subcore_map[(span.cta, span.warp_in_cta)] if subcore_map is not None else None
+        for b, frac in weights:
+            for unit_name, work in profile.unit_work.items():
+                if unit_name not in spec.units:
+                    continue
+                else:
+                    sm_unit_acc[unit_name][b] += work * frac
+                    if sc is not None and spec.units[unit_name].scope == 'subcore':
+                        subcore_acc[unit_name][sc][b] += work * frac
+                    else:
+                        pass
+            for tier_name, nbytes in profile.memory_bytes.items():
+                if tier_name in mem_acc:
+                    mem_acc[tier_name][b] += nbytes * frac
+                else:
+                    continue
+
+    logical_collectives, _partial = deduplicate_collective_spans(
+        exclusive_spans, profiles, profiles_by_site=profiles_by_site,
+    )
+    for _phase_name, s_ns, e_ns, _participants, profile in logical_collectives:
+        weights = distribute_range(s_ns, e_ns)
+        for b, frac in weights:
+            for unit_name, work in profile.collective_work.items():
+                if unit_name not in spec.units:
+                    continue
+                else:
+                    sm_unit_acc[unit_name][b] += work * frac
+                    if spec.units[unit_name].scope == 'subcore':
+                        share = (work * frac) / float(spec.subcore_count)
+                        for sc_idx in range(spec.subcore_count):
+                            subcore_acc[unit_name][sc_idx][b] += share
+                    else:
+                        pass
+
+    timestamps = tuple(bucket_starts)
+    avg_pct: dict[str, tuple[int, ...]] = {}
+    max_pct: dict[str, tuple[int, ...]] = {}
+    per_part_pct: dict[str, tuple[tuple[int, ...], ...]] = {}
+    max_imbalance: dict[str, float | None] = {}
+
+    for unit_name in subcore_units:
+        unit = spec.units[unit_name]
+        if max(sm_unit_acc[unit_name], default=0.0) <= 0.0:
+            continue
+        else:
+            pass
+        avg_vals = tuple(
+            int(round(100.0 * (sm_unit_acc[unit_name][b] / (unit.rate_per_cycle * spec.subcore_count)) / bucket_cycles[b]))
+            for b in range(num_buckets)
+        )
+        avg_pct[unit_name] = avg_vals
+        if subcore_map is not None:
+            part_series = tuple(
+                tuple(
+                    int(round(100.0 * (subcore_acc[unit_name][sc][b] / unit.rate_per_cycle) / bucket_cycles[b]))
+                    for b in range(num_buckets)
+                )
+                for sc in range(spec.subcore_count)
+            )
+            max_vals = tuple(max(part_series[sc][b] for sc in range(spec.subcore_count)) for b in range(num_buckets))
+            ratios = [
+                max_vals[b] / float(avg_vals[b])
+                for b in range(num_buckets)
+                if avg_vals[b] >= 5
+            ]
+            max_pct[unit_name] = max_vals
+            per_part_pct[unit_name] = part_series
+            max_imbalance[unit_name] = round(max(ratios), 3) if ratios else None
+        else:
+            max_imbalance[unit_name] = None
+
+    shared_metrics: dict[str, tuple[str, tuple[int, ...]]] = {}
+    if 'tma' in sm_unit_acc and sum(sm_unit_acc['tma']) > 0.0:
+        shared_metrics['tma_issues'] = ('count', round_conserving_counts(sm_unit_acc['tma']))
+    else:
+        pass
+    for tier_name, series in mem_acc.items():
+        if max(series, default=0.0) > 0.0:
+            shared_metrics[f'{tier_name}_bw'] = (
+                'B/cyc',
+                tuple(int(round(series[b] / bucket_cycles[b])) for b in range(num_buckets)),
+            )
+        else:
+            continue
+
+    return SmPressureSeries(
+        core_id=core_id,
+        subcore_mapping=mapping_mode,
+        aggregation_status=agg_status,
+        bucket_ns=resolved_bucket,
+        window_end_ns=max_ts,
+        timestamps_ns=timestamps,
+        subcore_avg_pct=avg_pct,
+        subcore_max_pct=max_pct,
+        subcore_per_partition_pct=per_part_pct,
+        subcore_max_imbalance=max_imbalance,
+        shared_metrics=shared_metrics,
+    )
+
+
+def _diagnose_one_phase(
+    measured_cycles: Sequence[int],
+    profile: SpanWorkProfile | None,
+    spec: MachineSpec,
+    clock_mhz: float,
+    spec_lat_sig: Mapping[str, float],
+    *,
+    phase_name: str | None = None,
+    site_pair: str | None = None,
+) -> dict[str, object]:
+    measured_list = sorted(measured_cycles)
+    measured_p50 = measured_list[len(measured_list) // 2] if measured_list else 0
+    if profile is None:
+        return {
+            'evidence': 'measured_only',
+            'confidence': 'unprofiled',
+            'measured_count': len(measured_list),
+            'measured_p50_cycles': measured_p50,
+            'diagnosis': 'no_static_profile',
+        }
+    else:
+        pass
+
+    tput_cycles: dict[str, float] = {}
+    for unit_name, work in profile.unit_work.items():
+        if unit_name in spec.units:
+            tput_cycles[unit_name] = tput_cycles.get(unit_name, 0.0) + spec.service_cycles(
+                unit_name, work, collective_subcores=1
+            )
+        else:
+            continue
+    for unit_name, work in profile.collective_work.items():
+        if unit_name in spec.units:
+            tput_cycles[unit_name] = tput_cycles.get(unit_name, 0.0) + spec.service_cycles(
+                unit_name, work, collective_subcores=profile.collective_size
+            )
+        else:
+            continue
+
+    bw_cycles: dict[str, float] = {}
+    bw_regimes: dict[str, str] = {}
+    for tier_name, nbytes in profile.memory_bytes.items():
+        if tier_name in spec.memory_tiers and nbytes > 0:
+            bw_cycles[tier_name] = spec.tier_cycles(tier_name, float(nbytes), clock_mhz=clock_mhz)
+            bw_regimes[tier_name] = spec.memory_tiers[tier_name].sharing_regime()
+        else:
+            continue
+
+    # Reject stale critical-path DAG cycles if the active MachineSpec latencies differ from profile creation.
+    lat_stale = bool(profile.latency_basis) and dict(profile.latency_basis) != dict(spec_lat_sig)
+    crit_lat_usable = 0.0 if lat_stale else profile.critical_path_cycles
+    dom_unit, max_tput = max(tput_cycles.items(), key=lambda kv: kv[1]) if tput_cycles else ('none', 0.0)
+    dom_tier, max_bw = max(bw_cycles.items(), key=lambda kv: kv[1]) if bw_cycles else ('none', 0.0)
+    model_floor = max(max_tput, max_bw, crit_lat_usable)
+    residual = max(0.0, float(measured_p50) - model_floor) if measured_p50 > 0 else 0.0
+
+    if profile.confidence in ('empty', 'unmodeled_op', 'ambiguous_duplicate_name'):
+        diagnosis = f'incomplete_profile:{profile.confidence}'
+    elif (
+        measured_p50 > 0
+        and max_tput > 0.0
+        and measured_p50 < 0.90 * max_tput
+        and profile.confidence == 'exact_bb'
+    ):
+        diagnosis = f'below_physical_floor:{dom_unit}'
+    elif measured_p50 <= 0:
+        diagnosis = 'static_only_no_samples'
+    elif max_tput >= max(max_bw, crit_lat_usable) and max_tput >= 0.70 * measured_p50:
+        diagnosis = f'throughput_bound:{dom_unit}'
+    elif max_bw >= max(max_tput, crit_lat_usable) and max_bw >= 0.70 * measured_p50:
+        diagnosis = f'bandwidth_bound:{dom_tier}({bw_regimes[dom_tier]})'
+    elif not lat_stale and crit_lat_usable >= max(max_tput, max_bw) and crit_lat_usable >= 0.70 * measured_p50:
+        diagnosis = 'latency_or_ilp_bound'
+    elif profile.sync_opcodes and residual >= 0.30 * measured_p50:
+        diagnosis = 'sync_or_async_wait_residual'
+    else:
+        diagnosis = 'mixed_or_dynamic_residual'
+
+    notes = list(profile.notes)
+    if lat_stale:
+        notes.append(
+            'stored critical_path_lat was built against different unit/tier latencies; '
+            're-profile cubin against target MachineSpec to evaluate latency bound'
+        )
+    else:
+        pass
+
+    entry: dict[str, object] = {
+        'evidence': 'measured_and_static',
+        'confidence': profile.confidence,
+        'instruction_count': profile.instruction_count,
+        'predicated_instructions': profile.predicated_instructions,
+        'unmodeled_opcodes': dict(profile.unmodeled_opcodes),
+        'measured_count': len(measured_list),
+        'measured_p50_cycles': measured_p50,
+        'bounds_cycles': {
+            'unit_tput': {k: round(v, 2) for k, v in sorted(tput_cycles.items())},
+            'memory_bw': {k: round(v, 2) for k, v in sorted(bw_cycles.items())},
+            'memory_bw_regimes': bw_regimes,
+            'memory_traffic_basis': 'static_requested_bytes',
+            'critical_path_lat': None if lat_stale else round(profile.critical_path_cycles, 2),
+            'critical_path_status': 'stale_machine_mismatch' if lat_stale else 'matched',
+            'opex_stall_sum': profile.opex_stall_sum,
+        },
+        'residual_cycles': round(residual, 2),
+        'diagnosis': diagnosis,
+        'sync_opcodes': dict(profile.sync_opcodes),
+        'opcode_summary': dict(profile.opcode_summary),
+        'notes': notes,
+    }
+    if site_pair is not None:
+        entry['phase_name'] = phase_name if phase_name is not None else profile.name
+        entry['site_pair'] = site_pair
+        entry['start_pc'] = profile.start_pc
+        entry['end_pc'] = profile.end_pc
+    else:
+        pass
+    return entry
+
+
+def diagnose_phases(
+    spans: Sequence[MeasuredSpan],
+    profiles: Mapping[str, SpanWorkProfile],
+    spec: MachineSpec,
+    clock_mhz: float,
+    *,
+    profiles_by_site: Mapping[str, SpanWorkProfile] | None = None,
+) -> dict[str, dict[str, object]]:
+    by_name_and_key: dict[str, dict[str | None, list[int]]] = defaultdict(lambda: defaultdict(list))
+    for span in spans:
+        if profiles_by_site is not None and span.profile_key is not None and span.profile_key in profiles_by_site:
+            by_name_and_key[span.name][span.profile_key].append(span.cycles)
+        else:
+            by_name_and_key[span.name][None].append(span.cycles)
+
+    spec_lat_sig = spec.latency_signature()
+    result: dict[str, dict[str, object]] = {}
+    for phase_name in sorted(set(by_name_and_key) | set(profiles)):
+        key_map = by_name_and_key.get(phase_name, {})
+        resolved_keys = sorted(k for k in key_map if k is not None)
+        if len(resolved_keys) > 1 or (len(resolved_keys) == 1 and None in key_map):
+            assert profiles_by_site is not None
+            for site_key in resolved_keys:
+                prof = profiles_by_site[site_key]
+                label = f'{phase_name} [{prof.start_pc:#x}..{prof.end_pc:#x})'
+                result[label] = _diagnose_one_phase(
+                    key_map[site_key], prof, spec, clock_mhz, spec_lat_sig,
+                    phase_name=phase_name, site_pair=site_key,
+                )
+            if None in key_map:
+                result[phase_name] = _diagnose_one_phase(
+                    key_map[None], profiles.get(phase_name), spec, clock_mhz, spec_lat_sig,
+                )
+            else:
+                pass
+        elif len(resolved_keys) == 1:
+            assert profiles_by_site is not None
+            site_key = resolved_keys[0]
+            result[phase_name] = _diagnose_one_phase(
+                key_map[site_key], profiles_by_site[site_key], spec, clock_mhz, spec_lat_sig,
+                phase_name=phase_name, site_pair=site_key,
+            )
+        elif not key_map and profiles_by_site is not None:
+            name_prof = profiles.get(phase_name)
+            matching_site_profs = sorted(
+                ((k, p) for k, p in profiles_by_site.items() if p.name == phase_name),
+                key=lambda item: (item[1].start_pc, item[1].end_pc, item[0]),
+            )
+            if name_prof is not None and name_prof.confidence == 'ambiguous_duplicate_name' and matching_site_profs:
+                for site_key, prof in matching_site_profs:
+                    label = f'{phase_name} [{prof.start_pc:#x}..{prof.end_pc:#x})'
+                    result[label] = _diagnose_one_phase(
+                        (), prof, spec, clock_mhz, spec_lat_sig,
+                        phase_name=phase_name, site_pair=site_key,
+                    )
+            else:
+                result[phase_name] = _diagnose_one_phase(
+                    (), name_prof, spec, clock_mhz, spec_lat_sig,
+                )
+        else:
+            result[phase_name] = _diagnose_one_phase(
+                key_map.get(None, ()), profiles.get(phase_name), spec, clock_mhz, spec_lat_sig,
+            )
+    return result
+
+
+def analyze_hardware_trace(
+    spans: Sequence[MeasuredSpan],
+    profiles: Mapping[str, SpanWorkProfile],
+    *,
+    spec: MachineSpec = DEFAULT_SM90_SPEC,
+    clock_mhz: float,
+    group_size: int = 4,
+    representative_sm: int | None = None,
+    cta_filtered: bool = False,
+    sm_concurrent_ctas: Mapping[int, int] | None = None,
+    trace_arch: int | None = None,
+    profiles_by_site: Mapping[str, SpanWorkProfile] | None = None,
+) -> dict[str, object]:
+    """Run Layer 1 hardware-unit analysis: WG skew, 4-SMSP pressure, and phase diagnosis."""
+    if trace_arch is not None and trace_arch != spec.arch:
+        raise ValueError(
+            f'Capture architecture sm_{trace_arch} does not match machine spec {spec.name!r} (sm_{spec.arch})'
+        )
+    else:
+        pass
+
+    by_sm: dict[int, list[MeasuredSpan]] = defaultdict(list)
+    for span in spans:
+        by_sm[span.core_id].append(span)
+
+    wg_skew = compute_wg_phase_skew(spans, clock_mhz=clock_mhz, group_size=group_size)
+    phase_diag = diagnose_phases(spans, profiles, spec, clock_mhz, profiles_by_site=profiles_by_site)
+
+    if by_sm:
+        if representative_sm is not None and representative_sm in by_sm:
+            rep_sm = representative_sm
+        else:
+            ranked_sms = sorted(by_sm.keys(), key=lambda sm: (len(by_sm[sm]), sm))
+            rep_sm = ranked_sms[len(ranked_sms) // 2]
+        rep_conc = sm_concurrent_ctas.get(rep_sm) if sm_concurrent_ctas is not None else None
+        rep_summary = summarize_sm_pressure(
+            rep_sm, by_sm[rep_sm], profiles, spec, clock_mhz=clock_mhz,
+            cta_filtered=cta_filtered, unfiltered_max_concurrent_ctas=rep_conc,
+            profiles_by_site=profiles_by_site,
+        )
+        per_sm_max_pressure: dict[str, list[float]] = defaultdict(list)
+        per_sm_avg_pressure: dict[str, list[float]] = defaultdict(list)
+        for sm_id, sm_spans in by_sm.items():
+            unfilt_conc = sm_concurrent_ctas.get(sm_id) if sm_concurrent_ctas is not None else None
+            sm_sum = rep_summary if sm_id == rep_sm else summarize_sm_pressure(
+                sm_id, sm_spans, profiles, spec, clock_mhz=clock_mhz,
+                cta_filtered=cta_filtered, unfiltered_max_concurrent_ctas=unfilt_conc,
+                profiles_by_site=profiles_by_site,
+            )
+            sm_units = sm_sum['units']
+            if isinstance(sm_units, Mapping):
+                for unit_name, ustats in sm_units.items():
+                    if isinstance(ustats, Mapping):
+                        avg_val = ustats.get('avg_pressure', ustats.get('pressure'))
+                        max_val = ustats.get('max_pressure')
+                        if isinstance(avg_val, (int, float)):
+                            per_sm_avg_pressure[str(unit_name)].append(float(avg_val))
+                        else:
+                            pass
+                        if isinstance(max_val, (int, float)):
+                            per_sm_max_pressure[str(unit_name)].append(float(max_val))
+                        else:
+                            pass
+                    else:
+                        continue
+            else:
+                pass
+        device_unit_pressure: dict[str, dict[str, float | None]] = {}
+        for unit_name in sorted(per_sm_avg_pressure):
+            avgs = per_sm_avg_pressure[unit_name]
+            maxs = per_sm_max_pressure.get(unit_name, [])
+            device_unit_pressure[unit_name] = {
+                'p50_sm_avg_pressure': round(statistics.median(avgs), 4),
+                'max_sm_avg_pressure': round(max(avgs), 4),
+                'max_subcore_pressure': round(max(maxs), 4) if maxs else None,
+            }
+    else:
+        rep_summary = None
+        device_unit_pressure = {}
+
+    return {
+        'schema_version': 1,
+        'machine': spec.name,
+        'arch': spec.arch,
+        'provenance': spec.provenance,
+        'clock_mhz': round(clock_mhz, 3),
+        'analyzed_sms': len(by_sm),
+        'analyzed_spans': len(spans),
+        'cta_filtered_demand_only': cta_filtered,
+        'wg_phase_skew': wg_skew,
+        'representative_sm': rep_summary,
+        'device_unit_pressure': device_unit_pressure,
+        'phases': phase_diag,
+    }

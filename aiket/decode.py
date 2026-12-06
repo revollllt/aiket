@@ -16,6 +16,8 @@ import struct
 from typing import NamedTuple, cast
 
 from .calibration import AnchorCalibrator, ClockAnchor, DEFAULT_SM_CLOCK_MHZ
+from .hw.analyze import analyze_hardware_trace
+from .hw.spec import DEFAULT_SM90_SPEC, MachineSpec, MeasuredSpan, SpanWorkProfile
 from .trace_format import SITE_ID_BITS, SITE_ID_MASK, WARP_HEADER_BYTES, WARP_RECORD_BYTES
 
 MASK26 = (1 << (32 - SITE_ID_BITS)) - 1
@@ -52,6 +54,8 @@ class Interval(NamedTuple):
     end: int
     cycles: int
     payload: int
+    start_site_id: int = 0
+    end_site_id: int = 0
 
 
 @dataclass
@@ -70,6 +74,22 @@ class Warp:
     wrapped: bool
     first_ns: int | None
     last_ns: int | None
+    entry_hw_warp_id: int | None = None
+
+
+def _parse_span_profiles(raw_profiles: object, field_name: str) -> dict[str, SpanWorkProfile]:
+    if raw_profiles is None:
+        return {}
+    elif isinstance(raw_profiles, Mapping):
+        parsed: dict[str, SpanWorkProfile] = {}
+        for key, prof in raw_profiles.items():
+            if not isinstance(prof, Mapping):
+                raise ValueError(f'Invalid {field_name} entry for {key!r}: expected mapping')
+            else:
+                parsed[str(key)] = SpanWorkProfile.from_dict(cast(Mapping[str, object], prof))
+        return parsed
+    else:
+        raise ValueError(f'Invalid {field_name} in report: expected mapping')
 
 
 class StandaloneScan:
@@ -84,6 +104,17 @@ class StandaloneScan:
         self.capacity = int(report['capacity_per_warp'])
         self.slab = int(report['warp_slab_bytes'])
         self.mode = str(report.get('overflow_mode', 'stop'))
+        raw_arch = report.get('arch')
+        self.arch: int | None = int(cast(int | str, raw_arch)) if raw_arch is not None else None
+        self.header_smid_encoding = str(report.get('header_smid_encoding', 'smid32'))
+        if self.header_smid_encoding not in ('smid32', 'smid16_warpid16'):
+            raise ValueError(f'Unsupported header_smid_encoding: {self.header_smid_encoding!r}')
+        else:
+            pass
+        self.span_profiles = _parse_span_profiles(report.get('span_profiles'), 'span_profiles')
+        self.span_profiles_by_site = _parse_span_profiles(
+            report.get('span_profiles_by_site'), 'span_profiles_by_site'
+        )
         if (int(report['warp_header_bytes']), int(report['warp_record_bytes'])) != (WARP_HEADER_BYTES, WARP_RECORD_BYTES):
             raise ValueError('Unexpected standalone layout')
         threads = block[0] * block[1] * block[2]
@@ -115,7 +146,19 @@ class StandaloneScan:
                                        info.get('payload_register') is not None or info.get('payload_ur') is not None)
         self.sync_ids = {i for i, site in self.sites.items() if site.phase == 'sync'}
         anchors: dict[int, list[ClockAnchor]] = defaultdict(list)
-        self.headers = [HEADER.unpack_from(raw, i * self.slab) for i in range(self.num_warps)]
+        raw_headers = [HEADER.unpack_from(raw, i * self.slab) for i in range(self.num_warps)]
+        if self.header_smid_encoding == 'smid16_warpid16':
+            self.headers = [
+                (entry, clock, raw_sm & 0xFFFF, exit_ns, exit_clock, head)
+                for entry, clock, raw_sm, exit_ns, exit_clock, head in raw_headers
+            ]
+            self.entry_hw_warp_ids: list[int | None] = [
+                ((raw_sm >> 16) & 0xFFFF) if entry else None
+                for entry, _clock, raw_sm, _exit_ns, _exit_clock, _head in raw_headers
+            ]
+        else:
+            self.headers = raw_headers
+            self.entry_hw_warp_ids = [None] * self.num_warps
         self.sync_count = 0
         for i, (entry, clock, sm, exit_ns, exit_clock, head) in enumerate(self.headers):
             if entry:
@@ -212,8 +255,8 @@ class StandaloneScan:
                 cta = (cta_index % gx, cta_index // gx % gy, cta_index // (gx * gy))
             cal = self.calibrators[sm]
             previous = cal.unwrap_sample(clock)
-            named: dict[str, deque[tuple[int, int, int]]] = defaultdict(deque)
-            stack: list[tuple[str, int, int, int]] = []
+            named: dict[str, deque[tuple[int, int, int, int]]] = defaultdict(deque)
+            stack: list[tuple[str, int, int, int, int]] = []
             events: list[Event] = []
             intervals: list[Interval] = []
             count = unmatched = used = 0
@@ -243,27 +286,63 @@ class StandaloneScan:
                     pass
                 name = site.range_name
                 if site.phase == 'start':
-                    named[name].append((ns, previous, payload))
+                    named[name].append((ns, previous, payload, site_id))
                 elif site.phase == 'push':
-                    stack.append((name, ns, previous, payload))
+                    stack.append((name, ns, previous, payload, site_id))
                 elif site.phase == 'end' and named[name]:
-                    start_ns, start_clock, start_payload = named[name].popleft()
-                    intervals.append(Interval(name, start_ns, ns, previous - start_clock, start_payload))
+                    start_ns, start_clock, start_payload, start_sid = named[name].popleft()
+                    intervals.append(Interval(name, start_ns, ns, previous - start_clock, start_payload, start_sid, site_id))
                 elif site.phase == 'pop' and stack:
-                    name, start_ns, start_clock, start_payload = stack.pop()
-                    intervals.append(Interval(name, start_ns, ns, previous - start_clock, start_payload))
+                    name, start_ns, start_clock, start_payload, start_sid = stack.pop()
+                    intervals.append(Interval(name, start_ns, ns, previous - start_clock, start_payload, start_sid, site_id))
                 else:
                     unmatched += site.phase in ('end', 'pop')
             unmatched += len(stack) + sum(map(len, named.values()))
             yield Warp(index, cta, local, sm, entry, exit_ns, events, intervals, count, unmatched,
-                       self.mode == 'stop' and used >= self.capacity, wrapped, first, last)
+                       self.mode == 'stop' and used >= self.capacity, wrapped, first, last,
+                       entry_hw_warp_id=self.entry_hw_warp_ids[index])
+
+    def sm_max_concurrent_ctas(self) -> dict[int, int]:
+        """Compute peak co-resident CTA count per SM from unfiltered warp entry/exit headers."""
+        gx, gy, _gz = self.grid
+        by_sm_cta: dict[int, dict[Dimensions, tuple[int, int]]] = defaultdict(dict)
+        for index, (entry, _clock, sm, exit_ns, _exit_clock, _head) in enumerate(self.headers):
+            if not entry:
+                continue
+            else:
+                cta_index = index // self.warps_per_cta
+                cta = (cta_index % gx, cta_index // gx % gy, cta_index // (gx * gy))
+                end_ns = exit_ns if exit_ns and exit_ns >= entry else entry
+                prev = by_sm_cta[sm].get(cta)
+                if prev is None:
+                    by_sm_cta[sm][cta] = (entry, end_ns)
+                else:
+                    by_sm_cta[sm][cta] = (min(prev[0], entry), max(prev[1], end_ns))
+        peaks: dict[int, int] = {}
+        for sm, cta_map in by_sm_cta.items():
+            events: list[tuple[int, int]] = []
+            for start_ns, end_ns in cta_map.values():
+                events.append((start_ns, 1))
+                events.append((max(start_ns, end_ns), -1))
+            events.sort(key=lambda item: (item[0], item[1]))
+            active = peak = 0
+            for _ts, delta in events:
+                active += delta
+                if active > peak:
+                    peak = active
+                else:
+                    continue
+            peaks[sm] = peak
+        return peaks
 
 
 def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_events: bool = False,
                   cta_filter: Dimensions | None = None, sm_filter: set[int] | None = None,
                   warp_filter: set[int] | None = None, top_k: int = 10,
                   launch_meta: Mapping[str, object] | None = None,
-                  combined_durations: dict[str, list[int]] | None = None) -> dict[str, object]:
+                  combined_durations: dict[str, list[int]] | None = None,
+                  include_hw: bool = False,
+                  machine_spec: MachineSpec | None = None) -> dict[str, object]:
     durations: dict[str, list[int]] = defaultdict(list)
     cycles: dict[str, list[int]] = defaultdict(list)
     slowest: list[tuple[int, int, Interval, int, Dimensions, int]] = []
@@ -273,6 +352,8 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
     lifetime_rows: list[dict[str, object]] = []
     event_rows: list[dict[str, object]] = []
     range_rows: list[dict[str, object]] = []
+    hw_spans: list[MeasuredSpan] = []
+    collect_hw = include_hw
     earliest: int | None = None
     latest: int | None = None
     active = events = ranges = unmatched = overflow = wrapped = 0
@@ -294,7 +375,13 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
         else:
             pass
         if detailed:
-            location = dict(warp_index=warp.index, cta_id=list(warp.cta), warp_in_cta=warp.local, sm_id=warp.sm)
+            location: dict[str, object] = dict(
+                warp_index=warp.index, cta_id=list(warp.cta), warp_in_cta=warp.local, sm_id=warp.sm
+            )
+            if warp.entry_hw_warp_id is not None:
+                location['entry_hw_warp_id'] = warp.entry_hw_warp_id
+            else:
+                pass
             if warp.exit:
                 lifetime_rows.append(dict(location, start_ns=warp.entry, end_ns=warp.exit,
                                           duration_ns=warp.exit - warp.entry))
@@ -313,6 +400,27 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
             durations[interval.name].append(duration)
             cycles[interval.name].append(interval.cycles)
             payloads.add(interval.payload)
+            if collect_hw:
+                prof_key = (
+                    f'{interval.start_site_id}:{interval.end_site_id}'
+                    if interval.start_site_id and interval.end_site_id
+                    else None
+                )
+                hw_spans.append(MeasuredSpan(
+                    core_id=warp.sm,
+                    cta=warp.cta,
+                    warp_in_cta=warp.local,
+                    name=interval.name,
+                    start_ns=interval.start,
+                    end_ns=interval.end,
+                    cycles=interval.cycles,
+                    payload=interval.payload,
+                    entry_hw_warp_id=warp.entry_hw_warp_id,
+                    ring_wrapped=warp.wrapped,
+                    profile_key=prof_key,
+                ))
+            else:
+                pass
             if top_k > 0 and (len(slowest) < top_k or duration > slowest[0][0]):
                 item = duration, -ranges, interval, warp.sm, warp.cta, warp.local
                 if len(slowest) < top_k:
@@ -364,6 +472,21 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
                          median_sm=windows[n // 2][2] if n else None),
         warp_lifetime_summary=lifetime_stats,
     )
+    if collect_hw:
+        median_sm = windows[n // 2][2] if n else None
+        result['hardware_analysis'] = analyze_hardware_trace(
+            hw_spans,
+            scan.span_profiles,
+            spec=DEFAULT_SM90_SPEC if machine_spec is None else machine_spec,
+            clock_mhz=scan.mhz,
+            representative_sm=median_sm,
+            cta_filtered=cta_filter is not None,
+            sm_concurrent_ctas=scan.sm_max_concurrent_ctas(),
+            trace_arch=scan.arch,
+            profiles_by_site=scan.span_profiles_by_site,
+        )
+    else:
+        pass
     if detailed:
         result.update(ranges=range_rows, warp_lifetimes=lifetime_rows)
         if include_events:
@@ -443,14 +566,16 @@ def captures_from_dir(directory: Path) -> list[Capture]:
 
 def load_trace(trace_dir: str | Path, *, cta: Sequence[int] | None = None,
                sm: int | Sequence[int] | None = None, warps: Sequence[int] | None = None,
-               include_events: bool = True) -> dict[str, object]:
+               include_events: bool = True, include_hw: bool = False,
+               machine_spec: MachineSpec | None = None) -> dict[str, object]:
     """Load calibrated rows for a capture. Warp numbers are local to each CTA."""
     capture = Capture.from_dir(trace_dir)
     with capture.scan() as scan:
         return collect_trace(scan, detailed=True, include_events=include_events, launch_meta=capture.launch,
                              cta_filter=dimensions(cta) if cta is not None else None,
                              sm_filter={sm} if isinstance(sm, int) else set(sm) if sm is not None else None,
-                             warp_filter=set(warps) if warps is not None else None)
+                             warp_filter=set(warps) if warps is not None else None,
+                             include_hw=include_hw, machine_spec=machine_spec)
 
 
 def align_trace_clocks(
@@ -596,12 +721,21 @@ def combined_phase_statistics(combined_durs: Mapping[str, list[int]], traces: Se
     return combined_phase_stats
 
 
-def summarize_captures(captures: Sequence[Capture], align: str = 'auto') -> dict[str, object]:
+def summarize_captures(
+    captures: Sequence[Capture],
+    align: str = 'auto',
+    *,
+    include_hw: bool = False,
+    machine_spec: MachineSpec | None = None,
+) -> dict[str, object]:
     pooled: dict[str, list[int]] = {}
     summaries: list[dict[str, object]] = []
     for capture in captures:
         with capture.scan() as scan:
-            summary = collect_trace(scan, launch_meta=capture.launch, combined_durations=pooled)
+            summary = collect_trace(
+                scan, launch_meta=capture.launch, combined_durations=pooled,
+                include_hw=include_hw, machine_spec=machine_spec,
+            )
         summaries.append(summary)
     merged = align_trace_clocks(summaries, align=align)
     merged['schema_version'] = 1

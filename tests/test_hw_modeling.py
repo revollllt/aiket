@@ -1,0 +1,743 @@
+"""CPU tests for Layer 1 hardware-unit modeling, 4-SMSP pressure, WG skew, and calibration."""
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import replace
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from typing import cast
+
+from aiket.decode import StandaloneScan, collect_trace
+from aiket.hw import (
+    DEFAULT_SM90_SPEC,
+    MachineSpec,
+    MeasuredSpan,
+    MemoryTier,
+    SpanWorkProfile,
+    analyze_hardware_trace,
+    load_machine_spec,
+    profile_site_pairs,
+    profile_site_ranges,
+    profile_sm90_span,
+    summarize_sm_pressure,
+)
+from aiket.hw.analyze import compute_sm_pressure_series
+from aiket.isa import Control, Instruction
+from aiket.isa.emit import SR_VIRTID, encode_lea_rr, encode_lop3_and_imm, encode_s2r
+from aiket.pftrace import write_pftrace_from_dir
+from aiket.show import load_decoded_or_raw
+from aiket.standalone import _build_init_words
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT / 'tools' / 'calibrate_sm90') not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / 'tools' / 'calibrate_sm90'))
+else:
+    pass
+from run_calibrate import raw_calibration_to_machine_spec, summarize_warpid_probes  # type: ignore[import-not-found]
+
+
+def make_inst(
+    pc: int,
+    opcode: str,
+    text: str = '',
+    *,
+    reads: frozenset[str] = frozenset(),
+    writes: frozenset[str] = frozenset(),
+    predicate: str | None = None,
+    flow: str = 'fallthrough',
+    stall: int = 1,
+    wb: int = 7,
+    rb: int = 7,
+    wait_mask: int = 0,
+) -> Instruction:
+    word = Control(stall=stall, yield_flag=True, write_barrier=wb, read_barrier=rb, wait_mask=wait_mask).apply(0)
+    return Instruction(
+        pc=pc,
+        word=word,
+        text=text or opcode,
+        reads=reads,
+        writes=writes,
+        predicate=predicate,
+        target=None,
+        flow=flow,
+        opcode=opcode,
+    )
+
+
+def parse_wire(blob: bytes) -> dict[int, list[int | bytes]]:
+    pos = 0
+    out: dict[int, list[int | bytes]] = defaultdict(list)
+
+    def read_varint() -> int:
+        nonlocal pos
+        val = shift = 0
+        while True:
+            b = blob[pos]
+            pos += 1
+            val |= (b & 127) << shift
+            if b < 128:
+                return val
+            else:
+                shift += 7
+
+    while pos < len(blob):
+        field_num, wire = divmod(read_varint(), 8)
+        if wire == 0:
+            out[field_num].append(read_varint())
+        elif wire == 2:
+            length = read_varint()
+            out[field_num].append(blob[pos:pos + length])
+            pos += length
+        else:
+            raise ValueError(f'Unexpected wire type {wire}')
+    return out
+
+
+class MachineSpecAndCalibrationTests(unittest.TestCase):
+    def _sample_raw_calibration(self) -> dict[str, object]:
+        return {
+            'device_name': 'NVIDIA H100 80GB HBM3',
+            'arch': 90,
+            'sm_count': 132,
+            'l2_cache_bytes': 50 * 1024 * 1024,
+            'smem_per_sm_bytes': 228 * 1024,
+            'hbm_total_bytes': 80 * 1024 * 1024 * 1024,
+            'warpid_probes': {
+                'single_cta_12w': {
+                    'sample_sm': 0,
+                    'observed_max_concurrent_ctas': 1,
+                    'migrated_warps': 0,
+                    'max_smid': 131,
+                    'max_warpid': 11,
+                    'sample_sm_warps': [
+                        {'cta_x': 0, 'warp_in_cta': 0, 'entry_warpid': 0, 'exit_warpid': 0, 'cycles': 100},
+                        {'cta_x': 0, 'warp_in_cta': 11, 'entry_warpid': 11, 'exit_warpid': 11, 'cycles': 40000},
+                    ],
+                },
+            },
+            'measurements': {
+                'measured_clock_mhz': 1680.0,
+                'vec_fma_lat_cycles': 4.0,
+                'vec_fma_cycles_per_warp': 1.0,
+                'vec_alu_lat_cycles': 4.0,
+                'vec_alu_cycles_per_warp': 2.0,
+                'sfu_lat_cycles': 22.0,
+                'sfu_cycles_per_warp': 8.0,
+                'wgmma_m64n128k16_bf16_tput_cycles': 64.0,
+                'wgmma_m64n128k16_bf16_lat_cycles': 132.0,
+                'wgmma_verified': True,
+                'smem_lat_cycles': 28.0,
+                'smem_bw_bytes_per_cycle_per_sm': 124.0,
+                'l2_bw_gb_per_s_total': 9800.0,
+                'hbm_bw_gb_per_s_total': 2950.0,
+            },
+        }
+
+    def test_sm90_h100_service_and_bandwidth_rates(self) -> None:
+        spec = DEFAULT_SM90_SPEC
+        self.assertAlmostEqual(spec.service_cycles('tensor_core', 262144.0, collective_subcores=4), 64.0, places=3)
+        self.assertAlmostEqual(spec.service_cycles('tensor_core', 4096.0, collective_subcores=1), 4.0, places=3)
+        self.assertAlmostEqual(spec.service_cycles('sfu', 53.0, collective_subcores=1), 424.0, places=3)
+        self.assertAlmostEqual(spec.service_cycles('vec.fma', 10.0), 10.0, places=3)
+        self.assertAlmostEqual(spec.service_cycles('vec.alu', 10.0), 20.0, places=3)
+        # H100 calibrated sustained HBM3 3183 GB/s across 132 SMs at 1679.7 MHz -> ~14.36 B/cyc/SM.
+        hbm_bpc = spec.memory_tiers['hbm'].bytes_per_cycle_per_core(spec.core_count, 1679.7)
+        self.assertAlmostEqual(hbm_bpc, 14.356, places=2)
+        self.assertAlmostEqual(spec.tier_cycles('smem', 1280.0, clock_mhz=1679.7), 10.0, places=3)
+        with self.assertRaises(ValueError):
+            MemoryTier('bad', 1024, 10.0, 'core', bw_bytes_per_cycle=0.0)
+
+    def test_calibration_json_round_trip_and_fail_closed(self) -> None:
+        raw = self._sample_raw_calibration()
+        spec = raw_calibration_to_machine_spec(raw, verified_slot_rule='mod4')
+        self.assertEqual(spec.provenance, 'silicon_calibrated')
+        self.assertEqual(spec.subcore_slot_rule, 'mod4')
+        self.assertAlmostEqual(spec.units['tensor_core'].rate_per_cycle, 1024.0, places=2)
+        self.assertAlmostEqual(spec.units['sfu'].rate_per_cycle, 0.125, places=4)
+        self.assertIn('CTA0.W11->slot11(%4=3)', summarize_warpid_probes(raw))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'h100_cal.json'
+            path.write_text(json.dumps(spec.to_dict(), indent=2))
+            reloaded = load_machine_spec(path)
+            self.assertEqual(reloaded.name, spec.name)
+            self.assertEqual(reloaded.memory_tiers['smem'].bw_bytes_per_cycle, 124.0)
+            self.assertEqual(reloaded.memory_tiers['hbm'].bw_gb_per_s_total, 2950.0)
+
+        # Unverified or zero WGMMA must fail closed instead of substituting H100 defaults.
+        bad_unverified = self._sample_raw_calibration()
+        cast(dict[str, object], bad_unverified['measurements'])['wgmma_verified'] = False
+        with self.assertRaises(ValueError):
+            raw_calibration_to_machine_spec(bad_unverified)
+
+        bad_zero = self._sample_raw_calibration()
+        cast(dict[str, object], bad_zero['measurements'])['wgmma_m64n128k16_bf16_tput_cycles'] = 0.0
+        with self.assertRaises(ValueError):
+            raw_calibration_to_machine_spec(bad_zero)
+
+
+class Sm90WorkMapperTests(unittest.TestCase):
+    def test_pipelined_wgmma_accumulators_and_commit_sentinel(self) -> None:
+        # Four back-to-back HGMMAs reusing R0..R3 must pipeline at 64 cyc spacing, NOT serialize at 4*128 cyc!
+        acc = frozenset({'R0', 'R1', 'R2', 'R3'})
+        insts: list[Instruction] = []
+        pc = 0x100
+        for i in range(4):
+            insts.append(make_inst(
+                pc, 'HGMMA.64x128x16.F32.BF16',
+                'HGMMA.64x128x16.F32.BF16 R0, gdesc[UR4], gdesc[UR6], R0',
+                reads=acc | {'UR4', 'UR6'}, writes=acc, stall=2,
+            ))
+            pc += 16
+        # Disabled commit sentinel commits the open group, followed by DEPBAR wait 0.
+        insts.append(make_inst(
+            pc, 'HGMMA.64x8x16.F16',
+            'HGMMA.64x8x16.F16 RZ, gdesc[URZ], RZ, !UPT, gsb0',
+            stall=1,
+        ))
+        pc += 16
+        insts.append(make_inst(pc, 'WARPGROUP.DEPBAR.LE', 'WARPGROUP.DEPBAR.LE gsb0, 0x0', stall=5))
+        pc += 16
+
+        prof = profile_sm90_span('qk_wgmma', insts, 0x100, pc)
+        self.assertEqual(prof.confidence, 'exact_bb')
+        self.assertEqual(prof.collective_size, 4)
+        self.assertAlmostEqual(prof.collective_work['tensor_core'], 4.0 * 262144.0)
+        # 4 pipelined WGMMAs: issues at 0, 64, 128, 192 -> completes at 192 + 143.2 = 335.2 (<< 4*143.2 = 572.8).
+        self.assertAlmostEqual(prof.critical_path_cycles, 336.2, places=1)
+
+    def test_async_order_tf32_unmodeled_predicated_and_range_name_normalization(self) -> None:
+        # BAR.SYNC BEFORE HGMMA does NOT synchronize the trailing HGMMA -> async_unbounded!
+        bar_before = [
+            make_inst(0x10, 'BAR.SYNC', 'BAR.SYNC 0x0'),
+            make_inst(0x20, 'HGMMA.64x128x8.F32.TF32', 'HGMMA.64x128x8.F32.TF32 R0, gdesc[UR4], gdesc[UR6], R0, gsb0'),
+        ]
+        prof_tf32 = profile_sm90_span('tf32_unwaited', bar_before, 0x10, 0x30)
+        self.assertEqual(prof_tf32.confidence, 'async_unbounded')
+        # TF32 is 0.5x BF16 peak -> 64x128x8 TF32 = 2*64*128*8*2 = 262,144 BF16-equiv FLOPs (64 cyc).
+        self.assertAlmostEqual(prof_tf32.collective_work['tensor_core'], 262144.0)
+
+        # Unmodeled IMMA must NOT silently become exact_bb vec.alu!
+        imma_rows = [make_inst(0x10, 'IMMA.16832.S32.S8.S8', 'IMMA.16832.S32.S8.S8 R0, R2, R4, R0')]
+        prof_imma = profile_sm90_span('imma_span', imma_rows, 0x10, 0x20)
+        self.assertEqual(prof_imma.confidence, 'unmodeled_op')
+        self.assertIn('IMMA.16832.S32.S8.S8', prof_imma.unmodeled_opcodes)
+        self.assertNotIn('vec.alu', prof_imma.unit_work)
+
+        # Predicated SFU instructions downgrade confidence to 'predicated' so no false below_physical_floor fires.
+        pred_rows = [make_inst(0x10 + 16 * i, 'MUFU.EX2', '@P0 MUFU.EX2 R1, R2', predicate='P0') for i in range(16)]
+        prof_pred = profile_sm90_span('pred_exp', pred_rows, 0x10, 0x10 + 16 * 16)
+        self.assertEqual(prof_pred.confidence, 'predicated')
+        self.assertEqual(prof_pred.predicated_instructions, 16)
+        diag = analyze_hardware_trace(
+            [MeasuredSpan(0, (0, 0, 0), 0, 'pred_exp', 0, 20, 20, 0)],
+            {'pred_exp': prof_pred},
+            clock_mhz=1000.0,
+        )
+        self.assertFalse(str(cast(dict[str, dict[str, object]], diag['phases'])['pred_exp']['diagnosis']).startswith(
+            'below_physical_floor'
+        ))
+
+        # Two TMA issues multiply tma_tile_bytes by 2.
+        tma_rows = [
+            make_inst(0x10, 'UTMALDG.2D', 'UTMALDG.2D [UR4], [UR6]'),
+            make_inst(0x20, 'UTMALDG.2D', 'UTMALDG.2D [UR8], [UR10]'),
+            make_inst(0x30, 'SYNCS.PHASECHK.TRANS64', 'SYNCS.PHASECHK.TRANS64 P0, [UR4], R0'),
+        ]
+        prof_tma = profile_sm90_span('tma_2x', tma_rows, 0x10, 0x40, tma_tile_bytes=1024)
+        self.assertEqual(prof_tma.confidence, 'exact_bb')
+        self.assertEqual(prof_tma.memory_bytes['smem'], 2048)
+        self.assertEqual(prof_tma.memory_bytes['l2'], 2048)
+
+        # Range names 'A start'/'A end' normalize to 'A', and duplicate distinct PC ranges fail closed.
+        norm_insts = [make_inst(0x10 * i, 'FFMA', 'FFMA R1, R2, R3, R4') for i in range(1, 6)]
+        norm_sites: list[dict[str, object]] = [
+            {'name': 'A start', 'phase': 'start', 'original_pc': 0x10},
+            {'name': 'A end', 'phase': 'end', 'original_pc': 0x30},
+        ]
+        norm_profs = profile_site_ranges(norm_insts, norm_sites)
+        self.assertIn('A', norm_profs)
+        self.assertEqual(norm_profs['A'].confidence, 'exact_bb')
+
+        dup_sites: list[dict[str, object]] = [
+            {'name': 'A start', 'phase': 'start', 'original_pc': 0x10},
+            {'name': 'A end', 'phase': 'end', 'original_pc': 0x20},
+            {'name': 'A start', 'phase': 'start', 'original_pc': 0x30},
+            {'name': 'A end', 'phase': 'end', 'original_pc': 0x50},
+        ]
+        dup_profs = profile_site_ranges(norm_insts, dup_sites)
+        self.assertEqual(dup_profs['A'].confidence, 'ambiguous_duplicate_name')
+
+
+class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
+    def _fa3_profiles(self) -> dict[str, SpanWorkProfile]:
+        lat_sig = DEFAULT_SM90_SPEC.latency_signature()
+        return {
+            'tma_kv_load': SpanWorkProfile(
+                name='tma_kv_load', start_pc=0x100, end_pc=0x140, confidence='exact_bb',
+                instruction_count=6, unit_work={'tma': 2.0, 'scalar.udp': 3.0},
+                collective_work={}, collective_size=1, memory_bytes={'l2': 65536, 'smem': 65536},
+                critical_path_cycles=12.0, opex_stall_sum=18, sync_opcodes={'SYNCS': 1},
+                opcode_summary={'UTMALDG': 2, 'SYNCS': 1}, latency_basis=lat_sig,
+            ),
+            'qk_pv_wgmma': SpanWorkProfile(
+                name='qk_pv_wgmma', start_pc=0x200, end_pc=0x340, confidence='exact_bb',
+                instruction_count=20, unit_work={'vec.alu': 2.0},
+                collective_work={'tensor_core': 16.0 * 262144.0}, collective_size=4,
+                memory_bytes={}, critical_path_cycles=140.0, opex_stall_sum=60,
+                sync_opcodes={'WARPGROUP.DEPBAR.LE': 1}, opcode_summary={'HGMMA.64x128x16': 16},
+                latency_basis=lat_sig,
+            ),
+            'softmax_max_early_exp': SpanWorkProfile(
+                name='softmax_max_early_exp', start_pc=0x340, end_pc=0x440, confidence='exact_bb',
+                instruction_count=30, unit_work={'sfu': 13.0, 'vec.fma': 17.0},
+                collective_work={}, collective_size=1, memory_bytes={},
+                critical_path_cycles=120.0, opex_stall_sum=160, sync_opcodes={},
+                opcode_summary={'MUFU.EX2': 13, 'FFMA': 17}, latency_basis=lat_sig,
+            ),
+            'pv_wait_exp_rescale': SpanWorkProfile(
+                name='pv_wait_exp_rescale', start_pc=0x440, end_pc=0x800, confidence='exact_bb',
+                instruction_count=120, unit_work={'sfu': 53.0, 'vec.fma': 64.0},
+                collective_work={}, collective_size=1, memory_bytes={},
+                critical_path_cycles=210.0, opex_stall_sum=480,
+                sync_opcodes={'WARPGROUP.DEPBAR.LE': 1}, opcode_summary={'MUFU.EX2': 53, 'FFMA': 64},
+                latency_basis=lat_sig,
+            ),
+            'final_rescale': SpanWorkProfile(
+                name='final_rescale', start_pc=0x800, end_pc=0x900, confidence='exact_bb',
+                instruction_count=40, unit_work={'vec.fma': 32.0, 'sfu': 2.0},
+                collective_work={}, collective_size=1, memory_bytes={'smem': 1024},
+                critical_path_cycles=90.0, opex_stall_sum=120, sync_opcodes={'BAR': 1},
+                opcode_summary={'FFMA': 32, 'MUFU.RCP': 2}, latency_basis=lat_sig,
+            ),
+        }
+
+    def test_fa3_dedup_wgmma_smsp_asymmetry_and_w11_skew(self) -> None:
+        clock_mhz = 1680.0
+        cyc_to_ns = lambda c: int(round(c * 1000.0 / clock_mhz))
+        spans: list[MeasuredSpan] = []
+        period = 2255
+
+        for it in range(3):
+            base = it * period
+            spans.append(MeasuredSpan(71, (0, 0, 0), 0, 'tma_kv_load',
+                                      cyc_to_ns(base), cyc_to_ns(base + 2200), 2200, it))
+            for wg_idx, offset in ((1, 0), (2, 1120)):
+                for lane_w in range(4):
+                    w = wg_idx * 4 + lane_w
+                    t0 = base + offset
+                    spans.append(MeasuredSpan(71, (0, 0, 0), w, 'qk_pv_wgmma',
+                                              cyc_to_ns(t0), cyc_to_ns(t0 + 933), 933, it))
+                    spans.append(MeasuredSpan(71, (0, 0, 0), w, 'softmax_max_early_exp',
+                                              cyc_to_ns(t0 + 933), cyc_to_ns(t0 + 1441), 508, it))
+                    spans.append(MeasuredSpan(71, (0, 0, 0), w, 'pv_wait_exp_rescale',
+                                              cyc_to_ns(t0 + 1441), cyc_to_ns(t0 + 2255), 814, it))
+
+        epi_start = cyc_to_ns(3 * period + 1120)
+        for w in range(4, 12):
+            extra = 800 if w == 11 else 0
+            dur_ns = 450 + extra
+            spans.append(MeasuredSpan(71, (0, 0, 0), w, 'final_rescale',
+                                      epi_start, epi_start + dur_ns, int(round(dur_ns * clock_mhz / 1000.0)), 99))
+
+        analysis = analyze_hardware_trace(spans, self._fa3_profiles(), spec=DEFAULT_SM90_SPEC, clock_mhz=clock_mhz)
+        rep = cast(dict[str, object], analysis['representative_sm'])
+        self.assertEqual(rep['subcore_mapping'], 'assumed_mod4_single_cta')
+        self.assertEqual(rep['subcore_active_warps'], [3, 2, 2, 2])
+        self.assertEqual(rep['logical_collective_ops'], 6)
+
+        units = cast(dict[str, dict[str, object]], rep['units'])
+        self.assertAlmostEqual(float(cast(float, units['tensor_core']['sm_avg_service_cycles'])), 6144.0, places=1)
+        self.assertGreater(float(cast(float, units['scalar.udp']['imbalance_ratio'])), 3.5)
+
+        skew = cast(dict[str, object], analysis['wg_phase_skew'])
+        top_stragglers = cast(list[dict[str, object]], skew['top_stragglers'])
+        self.assertEqual(top_stragglers[0]['phase'], 'final_rescale')
+        self.assertEqual(top_stragglers[0]['straggler_warp'], 11)
+        self.assertEqual(top_stragglers[0]['end_skew_ns'], 800)
+
+    def test_disjoint_warp_payloads_and_ring_shifted_iterations(self) -> None:
+        wgmma_prof = {
+            'wgmma': SpanWorkProfile(
+                name='wgmma', start_pc=0x0, end_pc=0x40, confidence='exact_bb',
+                instruction_count=2, unit_work={}, collective_work={'tensor_core': 262144.0},
+                collective_size=4, memory_bytes={}, critical_path_cycles=64.0, opex_stall_sum=4,
+                sync_opcodes={'WARPGROUP.DEPBAR.LE': 1}, opcode_summary={'HGMMA.64x128x16': 1},
+            ),
+        }
+        # Four simultaneous participants with warp-specific payloads 0, 1, 2, 3 -> MUST count as 1 logical WGMMA (64 cyc)!
+        spans_disjoint = [
+            MeasuredSpan(0, (0, 0, 0), w, 'wgmma', 1000, 1100, 100, payload=w) for w in range(4)
+        ]
+        rep = summarize_sm_pressure(0, spans_disjoint, wgmma_prof, DEFAULT_SM90_SPEC, clock_mhz=1000.0)
+        self.assertEqual(rep['logical_collective_ops'], 1)
+        self.assertEqual(rep['partial_collective_groups'], 0)
+        tc = cast(dict[str, dict[str, object]], rep['units'])['tensor_core']
+        self.assertAlmostEqual(float(cast(float, tc['sm_avg_service_cycles'])), 64.0, places=2)
+
+        # Ring-buffer shifted by 1 iteration (W0 has iters [1,2], W1..W3 have [0,1]) with constant payload=0:
+        # temporal clustering must align iter 1 with 0 ns skew and expose unaligned head/tail instead of fake 100 ns skew!
+        spans_ring: list[MeasuredSpan] = []
+        for it in (1, 2):
+            spans_ring.append(MeasuredSpan(0, (0, 0, 0), 0, 'wgmma', it * 100, it * 100 + 40, 40, 0, ring_wrapped=True))
+        for w in (1, 2, 3):
+            for it in (0, 1):
+                spans_ring.append(MeasuredSpan(0, (0, 0, 0), w, 'wgmma', it * 100, it * 100 + 40, 40, 0, ring_wrapped=True))
+        res_ring = analyze_hardware_trace(spans_ring, wgmma_prof, clock_mhz=1000.0)
+        skew_phase = cast(dict[str, dict[str, object]], cast(dict[str, object], res_ring['wg_phase_skew'])['phases'])['wgmma']
+        self.assertEqual(skew_phase['max_end_skew_ns'], 0)
+        self.assertGreater(int(cast(int, skew_phase['unaligned_instances'])), 0)
+        self.assertGreater(int(cast(int, skew_phase['ring_wrapped_groups'])), 0)
+
+    def test_nested_and_crossing_ranges_prevent_double_counting(self) -> None:
+        # Outer [0x100, 0x200) has 4 MUFUs; inner [0x120, 0x160) has 2 MUFUs -> SM must charge 4 (NOT 6!).
+        profs_nested = {
+            'outer': SpanWorkProfile(
+                name='outer', start_pc=0x100, end_pc=0x200, confidence='exact_bb',
+                instruction_count=4, unit_work={'sfu': 4.0}, collective_work={}, collective_size=1,
+                memory_bytes={}, critical_path_cycles=32.0, opex_stall_sum=32, sync_opcodes={}, opcode_summary={},
+            ),
+            'inner': SpanWorkProfile(
+                name='inner', start_pc=0x120, end_pc=0x160, confidence='exact_bb',
+                instruction_count=2, unit_work={'sfu': 2.0}, collective_work={}, collective_size=1,
+                memory_bytes={}, critical_path_cycles=16.0, opex_stall_sum=16, sync_opcodes={}, opcode_summary={},
+            ),
+        }
+        spans_nested = [
+            MeasuredSpan(0, (0, 0, 0), 0, 'outer', 100, 200, 100, 0),
+            MeasuredSpan(0, (0, 0, 0), 0, 'inner', 120, 160, 40, 0),
+        ]
+        rep = summarize_sm_pressure(0, spans_nested, profs_nested, DEFAULT_SM90_SPEC, clock_mhz=1000.0)
+        self.assertEqual(rep['aggregation_status'], 'ok')
+        self.assertEqual(rep['nested_ranges_deduplicated'], 1)
+        sfu = cast(dict[str, dict[str, object]], rep['units'])['sfu']
+        self.assertAlmostEqual(float(cast(float, sfu['total_work'])), 4.0, places=2)
+
+        # Partially crossing PC ranges [0x100, 0x160) and [0x140, 0x200) must fail closed on SM aggregation.
+        profs_cross = {
+            'left': replace(profs_nested['outer'], name='left', start_pc=0x100, end_pc=0x160),
+            'right': replace(profs_nested['inner'], name='right', start_pc=0x140, end_pc=0x200),
+        }
+        spans_cross = [
+            MeasuredSpan(0, (0, 0, 0), 0, 'left', 100, 160, 60, 0),
+            MeasuredSpan(0, (0, 0, 0), 0, 'right', 140, 200, 60, 0),
+        ]
+        rep_cross = summarize_sm_pressure(0, spans_cross, profs_cross, DEFAULT_SM90_SPEC, clock_mhz=1000.0)
+        self.assertEqual(rep_cross['aggregation_status'], 'ambiguous_crossing_pc_ranges')
+        self.assertEqual(rep_cross['units'], {})
+
+    def test_stale_latency_arch_mismatch_and_counter_conservation(self) -> None:
+        # Stale latency basis when switching --machine to a spec with 80-cycle SFU latency.
+        prof = profile_sm90_span(
+            'dep_sfu',
+            [
+                make_inst(0x10, 'MUFU.EX2', 'MUFU.EX2 R1, R0', reads=frozenset({'R0'}), writes=frozenset({'R1'})),
+                make_inst(0x20, 'MUFU.EX2', 'MUFU.EX2 R2, R1', reads=frozenset({'R1'}), writes=frozenset({'R2'})),
+            ],
+            0x10, 0x30, spec=DEFAULT_SM90_SPEC,
+        )
+        custom_units = dict(DEFAULT_SM90_SPEC.units)
+        custom_units['sfu'] = replace(custom_units['sfu'], latency_cycles=80.0)
+        custom_spec = replace(DEFAULT_SM90_SPEC, name='custom_sfu80', units=custom_units)
+        diag = analyze_hardware_trace(
+            [MeasuredSpan(0, (0, 0, 0), 0, 'dep_sfu', 0, 90, 90, 0)],
+            {'dep_sfu': prof}, spec=custom_spec, clock_mhz=1000.0,
+        )
+        p_bounds = cast(dict[str, object], cast(dict[str, dict[str, object]], diag['phases'])['dep_sfu']['bounds_cycles'])
+        self.assertEqual(p_bounds['critical_path_status'], 'stale_machine_mismatch')
+        self.assertIsNone(p_bounds['critical_path_lat'])
+
+        # Arch mismatch (SM120 trace analyzed against SM90 spec) must fail closed.
+        with self.assertRaises(ValueError):
+            analyze_hardware_trace([], {}, spec=DEFAULT_SM90_SPEC, clock_mhz=1000.0, trace_arch=120)
+
+        # Counter conservation: 1 TMA issue split 0.5 + 0.5 across 2 buckets must sum to 1 (NOT (0, 0)!).
+        tma_prof = {
+            'tma_one': SpanWorkProfile(
+                name='tma_one', start_pc=0x0, end_pc=0x20, confidence='exact_bb',
+                instruction_count=2, unit_work={'tma': 1.0}, collective_work={}, collective_size=1,
+                memory_bytes={}, critical_path_cycles=2.0, opex_stall_sum=2, sync_opcodes={'SYNCS': 1},
+                opcode_summary={'UTMALDG': 1},
+            ),
+        }
+        series = compute_sm_pressure_series(
+            0, [MeasuredSpan(0, (0, 0, 0), 0, 'tma_one', 1000, 1200, 200, 0)],
+            tma_prof, DEFAULT_SM90_SPEC, clock_mhz=1000.0, bucket_ns=100,
+        )
+        _unit, counts = series.shared_metrics['tma_issues']
+        self.assertEqual(sum(counts), 1)
+        self.assertEqual(series.window_end_ns, 1200)
+
+    def test_default_decode_off_switch_unfiltered_residency_and_pftrace_hw_view(self) -> None:
+        # 2 CTAs x 4 warps on SM 5: CTA 0 and CTA 1 overlap in lifetime headers even if we filter --cta 0,0,0!
+        cap = 8
+        slab = 32 + cap * 8
+        buf = bytearray(8 * slab)
+        for idx in range(8):
+            cta_i, local = divmod(idx, 4)
+            # Both CTAs live [1000, 5000] on SM 5 (2 concurrent CTAs!).
+            struct.pack_into('<QIIQII', buf, idx * slab, 1000, 1000, 5, 5000, 5000, 32 + 2 * 8)
+            if cta_i == 0:
+                end_t = 2900 if local == 3 else 2500
+                events = [(1500, 1), (end_t, 2)]
+            else:
+                events = [(3500, 1), (4200, 2)]
+            for pos, (clk, sid) in enumerate(events):
+                word = ((clk & ((1 << 26) - 1)) << 6) | sid
+                struct.pack_into('<II', buf, idx * slab + 32 + pos * 8, word, 0)
+
+        span_profiles = {
+            'work': SpanWorkProfile(
+                name='work', start_pc=0x0, end_pc=0x100, confidence='exact_bb',
+                instruction_count=20, unit_work={'sfu': 16.0},
+                collective_work={'tensor_core': 4.0 * 262144.0}, collective_size=4,
+                memory_bytes={'smem': 2048}, critical_path_cycles=80.0, opex_stall_sum=120,
+                sync_opcodes={'WARPGROUP.DEPBAR.LE': 1}, opcode_summary={'HGMMA.64x128x16': 4, 'MUFU.EX2': 16},
+                latency_basis=DEFAULT_SM90_SPEC.latency_signature(),
+            ).to_dict(),
+        }
+        report: dict[str, object] = {
+            'kernel': 'fa3_demo',
+            'arch': 90,
+            'warp_header_bytes': 32,
+            'warp_record_bytes': 8,
+            'capacity_per_warp': cap,
+            'warp_slab_bytes': slab,
+            'overflow_mode': 'stop',
+            'sites': [
+                {'site_id': 1, 'name': 'work', 'phase': 'start'},
+                {'site_id': 2, 'name': 'work', 'phase': 'end'},
+            ],
+            'span_profiles': span_profiles,
+        }
+        launch = {'grid': [2, 1, 1], 'block': [128, 1, 1]}
+
+        # 1. Default collect_trace(..., include_hw=False) must NOT compute or attach hardware_analysis!
+        scan = StandaloneScan(bytes(buf), report, (2, 1, 1), (128, 1, 1))
+        plain = collect_trace(scan)
+        self.assertNotIn('hardware_analysis', plain)
+
+        # 2. Filtering --cta 0,0,0 with include_hw=True must still detect 2 concurrent CTAs from unfiltered headers!
+        cta0_hw = collect_trace(scan, cta_filter=(0, 0, 0), include_hw=True)
+        rep = cast(dict[str, object], cast(dict[str, object], cta0_hw['hardware_analysis'])['representative_sm'])
+        self.assertEqual(rep['max_concurrent_ctas'], 2)
+        self.assertEqual(rep['subcore_mapping'], 'unmapped_multi_cta')
+        self.assertTrue(rep['cta_filtered_demand_only'])
+
+        # 3. Single-CTA capture for Perfetto --hw-view wire & CLI tests (including JSON --machine rejection).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Single-CTA grid=[1,1,1], block=[256,1,1] (8 warps on SM 5: W0 prod + W4..W7 work with W7 straggler).
+            buf1 = bytearray(8 * slab)
+            for w in range(8):
+                struct.pack_into('<QIIQII', buf1, w * slab, 1000, 1000, 5, 5000, 5000, 32 + 2 * 8)
+                if w == 0:
+                    evs = [(1100, 3), (3100, 4)]
+                elif w >= 4:
+                    evs = [(1500, 1), (2900 if w == 7 else 2500, 2)]
+                else:
+                    evs = []
+                for pos, (clk, sid) in enumerate(evs):
+                    struct.pack_into('<II', buf1, w * slab + 32 + pos * 8, ((clk & ((1 << 26) - 1)) << 6) | sid, 0)
+            rep1 = dict(report)
+            rep1['sites'] = [
+                {'site_id': 1, 'name': 'work', 'phase': 'start'},
+                {'site_id': 2, 'name': 'work', 'phase': 'end'},
+                {'site_id': 3, 'name': 'prod', 'phase': 'start'},
+                {'site_id': 4, 'name': 'prod', 'phase': 'end'},
+            ]
+            rep1['span_profiles'] = dict(span_profiles, prod=SpanWorkProfile(
+                name='prod', start_pc=0x100, end_pc=0x140, confidence='exact_bb',
+                instruction_count=8, unit_work={'tma': 2.0, 'scalar.udp': 600.0},
+                collective_work={}, collective_size=1, memory_bytes={},
+                critical_path_cycles=10.0, opex_stall_sum=10, sync_opcodes={'SYNCS': 1},
+                opcode_summary={'UTMALDG': 2}, latency_basis=DEFAULT_SM90_SPEC.latency_signature(),
+            ).to_dict())
+            (root / 'trace.bin').write_bytes(bytes(buf1))
+            (root / 'patched.json').write_text(json.dumps(rep1))
+            (root / 'launch.json').write_text(json.dumps({'grid': [1, 1, 1], 'block': [256, 1, 1]}))
+
+            pf_path = root / 'hw.pftrace'
+            write_pftrace_from_dir(root, pf_path, hw_view=True)
+            raw_pf = parse_wire(pf_path.read_bytes())
+            packets = [parse_wire(cast(bytes, p)) for p in raw_pf[1]]
+            track_names: list[str] = []
+            max_counter_ts = 0
+            skew_labels: list[str] = []
+            for pkt in packets:
+                if 60 in pkt:
+                    td = parse_wire(cast(bytes, pkt[60][0]))
+                    if 2 in td:
+                        track_names.append(cast(bytes, td[2][0]).decode())
+                    else:
+                        pass
+                else:
+                    pass
+                if 11 in pkt:
+                    te = parse_wire(cast(bytes, pkt[11][0]))
+                    ev_type = int(cast(int, te[9][0]))
+                    if ev_type == 4:
+                        max_counter_ts = max(max_counter_ts, int(cast(int, pkt[8][0])))
+                    elif ev_type == 1 and 23 in te:
+                        skew_labels.append(cast(bytes, te[23][0]).decode())
+                    else:
+                        pass
+                else:
+                    pass
+
+            self.assertTrue(any('scalar.udp SMSP0 (%)' in name for name in track_names))
+            self.assertFalse(any('tensor_core SMSP0 (%)' in name for name in track_names))
+            # Counter zero-reset must land at window_end_ns (3100), never extending past measured window!
+            self.assertEqual(max_counter_ts, 3100)
+            self.assertTrue(any('straggler=W7 (+400ns)' in lbl for lbl in skew_labels))
+
+            show_out = subprocess.run(
+                [sys.executable, '-m', 'aiket', 'show', str(root), '--hw'],
+                check=True, text=True, capture_output=True,
+            ).stdout
+            self.assertIn('Worst straggler: work on SM 5 CTA [0, 0, 0] WG1 W7 (+400 ns)', show_out)
+
+            # Passing --machine on a pre-decoded JSON must fail closed instead of silently ignoring it.
+            predecoded = root / 'predecoded.json'
+            predecoded.write_text(json.dumps(plain))
+            with self.assertRaises(ValueError):
+                load_decoded_or_raw(predecoded, include_hw=True, machine_spec=DEFAULT_SM90_SPEC)
+
+    def test_sm90_warpid_encoders_and_init_packing(self) -> None:
+        # Exact bit-level match against observed CUDA 13.1 H100 nvdisasm output.
+        s2r_word = encode_s2r(2, SR_VIRTID, Control(stall=1, yield_flag=False))
+        self.assertEqual(s2r_word & ((1 << 64) - 1), 0x0000000000027919)
+        self.assertEqual((s2r_word >> 64) & 0xFFFFFFFF, 0x00000300)
+
+        lop3_word = encode_lop3_and_imm(2, 2, 0xFF, Control(stall=1, yield_flag=False))
+        self.assertEqual(lop3_word & ((1 << 64) - 1), 0x000000FF02027812)
+        self.assertEqual((lop3_word >> 64) & 0xFFFFFFFF, 0x078EC0FF)
+
+        lea_word = encode_lea_rr(3, 4, 3, 0x18, Control(stall=1, yield_flag=False))
+        self.assertEqual(lea_word & ((1 << 64) - 1), 0x0000000304037211)
+        self.assertEqual((lea_word >> 64) & 0xFFFFFFFF, 0x078EC0FF)
+
+        base_init = _build_init_words(0x160, 544, 4, 6, 8, 0, 2, 3, 0, arch=90, pack_entry_warpid=False)
+        packed_init = _build_init_words(0x160, 544, 4, 6, 8, 0, 2, 3, 0, arch=90, pack_entry_warpid=True)
+        self.assertEqual(len(packed_init), len(base_init) + 3)
+        # Verify the 3 inserted instructions reuse R0 (r_gt_pair) and update R3 (r_tmp).
+        low64 = [w & ((1 << 64) - 1) for w in packed_init]
+        self.assertIn(0x0000000000007919, low64)          # S2R R0, SR_VIRTID
+        self.assertIn(0x00007F0000007812, low64)          # LOP3.LUT R0, R0, 0x7F00, RZ, 0xC0, !PT
+        self.assertIn(0x0000000300037211, low64)          # LEA R3, R0, R3, 0x8
+
+        # SM120 must fail closed until SR_VIRTID encoding is silicon-verified there.
+        with self.assertRaises(ValueError):
+            _build_init_words(0x160, 544, 4, 6, 8, 0, 2, 3, 0, arch=120, pack_entry_warpid=True)
+
+    def test_site_pair_profiles_resolve_duplicate_names_and_multi_cta_hw_warpid(self) -> None:
+        # 1. Duplicate normalized name 'tma_kv_load' at two distinct PC ranges (like H100 FA3).
+        insts = [
+            make_inst(0x10, 'IADD3', 'IADD3 R1, R2, R3, RZ'),
+            make_inst(0x20, 'UTMALDG.2D', 'UTMALDG.2D [UR4], [UR6]'),
+            make_inst(0x30, 'SYNCS.PHASECHK.TRANS64', 'SYNCS.PHASECHK.TRANS64 P0, [UR4], R0'),
+            make_inst(0x50, 'IADD3', 'IADD3 R1, R2, R3, RZ'),
+            make_inst(0x60, 'IADD3', 'IADD3 R4, R5, R6, RZ'),
+            make_inst(0x70, 'UTMALDG.2D', 'UTMALDG.2D [UR4], [UR6]'),
+            make_inst(0x80, 'SYNCS.PHASECHK.TRANS64', 'SYNCS.PHASECHK.TRANS64 P0, [UR4], R0'),
+        ]
+        sites_meta: list[dict[str, object]] = [
+            {'site_id': 1, 'name': 'tma_kv_load start', 'phase': 'start', 'original_pc': 0x10},
+            {'site_id': 2, 'name': 'tma_kv_load end', 'phase': 'end', 'original_pc': 0x40},
+            {'site_id': 3, 'name': 'tma_kv_load start', 'phase': 'start', 'original_pc': 0x50},
+            {'site_id': 4, 'name': 'tma_kv_load end', 'phase': 'end', 'original_pc': 0x90},
+        ]
+        by_name = profile_site_ranges(insts, sites_meta)
+        by_site = profile_site_pairs(insts, sites_meta)
+        self.assertEqual(by_name['tma_kv_load'].confidence, 'ambiguous_duplicate_name')
+        self.assertEqual(set(by_site.keys()), {'1:2', '3:4'})
+        self.assertEqual(by_site['1:2'].unit_work['vec.alu'], 1.0)
+        self.assertEqual(by_site['3:4'].unit_work['vec.alu'], 2.0)
+
+        # Also check early-exit 1-start / 2-end site pairing.
+        early_sites: list[dict[str, object]] = [
+            {'site_id': 1, 'name': 'branchy start', 'phase': 'start', 'original_pc': 0x10},
+            {'site_id': 2, 'name': 'branchy end', 'phase': 'end', 'original_pc': 0x30},
+            {'site_id': 3, 'name': 'branchy end', 'phase': 'end', 'original_pc': 0x70},
+        ]
+        early_pairs = profile_site_pairs(insts, early_sites)
+        self.assertEqual(set(early_pairs.keys()), {'1:2', '1:3'})
+
+        # 2. Multi-CTA (2 CTAs x 4 warps on SM 5) with packed smid16_warpid16 header:
+        #    CTA 0 W0 runs pair 1:2 on hw slot 0 (%4=0 -> SMSP 0, 1 ALU)
+        #    CTA 1 W0 runs pair 3:4 on hw slot 6 (%4=2 -> SMSP 2, 2 ALU!)
+        cap = 8
+        slab = 32 + cap * 8
+        buf = bytearray(8 * slab)
+        hw_slots = [0, 1, 2, 3, 6, 7, 8, 9]
+        for idx, slot in enumerate(hw_slots):
+            cta_i, local = divmod(idx, 4)
+            packed_sm_word = (slot << 16) | 5
+            struct.pack_into('<QIIQII', buf, idx * slab, 1000, 1000, packed_sm_word, 5000, 5000, 32 + 2 * 8)
+            if local == 0:
+                evs = [(1500, 1), (2000, 2)] if cta_i == 0 else [(2200, 3), (2800, 4)]
+            else:
+                evs = []
+            for pos, (clk, sid) in enumerate(evs):
+                struct.pack_into('<II', buf, idx * slab + 32 + pos * 8, ((clk & ((1 << 26) - 1)) << 6) | sid, 0)
+
+        report: dict[str, object] = {
+            'kernel': 'multi_cta_tma',
+            'arch': 90,
+            'warp_header_bytes': 32,
+            'warp_record_bytes': 8,
+            'header_smid_encoding': 'smid16_warpid16',
+            'capacity_per_warp': cap,
+            'warp_slab_bytes': slab,
+            'overflow_mode': 'stop',
+            'sites': sites_meta,
+            'span_profiles': {k: v.to_dict() for k, v in by_name.items()},
+            'span_profiles_by_site': {k: v.to_dict() for k, v in by_site.items()},
+        }
+        scan = StandaloneScan(bytes(buf), report, (2, 1, 1), (128, 1, 1))
+        # Unpacking must happen before clock calibration -> only SM 5 exists!
+        self.assertEqual(set(scan.calibrators.keys()), {5})
+        self.assertEqual(scan.entry_hw_warp_ids, hw_slots)
+
+        traced = collect_trace(scan, include_hw=True)
+        hw = cast(dict[str, object], traced['hardware_analysis'])
+        rep = cast(dict[str, object], hw['representative_sm'])
+        self.assertEqual(rep['max_concurrent_ctas'], 2)
+        self.assertEqual(rep['subcore_mapping'], 'verified_hw_slot')
+        self.assertEqual(rep['aggregation_status'], 'ok')
+        self.assertEqual(rep['skipped_ambiguous_phases'], [])
+        # CTA 0 W0 -> SMSP 0 (1 ALU = 2 cyc); CTA 1 W0 -> SMSP 2 (2 ALU = 4 cyc); SMSP 1 & 3 = 0!
+        alu = cast(dict[str, dict[str, object]], rep['units'])['vec.alu']
+        self.assertEqual(alu['subcore_service_cycles'], [2.0, 0.0, 4.0, 0.0])
+
+        phases = cast(dict[str, dict[str, object]], hw['phases'])
+        self.assertIn('tma_kv_load [0x10..0x40)', phases)
+        self.assertIn('tma_kv_load [0x50..0x90)', phases)
+        self.assertNotIn('tma_kv_load', phases)
+        self.assertEqual(phases['tma_kv_load [0x10..0x40)']['site_pair'], '1:2')
+        self.assertEqual(phases['tma_kv_load [0x50..0x90)']['site_pair'], '3:4')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'trace.bin').write_bytes(bytes(buf))
+            (root / 'patched.json').write_text(json.dumps(report))
+            (root / 'launch.json').write_text(json.dumps({'grid': [2, 1, 1], 'block': [128, 1, 1]}))
+            pf_path = root / 'multi.pftrace'
+            write_pftrace_from_dir(root, pf_path, hw_view=True)
+            raw_pf = parse_wire(pf_path.read_bytes())
+            packets = [parse_wire(cast(bytes, p)) for p in raw_pf[1]]
+            td_names = [
+                cast(bytes, parse_wire(cast(bytes, pkt[60][0]))[2][0]).decode()
+                for pkt in packets
+                if 60 in pkt and 2 in parse_wire(cast(bytes, pkt[60][0]))
+            ]
+            self.assertTrue(any('verified_hw_slot' in name for name in td_names))
+
+
+if __name__ == '__main__':
+    unittest.main()

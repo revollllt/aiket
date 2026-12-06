@@ -240,6 +240,7 @@ def execute_runtime_splice(
     extra_registers = int(cfg.get('extra_registers', 0))
     native_effects_raw = cfg.get('native_effects')
     native_effects: bool | None = True if native_effects_raw is True else None
+    pack_entry_warpid = bool(cfg.get('pack_entry_warpid', False))
 
     with tempfile.TemporaryDirectory(prefix='aiket_rt_') as tmpdir:
         tmp = Path(tmpdir)
@@ -270,6 +271,7 @@ def execute_runtime_splice(
             extra_registers=extra_registers,
             native_effects=native_effects,
             overflow_mode=overflow_mode,
+            pack_entry_warpid=pack_entry_warpid,
         )
         auto_sidecar = out_cubin.with_suffix('.json')
         out_meta.write_text(json.dumps(report, indent=2) + '\n')
@@ -292,6 +294,7 @@ class SpliceConfig(TypedDict, total=False):
     overflow_mode: str
     extra_registers: int
     native_effects: bool | None
+    pack_entry_warpid: bool
 
 
 def run_runtime_trace(

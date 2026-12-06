@@ -46,6 +46,7 @@ from .isa.emit import (
     SR_TID_X,
     SR_TID_Y,
     SR_TID_Z,
+    SR_VIRTID,
     SR_VIRTUALSMID,
     encode_bra,
     encode_cs2r_clock32,
@@ -55,6 +56,8 @@ from .isa.emit import (
     encode_imad_ru,
     encode_isetp_restore_pred,
     encode_lea_imm,
+    encode_lea_rr,
+    encode_lop3_and_imm,
     encode_mov_r_ur,
     encode_r2ur,
     encode_s2r,
@@ -265,8 +268,13 @@ def _build_init_words(
     *,
     init_1d_cta: bool = False,
     arch: int = 90,
+    pack_entry_warpid: bool = False,
 ) -> list[int]:
     """Build warp-entry INIT probe: compute per-warp slab base/cursor + write entry anchor."""
+    if pack_entry_warpid and arch != 90:
+        raise ValueError(f'pack_entry_warpid is only verified on SM90; got sm_{arch}')
+    else:
+        pass
     # Entry runs at PC 0 before original kernel uses any scoreboard slot.
     sb_s2r = 0
     sb_smid = 1
@@ -280,6 +288,7 @@ def _build_init_words(
     # write_barrier; pad LDCU stalls on SM120 so INIT never races past LDCU.
     ldcu_pair_stall = spec.dim_load_stall
     ldcu_ptr_stall = spec.pointer_load_stall
+    stg_wait_stall = spec.stg_wait_stall
     words = [
         # global_tid = (((((ctaid.z * gridDim.y + ctaid.y) * gridDim.x + ctaid.x)
         #                 * blockDim.z + tid.z) * blockDim.y + tid.y) * blockDim.x + tid.x)
@@ -306,13 +315,26 @@ def _build_init_words(
         encode_cs2r_globaltimer64(r_gt_pair, Control(stall=13, yield_flag=True)),
         encode_cs2r_clock32(r_acc, Control(stall=6, yield_flag=False)),
         encode_s2r(r_tmp, SR_VIRTUALSMID, Control(stall=1, yield_flag=False, write_barrier=sb_smid)),
-        encode_stg_ur(r_gt_pair, ur_base_pair, 0x00, p_init, 64, Control(stall=1, yield_flag=False, read_barrier=sb_stg), arch=arch),
+        encode_stg_ur(
+            r_gt_pair, ur_base_pair, 0x00, p_init, 64,
+            Control(stall=stg_wait_stall if pack_entry_warpid else 1, yield_flag=False, read_barrier=sb_stg),
+            arch=arch,
+        ),
     ])
     # Both SM90 and SM120 STG read_barrier require >=2 cycles before a following
     # wait_mask (especially on Uniform Datapath UIADD3.64) observes it; pad to 4
     # cycles, which hides inside LSU operand capture at zero instruction cost.
-    stg_wait_stall = spec.stg_wait_stall
-    ready_smid = Control(stall=stg_wait_stall, yield_flag=False, read_barrier=sb_stg, wait_mask=w_smid)
+    if pack_entry_warpid:
+        # Reuse r_gt_pair after STG.64 retires (+0 GPRs): pack 7-bit entry %warpid
+        # ((SR_VIRTID >> 8) & 0x7F) into bits [16..22] of header word 0x0c.
+        words.extend([
+            encode_s2r(r_gt_pair, SR_VIRTID, Control(stall=4, yield_flag=False, write_barrier=sb_s2r, wait_mask=w_stg)),
+            encode_lop3_and_imm(r_gt_pair, r_gt_pair, 0x7F00, Control(stall=6, yield_flag=False, wait_mask=w_s2r)),
+            encode_lea_rr(r_tmp, r_gt_pair, r_tmp, 8, Control(stall=6, yield_flag=False, wait_mask=w_smid)),
+        ])
+        ready_smid = Control(stall=stg_wait_stall, yield_flag=False, read_barrier=sb_stg)
+    else:
+        ready_smid = Control(stall=stg_wait_stall, yield_flag=False, read_barrier=sb_stg, wait_mask=w_smid)
     if r_acc % 2 == 0 and r_tmp == r_acc + 1:
         words.append(encode_stg_ur(r_acc, ur_base_pair, 0x08, p_init, 64, ready_smid, arch=arch))
     else:
@@ -799,10 +821,15 @@ def splice_standalone_sm_clock(
     role_facts: RoleFacts | None = None,
     window_shift: int = 3,
     overflow_mode: str = 'stop',
+    pack_entry_warpid: bool = False,
 ) -> tuple[bytes, dict[str, object]]:
     """Splice standalone SM-clock + guarded globaltimer-anchor tracer into unmarked U."""
     spec = arch_spec(original.arch)
     arch = spec.arch
+    if pack_entry_warpid and arch != 90:
+        raise ValueError(f'pack_entry_warpid is only verified on SM90; got sm_{arch}')
+    else:
+        pass
     if not sites or len(sites) > MAX_STANDALONE_SITES:
         raise ValueError(f'Expected 1..{MAX_STANDALONE_SITES} standalone sites; got {len(sites)}')
     if type(capacity) is not int or capacity < 1:
@@ -942,6 +969,7 @@ def splice_standalone_sm_clock(
         entry_preds[0],
         init_1d_cta=init_1d_cta,
         arch=arch,
+        pack_entry_warpid=pack_entry_warpid,
     )
 
     insertion: dict[int, list[int]] = {rows[0].pc: list(init_words)}
@@ -1292,10 +1320,14 @@ def splice_standalone_sm_clock(
     else:
         pass
 
+    from .hw.sm90_work import profile_site_pairs, profile_site_ranges
+
     container.replace_text(b''.join(word.to_bytes(16, 'little') for word in emitted), pc_map, entry_map=branch_entry_map)
     output_bytes = container.to_bytes()
     emitted_cubin = Cubin.parse(output_bytes, original.kernel)
 
+    span_profiles = profile_site_ranges(rows, site_reports) if original.arch == 90 else {}
+    span_profiles_by_site = profile_site_pairs(rows, site_reports) if original.arch == 90 else {}
     report: dict[str, object] = {
         'backend': 'standalone_sm_clock',
         'arch': original.arch,
@@ -1313,6 +1345,7 @@ def splice_standalone_sm_clock(
         'ur_cursor_pair': [ur_cursor_pair, ur_cursor_pair + 1],
         'warp_header_bytes': WARP_HEADER_BYTES,
         'warp_record_bytes': WARP_RECORD_BYTES,
+        'header_smid_encoding': 'smid16_warpid16' if pack_entry_warpid else 'smid32',
         'capacity_per_warp': capacity,
         'overflow_mode': overflow_mode,
         'warp_slab_bytes': slab_bytes,
@@ -1332,4 +1365,12 @@ def splice_standalone_sm_clock(
         'sites': site_reports,
         'exits': exit_reports,
     }
+    if span_profiles:
+        report['span_profiles'] = {name: prof.to_dict() for name, prof in span_profiles.items()}
+    else:
+        pass
+    if span_profiles_by_site:
+        report['span_profiles_by_site'] = {key: prof.to_dict() for key, prof in span_profiles_by_site.items()}
+    else:
+        pass
     return output_bytes, report

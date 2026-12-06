@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import cast
 
 from .decode import Capture, collect_trace, rank_captures, summarize_captures
+from .hw.spec import MachineSpec
 
 
 def format_ns(ns: int) -> str:
@@ -106,8 +107,17 @@ def format_merged_summary(merged: Mapping[str, object], *, top_slowest: int = 5)
 
     for rank in ranks:
         detail = format_range_summary(rank, top_slowest)
-        if detail:
-            lines.extend(['', str(rank['label']), *detail])
+        hw_obj = rank.get('hardware_analysis')
+        if detail or isinstance(hw_obj, Mapping):
+            lines.extend(['', str(rank['label'])])
+            if detail:
+                lines.extend(detail)
+            else:
+                pass
+            if isinstance(hw_obj, Mapping):
+                lines.extend(format_hardware_summary(hw_obj))
+            else:
+                pass
         else:
             continue
     return '\n'.join(lines)
@@ -192,7 +202,130 @@ def format_trace_summary(decoded: Mapping[str, object], *, top_slowest: int = 5)
         lines.append('No paired phase ranges recorded (point-only trace).')
 
     lines.extend(format_range_summary(decoded, top_slowest))
+    hw_obj = decoded.get('hardware_analysis')
+    if isinstance(hw_obj, Mapping):
+        lines.extend(format_hardware_summary(hw_obj))
+    else:
+        pass
     return '\n'.join(lines)
+
+
+def format_hardware_summary(hw: Mapping[str, object]) -> list[str]:
+    """Render compact Layer 1 hardware pressure, WG skew, and phase diagnosis tables."""
+    lines: list[str] = [
+        '',
+        f"Hardware Analysis ({hw.get('machine', 'unknown')} | {hw.get('provenance', 'estimate')} "
+        f"| {hw.get('analyzed_sms', 0)} SM(s))",
+    ]
+    rep = hw.get('representative_sm')
+    if isinstance(rep, Mapping):
+        sm_id = rep.get('sm_id')
+        mapping = rep.get('subcore_mapping', 'unknown')
+        agg_status = rep.get('aggregation_status', 'ok')
+        win_cyc = rep.get('window_cycles', 0)
+        warps = rep.get('subcore_active_warps')
+        warp_note = f' subcore_warps={warps}' if warps is not None else ''
+        cta_note = ' [CTA-filtered demand only]' if rep.get('cta_filtered_demand_only') else ''
+        agg_note = f' [aggregation={agg_status}]' if agg_status != 'ok' else ''
+        lines.append(
+            f'Representative SM {sm_id}: window={win_cyc} cyc, mapping={mapping}, '
+            f'max_conc_ctas={rep.get("max_concurrent_ctas")}{warp_note}{cta_note}{agg_note}'
+        )
+        units = rep.get('units')
+        if isinstance(units, Mapping) and units:
+            header = f'{"Unit":<14} {"Scope":<8} {"Avg %":>7} {"Max %":>7} {"Skew":>6}  Subcore Pressures (%)'
+            lines.extend([header, '-' * len(header)])
+            for unit_name, ustats in sorted(units.items()):
+                if not isinstance(ustats, Mapping):
+                    continue
+                else:
+                    pass
+                scope = str(ustats.get('scope', ''))
+                avg_p = ustats.get('avg_pressure', ustats.get('pressure'))
+                max_p = ustats.get('max_pressure')
+                imb = ustats.get('imbalance_ratio')
+                sub_ps = ustats.get('subcore_pressures')
+                avg_s = f'{100.0 * float(avg_p):6.1f}%' if isinstance(avg_p, (int, float)) else '      -'
+                max_s = f'{100.0 * float(max_p):6.1f}%' if isinstance(max_p, (int, float)) else '      -'
+                imb_s = f'{float(imb):5.2f}x' if isinstance(imb, (int, float)) else '     -'
+                if isinstance(sub_ps, list):
+                    parts_s = '[' + ', '.join(f'{100.0 * float(cast(int | float, p)):.1f}' for p in sub_ps) + ']'
+                else:
+                    parts_s = '-'
+                lines.append(f'{str(unit_name):<14} {scope:<8} {avg_s:>7} {max_s:>7} {imb_s:>6}  {parts_s}')
+        else:
+            pass
+    else:
+        pass
+
+    wg_skew = hw.get('wg_phase_skew')
+    if isinstance(wg_skew, Mapping):
+        phases = wg_skew.get('phases')
+        if isinstance(phases, Mapping) and phases:
+            lines.append('')
+            lines.append('Intra-WG Phase End Skew (measured)')
+            header = f'{"Phase":<24} {"Groups":>7} {"p50 Skew":>10} {"p95 Skew":>10} {"Max Skew":>10}'
+            lines.extend([header, '-' * len(header)])
+            for pname, pstats in sorted(phases.items()):
+                if not isinstance(pstats, Mapping):
+                    continue
+                else:
+                    grp_cnt = int(cast(int, pstats['group_count']))
+                    p50_sk = int(cast(int, pstats['p50_end_skew_ns']))
+                    p95_sk = int(cast(int, pstats['p95_end_skew_ns']))
+                    max_sk = int(cast(int, pstats['max_end_skew_ns']))
+                    lines.append(
+                        f'{str(pname):<24} {grp_cnt:>7} {format_ns(p50_sk):>10} '
+                        f'{format_ns(p95_sk):>10} {format_ns(max_sk):>10}'
+                    )
+            top_stragglers = wg_skew.get('top_stragglers')
+            if isinstance(top_stragglers, list) and top_stragglers:
+                worst = top_stragglers[0]
+                if isinstance(worst, Mapping) and int(cast(int, worst.get('end_skew_ns', 0))) > 0:
+                    worst_ns = int(cast(int, worst['end_skew_ns']))
+                    lines.append(
+                        f'Worst straggler: {worst["phase"]} on SM {worst["sm_id"]} CTA {worst["cta_id"]} '
+                        f'WG{worst["wg_id"]} W{worst["straggler_warp"]} (+{format_ns(worst_ns)})'
+                    )
+                else:
+                    pass
+            else:
+                pass
+        else:
+            pass
+    else:
+        pass
+
+    diag_phases = hw.get('phases')
+    if isinstance(diag_phases, Mapping) and diag_phases:
+        profiled = [
+            (str(pname), pstats)
+            for pname, pstats in sorted(diag_phases.items())
+            if isinstance(pstats, Mapping) and pstats.get('confidence') != 'unprofiled'
+        ]
+        if profiled:
+            name_w = max(24, max(len(p) for p, _ in profiled))
+            lines.append('')
+            lines.append('Phase Hardware Bounds & Diagnosis')
+            header = f'{"Phase":<{name_w}} {"Conf":<18} {"p50":>7} {"Tput":>7} {"Lat":>7} {"Resid":>7}  Diagnosis'
+            lines.extend([header, '-' * len(header)])
+            for pname, pstats in profiled:
+                bounds = cast(Mapping[str, object], pstats.get('bounds_cycles', {}))
+                unit_tputs = cast(Mapping[str, float], bounds.get('unit_tput', {}))
+                max_tput = max(unit_tputs.values(), default=0.0)
+                raw_lat = bounds.get('critical_path_lat')
+                lat_s = f'{float(cast(int | float, raw_lat)):7.1f}' if raw_lat is not None else '  stale'
+                p50_cyc = int(cast(int, pstats.get('measured_p50_cycles', 0)))
+                resid = float(cast(int | float, pstats.get('residual_cycles', 0.0)))
+                lines.append(
+                    f'{pname:<{name_w}} {str(pstats.get("confidence", "")):<18} {p50_cyc:>7} '
+                    f'{max_tput:>7.1f} {lat_s:>7} {resid:>7.1f}  {pstats.get("diagnosis", "")}'
+                )
+        else:
+            pass
+    else:
+        pass
+    return lines
 
 
 def load_decoded_or_raw(
@@ -201,17 +334,19 @@ def load_decoded_or_raw(
     meta: Path | None = None,
     grid: tuple[int, int, int] | None = None,
     block: tuple[int, int, int] | None = None,
+    include_hw: bool = False,
+    machine_spec: MachineSpec | None = None,
 ) -> dict[str, object]:
     """Load a pre-decoded JSON file, or decode a raw .bin/.bin.gz trace on the fly."""
     if primary.is_dir():
         summary = primary / 'summary.json'
-        if summary.is_file():
+        if summary.is_file() and not include_hw and machine_spec is None:
             return json.loads(summary.read_text())
         if (primary / 'ranks').is_dir():
             report = json.loads((meta or primary / 'patched.json').read_text())
             captures = rank_captures(primary / 'ranks', report)
             if captures:
-                return summarize_captures(captures)
+                return summarize_captures(captures, include_hw=include_hw, machine_spec=machine_spec)
             else:
                 pass
         else:
@@ -220,7 +355,13 @@ def load_decoded_or_raw(
     else:
         pass
     if primary.suffix == '.json':
-        return json.loads(primary.read_text())
+        if machine_spec is not None:
+            raise ValueError(
+                f'Cannot recompute hardware analysis with --machine on pre-decoded JSON {primary}; '
+                'pass a capture directory or raw trace.bin instead.'
+            )
+        else:
+            return json.loads(primary.read_text())
     report = json.loads((meta or primary.with_name('patched.json')).read_text())
     launch_path = primary.with_name('launch.json')
     launch = json.loads(launch_path.read_text()) if launch_path.exists() else {}
@@ -233,4 +374,4 @@ def load_decoded_or_raw(
     else:
         pass
     with Capture(primary, report, launch).scan() as scan:
-        return collect_trace(scan, launch_meta=launch)
+        return collect_trace(scan, launch_meta=launch, include_hw=include_hw, machine_spec=machine_spec)
