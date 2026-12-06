@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import cast
 
 from .decode import Capture, collect_trace, rank_captures, summarize_captures
+from .hw.analyze import DeviceMemorySummary
 from .hw.spec import MachineSpec
 
 
@@ -273,6 +274,31 @@ def format_hardware_summary(hw: Mapping[str, object]) -> list[str]:
                     continue
         else:
             pass
+    else:
+        pass
+
+    if 'device_memory' in hw:
+        memory = cast(DeviceMemorySummary, hw['device_memory'])
+        reasons = ', '.join(memory['partial_observation_reasons'])
+        scope = f' [partial: {reasons}]' if reasons else ''
+        reference = memory['l2_ref_gb_per_s']
+        bandwidth = memory['read_gb_per_s'] + memory['write_gb_per_s']
+        lines.extend(['', 'Memory & TMA Traffic Summary' + scope,
+                      f'  Known logical read {memory["known_read_bytes"] / 1e6:.3f} MB ({memory["read_gb_per_s"]:.2f} GB/s), '
+                      f'write {memory["known_write_bytes"] / 1e6:.3f} MB ({memory["write_gb_per_s"]:.2f} GB/s) '
+                      f'over {memory["window_ns"]} ns'])
+        if reference:
+            lines.append(f'  L2 reference {reference:.1f} GB/s, logical demand {100 * bandwidth / reference:.1f}%')
+        else:
+            pass
+        lines.append(f'  Unknown issue visits: {memory["unknown_load_issues"]} read, {memory["unknown_store_issues"]} write')
+        lines.append('  PC       Phase / opcode                 Span hits  Conditional  Bytes/hit  Known MB  Unknown  Source / guard')
+        for row in memory['rows']:
+            amount = row['bytes_per_hit']
+            basis = row['byte_source'] + (' (supplemental read)' if row['supplemental_read'] else '')
+            lines.append(f'  {row["pc"]:#08x} {row["phase_name"]}/{row["opcode"]}  {row["observed_hits"]:9}  '
+                         f'{row["conditional_hits"]:11}  {str(amount) if amount is not None else "?":>9}  '
+                         f'{row["total_bytes"] / 1e6:8.3f}  {row["unknown_hits"]:7}  {basis}/{row["guard_status"]}')
     else:
         pass
 

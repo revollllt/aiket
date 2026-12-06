@@ -207,6 +207,17 @@ def optimize_standalone(
         raise ValueError('native_effects must be a boolean')
     auto_fallback = native_effects is None and not plan_native
     use_native_effects = plan_native if native_effects is None else native_effects
+    tma_bytes_by_pc: dict[int, int] = {}
+    byte_overrides = plan.get('tma_bytes_by_pc', {})
+    if not isinstance(byte_overrides, dict):
+        raise ValueError('tma_bytes_by_pc must be an object mapping original PCs to byte counts')
+    else:
+        for pc_text, byte_count in byte_overrides.items():
+            pc = int(pc_text, 16 if pc_text.lower().startswith('0x') else 10)
+            if pc in tma_bytes_by_pc or type(byte_count) is not int or byte_count < 0:
+                raise ValueError(f'Invalid or duplicate TMA byte override at {pc_text}: {byte_count!r}')
+            else:
+                tma_bytes_by_pc[pc] = byte_count
     standalone_sites: list[StandaloneSite] = []
     for entry in plan['sites']:
         name, phase = infer_phase_and_name(entry)
@@ -266,6 +277,7 @@ def optimize_standalone(
             original_image,
             listing,
             standalone_sites,
+            tma_bytes_by_pc=tma_bytes_by_pc,
             capacity=capacity,
             extra_registers=extra_registers,
             native_effects=native_mode,

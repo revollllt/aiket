@@ -3,13 +3,15 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 from typing import cast
 
+from ..flow import control_flow
 from ..isa import Control, Instruction
 from ..pipeline import infer_phase_and_name
-from .spec import DEFAULT_SM90_SPEC, CollectiveCompletion, MachineSpec, SpanWorkProfile
+from .spec import (DEFAULT_SM90_SPEC, CollectiveCompletion, MachineSpec, SpanWorkProfile,
+                   TmaByteSource, TmaDirection, TmaGuard, TmaKind, TmaOpRecord)
 
 SYNC_FAMILIES = frozenset({
     'BAR', 'BSYNC', 'WARPSYNC', 'SYNCS', 'DEPBAR', 'LDGDEPBAR',
@@ -66,6 +68,295 @@ class InstructionEffect:
     async_kind: str | None  # 'wgmma', 'mem', or None
     summary_key: str | None
     unmodeled_opcode: str | None = None
+
+
+def _parse_int_literal(token: str) -> int | None:
+    if re.fullmatch(r'-?(?:0x[\da-fA-F]+|\d+)', token):
+        return int(token, 16 if '0x' in token.lower() else 10) & 0xffffffff
+    else:
+        return None
+
+
+def _propagate_single_lane_guards(
+    instructions: Sequence[Instruction],
+    successors: Mapping[int, set[int]],
+) -> dict[int, dict[str, tuple[str, int, int]]]:
+    """Forward CFG intersection pass proving ELECT and (SR_TID.X/SR_LANEID & mask == c) guards."""
+    if not instructions:
+        return {}
+    else:
+        by_pc = {row.pc: row for row in instructions}
+    state: dict[int, dict[str, tuple[str, int, int]]] = {instructions[0].pc: {}}
+    queue: deque[int] = deque([instructions[0].pc])
+    in_queue: set[int] = {instructions[0].pc}
+    while queue:
+        pc = queue.popleft()
+        in_queue.remove(pc)
+        cur = state[pc]
+        row = by_pc[pc]
+        nxt_state = dict(cur)
+        for reg in row.writes:
+            nxt_state.pop(reg, None)
+        if row.predicate is None:
+            opcode = row.opcode
+            ops = [op.strip() for op in row.text.partition(opcode)[2].strip(' ;').split(',')]
+            if opcode == 'S2R' and len(ops) == 2:
+                if ops[1] == 'SR_TID.X':
+                    nxt_state[ops[0]] = ('tid_mask', 0xffffffff, 0)
+                elif ops[1] == 'SR_LANEID':
+                    nxt_state[ops[0]] = ('tid_mask', 0x1f, 0)
+                else:
+                    pass
+            elif opcode == 'LOP3.LUT' and len(ops) >= 5 and ops[4] == '0xc0' and ops[3] == 'RZ':
+                src_fact = cur.get(ops[1])
+                mask_lit = _parse_int_literal(ops[2])
+                if src_fact is not None and src_fact[0] == 'tid_mask' and mask_lit is not None and (mask_lit & 0x1f) == 0x1f:
+                    nxt_state[ops[0]] = ('tid_mask', src_fact[1] & mask_lit, 0)
+                else:
+                    pass
+            elif (opcode in ('MOV', 'UMOV') and len(ops) == 2) or (
+                opcode == 'IMAD.MOV.U32' and len(ops) == 4 and ops[1:3] == ['RZ', 'RZ']
+            ):
+                src_fact = cur.get(ops[-1])
+                if src_fact is not None and src_fact[0] == 'tid_mask':
+                    nxt_state[ops[0]] = src_fact
+                else:
+                    pass
+            elif opcode.startswith('ISETP.') and '.AND' in opcode and len(ops) >= 5 and ops[1] == 'PT' and ops[4] == 'PT':
+                src_fact = cur.get(ops[2])
+                rhs = 0 if ops[3] == 'RZ' else _parse_int_literal(ops[3])
+                if src_fact is not None and src_fact[0] == 'tid_mask' and rhs is not None and 0 <= rhs <= src_fact[1]:
+                    if '.NE.' in opcode:
+                        nxt_state[ops[0]] = ('tid_ne', src_fact[1], rhs)
+                    elif '.EQ.' in opcode:
+                        nxt_state[ops[0]] = ('tid_eq', src_fact[1], rhs)
+                    else:
+                        pass
+                else:
+                    pass
+            elif opcode == 'ELECT' and ops[1:] == ['URZ', 'PT']:
+                nxt_state[ops[0]] = ('elected', 0, 0)
+            else:
+                pass
+        else:
+            pass
+        for target in successors.get(pc, ()):
+            if target not in by_pc:
+                continue
+            elif target not in state:
+                state[target] = dict(nxt_state)
+                queue.append(target)
+                in_queue.add(target)
+            else:
+                merged = {reg: fact for reg, fact in state[target].items() if nxt_state.get(reg) == fact}
+                if merged != state[target]:
+                    state[target] = merged
+                    if target not in in_queue:
+                        queue.append(target)
+                        in_queue.add(target)
+                    else:
+                        pass
+                else:
+                    pass
+    return state
+
+
+def _is_cold_mbarrier_retry(
+    target_pc: int,
+    start_pc: int,
+    end_pc: int,
+    by_pc: Mapping[int, Instruction],
+    successors: Mapping[int, set[int]],
+) -> bool:
+    """Return True when an out-of-line branch target is a bounded PHASECHK/NANOSLEEP loop returning to end_pc."""
+    if start_pc <= target_pc < end_pc or target_pc not in by_pc:
+        return False
+    else:
+        visited: set[int] = set()
+    queue: deque[int] = deque([target_pc])
+    has_wait_op = False
+    has_backedge = False
+    reaches_end = False
+    allowed_cold = frozenset({'BRA', 'NOP', 'YIELD', 'NANOSLEEP', 'IMAD', 'MOV', 'IADD3', 'SHF'})
+    while queue:
+        if len(visited) >= 16:
+            return False
+        else:
+            pc = queue.popleft()
+        if pc in visited:
+            continue
+        else:
+            visited.add(pc)
+        row = by_pc[pc]
+        family = row.opcode.partition('.')[0]
+        if row.opcode.startswith('SYNCS.PHASECHK.') or family == 'NANOSLEEP':
+            has_wait_op = True
+        elif family not in allowed_cold:
+            return False
+        else:
+            pass
+        for nxt in successors.get(pc, ()):
+            if nxt == end_pc:
+                reaches_end = True
+            elif nxt in visited or nxt == target_pc:
+                has_backedge = True
+            elif start_pc <= nxt < end_pc or nxt not in by_pc:
+                return False
+            else:
+                queue.append(nxt)
+    return has_wait_op and has_backedge and reaches_end
+
+
+@dataclass(frozen=True)
+class TmaKernelAnalysis:
+    """Per-PC byte and guard facts in the original kernel's instruction space."""
+
+    ops: Mapping[int, TmaOpRecord]
+    successors: Mapping[int, set[int]]
+
+    @classmethod
+    def build(cls, instructions: Sequence[Instruction], tma_bytes_by_pc: Mapping[int, int] | None = None,
+              *, tma_tile_bytes: int = 0, successors: Mapping[int, set[int]] | None = None) -> TmaKernelAnalysis:
+        overrides = dict(tma_bytes_by_pc or {})
+        for pc, count in overrides.items():
+            if type(count) is not int or count < 0:
+                raise ValueError(f'Expected a nonnegative TMA byte override at {pc:#x}')
+            else:
+                continue
+        if not any(row.opcode.partition('.')[0] in TMA_FAMILIES or row.opcode.startswith('SYNCS.ARRIVE.TRANS64')
+                   for row in instructions):
+            if overrides:
+                raise ValueError('TMA byte overrides require an instruction at each specified PC')
+            else:
+                return cls({}, {})
+        elif successors is None:
+            successors = control_flow(instructions)
+        else:
+            pass
+        guard_facts = _propagate_single_lane_guards(instructions, successors)
+        incoming = Counter(target for targets in successors.values() for target in targets)
+        constants: dict[str, tuple[int, str | None]] = {}
+        elected: set[str] = set()
+        ops: dict[int, TmaOpRecord] = {}
+        previous: Instruction | None = None
+        for row in instructions:
+            if (previous is None or previous.pc + 16 != row.pc or previous.flow != 'fallthrough'
+                    or incoming[row.pc] != 1 or successors[previous.pc] != {row.pc}):
+                constants.clear()
+                elected.clear()
+            else:
+                pass
+            previous = row
+            opcode = row.opcode
+            family = opcode.partition('.')[0]
+            guard = row.predicate
+            operands = [operand.strip() for operand in row.text.partition(opcode)[2].strip(' ;').split(',')]
+            kind: TmaKind
+            direction: TmaDirection
+            source: TmaByteSource = 'unknown'
+            amount: int | None = None
+            release = opcode in ('SYNCS.ARRIVE.TRANS64.A1T0', 'SYNCS.ARRIVE.TRANS64.RED.A1T0')
+            if release and operands[0] == 'RZ' and (len(operands) == 2 or operands[2:] == ['RZ']):
+                kind, amount, direction, source = 'release', 0, 'none', 'static_zero'
+            elif opcode == 'SYNCS.ARRIVE.TRANS64' and operands[0] == 'RZ':
+                if (len(operands) != 3 or not re.fullmatch(r'\[[^\]]+\]', operands[1])
+                        or not re.fullmatch(r'R(?:Z|\d+)', operands[2])):
+                    continue
+                else:
+                    value, writer_guard = constants.get(operands[2], (None, None))
+                    amount = value if writer_guard in (None, guard) else None
+                    kind = 'expect_tx'
+                if operands[2] == 'RZ' or amount == 0:
+                    amount, direction, source = 0, 'none', 'static_zero'
+                elif amount is None:
+                    direction = 'read'
+                else:
+                    direction, source = 'read', 'static_expect_tx'
+                if row.pc in overrides and direction == 'read':
+                    supplied = overrides.pop(row.pc)
+                    if amount is not None and amount != supplied:
+                        raise ValueError(f'TMA byte override conflicts with expect_tx at {row.pc:#x}')
+                    elif amount is None:
+                        amount, source = supplied, 'override'
+                    else:
+                        pass
+                else:
+                    pass
+            elif family in TMA_FAMILIES:
+                if family == 'UTMALDG':
+                    kind, direction = 'load', 'read'
+                elif family == 'UTMASTG':
+                    kind, direction = 'store', 'write'
+                elif family in ('UTMAREDG', 'UBLKRED'):
+                    kind, direction = 'reduce', 'write' if family == 'UTMAREDG' or '.G.S' in opcode else 'none'
+                else:
+                    kind = 'bulk_copy'
+                    direction = 'read' if opcode == 'UBLKCP.S.G' else 'write' if opcode == 'UBLKCP.G.S' else 'none'
+                amount = overrides.pop(row.pc, tma_tile_bytes or None)
+                if amount is not None and (amount < 0 or direction == 'none'):
+                    raise ValueError(f'Invalid TMA byte override for {opcode} at {row.pc:#x}: {amount!r}')
+                else:
+                    source = 'override' if amount is not None else 'unknown'
+            else:
+                # Evaluate source before killing the destination (MOV Rn, Rn is legal).
+                literal = operands[-1]
+                copy = ((opcode in ('MOV', 'UMOV') and len(operands) == 2)
+                        or (opcode == 'IMAD.MOV.U32' and len(operands) == 4 and operands[1:3] == ['RZ', 'RZ']))
+                value, writer_guard = constants.get(literal, (None, None))
+                if literal in ('RZ', 'URZ'):
+                    value = 0
+                elif copy and re.fullmatch(r'-?(?:0x[\da-fA-F]+|\d+)', literal):
+                    value = int(literal, 16 if '0x' in literal else 10) & 0xffffffff
+                else:
+                    pass
+                writes = row.writes
+                pred_writes = {reg for reg in writes if reg.startswith(('P', 'UP'))}
+                if pred_writes:
+                    constants = {reg: fact for reg, fact in constants.items()
+                                 if fact[1] is None or fact[1].lstrip('!') not in pred_writes}
+                    elected.difference_update(pred_writes)
+                else:
+                    pass
+                for reg in writes:
+                    constants.pop(reg, None)
+                if copy and value is not None and (writer_guard in (None, guard) or guard is None):
+                    # An unconditional copy of a conditional value retains the original condition.
+                    constants[operands[0]] = (value, guard or writer_guard)
+                elif opcode == 'ELECT' and guard is None and operands[1:] == ['URZ', 'PT']:
+                    elected.add(operands[0])
+                else:
+                    pass
+                continue
+
+            tid_match: tuple[int, int] | None = None
+            if guard is None:
+                status: TmaGuard = 'unconditional'
+            elif guard in elected:
+                status = 'elected_single_lane'
+            else:
+                negated = guard.startswith('!')
+                base_pred = guard[1:] if negated else guard
+                fact = guard_facts.get(row.pc, {}).get(base_pred)
+                if not negated and fact == ('elected', 0, 0):
+                    status = 'elected_single_lane'
+                elif fact is not None and ((not negated and fact[0] == 'tid_eq') or (negated and fact[0] == 'tid_ne')):
+                    status = 'tid_single_lane'
+                    tid_match = (fact[1], fact[2])
+                else:
+                    status = 'predicated_unknown'
+            ops[row.pc] = TmaOpRecord(row.pc, kind, opcode, amount, source, guard, status, direction,
+                                      tid_mask_match=tid_match)
+
+        if overrides:
+            raise ValueError(f'TMA byte overrides must identify transfer instructions: {sorted(overrides)}')
+        elif any(op.kind == 'expect_tx' and op.logical_bytes for op in ops.values()):
+            # Without phase/address linkage, adding issue overrides to declared read
+            # budgets can bill one transfer twice, even across distinct traced ranges.
+            ops = {pc: replace(op, supplemental_read=True)
+                   if op.direction == 'read' and op.kind != 'expect_tx' and op.byte_source == 'override' else op for pc, op in ops.items()}
+        else:
+            pass
+        return cls(ops, successors)
 
 
 def normalize_range_name(raw_name: str) -> str:
@@ -205,8 +496,16 @@ def profile_sm90_span(
     *,
     spec: MachineSpec = DEFAULT_SM90_SPEC,
     tma_tile_bytes: int = 0,
+    tma_bytes_by_pc: Mapping[int, int] | None = None,
+    tma_analysis: TmaKernelAnalysis | None = None,
 ) -> SpanWorkProfile:
     """Build a static SpanWorkProfile for SM90 SASS instructions in [start_pc, end_pc)."""
+    if tma_analysis is None:
+        tma_analysis = TmaKernelAnalysis.build(instructions, tma_bytes_by_pc, tma_tile_bytes=tma_tile_bytes)
+    elif tma_bytes_by_pc or tma_tile_bytes:
+        raise ValueError('Supply byte overrides when building the shared TMA analysis')
+    else:
+        pass
     lat_sig = spec.latency_signature()
     if end_pc <= start_pc:
         return SpanWorkProfile(
@@ -239,6 +538,7 @@ def profile_sm90_span(
     pending_async_wgmma = False
     has_wgmma_drain = False
     pending_async_mem = False
+    pending_tma = False
     has_internal_cf = False
     predicated_compute_or_mem = 0
     opex_stall_sum = 0
@@ -263,7 +563,9 @@ def profile_sm90_span(
         else:
             pass
 
-        if row.predicate is not None and (effect.unit is not None or effect.unmodeled_opcode is not None):
+        if row.predicate is not None and (
+            effect.unit is not None or effect.unmodeled_opcode is not None or row.pc in tma_analysis.ops
+        ):
             predicated_compute_or_mem += 1
         else:
             pass
@@ -274,7 +576,7 @@ def profile_sm90_span(
             pass
 
         if effect.is_sync:
-            sync_opcodes[row.opcode if row.opcode.startswith('WARPGROUP.') else family] += 1
+            sync_opcodes[row.opcode if row.opcode.startswith(('WARPGROUP.', 'SYNCS.PHASECHK')) else family] += 1
         else:
             pass
 
@@ -361,7 +663,9 @@ def profile_sm90_span(
             else:
                 pass
         else:
-            if effect.async_kind == 'mem':
+            if family in TMA_FAMILIES:
+                pending_tma = True
+            elif effect.async_kind == 'mem':
                 pending_async_mem = True
             elif effect.summary_key == 'HGMMA.COMMIT_ONLY' and row.predicate is None and wgmma_open_done > 0.0:
                 wgmma_committed.append((wgmma_open_done, frozenset(wgmma_open_regs)))
@@ -384,11 +688,58 @@ def profile_sm90_span(
         else:
             pass
 
-    tma_issues = int(round(unit_work.get('tma', 0.0)))
-    if tma_tile_bytes > 0 and tma_issues > 0:
-        total_tma_bytes = tma_tile_bytes * tma_issues
-        memory_bytes['smem'] += total_tma_bytes
-        memory_bytes['l2'] += total_tma_bytes
+    # A bypass or backedge can change a PC's visits per measured range. A branch
+    # outside the range can re-enter at a different PC, so leave multiplicity open.
+    edges = [(row.pc, target) for row in span_rows for target in tma_analysis.successors.get(row.pc, ())
+             if target != row.pc + 16]
+    tma_ops = tuple(
+        replace(op, path_required=False) if any(
+            target < start_pc or target > end_pc or origin < op.pc < target or target <= op.pc <= origin
+            for origin, target in edges
+        ) else op
+        for row in span_rows if (op := tma_analysis.ops.get(row.pc)) is not None
+    )
+    checks = [row for row in span_rows if row.opcode.startswith('SYNCS.PHASECHK.')]
+    mbarrier_phase = None
+    if checks and all(row.opcode.startswith('SYNCS.PHASECHK.')
+                      or row.opcode.partition('.')[0] in ('BRA', 'NOP', 'YIELD', 'NANOSLEEP', 'ISETP')
+                      for row in span_rows):
+        # A retry takes an in-span backedge OR jumps to a bounded out-of-line cold retry loop returning to end_pc.
+        by_pc_all = {row.pc: row for row in instructions}
+        succ_all = tma_analysis.successors if tma_analysis.successors else control_flow(instructions)
+        retry = False
+        for row in span_rows:
+            if row.flow != 'branch' or row.target is None or row.predicate is None or not row.predicate.startswith('!'):
+                continue
+            else:
+                pred_reg = row.predicate[1:]
+            matched_check = any(
+                check.pc < row.pc and pred_reg in check.writes
+                and not any(pred_reg in between.writes for between in checks if check.pc < between.pc < row.pc)
+                for check in checks
+            )
+            if not matched_check:
+                continue
+            elif any(row.target <= check.pc < row.pc and pred_reg in check.writes for check in checks):
+                retry = True
+                break
+            elif _is_cold_mbarrier_retry(row.target, start_pc, end_pc, by_pc_all, succ_all):
+                retry = True
+                break
+            else:
+                continue
+        if retry or any(not check.opcode.endswith('.TRYWAIT') for check in checks):
+            mbarrier_phase = 'sync_wait:mbarrier'
+        elif not has_internal_cf:
+            mbarrier_phase = 'mbarrier_check'
+        else:
+            pass
+    else:
+        pass
+    transfer_bytes = sum(op.logical_bytes or 0 for op in tma_ops if op.direction != 'none' and not op.supplemental_read)
+    if transfer_bytes:
+        memory_bytes['smem'] += transfer_bytes
+        memory_bytes['l2'] += transfer_bytes
     else:
         pass
 
@@ -396,7 +747,7 @@ def profile_sm90_span(
     if unmodeled_opcodes:
         confidence = 'unmodeled_op'
         notes.append(f'unmodeled opcode(s): {", ".join(sorted(unmodeled_opcodes))}')
-    elif pending_async_wgmma or pending_async_mem:
+    elif pending_async_wgmma or pending_async_mem or pending_tma:
         confidence = 'async_unbounded'
         notes.append('trailing async issue instruction lacks a subsequent completion wait inside [start_pc, end_pc)')
     elif has_internal_cf:
@@ -408,8 +759,8 @@ def profile_sm90_span(
     else:
         confidence = 'exact_bb'
 
-    if tma_issues > 0 and tma_tile_bytes <= 0:
-        notes.append('TMA descriptor byte size is runtime-defined; static memory_bytes excludes TMA payload')
+    if any(op.logical_bytes is None or op.guard_status == 'predicated_unknown' or not op.path_required for op in tma_ops):
+        notes.append('TMA table retains unknown byte counts and conditional execution separately')
     else:
         pass
 
@@ -439,8 +790,30 @@ def profile_sm90_span(
         unmodeled_opcodes=dict(unmodeled_opcodes),
         latency_basis=lat_sig,
         collective_completion=collective_completion,
+        tma_ops=tma_ops,
+        mbarrier_phase=mbarrier_phase,
         notes=tuple(notes),
     )
+
+
+def select_profiled_read_basis(profiles: dict[str, SpanWorkProfile]) -> dict[str, SpanWorkProfile]:
+    """Issue-only site plans can use read overrides even if other kernel PCs declare budgets."""
+    if any(p.confidence == 'ambiguous_duplicate_name' or any(op.kind == 'expect_tx' and op.logical_bytes
+                                                             for op in p.tma_ops) for p in profiles.values()):
+        return profiles
+    else:
+        for label, profile in profiles.items():
+            if not any(op.supplemental_read for op in profile.tma_ops):
+                continue
+            else:
+                ops = tuple(replace(op, supplemental_read=False) if op.supplemental_read else op
+                            for op in profile.tma_ops)
+                restored = sum(op.logical_bytes or 0 for op in profile.tma_ops if op.supplemental_read)
+                projected = dict(profile.memory_bytes)
+                for tier in ('l2', 'smem'):
+                    projected[tier] = projected.get(tier, 0) + restored
+                profiles[label] = replace(profile, tma_ops=ops, memory_bytes=projected)
+        return profiles
 
 
 def profile_site_pairs(
@@ -448,6 +821,8 @@ def profile_site_pairs(
     sites: Sequence[Mapping[str, object]],
     *,
     spec: MachineSpec = DEFAULT_SM90_SPEC,
+    tma_analysis: TmaKernelAnalysis | None = None,
+    tma_bytes_by_pc: Mapping[int, int] | None = None,
 ) -> dict[str, SpanWorkProfile]:
     """Pair start/end and push/pop sites by site_id so duplicate names stay unambiguous.
 
@@ -456,6 +831,12 @@ def profile_site_pairs(
     unpaired end/start with the same normalized name (e.g., early-exit or
     multi-entry branches) is paired against the nearest compatible partner.
     """
+    if tma_analysis is None:
+        tma_analysis = TmaKernelAnalysis.build(instructions, tma_bytes_by_pc)
+    elif tma_bytes_by_pc:
+        raise ValueError('Supply byte overrides when building the shared TMA analysis')
+    else:
+        pass
     named_starts: defaultdict[str, deque[tuple[int, int]]] = defaultdict(deque)
     all_starts: defaultdict[str, list[tuple[int, int]]] = defaultdict(list)
     all_ends: defaultdict[str, list[tuple[int, int]]] = defaultdict(list)
@@ -480,13 +861,13 @@ def profile_site_pairs(
             all_ends[name].append((site_id, pc))
             if named_starts[name]:
                 start_sid, start_pc = named_starts[name].popleft()
-                profiles[f'{start_sid}:{site_id}'] = profile_sm90_span(name, instructions, start_pc, pc, spec=spec)
+                profiles[f'{start_sid}:{site_id}'] = profile_sm90_span(name, instructions, start_pc, pc, spec=spec, tma_analysis=tma_analysis)
             else:
                 unpaired_ends.append((name, site_id, pc))
             continue
         elif phase == 'pop' and push_stack:
             pop_name, start_sid, start_pc = push_stack.pop()
-            profiles[f'{start_sid}:{site_id}'] = profile_sm90_span(pop_name, instructions, start_pc, pc, spec=spec)
+            profiles[f'{start_sid}:{site_id}'] = profile_sm90_span(pop_name, instructions, start_pc, pc, spec=spec, tma_analysis=tma_analysis)
             continue
         else:
             continue
@@ -497,7 +878,7 @@ def profile_site_pairs(
             start_sid, start_pc = max(preceding, key=lambda item: item[1])
             key = f'{start_sid}:{end_sid}'
             if key not in profiles:
-                profiles[key] = profile_sm90_span(name, instructions, start_pc, end_pc, spec=spec)
+                profiles[key] = profile_sm90_span(name, instructions, start_pc, end_pc, spec=spec, tma_analysis=tma_analysis)
             else:
                 continue
         else:
@@ -511,13 +892,13 @@ def profile_site_pairs(
                 end_sid, end_pc = min(following, key=lambda item: item[1])
                 key = f'{start_sid}:{end_sid}'
                 if key not in profiles:
-                    profiles[key] = profile_sm90_span(name, instructions, start_pc, end_pc, spec=spec)
+                    profiles[key] = profile_sm90_span(name, instructions, start_pc, end_pc, spec=spec, tma_analysis=tma_analysis)
                 else:
                     continue
             else:
                 continue
 
-    return profiles
+    return select_profiled_read_basis(profiles)
 
 
 def profile_site_ranges(
@@ -525,8 +906,16 @@ def profile_site_ranges(
     sites: Sequence[Mapping[str, object]],
     *,
     spec: MachineSpec = DEFAULT_SM90_SPEC,
+    tma_analysis: TmaKernelAnalysis | None = None,
+    tma_bytes_by_pc: Mapping[int, int] | None = None,
 ) -> dict[str, SpanWorkProfile]:
     """Pair start/end and push/pop sites in declaration order and profile each span."""
+    if tma_analysis is None:
+        tma_analysis = TmaKernelAnalysis.build(instructions, tma_bytes_by_pc)
+    elif tma_bytes_by_pc:
+        raise ValueError('Supply byte overrides when building the shared TMA analysis')
+    else:
+        pass
     named_starts: defaultdict[str, deque[int]] = defaultdict(deque)
     push_stack: list[tuple[str, int]] = []
     profiles: dict[str, SpanWorkProfile] = {}
@@ -547,7 +936,7 @@ def profile_site_ranges(
             name, start_pc = push_stack.pop()
         else:
             continue
-        prof = profile_sm90_span(name, instructions, start_pc, pc, spec=spec)
+        prof = profile_sm90_span(name, instructions, start_pc, pc, spec=spec, tma_analysis=tma_analysis)
         if name in profiles and (profiles[name].start_pc, profiles[name].end_pc) != (prof.start_pc, prof.end_pc):
             prev = profiles[name]
             profiles[name] = SpanWorkProfile(
@@ -572,4 +961,4 @@ def profile_site_ranges(
             )
         else:
             profiles[name] = prof
-    return profiles
+    return select_profiled_read_basis(profiles)

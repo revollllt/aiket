@@ -11,7 +11,8 @@ and bottleneck analysis:
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from functools import cached_property
 import json
 from pathlib import Path
 from typing import Literal, cast
@@ -246,6 +247,82 @@ class MachineSpec:
         )
 
 
+TmaKind = Literal['expect_tx', 'release', 'load', 'store', 'bulk_copy', 'reduce']
+TmaByteSource = Literal['static_expect_tx', 'static_zero', 'override', 'unknown']
+TmaGuard = Literal['unconditional', 'elected_single_lane', 'tid_single_lane', 'predicated_unknown']
+TmaDirection = Literal['read', 'write', 'none']
+
+
+@dataclass(frozen=True)
+class TmaOpRecord:
+    pc: int
+    kind: TmaKind
+    opcode: str
+    logical_bytes: int | None
+    byte_source: TmaByteSource
+    predicate: str | None
+    guard_status: TmaGuard
+    direction: TmaDirection
+    # A warp span enclosing a branch need not visit every textual instruction.
+    path_required: bool = True
+    # An issue override and an mbarrier budget can describe the same load.
+    supplemental_read: bool = False
+    # Proven (mask, target) for (SR_TID.X & mask) == target single-lane guards (mask & 0x1f == 0x1f).
+    tid_mask_match: tuple[int, int] | None = None
+
+    @property
+    def observed_bytes(self) -> int | None:
+        if not self.path_required:
+            return 0 if self.logical_bytes == 0 else None
+        elif self.guard_status in ('unconditional', 'elected_single_lane'):
+            return self.logical_bytes
+        elif self.guard_status == 'tid_single_lane' and self.tid_mask_match is not None and self.tid_mask_match[0] <= 0x1f:
+            return self.logical_bytes
+        else:
+            return 0 if self.logical_bytes == 0 else None
+
+    def observed_bytes_for_warp(self, warp_in_cta: int, *, block_is_1d: bool = True) -> int | None:
+        """Resolve per-warp logical bytes using warp_in_cta for proven TID-mask single-lane guards."""
+        if not self.path_required:
+            return 0 if self.logical_bytes == 0 else None
+        elif self.guard_status in ('unconditional', 'elected_single_lane'):
+            return self.logical_bytes
+        elif self.guard_status == 'tid_single_lane' and self.tid_mask_match is not None:
+            mask, target = self.tid_mask_match
+            if mask > 0x1f and not block_is_1d:
+                return 0 if self.logical_bytes == 0 else None
+            elif ((warp_in_cta * 32) & mask) == (target & ~31):
+                return self.logical_bytes
+            else:
+                return 0
+        else:
+            return 0 if self.logical_bytes == 0 else None
+
+    def to_dict(self) -> dict[str, object]:
+        out = asdict(self)
+        if self.tid_mask_match is not None:
+            out['tid_mask_match'] = [self.tid_mask_match[0], self.tid_mask_match[1]]
+        else:
+            del out['tid_mask_match']
+        return out
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, object]) -> TmaOpRecord:
+        raw_match = raw.get('tid_mask_match')
+        if isinstance(raw_match, (list, tuple)) and len(raw_match) == 2:
+            tid_match: tuple[int, int] | None = (int(cast(int, raw_match[0])), int(cast(int, raw_match[1])))
+        else:
+            tid_match = None
+        return cls(
+            pc=int(cast(int, raw['pc'])), kind=cast(TmaKind, raw['kind']), opcode=str(raw['opcode']),
+            logical_bytes=cast(int | None, raw['logical_bytes']), byte_source=cast(TmaByteSource, raw['byte_source']),
+            predicate=cast(str | None, raw['predicate']), guard_status=cast(TmaGuard, raw['guard_status']),
+            direction=cast(TmaDirection, raw['direction']), path_required=bool(raw.get('path_required', True)),
+            supplemental_read=bool(raw.get('supplemental_read', False)),
+            tid_mask_match=tid_match,
+        )
+
+
 @dataclass(frozen=True)
 class SpanWorkProfile:
     """Normalized static hardware work profile extracted for one traced span."""
@@ -270,6 +347,9 @@ class SpanWorkProfile:
     # Established at span exit. An absent unit has no evidence of commit or full drain.
     collective_completion: Mapping[str, CollectiveCompletion] = field(default_factory=dict)
 
+    tma_ops: tuple[TmaOpRecord, ...] = ()
+    mbarrier_phase: Literal['mbarrier_check', 'sync_wait:mbarrier'] | None = None
+
     def __post_init__(self) -> None:
         if self.confidence not in VALID_CONFIDENCES:
             raise ValueError(f'Unsupported SpanWorkProfile confidence: {self.confidence!r}')
@@ -277,6 +357,47 @@ class SpanWorkProfile:
             raise ValueError(f'collective_size must be positive, got {self.collective_size}')
         else:
             pass
+
+    @cached_property
+    def observed_memory_bytes(self) -> Mapping[str, int]:
+        """Remove conditional TMA projections before multiplying by measured visits."""
+        conditional = sum(op.logical_bytes or 0 for op in self.tma_ops
+                          if op.direction != 'none' and not op.supplemental_read and op.observed_bytes is None)
+        if not conditional:
+            return self.memory_bytes
+        else:
+            return {tier: count - conditional if tier in ('smem', 'l2') else count
+                    for tier, count in self.memory_bytes.items()}
+
+    def observed_memory_bytes_for_warp(self, warp_in_cta: int, *, block_is_1d: bool = True) -> Mapping[str, int]:
+        """Resolve per-warp memory bytes, supporting proven TID-mask single-lane TMA guards."""
+        if not any(op.guard_status == 'tid_single_lane' for op in self.tma_ops):
+            return self.observed_memory_bytes
+        else:
+            excluded = 0
+            for op in self.tma_ops:
+                if op.direction == 'none' or op.supplemental_read or not op.logical_bytes:
+                    continue
+                else:
+                    actual = op.observed_bytes_for_warp(warp_in_cta, block_is_1d=block_is_1d)
+                    if actual is None or actual == 0:
+                        excluded += op.logical_bytes
+                    else:
+                        continue
+            if not excluded:
+                return self.memory_bytes
+            else:
+                return {tier: max(0, count - excluded) if tier in ('smem', 'l2') else count
+                        for tier, count in self.memory_bytes.items()}
+
+    @cached_property
+    def observed_unit_work(self) -> Mapping[str, float]:
+        if not self.tma_ops or 'tma' not in self.unit_work:
+            return self.unit_work
+        else:
+            issues = sum(op.kind not in ('expect_tx', 'release') and op.path_required
+                         and op.guard_status != 'predicated_unknown' for op in self.tma_ops)
+            return {**self.unit_work, 'tma': float(issues)}
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -297,6 +418,8 @@ class SpanWorkProfile:
             'unmodeled_opcodes': dict(sorted(self.unmodeled_opcodes.items())),
             'latency_basis': {k: round(v, 3) for k, v in sorted(self.latency_basis.items())},
             'collective_completion': dict(self.collective_completion),
+            'tma_ops': [op.to_dict() for op in self.tma_ops],
+            'mbarrier_phase': self.mbarrier_phase,
             'notes': list(self.notes),
         }
 
@@ -328,6 +451,8 @@ class SpanWorkProfile:
             unmodeled_opcodes={str(k): int(v) for k, v in raw_unmodeled.items()},
             latency_basis={str(k): float(v) for k, v in raw_lat_basis.items()},
             collective_completion=dict(cast(Mapping[str, CollectiveCompletion], raw.get('collective_completion', {}))),
+            mbarrier_phase=cast(Literal['mbarrier_check', 'sync_wait:mbarrier'] | None, raw.get('mbarrier_phase')),
+            tma_ops=tuple(TmaOpRecord.from_dict(op) for op in cast(list[Mapping[str, object]], raw.get('tma_ops', []))),
             notes=tuple(str(n) for n in raw_notes),
         )
 

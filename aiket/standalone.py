@@ -822,6 +822,7 @@ def splice_standalone_sm_clock(
     window_shift: int = 3,
     overflow_mode: str = 'stop',
     pack_entry_warpid: bool = False,
+    tma_bytes_by_pc: Mapping[int, int] | None = None,
 ) -> tuple[bytes, dict[str, object]]:
     """Splice standalone SM-clock + guarded globaltimer-anchor tracer into unmarked U."""
     spec = arch_spec(original.arch)
@@ -1320,14 +1321,20 @@ def splice_standalone_sm_clock(
     else:
         pass
 
-    from .hw.sm90_work import profile_site_pairs, profile_site_ranges
+    from .hw.sm90_work import TmaKernelAnalysis, profile_site_pairs, profile_site_ranges
 
     container.replace_text(b''.join(word.to_bytes(16, 'little') for word in emitted), pc_map, entry_map=branch_entry_map)
     output_bytes = container.to_bytes()
     emitted_cubin = Cubin.parse(output_bytes, original.kernel)
 
-    span_profiles = profile_site_ranges(rows, site_reports) if original.arch == 90 else {}
-    span_profiles_by_site = profile_site_pairs(rows, site_reports) if original.arch == 90 else {}
+    if original.arch == 90:
+        tma_analysis = TmaKernelAnalysis.build(rows, tma_bytes_by_pc, successors=successors)
+        span_profiles = profile_site_ranges(rows, site_reports, tma_analysis=tma_analysis)
+        span_profiles_by_site = profile_site_pairs(rows, site_reports, tma_analysis=tma_analysis)
+    elif tma_bytes_by_pc:
+        raise ValueError('TMA byte overrides require an SM90 work profile')
+    else:
+        span_profiles, span_profiles_by_site = {}, {}
     report: dict[str, object] = {
         'backend': 'standalone_sm_clock',
         'arch': original.arch,

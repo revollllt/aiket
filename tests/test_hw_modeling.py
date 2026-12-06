@@ -26,7 +26,9 @@ from aiket.hw import (
     profile_sm90_span,
     summarize_sm_pressure,
 )
-from aiket.hw.analyze import compute_sm_pressure_series, deduplicate_collective_spans
+from aiket.hw.analyze import (DeviceMemorySummary, compute_device_memory_series, compute_sm_pressure_series, deduplicate_collective_spans,
+                              diagnose_phases, summarize_launch_tma_memory)
+from aiket.hw.sm90_work import TmaKernelAnalysis
 from aiket.isa import Control, Instruction
 from aiket.isa.emit import SR_VIRTID, encode_lea_rr, encode_lop3_and_imm, encode_s2r
 from aiket.pftrace import write_pftrace_from_dir
@@ -89,6 +91,9 @@ def parse_wire(blob: bytes) -> dict[int, list[int | bytes]]:
         field_num, wire = divmod(read_varint(), 8)
         if wire == 0:
             out[field_num].append(read_varint())
+        elif wire == 1:
+            out[field_num].append(blob[pos:pos + 8])
+            pos += 8
         elif wire == 2:
             length = read_varint()
             out[field_num].append(blob[pos:pos + length])
@@ -179,6 +184,148 @@ class MachineSpecAndCalibrationTests(unittest.TestCase):
         cast(dict[str, object], bad_zero['measurements'])['wgmma_m64n128k16_bf16_tput_cycles'] = 0.0
         with self.assertRaises(ValueError):
             raw_calibration_to_machine_spec(bad_zero)
+
+
+class TmaAccountingTests(unittest.TestCase):
+    def test_expect_tx_reaching_value_and_election(self) -> None:
+        arrive = 'SYNCS.ARRIVE.TRANS64'
+        for guard, status in (('P3', 'elected_single_lane'), ('!P3', 'predicated_unknown')):
+            with self.subTest(guard=guard):
+                instructions = [
+                    make_inst(0, 'ELECT', 'ELECT P3, URZ, PT', writes=frozenset({'P3'})),
+                    make_inst(16, 'IMAD.MOV.U32', f'@{guard} IMAD.MOV.U32 R2, RZ, RZ, 0x8000',
+                              writes=frozenset({'R2'}), predicate=guard),
+                    *(make_inst(pc, 'NOP') for pc in range(32, 240, 16)),
+                    make_inst(240, arrive, f'@{guard} {arrive} RZ, [UR24+0x28800], R2', predicate=guard),
+                ]
+                profile = profile_sm90_span('arrival', instructions, 240, 256)
+                op, = profile.tma_ops
+                self.assertEqual((op.logical_bytes, op.guard_status, op.byte_source), (32768, status, 'static_expect_tx'))
+                self.assertEqual(SpanWorkProfile.from_dict(profile.to_dict()), profile)
+                self.assertEqual(profile.memory_bytes['l2'], 32768)
+                self.assertEqual(profile.observed_memory_bytes['l2'], 32768 if guard == 'P3' else 0)
+                for clobber in (
+                    make_inst(224, 'ISETP.EQ.AND', writes=frozenset({'P3'})),
+                    make_inst(224, 'LDG', writes=frozenset({'R2'})),
+                ):
+                    instructions[-2] = clobber
+                    unknown, = profile_sm90_span('arrival', instructions, 240, 256).tma_ops
+                    self.assertIsNone(unknown.logical_bytes)
+
+    def test_constant_copy_join_and_release(self) -> None:
+        arrive = 'SYNCS.ARRIVE.TRANS64'
+        instructions = [
+            make_inst(0, 'UMOV', 'UMOV UR8, 64', writes=frozenset({'UR8'})),
+            make_inst(16, 'MOV', 'MOV R2, UR8', writes=frozenset({'R2'})),
+            make_inst(32, arrive, f'{arrive} RZ, [R12], R2'),
+            replace(make_inst(48, 'BRA', predicate='P0', flow='branch'), target=80),
+            make_inst(64, 'NOP'),
+            make_inst(80, arrive, f'{arrive} RZ, [R12], R2'),
+            make_inst(96, arrive, f'{arrive} RZ, [R12], RZ'),
+            make_inst(112, arrive + '.RED.A1T0', f'{arrive}.RED.A1T0 RZ, [R12], RZ'),
+            make_inst(128, 'MOV', 'MOV R2, 0', writes=frozenset({'R2'})),
+            make_inst(144, arrive, f'{arrive} RZ, [R12], R2'),
+        ]
+        ops = TmaKernelAnalysis.build(instructions).ops
+        self.assertEqual(ops[32].logical_bytes, 64)
+        self.assertEqual((ops[80].logical_bytes, ops[80].byte_source), (None, 'unknown'))
+        for pc in (96, 112, 144):
+            self.assertEqual((ops[pc].logical_bytes, ops[pc].byte_source, ops[pc].direction), (0, 'static_zero', 'none'))
+
+    def test_split_credit_nested_ranges_and_store_path(self) -> None:
+        arrive = 'SYNCS.ARRIVE.TRANS64'
+        instructions = [
+            make_inst(0, 'MOV', 'MOV R2, 0x8000', writes=frozenset({'R2'})),
+            make_inst(16, arrive, f'{arrive} RZ, [R12], R2'),
+            make_inst(32, 'UTMALDG.4D'), make_inst(48, 'UTMALDG.4D'),
+            replace(make_inst(64, 'BRA', flow='branch', predicate='P2'), target=96),
+            make_inst(80, 'UTMASTG.5D'), make_inst(96, 'NOP'),
+        ]
+        analysis = TmaKernelAnalysis.build(instructions, {80: 16384})
+        profiles = {name: profile_sm90_span(name, instructions, lo, hi, tma_analysis=analysis)
+                    for name, lo, hi in (('expect', 16, 32), ('issue', 32, 64), ('loop', 16, 64),
+                                         ('store', 80, 96), ('epilogue', 64, 112))}
+        self.assertEqual(profiles['expect'].memory_bytes, {'smem': 32768, 'l2': 32768})
+        self.assertEqual(profiles['issue'].memory_bytes, {})
+        self.assertEqual(profiles['store'].tma_ops[0].byte_source, 'override')
+        with self.assertRaisesRegex(ValueError, 'override'):
+            TmaKernelAnalysis.build(instructions, {0: 16})
+        with self.assertRaisesRegex(ValueError, 'override'):
+            TmaKernelAnalysis.build(instructions, {80: -1})
+        legacy = profiles['issue'].to_dict()
+        del legacy['tma_ops']
+        self.assertEqual(SpanWorkProfile.from_dict(legacy).tma_ops, ())
+
+        base = 1_800_000_000_000_000_000
+        spans = [MeasuredSpan(0, (0, 0, 0), 0, name, base + lo, base + hi, hi - lo, 0)
+                 for name, lo, hi in (('expect', 0, 20), ('issue', 20, 100))]
+        store = MeasuredSpan(1, (1, 0, 0), 3, 'store', base + 95, base + 101, 6, 0)
+        skipped = replace(store, name='epilogue', warp_in_cta=2)
+        for visits in (spans, [*spans, replace(spans[0], name='loop', end_ns=base + 100)]):
+            memory = summarize_launch_tma_memory({0: visits, 1: [store, skipped]}, profiles, bucket_ns=100)
+            self.assertEqual((memory['known_read_bytes'], memory['known_expect_tx_bytes']), (32768, 32768))
+            self.assertEqual(memory['known_write_bytes'], 16384)
+            self.assertEqual((memory['unknown_load_issues'], memory['unknown_store_issues']), (2, 1))
+            rows = {row['pc']: row for row in memory['rows']}
+            self.assertEqual((rows[80]['observed_hits'], rows[80]['conditional_hits'], rows[80]['total_bytes']),
+                             (2, 1, 16384))
+            self.assertEqual(memory['series']['timestamps_ns'], [base, base + 100])
+            self.assertEqual(sum(memory['series']['read_bytes_per_bin']), 32768)
+            self.assertEqual(sum(memory['series']['write_bytes_per_bin']), 16384)
+            self.assertEqual(memory['series']['write_gb_per_s'][1], memory['series']['write_bytes_per_bin'][1])
+        # A corroborating issue size cannot add the same bytes as the barrier a second time.
+        mixed = profile_sm90_span('mixed', instructions, 16, 64, tma_bytes_by_pc={32: 16384, 48: 16384})
+        self.assertEqual(mixed.memory_bytes, {'l2': 32768, 'smem': 32768})
+        self.assertEqual([op.logical_bytes for op in mixed.tma_ops], [32768, 16384, 16384])
+
+        load_sites = [{'site_id': 1, 'phase': 'start', 'name': 'loads', 'original_pc': 32},
+                      {'site_id': 2, 'phase': 'end', 'name': 'loads', 'original_pc': 64}]
+        issue_only = profile_site_pairs(instructions, load_sites, tma_bytes_by_pc={32: 16384, 48: 16384})['1:2']
+        self.assertEqual(issue_only.observed_memory_bytes, {'l2': 32768, 'smem': 32768})
+        self.assertFalse(any(op.supplemental_read for op in issue_only.tma_ops))
+
+    def test_site_pair_override_directions_and_read_ownership(self) -> None:
+        opcodes = ['UTMALDG.4D', 'UTMASTG.5D', 'UBLKCP.S.G', 'UBLKCP.G.S', 'UTMAREDG.4D', 'UBLKRED.G.S.ADD.F32.RN']
+        instructions = [make_inst(16 * i, op) for i, op in enumerate(opcodes)]
+        sites = [{'site_id': 1, 'name': 'copies', 'phase': 'start', 'original_pc': 0},
+                 {'site_id': 2, 'name': 'copies', 'phase': 'end', 'original_pc': 16 * len(opcodes)}]
+        overrides = {row.pc: 16 * (i + 1) for i, row in enumerate(instructions)}
+        pairs = profile_site_pairs(instructions, sites, tma_bytes_by_pc=overrides)
+        by_name = profile_site_ranges(instructions, sites, tma_bytes_by_pc=overrides)
+        self.assertEqual(pairs['1:2'], by_name['copies'])
+        self.assertEqual([op.direction for op in pairs['1:2'].tma_ops],
+                         ['read', 'write', 'read', 'write', 'write', 'write'])
+        visit = MeasuredSpan(7, (0, 0, 0), 0, 'copies', 0, 100, 100, 0, ring_wrapped=True, profile_key='1:2')
+        memory = summarize_launch_tma_memory({7: [visit]}, {}, profiles_by_site=pairs)
+        self.assertEqual(memory['known_read_bytes'], 64)
+        self.assertEqual(memory['known_write_bytes'], 272)
+        self.assertEqual(memory['logical_interfaces_gb_per_s']['smem'], {'read': 2.72, 'write': 0.64})
+        self.assertIn('ring_wrapped', memory['partial_observation_reasons'])
+
+    def test_common_grid_rounds_after_aggregation(self) -> None:
+        base = 10**18
+        series = compute_device_memory_series([(base, base + 2, 1, 0)] * 2 + [(base + 1, base + 2, 9000, 0)],
+                                               base, base + 2, bucket_ns=1, l2_ref_gb_per_s=7219,
+                                               partial_observation=True)
+        self.assertEqual(series['read_bytes_per_bin'], [1, 9001])
+        self.assertEqual(series['total_gb_per_s'], [1.0, 9001.0])
+        self.assertGreater(cast(list[float], series['l2_pct_of_ref'])[1], 100)
+        self.assertTrue(series['partial_observation'])
+
+    def test_phase_check_wait_and_async_load(self) -> None:
+        probe = make_inst(0, 'SYNCS.PHASECHK.TRANS64.TRYWAIT', writes=frozenset({'P1'}))
+        retry = replace(make_inst(16, 'BRA', flow='branch', predicate='!P1'), target=0)
+        for rows, label in (([probe], 'mbarrier_check'), ([probe, retry], 'sync_wait:mbarrier'),
+                            ([replace(probe, opcode='SYNCS.PHASECHK.TRANS64')], 'sync_wait:mbarrier')):
+            p = profile_sm90_span('probe', rows, 0, 32)
+            self.assertEqual(p.sync_opcodes, {rows[0].opcode: 1})
+            phases = diagnose_phases([MeasuredSpan(0, (0, 0, 0), 0, 'probe', 0, 100, 100, 0)],
+                                     {'probe': p}, DEFAULT_SM90_SPEC, 1000)
+            self.assertEqual(phases['probe']['diagnosis'], label)
+        mixed = profile_sm90_span('mixed', [make_inst(0, 'UTMALDG.4D'), replace(probe, pc=16),
+                                              make_inst(32, 'BAR.SYNC')], 0, 48)
+        self.assertEqual(mixed.confidence, 'async_unbounded')
+        self.assertIsNone(mixed.mbarrier_phase)
 
 
 class Sm90WorkMapperTests(unittest.TestCase):
@@ -286,7 +433,7 @@ class Sm90WorkMapperTests(unittest.TestCase):
             make_inst(0x30, 'SYNCS.PHASECHK.TRANS64', 'SYNCS.PHASECHK.TRANS64 P0, [UR4], R0'),
         ]
         prof_tma = profile_sm90_span('tma_2x', tma_rows, 0x10, 0x40, tma_tile_bytes=1024)
-        self.assertEqual(prof_tma.confidence, 'exact_bb')
+        self.assertEqual(prof_tma.confidence, 'async_unbounded')
         self.assertEqual(prof_tma.memory_bytes['smem'], 2048)
         self.assertEqual(prof_tma.memory_bytes['l2'], 2048)
 
@@ -566,7 +713,13 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
 
         # 2. Filtering --cta 0,0,0 with include_hw=True must still detect 2 concurrent CTAs from unfiltered headers!
         cta0_hw = collect_trace(scan, cta_filter=(0, 0, 0), include_hw=True)
-        rep = cast(dict[str, object], cast(dict[str, object], cta0_hw['hardware_analysis'])['representative_sm'])
+        hardware = cast(dict[str, object], cta0_hw['hardware_analysis'])
+        rep = cast(dict[str, object], hardware['representative_sm'])
+        self.assertIn('cta_filtered', cast(DeviceMemorySummary, hardware['device_memory'])['partial_observation_reasons'])
+        filtered = collect_trace(scan, sm_filter={5}, warp_filter={0}, include_hw=True)
+        filtered_hw = cast(dict[str, object], filtered['hardware_analysis'])
+        self.assertEqual(cast(DeviceMemorySummary, filtered_hw['device_memory'])['partial_observation_reasons'],
+                         ['sm_filtered', 'warp_filtered'])
         self.assertEqual(rep['max_concurrent_ctas'], 2)
         self.assertEqual(rep['subcore_mapping'], 'unmapped_multi_cta')
         self.assertTrue(rep['cta_filtered_demand_only'])
@@ -593,12 +746,14 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
                 {'site_id': 3, 'name': 'prod', 'phase': 'start'},
                 {'site_id': 4, 'name': 'prod', 'phase': 'end'},
             ]
+            producer = profile_sm90_span('prod', [make_inst(0x100, 'UTMASTG.5D')], 0x100, 0x110,
+                                         tma_bytes_by_pc={0x100: 16384})
             rep1['span_profiles'] = dict(span_profiles, prod=SpanWorkProfile(
                 name='prod', start_pc=0x100, end_pc=0x140, confidence='exact_bb',
-                instruction_count=8, unit_work={'tma': 2.0, 'scalar.udp': 600.0},
-                collective_work={}, collective_size=1, memory_bytes={},
+                instruction_count=8, unit_work={'tma': 1.0, 'scalar.udp': 600.0},
+                collective_work={}, collective_size=1, memory_bytes=producer.memory_bytes, tma_ops=producer.tma_ops,
                 critical_path_cycles=10.0, opex_stall_sum=10, sync_opcodes={'SYNCS': 1},
-                opcode_summary={'UTMALDG': 2}, latency_basis=DEFAULT_SM90_SPEC.latency_signature(),
+                opcode_summary={'UTMASTG': 1}, latency_basis=DEFAULT_SM90_SPEC.latency_signature(),
             ).to_dict())
             (root / 'trace.bin').write_bytes(bytes(buf1))
             (root / 'patched.json').write_text(json.dumps(rep1))
@@ -634,14 +789,19 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
 
             self.assertTrue(any('scalar.udp SMSP0 (%)' in name for name in track_names))
             self.assertFalse(any('tensor_core SMSP0 (%)' in name for name in track_names))
-            # Counter zero-reset must land at window_end_ns (3100), never extending past measured window!
-            self.assertEqual(max_counter_ts, 3100)
+            self.assertEqual(max_counter_ts, 5000)  # Device demand uses the captured launch lifetime.
+            self.assertIn('Device L2 Logical Write (GB/s)', track_names)
+            write_pftrace_from_dir(root, pf_path, hw_view=True, sm=5)
+            self.assertIn(b'Device L2 Logical Write (GB/s) [partial]', pf_path.read_bytes())
             self.assertTrue(any('straggler=W7 (+400ns)' in lbl for lbl in skew_labels))
 
             show_out = subprocess.run(
                 [sys.executable, '-m', 'aiket', 'show', str(root), '--hw'],
                 check=True, text=True, capture_output=True,
             ).stdout
+            self.assertIn('Memory & TMA Traffic Summary', show_out)
+            self.assertIn('prod/UTMASTG.5D', show_out)
+            self.assertIn('write 0.016 MB', show_out)
             self.assertIn('Worst straggler: work on SM 5 CTA [0, 0, 0] WG1 W7 (+400 ns)', show_out)
 
             # Passing --machine on a pre-decoded JSON must fail closed instead of silently ignoring it.
@@ -885,6 +1045,65 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
         q_unit, q_depths = series.shared_metrics['tensor_core_queue_depth']
         self.assertEqual(q_unit, 'ops')
         self.assertEqual(q_depths, (0,) * 3 + (1,) + (2,) * 5 + (1,) * 6 + (0,))
+
+    def test_tid_mask_single_lane_expect_tx_and_cold_mbarrier_retry(self) -> None:
+        # Mirrors CUTLASS/FA3 idiom: S2R SR_TID.X -> LOP3 & 0x7f -> ISETP.NE P3, R6, RZ -> @!P3 expect_tx(0x8000),
+        # across an out-of-line cold NANOSLEEP.SYNCS + PHASECHK retry block returning to the merge label.
+        insns = [
+            make_inst(0x00, 'S2R', 'S2R R0, SR_TID.X', writes=frozenset({'R0'})),
+            make_inst(0x10, 'LOP3.LUT', 'LOP3.LUT R6, R0, 0x7f, RZ, 0xc0, !PT', reads=frozenset({'R0'}), writes=frozenset({'R6'})),
+            # Wait span [0x20, 0x50): TRYWAIT -> ISETP -> @!P4 BRA cold (0x90)
+            make_inst(0x20, 'SYNCS.PHASECHK.TRANS64.TRYWAIT', 'SYNCS.PHASECHK.TRANS64.TRYWAIT P4, [R16+URZ+0x28840], R13',
+                      writes=frozenset({'P4'})),
+            make_inst(0x30, 'ISETP.NE.AND', 'ISETP.NE.AND P3, PT, R6, RZ, PT', reads=frozenset({'R6'}), writes=frozenset({'P3'})),
+            replace(make_inst(0x40, 'BRA', '@!P4 BRA 0x90', predicate='!P4', reads=frozenset({'P4'}), flow='branch'), target=0x90),
+            # Issue span [0x50, 0x80): merge point -> @!P3 expect_tx(32768) + UTMALDG
+            make_inst(0x50, 'IMAD.MOV.U32', '@!P3 IMAD.MOV.U32 R3, RZ, RZ, 0x8000', predicate='!P3', reads=frozenset({'P3'}), writes=frozenset({'R3'})),
+            make_inst(0x60, 'SYNCS.ARRIVE.TRANS64', '@!P3 SYNCS.ARRIVE.TRANS64 RZ, [R16+URZ+0x28830], R3',
+                      predicate='!P3', reads=frozenset({'P3', 'R16', 'R3'})),
+            make_inst(0x70, 'UTMALDG.4D', 'UTMALDG.4D [UR16], [UR26], desc[UR34]'),
+            make_inst(0x80, 'EXIT', 'EXIT', flow='exit'),
+            # Out-of-line cold retry block [0x90, 0xd0) looping back to 0x90 and exiting to 0x50!
+            make_inst(0x90, 'SYNCS.PHASECHK.TRANS64.TRYWAIT', 'SYNCS.PHASECHK.TRANS64.TRYWAIT P4, [R16+URZ+0x28840], R13',
+                      writes=frozenset({'P4'})),
+            make_inst(0xa0, 'NANOSLEEP.SYNCS', '@!P4 NANOSLEEP.SYNCS 0x989680', predicate='!P4', reads=frozenset({'P4'})),
+            replace(make_inst(0xb0, 'BRA', '@!P4 BRA 0x90', predicate='!P4', reads=frozenset({'P4'}), flow='branch'), target=0x90),
+            replace(make_inst(0xc0, 'BRA', 'BRA 0x50', flow='branch'), target=0x50),
+        ]
+        wait_prof = profile_sm90_span('tma_wait', insns, 0x20, 0x50)
+        self.assertEqual(wait_prof.mbarrier_phase, 'sync_wait:mbarrier')
+
+        issue_prof = profile_sm90_span('tma_issue', insns, 0x50, 0x80)
+        exp_op = next(op for op in issue_prof.tma_ops if op.kind == 'expect_tx')
+        self.assertEqual(exp_op.logical_bytes, 32768)
+        self.assertEqual(exp_op.guard_status, 'tid_single_lane')
+        self.assertEqual(exp_op.tid_mask_match, (0x7f, 0))
+        # Round-trip JSON preserves tid_mask_match cleanly.
+        roundtrip = SpanWorkProfile.from_dict(issue_prof.to_dict())
+        rt_op = next(op for op in roundtrip.tma_ops if op.kind == 'expect_tx')
+        self.assertEqual(rt_op.tid_mask_match, (0x7f, 0))
+        # Warp 0 executes 1 lane (32768 B); Warp 1 executes 0 lanes (0 B); 2D CTA falls back to None (unknown).
+        self.assertEqual(rt_op.observed_bytes_for_warp(0, block_is_1d=True), 32768)
+        self.assertEqual(rt_op.observed_bytes_for_warp(1, block_is_1d=True), 0)
+        self.assertEqual(rt_op.observed_bytes_for_warp(4, block_is_1d=True), 32768)
+        self.assertIsNone(rt_op.observed_bytes_for_warp(0, block_is_1d=False))
+
+        profs = {'tma_wait': wait_prof, 'tma_issue': issue_prof}
+        spans = [
+            MeasuredSpan(0, (0, 0, 0), 0, 'tma_wait', 1000, 1800, 800, 0),
+            MeasuredSpan(0, (0, 0, 0), 0, 'tma_issue', 1800, 1900, 100, 0),
+            MeasuredSpan(0, (0, 0, 0), 1, 'tma_issue', 1800, 1900, 100, 0),
+        ]
+        hw_1d = analyze_hardware_trace(spans, profs, clock_mhz=1000.0, block_is_1d=True)
+        mem_1d = cast(dict[str, object], hw_1d['device_memory'])
+        self.assertEqual(mem_1d['known_read_bytes'], 32768)
+        self.assertEqual(mem_1d['known_expect_tx_bytes'], 32768)
+        phases = cast(dict[str, dict[str, object]], hw_1d['phases'])
+        self.assertEqual(phases['tma_wait']['diagnosis'], 'sync_wait:mbarrier')
+
+        hw_2d = analyze_hardware_trace(spans, profs, clock_mhz=1000.0, block_is_1d=False)
+        mem_2d = cast(dict[str, object], hw_2d['device_memory'])
+        self.assertEqual(mem_2d['known_read_bytes'], 0)
 
 
 if __name__ == '__main__':

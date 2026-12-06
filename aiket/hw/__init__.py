@@ -1,5 +1,6 @@
 """Hardware-unit modeling, 4-SMSP pressure analysis, and WG skew diagnostics."""
-from .analyze import analyze_hardware_trace, compute_wg_phase_skew, summarize_sm_pressure
+from .analyze import (analyze_hardware_trace, compute_device_memory_series, compute_wg_phase_skew,
+                      summarize_launch_tma_memory, summarize_sm_pressure)
 from .sm90_work import profile_site_pairs, profile_site_ranges, profile_sm90_span
 from .spec import (
     DEFAULT_SM90_SPEC,
@@ -9,6 +10,7 @@ from .spec import (
     MemoryTier,
     SM90_H100_SXM5,
     SpanWorkProfile,
+    TmaOpRecord,
     load_machine_spec,
 )
 
@@ -20,7 +22,10 @@ __all__ = [
     'MemoryTier',
     'SM90_H100_SXM5',
     'SpanWorkProfile',
+    'TmaOpRecord',
     'analyze_hardware_trace',
+    'compute_device_memory_series',
+    'summarize_launch_tma_memory',
     'compute_wg_phase_skew',
     'load_machine_spec',
     'profile_site_pairs',

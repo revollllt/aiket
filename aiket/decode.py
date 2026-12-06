@@ -336,6 +336,16 @@ class StandaloneScan:
         return peaks
 
 
+def memory_observation_reasons(
+    cta: Dimensions | None, sms: set[int] | None, warps: set[int] | None,
+    wrapped: int, overflow: int, unmatched: int,
+) -> list[str]:
+    return [reason for reason, active in (
+        ('cta_filtered', cta is not None), ('sm_filtered', sms is not None), ('warp_filtered', warps is not None),
+        ('ring_wrapped', wrapped > 0), ('overflow', overflow > 0), ('unmatched_events', unmatched > 0),
+    ) if active]
+
+
 def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_events: bool = False,
                   cta_filter: Dimensions | None = None, sm_filter: set[int] | None = None,
                   warp_filter: set[int] | None = None, top_k: int = 10,
@@ -481,9 +491,13 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
             clock_mhz=scan.mhz,
             representative_sm=median_sm,
             cta_filtered=cta_filter is not None,
+            partial_observation_reasons=memory_observation_reasons(cta_filter, sm_filter, warp_filter,
+                                                                   wrapped, overflow, unmatched),
+            memory_window=(earliest, latest) if earliest is not None and latest is not None else None,
             sm_concurrent_ctas=scan.sm_max_concurrent_ctas(),
             trace_arch=scan.arch,
             profiles_by_site=scan.span_profiles_by_site,
+            block_is_1d=(scan.block[1] == 1 and scan.block[2] == 1),
         )
     else:
         pass

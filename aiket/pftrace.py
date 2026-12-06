@@ -8,11 +8,12 @@ import gzip
 from io import BufferedWriter
 from itertools import count
 from pathlib import Path
+import struct
 from typing import BinaryIO, cast
 
 from .decode import (Buffer, Capture, Dimensions, Interval, StandaloneScan, captures_from_dir, dimensions,
-                     summarize_captures)
-from .hw.analyze import IMBALANCE_EXPAND_THRESHOLD, compute_sm_pressure_series, compute_wg_phase_skew
+                     memory_observation_reasons, summarize_captures)
+from .hw.analyze import IMBALANCE_EXPAND_THRESHOLD, compute_sm_pressure_series, compute_wg_phase_skew, summarize_launch_tma_memory
 from .hw.spec import DEFAULT_SM90_SPEC, MachineSpec, MeasuredSpan
 
 
@@ -82,8 +83,9 @@ class TrackWriter:
         counter_meta = message(6, unit_name.encode())
         self.descriptor(uuid, name, uint(5, parent_uuid) + message(8, counter_meta))
 
-    def counter_event(self, uuid: int, timestamp: int, value: int) -> None:
-        body = uint(9, 4) + uint(11, uuid) + uint(30, max(0, value))
+    def counter_event(self, uuid: int, timestamp: int, value: int | float) -> None:
+        counter = varint(44 << 3 | 1) + struct.pack('<d', value) if isinstance(value, float) else uint(30, max(0, value))
+        body = uint(9, 4) + uint(11, uuid) + counter
         self.packet(uint(8, timestamp) + uint(13, 2) + message(11, body))
         self.event_count += 1
 
@@ -165,10 +167,21 @@ class TrackWriter:
              machine_spec: MachineSpec | None = None, expand_smsp: bool = False) -> None:
         self.begin_rank([name for site in scan.sites.values() for name in (site.name, site.range_name)], rank)
         spans_by_sm: dict[int, list[MeasuredSpan]] = defaultdict(list)
+        window_start: int | None = None
+        window_end: int | None = None
+        wrapped = overflow = unmatched = 0
         for warp in scan.warps(cta, sms, warps, marks_only=True):
             self.warp(warp.sm, warp.cta, warp.local, (warp.entry, warp.exit) if warp.exit else None, warp.ranges,
                       [(e.timestamp, scan.sites[e.site_id].name, e.payload) for e in warp.events], offset)
             if hw_view:
+                wrapped += warp.wrapped
+                overflow += warp.overflow
+                unmatched += warp.unmatched
+                if warp.first_ns is not None and warp.last_ns is not None:
+                    window_start = min(window_start, warp.first_ns) if window_start is not None else warp.first_ns
+                    window_end = max(window_end, warp.last_ns) if window_end is not None else warp.last_ns
+                else:
+                    pass
                 for interval in warp.ranges:
                     prof_key = (
                         f'{interval.start_site_id}:{interval.end_site_id}'
@@ -198,6 +211,27 @@ class TrackWriter:
                 )
             else:
                 pass
+            block_is_1d = scan.block[1] == 1 and scan.block[2] == 1
+            memory = summarize_launch_tma_memory(
+                spans_by_sm, scan.span_profiles, spec, profiles_by_site=scan.span_profiles_by_site,
+                window=(window_start, window_end) if window_start is not None and window_end is not None else None,
+                partial_observation_reasons=memory_observation_reasons(cta, sms, warps, wrapped, overflow, unmatched),
+                block_is_1d=block_is_1d,
+            )
+            if memory['rows']:
+                series = memory['series']
+                device_id = next(self.uuids)
+                device_name = 'Device TMA demand' if rank is None else f'Rank {rank} Device TMA demand'
+                self.descriptor(device_id, device_name, b'')
+                suffix = ' [partial]' if series['partial_observation'] else ''
+                for label, rates in (('Read', series['read_gb_per_s']), ('Write', series['write_gb_per_s'])):
+                    track = next(self.uuids)
+                    self.counter_descriptor(track, f'Device L2 Logical {label} (GB/s){suffix}', device_id, 'GB/s')
+                    for timestamp, rate in zip(series['timestamps_ns'], rates):
+                        self.counter_event(track, timestamp + offset, rate)
+                    self.counter_event(track, series['window_end_ns'] + offset, 0.0)
+            else:
+                pass
             self._emit_hw_tracks(
                 spans_by_sm, scan, spec, offset,
                 expand_smsp=expand_smsp,
@@ -222,6 +256,7 @@ class TrackWriter:
                 sm, sm_spans, scan.span_profiles, spec, clock_mhz=scan.mhz,
                 unfiltered_max_concurrent_ctas=sm_concurrent_ctas.get(sm),
                 profiles_by_site=scan.span_profiles_by_site,
+                block_is_1d=(scan.block[1] == 1 and scan.block[2] == 1),
             )
             skew = compute_wg_phase_skew(sm_spans, clock_mhz=scan.mhz, top_k=64)
             top_skews = cast(list[dict[str, object]], skew['top_stragglers'])

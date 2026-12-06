@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 import statistics
-from typing import cast
+from typing import TypedDict, cast
 
 from .spec import DEFAULT_SM90_SPEC, MachineSpec, MeasuredSpan, SpanWorkProfile
 
@@ -556,6 +556,7 @@ def summarize_sm_pressure(
     cta_filtered: bool = False,
     unfiltered_max_concurrent_ctas: int | None = None,
     profiles_by_site: Mapping[str, SpanWorkProfile] | None = None,
+    block_is_1d: bool = True,
 ) -> dict[str, object]:
     """Compute per-SMSP and SM-shared service demand & capacity pressure for one physical SM."""
     if not spans:
@@ -647,7 +648,7 @@ def summarize_sm_pressure(
                 wait_ends[issue, unit_name] = span.end_ns
                 del pending_issues[key]
         sc = subcore_map[(span.cta, span.warp_in_cta)] if subcore_map is not None else None
-        for unit_name, work in profile.unit_work.items():
+        for unit_name, work in profile.observed_unit_work.items():
             sm_total_work[unit_name] += work
             if unit_name in spec.units:
                 unit = spec.units[unit_name]
@@ -663,7 +664,7 @@ def summarize_sm_pressure(
                     pass
             else:
                 continue
-        for tier_name, nbytes in profile.memory_bytes.items():
+        for tier_name, nbytes in profile.observed_memory_bytes_for_warp(span.warp_in_cta, block_is_1d=block_is_1d).items():
             sm_mem_bytes[tier_name] += float(nbytes)
 
     logical_collectives, partial_collective_groups = deduplicate_collective_spans(
@@ -855,6 +856,7 @@ def compute_sm_pressure_series(
     max_buckets: int = 240,
     unfiltered_max_concurrent_ctas: int | None = None,
     profiles_by_site: Mapping[str, SpanWorkProfile] | None = None,
+    block_is_1d: bool = True,
 ) -> SmPressureSeries:
     """Compute time-windowed SMSP avg/max and SM-shared pressure counters for Perfetto."""
     if not spans:
@@ -944,7 +946,7 @@ def compute_sm_pressure_series(
         else:
             weights = distribute_range(span.start_ns, span.end_ns)
             sc = subcore_map[(span.cta, span.warp_in_cta)] if subcore_map is not None else None
-        for unit_name, work in profile.unit_work.items():
+        for unit_name, work in profile.observed_unit_work.items():
             if unit_name not in spec.units:
                 continue
             elif spec.units[unit_name].execution_model == 'queued_fifo':
@@ -968,7 +970,7 @@ def compute_sm_pressure_series(
                         subcore_acc[unit_name][sc][b] += work * frac
                     else:
                         pass
-        for tier_name, nbytes in profile.memory_bytes.items():
+        for tier_name, nbytes in profile.observed_memory_bytes_for_warp(span.warp_in_cta, block_is_1d=block_is_1d).items():
             if tier_name in mem_acc:
                 for b, frac in weights:
                     mem_acc[tier_name][b] += nbytes * frac
@@ -1162,10 +1164,15 @@ def _diagnose_one_phase(
 
     bw_cycles: dict[str, float] = {}
     bw_regimes: dict[str, str] = {}
-    for tier_name, nbytes in profile.memory_bytes.items():
+    synchronous_bw_cycles: dict[str, float] = {}
+    tma_bytes = sum(op.observed_bytes or 0 for op in profile.tma_ops if op.direction != 'none' and not op.supplemental_read)
+    for tier_name, nbytes in profile.observed_memory_bytes.items():
         if tier_name in spec.memory_tiers and nbytes > 0:
             bw_cycles[tier_name] = spec.tier_cycles(tier_name, float(nbytes), clock_mhz=clock_mhz)
             bw_regimes[tier_name] = spec.memory_tiers[tier_name].sharing_regime()
+            # TMA demand can extend beyond the observation; it cannot set an issue span's time floor.
+            synchronous_bytes = nbytes - tma_bytes if tier_name in ('smem', 'l2') else nbytes
+            synchronous_bw_cycles[tier_name] = spec.tier_cycles(tier_name, synchronous_bytes, clock_mhz=clock_mhz)
         else:
             continue
 
@@ -1173,7 +1180,7 @@ def _diagnose_one_phase(
     lat_stale = bool(profile.latency_basis) and dict(profile.latency_basis) != dict(spec_lat_sig)
     crit_lat_usable = 0.0 if lat_stale else profile.critical_path_cycles
     dom_unit, max_tput = max(tput_cycles.items(), key=lambda kv: kv[1]) if tput_cycles else ('none', 0.0)
-    dom_tier, max_bw = max(bw_cycles.items(), key=lambda kv: kv[1]) if bw_cycles else ('none', 0.0)
+    dom_tier, max_bw = max(synchronous_bw_cycles.items(), key=lambda kv: kv[1], default=('none', 0.0))
     model_floor = max(max_tput, max_bw, crit_lat_usable)
     residual = max(0.0, float(measured_p50) - model_floor) if measured_p50 > 0 else 0.0
     notes = list(profile.notes)
@@ -1189,6 +1196,8 @@ def _diagnose_one_phase(
         diagnosis = f'below_physical_floor:{dom_unit}'
     elif measured_p50 <= 0:
         diagnosis = 'static_only_no_samples'
+    elif profile.mbarrier_phase is not None:
+        diagnosis = profile.mbarrier_phase
     elif profile.confidence == 'async_unbounded' and max_tput > measured_p50:
         diagnosis = f'async_in_flight:{dom_unit}'
         notes.append('async service extends past end_pc; the span measures issue or a partial wait before full drain')
@@ -1310,6 +1319,223 @@ def diagnose_phases(
     return result
 
 
+class DeviceMemorySeries(TypedDict):
+    timestamps_ns: list[int]
+    window_end_ns: int
+    bucket_ns: int
+    read_bytes_per_bin: list[int]
+    write_bytes_per_bin: list[int]
+    read_gb_per_s: list[float]
+    write_gb_per_s: list[float]
+    total_gb_per_s: list[float]
+    l2_pct_of_ref: list[float] | None
+    partial_observation: bool
+
+
+def compute_device_memory_series(
+    intervals: Sequence[tuple[int, int, int, int]],
+    window_start_ns: int,
+    window_end_ns: int,
+    *,
+    l2_ref_gb_per_s: float | None,
+    bucket_ns: int | None = None,
+    partial_observation: bool = False,
+) -> DeviceMemorySeries:
+    """Distribute (start, end, read bytes, write bytes) on one device globaltimer grid."""
+    duration = window_end_ns - window_start_ns
+    width = max(100, (duration + 239) // 240) if bucket_ns is None else bucket_ns
+    if width <= 0 or duration < 0:
+        raise ValueError('Expected a positive bucket width and an ordered device window')
+    else:
+        bins = max(1, (duration + width - 1) // width) if intervals or duration else 0
+    # Accumulate whole bytes exactly, and round fractional demand only after summing all SMs.
+    whole = [[0] * bins for _ in range(2)]
+    fractions = [[0.0] * bins for _ in range(2)]
+    totals = [0, 0]
+    for start, end, read_bytes, write_bytes in intervals:
+        if not window_start_ns <= start <= end <= window_end_ns:
+            raise ValueError('Memory interval outside the common device window')
+        else:
+            lo, hi = start - window_start_ns, end - window_start_ns
+        first = min(lo // width, bins - 1)
+        last = max(first, (hi - 1) // width)
+        for direction, byte_count in enumerate((read_bytes, write_bytes)):
+            if not byte_count:
+                continue
+            else:
+                totals[direction] += byte_count
+            if hi == lo:
+                whole[direction][first] += byte_count
+                continue
+            else:
+                for index in range(first, last + 1):
+                    overlap = min(hi, (index + 1) * width) - max(lo, index * width)
+                    integer, remainder = divmod(byte_count * overlap, hi - lo)
+                    whole[direction][index] += integer
+                    fractions[direction][index] += remainder / (hi - lo)
+
+    rates: list[list[float]] = []
+    for counts, residuals, total in zip(whole, fractions, totals):
+        for index, residual in enumerate(residuals):
+            counts[index] += int(residual)
+        remaining = total - sum(counts)
+        order = sorted(range(bins), key=lambda i: residuals[i] % 1, reverse=True)
+        for index in order[:remaining]:
+            counts[index] += 1
+        rates.append([count / min(width, duration - i * width) if duration else 0.0
+                      for i, count in enumerate(counts)])
+    total_rates = [read + write for read, write in zip(*rates)]
+    return DeviceMemorySeries(
+        timestamps_ns=[window_start_ns + i * width for i in range(bins)],
+        window_end_ns=window_end_ns, bucket_ns=width,
+        read_bytes_per_bin=whole[0], write_bytes_per_bin=whole[1],
+        read_gb_per_s=rates[0], write_gb_per_s=rates[1], total_gb_per_s=total_rates,
+        l2_pct_of_ref=[100 * rate / l2_ref_gb_per_s for rate in total_rates] if l2_ref_gb_per_s else None,
+        partial_observation=partial_observation,
+    )
+
+
+class TmaTrafficRow(TypedDict):
+    pc: int
+    phase_name: str
+    kind: str
+    opcode: str
+    direction: str
+    guard_status: str
+    byte_source: str
+    observed_hits: int
+    conditional_hits: int
+    supplemental_read: bool
+    bytes_per_hit: int | None
+    total_bytes: int
+    unknown_hits: int
+
+
+class DeviceMemorySummary(TypedDict):
+    rows: list[TmaTrafficRow]
+    known_read_bytes: int
+    known_write_bytes: int
+    known_expect_tx_bytes: int
+    logical_interfaces_gb_per_s: dict[str, dict[str, float]]
+    unknown_load_issues: int
+    unknown_store_issues: int
+    window_ns: int
+    read_gb_per_s: float
+    write_gb_per_s: float
+    l2_ref_gb_per_s: float | None
+    partial_observation_reasons: list[str]
+    series: DeviceMemorySeries
+
+
+def summarize_launch_tma_memory(
+    spans_by_sm: Mapping[int, Sequence[MeasuredSpan]],
+    profiles: Mapping[str, SpanWorkProfile],
+    spec: MachineSpec = DEFAULT_SM90_SPEC,
+    *,
+    profiles_by_site: Mapping[str, SpanWorkProfile] | None = None,
+    window: tuple[int, int] | None = None,
+    partial_observation_reasons: Sequence[str] = (),
+    bucket_ns: int | None = None,
+    block_is_1d: bool = True,
+) -> DeviceMemorySummary:
+    """Aggregate logical TMA demand. Hits count observed enclosing span visits."""
+    reasons = set(partial_observation_reasons)
+    rows: dict[int, TmaTrafficRow] = {}
+    phase_names: dict[int, set[str]] = defaultdict(set)
+    intervals: list[tuple[int, int, int, int]] = []
+    total_expect = total_read = total_write = unknown_loads = unknown_stores = 0
+    lo: int | None = None
+    hi: int | None = None
+    for spans in spans_by_sm.values():
+        if not spans:
+            continue
+        else:
+            start = min(span.start_ns for span in spans)
+            end = max(span.end_ns for span in spans)
+            lo = min(lo, start) if lo is not None else start
+            hi = max(hi, end) if hi is not None else end
+        reasons.update('ring_wrapped' for span in spans if span.ring_wrapped)
+        exclusive, status, _, _ = filter_exclusive_sm_spans(spans, profiles, profiles_by_site=profiles_by_site)
+        if status != 'ok':
+            reasons.add(status)
+        else:
+            pass
+        for span in exclusive:
+            profile = resolve_span_profile(span, profiles, profiles_by_site)
+            if profile is None:
+                reasons.add('unprofiled_span')
+                continue
+            elif not profile.tma_ops:
+                if profile.unit_work.get('tma'):
+                    reasons.add('legacy_tma_profile')
+                else:
+                    pass
+                continue
+            else:
+                read_bytes = write_bytes = 0
+            for op in profile.tma_ops:
+                if op.pc not in rows:
+                    rows[op.pc] = TmaTrafficRow(
+                        pc=op.pc, phase_name=span.name, kind=op.kind, opcode=op.opcode,
+                        direction=op.direction, guard_status=op.guard_status, byte_source=op.byte_source,
+                        bytes_per_hit=op.logical_bytes, observed_hits=0, conditional_hits=0,
+                        supplemental_read=op.supplemental_read, total_bytes=0, unknown_hits=0,
+                    )
+                else:
+                    pass
+                row = rows[op.pc]
+                phase_names[op.pc].add(span.name)
+                row['observed_hits'] += 1
+                amount = op.observed_bytes_for_warp(span.warp_in_cta, block_is_1d=block_is_1d)
+                is_conditional = (
+                    not op.path_required
+                    or op.guard_status == 'predicated_unknown'
+                    or (op.guard_status == 'tid_single_lane' and op.tid_mask_match is not None
+                        and op.tid_mask_match[0] > 0x1f and not block_is_1d)
+                )
+                row['conditional_hits'] += int(is_conditional)
+                if amount is None:
+                    row['unknown_hits'] += 1
+                    unknown_loads += int(op.kind != 'expect_tx' and op.direction == 'read')
+                    unknown_stores += int(op.kind != 'expect_tx' and op.direction == 'write')
+                    continue
+                else:
+                    row['total_bytes'] += amount
+                if op.supplemental_read:
+                    continue
+                elif op.direction == 'read':
+                    read_bytes += amount
+                    total_expect += amount if op.kind == 'expect_tx' else 0
+                elif op.direction == 'write':
+                    write_bytes += amount
+                else:
+                    continue
+            if read_bytes or write_bytes:
+                intervals.append((span.start_ns, span.end_ns, read_bytes, write_bytes))
+                total_read += read_bytes
+                total_write += write_bytes
+            else:
+                continue
+    for pc, row in rows.items():
+        row['phase_name'] = ', '.join(sorted(phase_names[pc]))
+    window_start, window_end = window if window is not None else (lo or 0, hi or 0)
+    duration = window_end - window_start
+    l2 = spec.memory_tiers.get('l2')
+    reference = l2.bw_gb_per_s_total if l2 is not None else None
+    series = compute_device_memory_series(intervals, window_start, window_end, bucket_ns=bucket_ns,
+                                          l2_ref_gb_per_s=reference, partial_observation=bool(reasons))
+    read_rate = total_read / duration if duration else 0.0
+    write_rate = total_write / duration if duration else 0.0
+    return DeviceMemorySummary(
+        logical_interfaces_gb_per_s={'l2': {'read': read_rate, 'write': write_rate},
+                                     'smem': {'read': write_rate, 'write': read_rate}},
+        rows=[rows[pc] for pc in sorted(rows)], known_read_bytes=total_read, known_write_bytes=total_write,
+        known_expect_tx_bytes=total_expect, unknown_load_issues=unknown_loads, unknown_store_issues=unknown_stores,
+        window_ns=duration, read_gb_per_s=read_rate, write_gb_per_s=write_rate, l2_ref_gb_per_s=reference,
+        partial_observation_reasons=sorted(reasons), series=series,
+    )
+
+
 def analyze_hardware_trace(
     spans: Sequence[MeasuredSpan],
     profiles: Mapping[str, SpanWorkProfile],
@@ -1319,9 +1545,12 @@ def analyze_hardware_trace(
     group_size: int = 4,
     representative_sm: int | None = None,
     cta_filtered: bool = False,
+    partial_observation_reasons: Sequence[str] = (),
+    memory_window: tuple[int, int] | None = None,
     sm_concurrent_ctas: Mapping[int, int] | None = None,
     trace_arch: int | None = None,
     profiles_by_site: Mapping[str, SpanWorkProfile] | None = None,
+    block_is_1d: bool = True,
 ) -> dict[str, object]:
     """Run Layer 1 hardware-unit analysis: WG skew, 4-SMSP pressure, and phase diagnosis."""
     if trace_arch is not None and trace_arch != spec.arch:
@@ -1348,7 +1577,7 @@ def analyze_hardware_trace(
         rep_summary = summarize_sm_pressure(
             rep_sm, by_sm[rep_sm], profiles, spec, clock_mhz=clock_mhz,
             cta_filtered=cta_filtered, unfiltered_max_concurrent_ctas=rep_conc,
-            profiles_by_site=profiles_by_site,
+            profiles_by_site=profiles_by_site, block_is_1d=block_is_1d,
         )
         per_sm_max_pressure: dict[str, list[float]] = defaultdict(list)
         per_sm_avg_pressure: dict[str, list[float]] = defaultdict(list)
@@ -1357,7 +1586,7 @@ def analyze_hardware_trace(
             sm_sum = rep_summary if sm_id == rep_sm else summarize_sm_pressure(
                 sm_id, sm_spans, profiles, spec, clock_mhz=clock_mhz,
                 cta_filtered=cta_filtered, unfiltered_max_concurrent_ctas=unfilt_conc,
-                profiles_by_site=profiles_by_site,
+                profiles_by_site=profiles_by_site, block_is_1d=block_is_1d,
             )
             sm_units = sm_sum['units']
             if isinstance(sm_units, Mapping):
@@ -1402,5 +1631,10 @@ def analyze_hardware_trace(
         'wg_phase_skew': wg_skew,
         'representative_sm': rep_summary,
         'device_unit_pressure': device_unit_pressure,
+        'device_memory': summarize_launch_tma_memory(
+            by_sm, profiles, spec, profiles_by_site=profiles_by_site, window=memory_window,
+            partial_observation_reasons=tuple(partial_observation_reasons) + (('cta_filtered',) if cta_filtered else ()),
+            block_is_1d=block_is_1d,
+        ),
         'phases': phase_diag,
     }
