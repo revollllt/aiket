@@ -26,11 +26,11 @@ from aiket.hw import (
     profile_sm90_span,
     summarize_sm_pressure,
 )
-from aiket.hw.analyze import compute_sm_pressure_series
+from aiket.hw.analyze import compute_sm_pressure_series, deduplicate_collective_spans
 from aiket.isa import Control, Instruction
 from aiket.isa.emit import SR_VIRTID, encode_lea_rr, encode_lop3_and_imm, encode_s2r
 from aiket.pftrace import write_pftrace_from_dir
-from aiket.show import load_decoded_or_raw
+from aiket.show import format_hardware_summary, load_decoded_or_raw
 from aiket.standalone import _build_init_words
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -182,6 +182,42 @@ class MachineSpecAndCalibrationTests(unittest.TestCase):
 
 
 class Sm90WorkMapperTests(unittest.TestCase):
+    def test_committed_issue_and_predicated_epilogue_with_full_drain(self) -> None:
+        opcode = 'HGMMA.64x128x16.F32.BF16'
+        mma = f'{opcode} R0, R8, gdesc[UR6], R0'
+        issues = [
+            make_inst(16 * i, opcode, mma + (', gsb0' if i == 7 else ''), writes=frozenset({'R0'}))
+            for i in range(8)
+        ]
+        issue = profile_sm90_span('qk', issues, 0, 128)
+        self.assertEqual(issue.confidence, 'async_unbounded')
+        self.assertEqual(issue.collective_completion, {'tensor_core': 'committed'})
+        self.assertEqual(issue.collective_work['tensor_core'], 8 * 262144)
+        phase = analyze_hardware_trace(
+            [MeasuredSpan(0, (0, 0, 0), w, 'qk', 0, 150, 150, 0) for w in range(4)],
+            {'qk': issue}, clock_mhz=1000.0,
+        )
+        diagnosis = cast(dict[str, dict[str, object]], phase['phases'])['qk']
+        self.assertEqual(diagnosis['diagnosis'], 'async_in_flight:tensor_core')
+        self.assertIn('past end_pc', ' '.join(cast(list[str], diagnosis['notes'])))
+
+        mixed = [
+            issues[0],
+            make_inst(16, 'MUFU.LG2', '@P1 MUFU.LG2 R2, R3', predicate='P1'),
+            make_inst(32, 'MUFU.RCP', '@P2 MUFU.RCP R4, R5', predicate='P2'),
+            *(replace(inst, pc=inst.pc + 32) for inst in issues[1:]),
+            make_inst(160, 'WARPGROUP.DEPBAR.LE', 'WARPGROUP.DEPBAR.LE gsb0, 0x0'),
+        ]
+        epilogue = profile_sm90_span('epilogue', mixed, 0, 176)
+        self.assertEqual(epilogue.confidence, 'predicated')
+        self.assertEqual(epilogue.unit_work['sfu'], 2)
+        self.assertEqual(epilogue.collective_work, issue.collective_work)
+        self.assertEqual(SpanWorkProfile.from_dict(epilogue.to_dict()).collective_completion, {'tensor_core': 'drained'})
+        # wait_group 0 cannot drain an open group, even when its register effects are empty.
+        open_group = profile_sm90_span('uncommitted', [make_inst(0, opcode, mma), mixed[-1]], 0, 176)
+        self.assertEqual(open_group.confidence, 'async_unbounded')
+        self.assertEqual(open_group.collective_completion, {})
+
     def test_pipelined_wgmma_accumulators_and_commit_sentinel(self) -> None:
         # Four back-to-back HGMMAs reusing R0..R3 must pipeline at 64 cyc spacing, NOT serialize at 4*128 cyc!
         acc = frozenset({'R0', 'R1', 'R2', 'R3'})
@@ -393,6 +429,12 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
         self.assertEqual(skew_phase['max_end_skew_ns'], 0)
         self.assertGreater(int(cast(int, skew_phase['unaligned_instances'])), 0)
         self.assertGreater(int(cast(int, skew_phase['ring_wrapped_groups'])), 0)
+
+        # One complete visit followed by one missing warp, despite four warps in the alignment map.
+        visits = spans_disjoint + [replace(s, start_ns=1200, end_ns=1300) for s in spans_disjoint[:3]]
+        ops, partial = deduplicate_collective_spans(visits, wgmma_prof)
+        self.assertEqual(len(ops), 2)
+        self.assertEqual(partial, 1)
 
     def test_nested_and_crossing_ranges_prevent_double_counting(self) -> None:
         # Outer [0x100, 0x200) has 4 MUFUs; inner [0x120, 0x160) has 2 MUFUs -> SM must charge 4 (NOT 6!).
@@ -738,6 +780,63 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
             ]
             self.assertTrue(any('verified_hw_slot' in name for name in td_names))
 
+    def test_collective_fifo_completion_requires_a_full_wait_from_the_issuing_wg(self) -> None:
+        issue = replace(
+            self._fa3_profiles()['qk_pv_wgmma'], confidence='async_unbounded',
+            collective_work={'tensor_core': 8 * 262144.0}, collective_completion={'tensor_core': 'committed'},
+        )
+        # FIFO gives WG2 [0, 512) and WG1 [512, 1024). WG1 can actually finish first.
+        issues = [
+            MeasuredSpan(0, (0, 0, 0), warp, issue.name, start, end, end - start, 0)
+            for warps, start, end in ((range(8, 12), 0, 1050), (range(4, 8), 25, 555))
+            for warp in warps
+        ]
+        drain = make_inst(0x400, 'WARPGROUP.DEPBAR.LE', 'WARPGROUP.DEPBAR.LE gsb0, 0x0')
+        wait = profile_sm90_span('wait', [drain], drain.pc, drain.pc + 16)
+        wait_one = profile_sm90_span('wait', [replace(drain, text='WARPGROUP.DEPBAR.LE gsb0, 0x1')], 0x400, 0x410)
+        guarded = profile_sm90_span('wait', [replace(drain, predicate='P1')], 0x400, 0x410)
+        legacy = wait.to_dict()
+        del legacy['collective_completion']
+        waits = [
+            MeasuredSpan(0, (0, 0, 0), warp, 'wait', 580, 620 + (warp - 4) * 10, 40 + (warp - 4) * 10, 0)
+            for warp in range(4, 8)
+        ]
+        next_issue = [replace(span, start_ns=556, end_ns=570, cycles=14, payload=1) for span in issues[4:]]
+
+        for label, profile, following, overrun_ns in (
+            ('full drain', wait, waits, 374.0),
+            ('wait one', wait_one, waits, 0.0),
+            ('predicated wait zero', guarded, waits, 0.0),
+            ('operand absent in old profile', SpanWorkProfile.from_dict(legacy), waits, 0.0),
+            ('other WG', wait, [replace(s, warp_in_cta=s.warp_in_cta + 8) for s in waits], 0.0),
+            ('other CTA', wait, [replace(s, cta=(1, 0, 0)) for s in waits], 0.0),
+            ('partial wait group', wait, waits[:-1], 0.0),
+            ('50 ns tolerance', wait, [replace(s, end_ns=s.end_ns + 324) for s in waits], 0.0),
+            ('only the latest issue', wait, next_issue + waits, 886.0),
+        ):
+            with self.subTest(label=label):
+                summary = summarize_sm_pressure(
+                    0, issues + following, {issue.name: issue, 'wait': profile}, DEFAULT_SM90_SPEC, clock_mhz=1000.0,
+                )
+                unit = cast(dict[str, dict[str, object]], summary['units'])['tensor_core']
+                queue = cast(dict[str, object], unit['queue_summary'])
+                self.assertEqual(queue['timing_model'], 'fifo_service_estimate')
+                self.assertEqual(queue['completion_contradictions'], int(overrun_ns > 0))
+                self.assertEqual(queue['max_contradiction_ns'], overrun_ns)
+                output = '\n'.join(format_hardware_summary({'representative_sm': summary}))
+                if overrun_ns:
+                    self.assertIn(f'1 wait-bound contradiction(s) (max +{overrun_ns} ns)', output)
+                else:
+                    self.assertNotIn('wait-bound', output)
+
+        # A completion-bounded issue has an observed deadline even without a separate wait span.
+        bounded_issue = replace(issue, confidence='exact_bb', collective_completion={'tensor_core': 'drained'})
+        summary = summarize_sm_pressure(0, issues, {issue.name: bounded_issue}, DEFAULT_SM90_SPEC, clock_mhz=1000.0)
+        unit = cast(dict[str, dict[str, object]], summary['units'])['tensor_core']
+        queue = cast(dict[str, object], unit['queue_summary'])
+        self.assertEqual(queue['completion_contradictions'], 1)
+        self.assertEqual(queue['max_contradiction_ns'], 469.0)
+
     def test_fifo_async_tensor_core_queue_bounds_utilization_and_tracks_wait(self) -> None:
         # Realistic 61-bit epoch timestamp (~1.8e18 ns) to prove zero float64 precision loss!
         epoch_base = 1_796_555_679_000_000_000
@@ -754,13 +853,18 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
             ),
         }
         spans: list[MeasuredSpan] = []
-        # WG0 (W0..W3) arrives at +0 ns, issue ends at +500 ns.
+        # WG0 enters over 300 ns. Only the final arrival makes the collective eligible.
         for w in range(4):
-            spans.append(MeasuredSpan(0, (0, 0, 0), w, 'wgmma', epoch_base, epoch_base + 500, 500, 0))
-        # WG1 (W4..W7) arrives at +400 ns, issue ends at +900 ns; window ends at +1400 ns (trailing span).
+            spans.append(MeasuredSpan(0, (0, 0, 0), w, 'wgmma', epoch_base + 100 * w, epoch_base + 500, 500 - 100 * w, 0))
+        # WG1 arrives at +400 ns and its service must wait until +900 ns.
         for w in range(4, 8):
             spans.append(MeasuredSpan(0, (0, 0, 0), w, 'wgmma', epoch_base + 400, epoch_base + 900, 500, 1))
-        spans.append(MeasuredSpan(0, (0, 0, 0), 0, 'idle_tail', epoch_base + 1300, epoch_base + 1400, 100, 0))
+        spans.append(MeasuredSpan(0, (0, 0, 0), 0, 'idle_tail', epoch_base + 1500, epoch_base + 1600, 100, 0))
+
+        ops, _ = deduplicate_collective_spans(spans, prof)
+        first = next(op for op in ops if op.wg_id == 0)
+        self.assertEqual(first.cta, (0, 0, 0))
+        self.assertEqual((first.start_ns, first.ready_ns, first.end_ns), (epoch_base, epoch_base + 300, epoch_base + 500))
 
         rep = summarize_sm_pressure(0, spans, prof, DEFAULT_SM90_SPEC, clock_mhz=1000.0)
         tc = cast(dict[str, dict[str, object]], rep['units'])['tensor_core']
@@ -768,7 +872,7 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
         qsum = cast(dict[str, object], tc['queue_summary'])
         self.assertEqual(qsum['job_count'], 2)
         self.assertEqual(qsum['queued_jobs'], 1)
-        self.assertAlmostEqual(float(cast(float, qsum['max_wait_ns'])), 200.0, places=1)
+        self.assertAlmostEqual(float(cast(float, qsum['max_wait_ns'])), 500.0, places=1)
         self.assertEqual(qsum['max_queue_depth'], 2)
 
         series = compute_sm_pressure_series(0, spans, prof, DEFAULT_SM90_SPEC, clock_mhz=1000.0, bucket_ns=100)
@@ -777,16 +881,10 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
         # Physical utilization MUST NEVER exceed 100%!
         self.assertLessEqual(max(tc_avg), 100)
         self.assertLessEqual(max(tc_max), 100)
-        # First 12 buckets [0..1200) must be 100% busy (600+600 ns conserved), last 2 buckets [1200..1400) idle (0%).
-        self.assertEqual(tc_avg[:12], (100,) * 12)
-        self.assertEqual(tc_avg[12:14], (0, 0))
+        self.assertEqual(tc_avg, (0,) * 3 + (100,) * 12 + (0,))
         q_unit, q_depths = series.shared_metrics['tensor_core_queue_depth']
         self.assertEqual(q_unit, 'ops')
-        # [0..400): depth 1; [400..600): depth 2 (WG2 waiting in queue!); [600..1200): depth 1; [1200..1400): 0.
-        self.assertEqual(q_depths[:4], (1, 1, 1, 1))
-        self.assertEqual(q_depths[4:6], (2, 2))
-        self.assertEqual(q_depths[6:12], (1, 1, 1, 1, 1, 1))
-        self.assertEqual(q_depths[12:14], (0, 0))
+        self.assertEqual(q_depths, (0,) * 3 + (1,) + (2,) * 5 + (1,) * 6 + (0,))
 
 
 if __name__ == '__main__':

@@ -14,7 +14,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
+
+CollectiveCompletion = Literal['committed', 'drained']
 
 VALID_UNIT_CATEGORIES = frozenset({'matrix', 'vector', 'sfu', 'scalar', 'memory_engine', 'custom'})
 VALID_SCOPES = frozenset({'subcore', 'core', 'device'})
@@ -265,6 +267,8 @@ class SpanWorkProfile:
     predicated_instructions: int = 0
     unmodeled_opcodes: Mapping[str, int] = field(default_factory=dict)
     latency_basis: Mapping[str, float] = field(default_factory=dict)
+    # Established at span exit. An absent unit has no evidence of commit or full drain.
+    collective_completion: Mapping[str, CollectiveCompletion] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.confidence not in VALID_CONFIDENCES:
@@ -292,6 +296,7 @@ class SpanWorkProfile:
             'predicated_instructions': self.predicated_instructions,
             'unmodeled_opcodes': dict(sorted(self.unmodeled_opcodes.items())),
             'latency_basis': {k: round(v, 3) for k, v in sorted(self.latency_basis.items())},
+            'collective_completion': dict(self.collective_completion),
             'notes': list(self.notes),
         }
 
@@ -322,6 +327,7 @@ class SpanWorkProfile:
             predicated_instructions=int(cast(int | str, raw.get('predicated_instructions', 0))),
             unmodeled_opcodes={str(k): int(v) for k, v in raw_unmodeled.items()},
             latency_basis={str(k): float(v) for k, v in raw_lat_basis.items()},
+            collective_completion=dict(cast(Mapping[str, CollectiveCompletion], raw.get('collective_completion', {}))),
             notes=tuple(str(n) for n in raw_notes),
         )
 

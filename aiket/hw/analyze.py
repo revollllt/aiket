@@ -22,6 +22,7 @@ class QueuedJobResult:
     exec_end_rel_ns: float
     queue_wait_ns: float
     subcore: int | None
+    job_index: int
 
 
 def schedule_fifo_unit_jobs(
@@ -35,10 +36,11 @@ def schedule_fifo_unit_jobs(
     Scheduled intervals per server are strictly non-overlapping, guaranteeing physical
     utilization <= 100% while excess arrivals wait in the queue.
     """
-    ordered = sorted(jobs, key=lambda item: (item[0], item[1], -1 if item[2] is None else item[2]))
+    ordered = sorted(range(len(jobs)), key=lambda i: (jobs[i][0], jobs[i][1], -1 if jobs[i][2] is None else jobs[i][2]))
     server_free = [0.0] * max(1, subcore_count)
     results: list[QueuedJobResult] = []
-    for arrive, service, sc in ordered:
+    for job_index in ordered:
+        arrive, service, sc = jobs[job_index]
         if service <= 0.0:
             continue
         elif sc is None:
@@ -47,13 +49,13 @@ def schedule_fifo_unit_jobs(
             exec_end = exec_start + service
             for idx in range(len(server_free)):
                 server_free[idx] = exec_end
-            results.append(QueuedJobResult(arrive, exec_start, exec_end, exec_start - arrive, None))
+            results.append(QueuedJobResult(arrive, exec_start, exec_end, exec_start - arrive, None, job_index))
         else:
             ready = server_free[sc]
             exec_start = arrive if arrive >= ready else ready
             exec_end = exec_start + service
             server_free[sc] = exec_end
-            results.append(QueuedJobResult(arrive, exec_start, exec_end, exec_start - arrive, sc))
+            results.append(QueuedJobResult(arrive, exec_start, exec_end, exec_start - arrive, sc, job_index))
     return results
 
 
@@ -490,12 +492,23 @@ def filter_exclusive_sm_spans(
     return kept, status, nested_dropped, sorted(skipped_ambiguous)
 
 
+@dataclass(frozen=True)
+class CollectiveSpan:
+    cta: tuple[int, int, int]
+    wg_id: int
+    start_ns: int
+    ready_ns: int
+    end_ns: int
+    members: tuple[MeasuredSpan, ...]
+    profile: SpanWorkProfile
+
+
 def deduplicate_collective_spans(
     spans: Sequence[MeasuredSpan],
     profiles: Mapping[str, SpanWorkProfile],
     *,
     profiles_by_site: Mapping[str, SpanWorkProfile] | None = None,
-) -> tuple[list[tuple[str, int, int, int, SpanWorkProfile]], int]:
+) -> tuple[list[CollectiveSpan], int]:
     """Deduplicate warpgroup collective executions so N warps bill 1 logical operation."""
     grouped: dict[tuple[tuple[int, int, int], int, str], dict[int, list[MeasuredSpan]]] = defaultdict(
         lambda: defaultdict(list)
@@ -516,23 +529,19 @@ def deduplicate_collective_spans(
             grouped[gkey][span.warp_in_cta].append(span)
             group_profiles[gkey] = profile
 
-    logical_ops: list[tuple[str, int, int, int, SpanWorkProfile]] = []
+    logical_ops: list[CollectiveSpan] = []
     partial_groups = 0
     for gkey, warp_map in grouped.items():
         profile = group_profiles[gkey]
-        aligned, _mode, unaligned = align_group_iterations(warp_map)
-        partial_groups += unaligned
+        aligned, _, _ = align_group_iterations(warp_map)
         for _iter_key, members in aligned:
-            if len(members) < profile.collective_size:
-                partial_groups += 1
-            else:
-                pass
-            logical_ops.append((
-                profile.name,
+            partial_groups += int(len(members) < profile.collective_size)
+            logical_ops.append(CollectiveSpan(
+                gkey[0], gkey[1],
                 min(m.start_ns for m in members),
+                max(m.start_ns for m in members),
                 max(m.end_ns for m in members),
-                len(members),
-                profile,
+                tuple(members), profile,
             ))
     return logical_ops, partial_groups
 
@@ -610,15 +619,33 @@ def summarize_sm_pressure(
     sm_total_work: dict[str, float] = defaultdict(float)
     sm_mem_bytes: dict[str, float] = defaultdict(float)
     fifo_jobs: dict[str, list[tuple[float, float, int | None]]] = defaultdict(list)
+    pending_issues: dict[tuple[tuple[int, int, int], int, str], MeasuredSpan] = {}
+    wait_ends: dict[tuple[MeasuredSpan, str], int] = {}
+    bound_by_job: dict[tuple[str, int], int] = {}
     unprofiled_spans = 0
 
-    for span in exclusive_spans:
+    for span in sorted(exclusive_spans, key=lambda s: s.start_ns):
         profile = resolve_span_profile(span, profiles, profiles_by_site)
         if profile is None:
             unprofiled_spans += 1
             continue
         else:
             pass
+        # Match in each warp's program order. A new issue supersedes the previous
+        # one even if other warps of the same WG have yet to reach its marker.
+        for unit_name in profile.collective_work:
+            pending_issues[span.cta, span.warp_in_cta, unit_name] = span
+        for unit_name, completion in profile.collective_completion.items():
+            if completion != 'drained' or unit_name in profile.collective_work:
+                continue
+            else:
+                key = (span.cta, span.warp_in_cta, unit_name)
+            issue = pending_issues.get(key)
+            if issue is None or issue.end_ns > span.start_ns:
+                continue
+            else:
+                wait_ends[issue, unit_name] = span.end_ns
+                del pending_issues[key]
         sc = subcore_map[(span.cta, span.warp_in_cta)] if subcore_map is not None else None
         for unit_name, work in profile.unit_work.items():
             sm_total_work[unit_name] += work
@@ -642,7 +669,8 @@ def summarize_sm_pressure(
     logical_collectives, partial_collective_groups = deduplicate_collective_spans(
         exclusive_spans, profiles, profiles_by_site=profiles_by_site,
     )
-    for _phase_name, s_ns, _e_ns, _participants, profile in logical_collectives:
+    for collective in logical_collectives:
+        profile = collective.profile
         for unit_name, work in profile.collective_work.items():
             sm_total_work[unit_name] += work
             if unit_name in spec.units:
@@ -659,7 +687,19 @@ def summarize_sm_pressure(
                         * 1000.0
                         / clock_mhz
                     )
-                    fifo_jobs[unit_name].append((float(s_ns - min_ts), svc_ns, None))
+                    job_index = len(fifo_jobs[unit_name])
+                    fifo_jobs[unit_name].append((float(collective.ready_ns - min_ts), svc_ns, None))
+                    completion = profile.collective_completion.get(unit_name)
+                    if len(collective.members) != profile.collective_size:
+                        continue
+                    elif profile.confidence in ('exact_bb', 'predicated') or completion == 'drained':
+                        bound_by_job[unit_name, job_index] = collective.end_ns - min_ts
+                    elif completion == 'committed' and all((member, unit_name) in wait_ends for member in collective.members):
+                        bound_by_job[unit_name, job_index] = max(
+                            wait_ends[member, unit_name] for member in collective.members
+                        ) - min_ts
+                    else:
+                        continue
                 else:
                     pass
             else:
@@ -678,7 +718,15 @@ def summarize_sm_pressure(
             if scheduled:
                 waits = sorted(job.queue_wait_ns for job in scheduled)
                 _depths, max_qdepth = fifo_peak_queue_depths(scheduled, (0.0,), (float(window_ns),))
+                overruns = [
+                    job.exec_end_rel_ns - bound for job in scheduled
+                    if (bound := bound_by_job.get((unit_name, job.job_index))) is not None
+                    and job.exec_end_rel_ns > bound + 50.0
+                ]
                 queue_summary = {
+                    'timing_model': 'fifo_service_estimate',
+                    'completion_contradictions': len(overruns),
+                    'max_contradiction_ns': round(max(overruns, default=0.0), 1),
                     'job_count': len(scheduled),
                     'queued_jobs': sum(1 for w in waits if w > 0.5),
                     'p50_wait_ns': round(waits[len(waits) // 2], 1),
@@ -930,8 +978,9 @@ def compute_sm_pressure_series(
     logical_collectives, _partial = deduplicate_collective_spans(
         exclusive_spans, profiles, profiles_by_site=profiles_by_site,
     )
-    for _phase_name, s_ns, e_ns, _participants, profile in logical_collectives:
-        weights = distribute_range(s_ns, e_ns)
+    for collective in logical_collectives:
+        profile = collective.profile
+        weights = distribute_range(collective.start_ns, collective.end_ns)
         for unit_name, work in profile.collective_work.items():
             if unit_name not in spec.units:
                 continue
@@ -942,7 +991,7 @@ def compute_sm_pressure_series(
                         * 1000.0
                         / clock_mhz
                     )
-                    fifo_jobs[unit_name].append((float(s_ns - min_ts), svc_ns, None))
+                    fifo_jobs[unit_name].append((float(collective.ready_ns - min_ts), svc_ns, None))
                 else:
                     pass
                 continue
@@ -1127,6 +1176,7 @@ def _diagnose_one_phase(
     dom_tier, max_bw = max(bw_cycles.items(), key=lambda kv: kv[1]) if bw_cycles else ('none', 0.0)
     model_floor = max(max_tput, max_bw, crit_lat_usable)
     residual = max(0.0, float(measured_p50) - model_floor) if measured_p50 > 0 else 0.0
+    notes = list(profile.notes)
 
     if profile.confidence in ('empty', 'unmodeled_op', 'ambiguous_duplicate_name'):
         diagnosis = f'incomplete_profile:{profile.confidence}'
@@ -1139,6 +1189,9 @@ def _diagnose_one_phase(
         diagnosis = f'below_physical_floor:{dom_unit}'
     elif measured_p50 <= 0:
         diagnosis = 'static_only_no_samples'
+    elif profile.confidence == 'async_unbounded' and max_tput > measured_p50:
+        diagnosis = f'async_in_flight:{dom_unit}'
+        notes.append('async service extends past end_pc; the span measures issue or a partial wait before full drain')
     elif max_tput >= max(max_bw, crit_lat_usable) and max_tput >= 0.70 * measured_p50:
         diagnosis = f'throughput_bound:{dom_unit}'
     elif max_bw >= max(max_tput, crit_lat_usable) and max_bw >= 0.70 * measured_p50:
@@ -1150,7 +1203,6 @@ def _diagnose_one_phase(
     else:
         diagnosis = 'mixed_or_dynamic_residual'
 
-    notes = list(profile.notes)
     if lat_stale:
         notes.append(
             'stored critical_path_lat was built against different unit/tier latencies; '

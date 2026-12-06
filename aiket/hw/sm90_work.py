@@ -9,7 +9,7 @@ from typing import cast
 
 from ..isa import Control, Instruction
 from ..pipeline import infer_phase_and_name
-from .spec import DEFAULT_SM90_SPEC, MachineSpec, SpanWorkProfile
+from .spec import DEFAULT_SM90_SPEC, CollectiveCompletion, MachineSpec, SpanWorkProfile
 
 SYNC_FAMILIES = frozenset({
     'BAR', 'BSYNC', 'WARPSYNC', 'SYNCS', 'DEPBAR', 'LDGDEPBAR',
@@ -237,6 +237,7 @@ def profile_sm90_span(
     unmodeled_opcodes: Counter[str] = Counter()
     collective_size = 1
     pending_async_wgmma = False
+    has_wgmma_drain = False
     pending_async_mem = False
     has_internal_cf = False
     predicated_compute_or_mem = 0
@@ -324,14 +325,15 @@ def profile_sm90_span(
 
         if row.opcode.startswith('WARPGROUP.DEPBAR.LE'):
             wait_match = DEPBAR_WAIT_RE.search(row.text)
-            keep_groups = int(wait_match.group(1), 0) if wait_match is not None else 0
-            while len(wgmma_committed) > keep_groups:
+            keep_groups = int(wait_match.group(1), 0) if wait_match is not None else None
+            while row.predicate is None and keep_groups is not None and len(wgmma_committed) > keep_groups:
                 done_grp, grp_regs = wgmma_committed.popleft()
                 earliest = max(earliest, done_grp)
                 for reg in grp_regs:
                     reg_ready[reg] = max(reg_ready.get(reg, 0.0), done_grp)
-            if keep_groups == 0 and not wgmma_open_regs and row.predicate is None:
+            if keep_groups == 0 and wgmma_open_done == 0.0 and row.predicate is None:
                 pending_async_wgmma = False
+                has_wgmma_drain = True
             else:
                 pass
         elif family in MEM_WAIT_FAMILIES and row.predicate is None:
@@ -352,7 +354,7 @@ def profile_sm90_span(
             wgmma_pipe_next_issue = current_issue + pipe_step
             wgmma_open_done = max(wgmma_open_done, done_t)
             wgmma_open_regs.update(r for r in row.writes if r not in ZERO_REGISTERS)
-            if re.search(r',\s*gsb0(?:,|$)', row.text):
+            if row.predicate is None and re.search(r',\s*gsb0(?:,|$)', row.text):
                 wgmma_committed.append((wgmma_open_done, frozenset(wgmma_open_regs)))
                 wgmma_open_done = 0.0
                 wgmma_open_regs.clear()
@@ -361,7 +363,7 @@ def profile_sm90_span(
         else:
             if effect.async_kind == 'mem':
                 pending_async_mem = True
-            elif effect.summary_key == 'HGMMA.COMMIT_ONLY' and (wgmma_open_regs or wgmma_open_done > 0.0):
+            elif effect.summary_key == 'HGMMA.COMMIT_ONLY' and row.predicate is None and wgmma_open_done > 0.0:
                 wgmma_committed.append((wgmma_open_done, frozenset(wgmma_open_regs)))
                 wgmma_open_done = 0.0
                 wgmma_open_regs.clear()
@@ -411,6 +413,14 @@ def profile_sm90_span(
     else:
         pass
 
+    collective_completion: dict[str, CollectiveCompletion] = {}
+    if has_wgmma_drain and not pending_async_wgmma and not has_internal_cf:
+        collective_completion['tensor_core'] = 'drained'
+    elif wgmma_committed and wgmma_open_done == 0.0:
+        collective_completion['tensor_core'] = 'committed'
+    else:
+        pass
+
     return SpanWorkProfile(
         name=name,
         start_pc=start_pc,
@@ -428,6 +438,7 @@ def profile_sm90_span(
         predicated_instructions=predicated_compute_or_mem,
         unmodeled_opcodes=dict(unmodeled_opcodes),
         latency_basis=lat_sig,
+        collective_completion=collective_completion,
         notes=tuple(notes),
     )
 

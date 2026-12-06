@@ -259,10 +259,15 @@ def format_hardware_summary(hw: Mapping[str, object]) -> list[str]:
                 else:
                     qsum = ustats.get('queue_summary')
                 if isinstance(qsum, Mapping):
+                    contradictions = cast(int, qsum.get('completion_contradictions', 0))
+                    wait_note = (
+                        f', {contradictions} wait-bound contradiction(s) (max +{qsum["max_contradiction_ns"]} ns)'
+                        if contradictions > 0 else ''
+                    )
                     lines.append(
                         f'  {unit_name} FIFO queue: {qsum.get("queued_jobs", 0)}/{qsum.get("job_count", 0)} queued, '
                         f'p50 wait={qsum.get("p50_wait_ns", 0)} ns, p95 wait={qsum.get("p95_wait_ns", 0)} ns, '
-                        f'max depth={qsum.get("max_queue_depth", 0)}'
+                        f'max depth={qsum.get("max_queue_depth", 0)}{wait_note}'
                     )
                 else:
                     continue
