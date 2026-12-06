@@ -1,7 +1,7 @@
 """Stream Perfetto TrackEvent protobuf packets using the standard library."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 import gzip
@@ -13,8 +13,9 @@ from typing import BinaryIO, cast
 
 from .decode import (Buffer, Capture, Dimensions, Interval, StandaloneScan, captures_from_dir, dimensions,
                      memory_observation_reasons, summarize_captures)
-from .hw.analyze import IMBALANCE_EXPAND_THRESHOLD, compute_sm_pressure_series, compute_wg_phase_skew, summarize_launch_tma_memory
-from .hw.spec import DEFAULT_SM90_SPEC, MachineSpec, MeasuredSpan
+from .hw.analyze import (GapAttribution, IMBALANCE_EXPAND_THRESHOLD, compute_sm_pressure_series,
+                         compute_wg_phase_skew, summarize_launch_tma_memory)
+from .hw.spec import DEFAULT_SM90_SPEC, MachineSpec, MeasuredSpan, MeasuredTransition
 
 
 def varint(value: int) -> bytes:
@@ -170,10 +171,17 @@ class TrackWriter:
         window_start: int | None = None
         window_end: int | None = None
         wrapped = overflow = unmatched = 0
-        for warp in scan.warps(cta, sms, warps, marks_only=True):
+        transitions: list[MeasuredTransition] = []
+        skipped: Counter[str] = Counter()
+        for warp in scan.warps(cta, sms, warps, marks_only=True, include_transitions=hw_view):
             self.warp(warp.sm, warp.cta, warp.local, (warp.entry, warp.exit) if warp.exit else None, warp.ranges,
                       [(e.timestamp, scan.sites[e.site_id].name, e.payload) for e in warp.events], offset)
             if hw_view:
+                transitions.extend(warp.transitions)
+                if warp.transition_skip is not None:
+                    skipped[warp.transition_skip] += 1
+                else:
+                    pass
                 wrapped += warp.wrapped
                 overflow += warp.overflow
                 unmatched += warp.unmatched
@@ -203,7 +211,7 @@ class TrackWriter:
                     ))
             else:
                 continue
-        if hw_view and spans_by_sm:
+        if hw_view and (spans_by_sm or transitions):
             spec = DEFAULT_SM90_SPEC if machine_spec is None else machine_spec
             if scan.arch is not None and scan.arch != spec.arch:
                 raise ValueError(
@@ -212,11 +220,19 @@ class TrackWriter:
             else:
                 pass
             block_is_1d = scan.block[1] == 1 and scan.block[2] == 1
+            gaps = None
+            if scan.transition_profiles:
+                gaps = GapAttribution.prepare(spans_by_sm, scan.span_profiles, scan.span_profiles_by_site,
+                                              transitions, scan.transition_profiles, skipped)
+                for sm in gaps.by_sm:
+                    spans_by_sm.setdefault(sm, [])
+            else:
+                pass
             memory = summarize_launch_tma_memory(
                 spans_by_sm, scan.span_profiles, spec, profiles_by_site=scan.span_profiles_by_site,
                 window=(window_start, window_end) if window_start is not None and window_end is not None else None,
                 partial_observation_reasons=memory_observation_reasons(cta, sms, warps, wrapped, overflow, unmatched),
-                block_is_1d=block_is_1d,
+                block_is_1d=block_is_1d, gap_attribution=gaps,
             )
             if memory['rows']:
                 series = memory['series']
@@ -234,7 +250,7 @@ class TrackWriter:
                 pass
             self._emit_hw_tracks(
                 spans_by_sm, scan, spec, offset,
-                expand_smsp=expand_smsp,
+                expand_smsp=expand_smsp, gap_attribution=gaps,
                 sm_concurrent_ctas=scan.sm_max_concurrent_ctas(),
             )
         else:
@@ -249,6 +265,7 @@ class TrackWriter:
         *,
         expand_smsp: bool,
         sm_concurrent_ctas: Mapping[int, int],
+        gap_attribution: GapAttribution | None,
     ) -> None:
         for sm in sorted(spans_by_sm):
             sm_spans = spans_by_sm[sm]
@@ -256,7 +273,7 @@ class TrackWriter:
                 sm, sm_spans, scan.span_profiles, spec, clock_mhz=scan.mhz,
                 unfiltered_max_concurrent_ctas=sm_concurrent_ctas.get(sm),
                 profiles_by_site=scan.span_profiles_by_site,
-                block_is_1d=(scan.block[1] == 1 and scan.block[2] == 1),
+                block_is_1d=(scan.block[1] == 1 and scan.block[2] == 1), gap_attribution=gap_attribution,
             )
             skew = compute_wg_phase_skew(sm_spans, clock_mhz=scan.mhz, top_k=64)
             top_skews = cast(list[dict[str, object]], skew['top_stragglers'])

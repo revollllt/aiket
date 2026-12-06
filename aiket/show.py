@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import cast
 
 from .decode import Capture, collect_trace, rank_captures, summarize_captures
-from .hw.analyze import DeviceMemorySummary
+from .hw.analyze import DeviceMemorySummary, TransitionCoverage
 from .hw.spec import MachineSpec
 
 
@@ -274,6 +274,27 @@ def format_hardware_summary(hw: Mapping[str, object]) -> list[str]:
                     continue
         else:
             pass
+    else:
+        pass
+
+    if 'transition_coverage' in hw:
+        coverage = cast(TransitionCoverage, hw['transition_coverage'])
+        lines.append(f'Inter-Span CFG Gaps: {coverage["observed_visits"]} visits, '
+                     f'{coverage["optional_branch_visits"]} optional, {coverage["cyclic_visits"]} cyclic, '
+                     f'{coverage["unattributed_visits"]} unattributed, '
+                     f'{coverage["deferred_collective_visits"]} deferred collective PC visits')
+        shares: dict[str, float] = {}
+        for unit, work in coverage['work_breakdown'].items():
+            recovered = work['gap_mandatory_work'] + work['gap_predicated_work']
+            if recovered > 0:
+                shares[unit] = recovered / (work['user_work'] + recovered)
+            else:
+                continue
+        if shares:
+            unit = max(shares, key=shares.__getitem__)
+            lines.append(f'  Largest gap share: {unit} {shares[unit]:.1%} of attributed work')
+        else:
+            lines.append('  No additional unit work attributed')
     else:
         pass
 

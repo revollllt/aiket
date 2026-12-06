@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import sys
-from collections import defaultdict, deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections import Counter, defaultdict, deque
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import gzip
 import heapq
 import json
@@ -13,11 +13,11 @@ from mmap import ACCESS_READ, mmap
 from pathlib import Path
 import statistics
 import struct
-from typing import NamedTuple, cast
+from typing import NamedTuple, TypeVar, cast
 
 from .calibration import AnchorCalibrator, ClockAnchor, DEFAULT_SM_CLOCK_MHZ
 from .hw.analyze import analyze_hardware_trace
-from .hw.spec import DEFAULT_SM90_SPEC, MachineSpec, MeasuredSpan, SpanWorkProfile
+from .hw.spec import DEFAULT_SM90_SPEC, MachineSpec, MeasuredSpan, MeasuredTransition, SpanWorkProfile, TransitionProfile
 from .trace_format import SITE_ID_BITS, SITE_ID_MASK, WARP_HEADER_BYTES, WARP_RECORD_BYTES
 
 MASK26 = (1 << (32 - SITE_ID_BITS)) - 1
@@ -75,18 +75,24 @@ class Warp:
     first_ns: int | None
     last_ns: int | None
     entry_hw_warp_id: int | None = None
+    transitions: list[MeasuredTransition] = field(default_factory=list)
+    transition_skip: str | None = None
 
 
-def _parse_span_profiles(raw_profiles: object, field_name: str) -> dict[str, SpanWorkProfile]:
+ProfileType = TypeVar('ProfileType', SpanWorkProfile, TransitionProfile)
+
+
+def parse_work_profiles(raw_profiles: object, field_name: str,
+                        decode_profile: Callable[[Mapping[str, object]], ProfileType]) -> dict[str, ProfileType]:
     if raw_profiles is None:
         return {}
     elif isinstance(raw_profiles, Mapping):
-        parsed: dict[str, SpanWorkProfile] = {}
+        parsed: dict[str, ProfileType] = {}
         for key, prof in raw_profiles.items():
             if not isinstance(prof, Mapping):
                 raise ValueError(f'Invalid {field_name} entry for {key!r}: expected mapping')
             else:
-                parsed[str(key)] = SpanWorkProfile.from_dict(cast(Mapping[str, object], prof))
+                parsed[str(key)] = decode_profile(cast(Mapping[str, object], prof))
         return parsed
     else:
         raise ValueError(f'Invalid {field_name} in report: expected mapping')
@@ -111,9 +117,12 @@ class StandaloneScan:
             raise ValueError(f'Unsupported header_smid_encoding: {self.header_smid_encoding!r}')
         else:
             pass
-        self.span_profiles = _parse_span_profiles(report.get('span_profiles'), 'span_profiles')
-        self.span_profiles_by_site = _parse_span_profiles(
-            report.get('span_profiles_by_site'), 'span_profiles_by_site'
+        self.span_profiles = parse_work_profiles(report.get('span_profiles'), 'span_profiles', SpanWorkProfile.from_dict)
+        self.span_profiles_by_site = parse_work_profiles(
+            report.get('span_profiles_by_site'), 'span_profiles_by_site', SpanWorkProfile.from_dict,
+        )
+        self.transition_profiles = parse_work_profiles(
+            report.get('transition_profiles'), 'transition_profiles', TransitionProfile.from_dict,
         )
         if (int(report['warp_header_bytes']), int(report['warp_record_bytes'])) != (WARP_HEADER_BYTES, WARP_RECORD_BYTES):
             raise ValueError('Unexpected standalone layout')
@@ -233,7 +242,8 @@ class StandaloneScan:
 
     def warps(self, cta_filter: Dimensions | None = None, sm_filter: set[int] | None = None,
               warp_filter: set[int] | None = None, *, include_events: bool = False,
-              marks_only: bool = False) -> Iterator[Warp]:
+              marks_only: bool = False, include_transitions: bool = False) -> Iterator[Warp]:
+        collect_gaps = include_transitions and bool(self.transition_profiles)
         gx, gy, gz = self.grid
         if cta_filter is None:
             indices = range(self.num_warps)
@@ -263,18 +273,38 @@ class StandaloneScan:
             first = min(entry, exit_ns) if exit_ns else None
             last = max(entry, exit_ns) if exit_ns else None
             spans, wrapped = self.slot_spans(index, head)
+            candidates: list[MeasuredTransition] = []
+            active_depth = 0
+            prev_site, prev_ns, prev_cycle = 'entry', entry, previous
+            slot = self.entry_hw_warp_ids[index]
+            skip = None
             for word, raw_payload, sync_clock, sync_hi in self.records(index, spans):
-                if sync_clock is not None:
-                    previous += (sync_clock - previous) & 0xffffffff
-                    used += 2
-                    continue
-                else:
-                    site_id = word & SITE_ID_MASK
+                site_id = word & SITE_ID_MASK
                 if site_id not in self.sites:
                     raise ValueError(f'Unknown site_id {site_id} at warp {index}')
                 site = self.sites[site_id]
-                previous += ((word >> SITE_ID_BITS) - previous) & MASK26
-                ns = cal.unwrapped_to_ns(previous)
+                if sync_clock is None:
+                    previous += ((word >> SITE_ID_BITS) - previous) & MASK26
+                    ns = cal.unwrapped_to_ns(previous)
+                else:
+                    previous += (sync_clock - previous) & 0xffffffff
+                    ns = (sync_hi << 32) | raw_payload
+                if collect_gaps:
+                    if ns < prev_ns:
+                        skip = 'inverted_event'
+                    elif active_depth == 0:
+                        candidates.append(MeasuredTransition(sm, cta, local, f'{prev_site}:{site_id}', prev_ns, ns,
+                                                             previous - prev_cycle, slot))
+                    else:
+                        pass
+                    prev_site, prev_ns, prev_cycle = str(site_id), ns, previous
+                else:
+                    pass
+                if sync_clock is not None:
+                    used += 2
+                    continue
+                else:
+                    pass
                 payload = ((raw_payload if site.has_payload else 0) + site.addend) & 0xffffffff
                 count += 1
                 used += 1
@@ -286,21 +316,36 @@ class StandaloneScan:
                     pass
                 name = site.range_name
                 if site.phase == 'start':
+                    active_depth += 1
                     named[name].append((ns, previous, payload, site_id))
                 elif site.phase == 'push':
+                    active_depth += 1
                     stack.append((name, ns, previous, payload, site_id))
                 elif site.phase == 'end' and named[name]:
+                    active_depth -= 1
                     start_ns, start_clock, start_payload, start_sid = named[name].popleft()
                     intervals.append(Interval(name, start_ns, ns, previous - start_clock, start_payload, start_sid, site_id))
                 elif site.phase == 'pop' and stack:
+                    active_depth -= 1
                     name, start_ns, start_clock, start_payload, start_sid = stack.pop()
                     intervals.append(Interval(name, start_ns, ns, previous - start_clock, start_payload, start_sid, site_id))
                 else:
                     unmatched += site.phase in ('end', 'pop')
             unmatched += len(stack) + sum(map(len, named.values()))
+            overflow = self.mode == 'stop' and used >= self.capacity
+            if collect_gaps:
+                if wrapped or unmatched or overflow or skip:
+                    skip = 'wrapped' if wrapped else 'overflow' if overflow else 'unmatched' if unmatched else skip
+                    candidates.clear()
+                elif not exit_ns or exit_ns < prev_ns:
+                    skip = 'missing_or_inverted_exit'
+                else:
+                    candidates.append(MeasuredTransition(sm, cta, local, f'{prev_site}:exit', prev_ns, exit_ns,
+                                                         (exit_clock - prev_cycle) & 0xffffffff, slot))
+            else:
+                pass
             yield Warp(index, cta, local, sm, entry, exit_ns, events, intervals, count, unmatched,
-                       self.mode == 'stop' and used >= self.capacity, wrapped, first, last,
-                       entry_hw_warp_id=self.entry_hw_warp_ids[index])
+                       overflow, wrapped, first, last, slot, candidates, skip)
 
     def sm_max_concurrent_ctas(self) -> dict[int, int]:
         """Compute peak co-resident CTA count per SM from unfiltered warp entry/exit headers."""
@@ -363,11 +408,18 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
     event_rows: list[dict[str, object]] = []
     range_rows: list[dict[str, object]] = []
     hw_spans: list[MeasuredSpan] = []
+    transitions: list[MeasuredTransition] = []
+    transition_skips: Counter[str] = Counter()
     collect_hw = include_hw
     earliest: int | None = None
     latest: int | None = None
     active = events = ranges = unmatched = overflow = wrapped = 0
-    for warp in scan.warps(cta_filter, sm_filter, warp_filter, include_events=include_events):
+    for warp in scan.warps(cta_filter, sm_filter, warp_filter, include_events=include_events, include_transitions=collect_hw):
+        transitions.extend(warp.transitions)
+        if warp.transition_skip is not None:
+            transition_skips[warp.transition_skip] += 1
+        else:
+            pass
         active += 1
         events += warp.event_count
         unmatched += warp.unmatched
@@ -497,6 +549,7 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
             sm_concurrent_ctas=scan.sm_max_concurrent_ctas(),
             trace_arch=scan.arch,
             profiles_by_site=scan.span_profiles_by_site,
+            transitions=transitions, transition_profiles=scan.transition_profiles, skipped_warps=transition_skips,
             block_is_1d=(scan.block[1] == 1 and scan.block[2] == 1),
         )
     else:

@@ -11,7 +11,7 @@ and bottleneck analysis:
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from functools import cached_property
 import json
 from pathlib import Path
@@ -270,6 +270,13 @@ class TmaOpRecord:
     # Proven (mask, target) for (SR_TID.X & mask) == target single-lane guards (mask & 0x1f == 0x1f).
     tid_mask_match: tuple[int, int] | None = None
 
+    def with_read_basis(self, has_budget: bool) -> TmaOpRecord:
+        if (self.byte_source == 'override' and self.kind != 'expect_tx' and self.direction == 'read'
+                and self.supplemental_read != has_budget):
+            return replace(self, supplemental_read=has_budget)
+        else:
+            return self
+
     @property
     def observed_bytes(self) -> int | None:
         if not self.path_required:
@@ -455,6 +462,65 @@ class SpanWorkProfile:
             tma_ops=tuple(TmaOpRecord.from_dict(op) for op in cast(list[Mapping[str, object]], raw.get('tma_ops', []))),
             notes=tuple(str(n) for n in raw_notes),
         )
+
+
+@dataclass(frozen=True)
+class TransitionProfile:
+    key: str
+    mandatory_instruction_count: int
+    optional_instruction_count: int
+    has_cycle: bool
+    unit_work: Mapping[str, float]
+    predicated_unit_work: Mapping[str, float]
+    memory_bytes: Mapping[str, int]
+    tma_ops: tuple[TmaOpRecord, ...]
+    collective_pcs: tuple[int, ...]
+
+    @cached_property
+    def observed_unit_work(self) -> Mapping[str, float]:
+        return {unit: self.unit_work.get(unit, 0.0) + self.predicated_unit_work.get(unit, 0.0)
+                for unit in self.unit_work.keys() | self.predicated_unit_work.keys()}
+
+    def observed_memory_bytes_for_warp(self, warp_in_cta: int, *, block_is_1d: bool = True) -> Mapping[str, int]:
+        count = sum(op.observed_bytes_for_warp(warp_in_cta, block_is_1d=block_is_1d) or 0
+                    for op in self.tma_ops if op.direction != 'none' and not op.supplemental_read)
+        if not count:
+            return self.memory_bytes
+        else:
+            return {**self.memory_bytes, 'l2': self.memory_bytes.get('l2', 0) + count,
+                    'smem': self.memory_bytes.get('smem', 0) + count}
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            'key': self.key, 'mandatory_instruction_count': self.mandatory_instruction_count,
+            'optional_instruction_count': self.optional_instruction_count, 'has_cycle': self.has_cycle,
+            'unit_work': dict(self.unit_work), 'predicated_unit_work': dict(self.predicated_unit_work),
+            'memory_bytes': dict(self.memory_bytes), 'tma_ops': [op.to_dict() for op in self.tma_ops],
+            'collective_pcs': list(self.collective_pcs),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, object]) -> TransitionProfile:
+        return cls(
+            str(raw['key']), int(cast(int, raw['mandatory_instruction_count'])),
+            int(cast(int, raw['optional_instruction_count'])), bool(raw['has_cycle']),
+            dict(cast(Mapping[str, float], raw['unit_work'])), dict(cast(Mapping[str, float], raw['predicated_unit_work'])),
+            dict(cast(Mapping[str, int], raw['memory_bytes'])),
+            tuple(TmaOpRecord.from_dict(op) for op in cast(list[Mapping[str, object]], raw['tma_ops'])),
+            tuple(cast(list[int], raw['collective_pcs'])),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class MeasuredTransition:
+    core_id: int
+    cta: tuple[int, int, int]
+    warp_in_cta: int
+    key: str
+    start_ns: int
+    end_ns: int
+    cycles: int
+    entry_hw_warp_id: int | None = None
 
 
 @dataclass(frozen=True)

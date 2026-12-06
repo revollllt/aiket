@@ -1,14 +1,16 @@
 """Accelerator-agnostic Layer 1 hardware pressure, WG skew, and bottleneck analyzer."""
 from __future__ import annotations
 
-from collections import defaultdict
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections import Counter, defaultdict
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
+from itertools import chain
 import math
 import statistics
 from typing import TypedDict, cast
 
-from .spec import DEFAULT_SM90_SPEC, MachineSpec, MeasuredSpan, SpanWorkProfile
+from .spec import DEFAULT_SM90_SPEC, MachineSpec, MeasuredSpan, MeasuredTransition, SpanWorkProfile, TransitionProfile
+from .sm90_work import select_profiled_read_basis
 
 IMBALANCE_EXPAND_THRESHOLD = 1.15
 
@@ -362,7 +364,7 @@ def compute_wg_phase_skew(
     }
 
 
-def max_concurrent_ctas_from_spans(spans: Sequence[MeasuredSpan]) -> int:
+def max_concurrent_ctas_from_spans(spans: Sequence[MeasuredSpan | MeasuredTransition]) -> int:
     envelopes: dict[tuple[int, int, int], tuple[int, int]] = {}
     for span in spans:
         prev = envelopes.get(span.cta)
@@ -387,7 +389,7 @@ def max_concurrent_ctas_from_spans(spans: Sequence[MeasuredSpan]) -> int:
 
 
 def resolve_subcore_mapping(
-    spans: Sequence[MeasuredSpan],
+    spans: Sequence[MeasuredSpan | MeasuredTransition],
     spec: MachineSpec,
     max_concurrent_ctas: int,
 ) -> tuple[str, dict[tuple[tuple[int, int, int], int], int] | None]:
@@ -546,6 +548,110 @@ def deduplicate_collective_spans(
     return logical_ops, partial_groups
 
 
+class UnitWorkBreakdown(TypedDict):
+    user_work: float
+    gap_mandatory_work: float
+    gap_predicated_work: float
+
+
+class TransitionCoverage(TypedDict):
+    static_direct_pairs: int
+    observed_distinct_pairs: int
+    observed_visits: int
+    unattributed_visits: int
+    zero_work_visits: int
+    empty_edge_visits: int
+    optional_branch_visits: int
+    cyclic_visits: int
+    deferred_collective_pcs: list[int]
+    deferred_collective_visits: int
+    skipped_warps: dict[str, int]
+    work_breakdown: dict[str, UnitWorkBreakdown]
+
+
+@dataclass
+class GapAttribution:
+    """Launch-wide read basis and direct gap visits shared by summary and timeline consumers."""
+
+    by_sm: dict[int, list[MeasuredTransition]]
+    transitions: dict[str, TransitionProfile]
+    names: dict[str, SpanWorkProfile]
+    sites: dict[str, SpanWorkProfile]
+    exclusive: dict[int, tuple[list[MeasuredSpan], str, int, list[str]]]
+    coverage: TransitionCoverage
+
+    @classmethod
+    def prepare(
+        cls, by_sm: Mapping[int, Sequence[MeasuredSpan]], profiles: Mapping[str, SpanWorkProfile],
+        profiles_by_site: Mapping[str, SpanWorkProfile] | None, visits: Sequence[MeasuredTransition],
+        transition_profiles: Mapping[str, TransitionProfile], skipped_warps: Mapping[str, int] | None = None,
+    ) -> GapAttribution:
+        groups: dict[int, list[MeasuredTransition]] = defaultdict(list)
+        counts: Counter[str] = Counter()
+        for visit in visits:
+            counts[visit.key] += 1
+            if visit.key in transition_profiles:
+                groups[visit.core_id].append(visit)
+            else:
+                continue
+        exclusive = {sm: filter_exclusive_sm_spans(spans, profiles, profiles_by_site=profiles_by_site)
+                     for sm, spans in by_sm.items()}
+        observed = {(span.name, span.profile_key) for kept, _, _, _ in exclusive.values() for span in kept}
+        names: dict[str, SpanWorkProfile] = {}
+        sites: dict[str, SpanWorkProfile] = {}
+        for name, key in observed:
+            if profiles_by_site is not None and key is not None and key in profiles_by_site:
+                sites[key] = profiles_by_site[key]
+            elif name in profiles:
+                names[name] = profiles[name]
+            else:
+                continue
+        gaps = {key: transition_profiles[key] for key in counts if key in transition_profiles}
+        has_budget = any(op.kind == 'expect_tx' and op.logical_bytes
+                         for profile in chain(names.values(), sites.values(), gaps.values()) for op in profile.tma_ops)
+        select_profiled_read_basis(names, has_budget=has_budget)
+        select_profiled_read_basis(sites, has_budget=has_budget)
+        gaps = {key: replace(p, tma_ops=tuple(op.with_read_basis(has_budget) for op in p.tma_ops))
+                for key, p in gaps.items()}
+        mandatory: dict[str, float] = defaultdict(float)
+        predicated: dict[str, float] = defaultdict(float)
+        for key, gap in gaps.items():
+            for unit, work in gap.unit_work.items():
+                mandatory[unit] += counts[key] * work
+            for unit, work in gap.predicated_unit_work.items():
+                predicated[unit] += counts[key] * work
+        coverage: TransitionCoverage = {
+            'static_direct_pairs': len(transition_profiles), 'observed_distinct_pairs': len(counts),
+            'observed_visits': len(visits), 'unattributed_visits': sum(n for k, n in counts.items() if k not in gaps),
+            'zero_work_visits': sum(counts[k] for k, p in gaps.items()
+                                   if not (p.unit_work or p.predicated_unit_work or p.memory_bytes or p.tma_ops)),
+            'empty_edge_visits': sum(counts[k] for k, p in gaps.items()
+                                     if p.mandatory_instruction_count + p.optional_instruction_count == 0),
+            'optional_branch_visits': sum(counts[k] for k, p in gaps.items() if p.optional_instruction_count),
+            'cyclic_visits': sum(counts[k] for k, p in gaps.items() if p.has_cycle),
+            'deferred_collective_pcs': sorted({pc for p in gaps.values() for pc in p.collective_pcs}),
+            'deferred_collective_visits': sum(counts[k] * len(p.collective_pcs) for k, p in gaps.items()),
+            'skipped_warps': dict(skipped_warps or {}),
+            'work_breakdown': {u: {'user_work': 0.0, 'gap_mandatory_work': mandatory[u],
+                                   'gap_predicated_work': predicated[u]} for u in sorted(mandatory.keys() | predicated.keys())},
+        }
+        return cls(groups, gaps, names, sites, exclusive, coverage)
+
+
+def hardware_work_visits(
+    spans: Sequence[MeasuredSpan], profiles: Mapping[str, SpanWorkProfile],
+    profiles_by_site: Mapping[str, SpanWorkProfile] | None, core_id: int, gaps: GapAttribution | None,
+) -> Iterator[tuple[MeasuredSpan | MeasuredTransition, SpanWorkProfile | TransitionProfile | None]]:
+    if gaps is not None:
+        profiles, profiles_by_site = gaps.names, gaps.sites
+        for visit in gaps.by_sm.get(core_id, ()):
+            yield visit, gaps.transitions[visit.key]
+    else:
+        pass
+    for span in spans:
+        yield span, resolve_span_profile(span, profiles, profiles_by_site)
+
+
 def summarize_sm_pressure(
     core_id: int,
     spans: Sequence[MeasuredSpan],
@@ -557,9 +663,16 @@ def summarize_sm_pressure(
     unfiltered_max_concurrent_ctas: int | None = None,
     profiles_by_site: Mapping[str, SpanWorkProfile] | None = None,
     block_is_1d: bool = True,
+    gap_attribution: GapAttribution | None = None,
 ) -> dict[str, object]:
     """Compute per-SMSP and SM-shared service demand & capacity pressure for one physical SM."""
-    if not spans:
+    timed: Sequence[MeasuredSpan | MeasuredTransition] = spans
+    gap_visits = gap_attribution.by_sm.get(core_id, ()) if gap_attribution is not None else ()
+    if gap_visits:
+        timed = [*spans, *gap_visits]
+    else:
+        pass
+    if not timed:
         return {
             'sm_id': core_id,
             'window_ns': 0,
@@ -574,16 +687,16 @@ def summarize_sm_pressure(
     else:
         pass
 
-    min_ts = min(s.start_ns for s in spans)
-    max_ts = max(s.end_ns for s in spans)
+    min_ts = min(s.start_ns for s in timed)
+    max_ts = max(s.end_ns for s in timed)
     window_ns = max(1, max_ts - min_ts)
     window_cycles = max(1.0, window_ns * clock_mhz / 1000.0)
-    unique_ctas = {s.cta for s in spans}
-    span_conc = max_concurrent_ctas_from_spans(spans)
+    unique_ctas = {s.cta for s in timed}
+    span_conc = max_concurrent_ctas_from_spans(timed)
     max_conc = max(span_conc, unfiltered_max_concurrent_ctas) if unfiltered_max_concurrent_ctas is not None else span_conc
-    mapping_mode, subcore_map = resolve_subcore_mapping(spans, spec, max_conc)
+    mapping_mode, subcore_map = resolve_subcore_mapping(timed, spec, max_conc)
 
-    unique_warps = {(s.cta, s.warp_in_cta) for s in spans}
+    unique_warps = {(s.cta, s.warp_in_cta) for s in timed}
     if subcore_map is not None:
         subcore_warps = [0] * spec.subcore_count
         for key in unique_warps:
@@ -591,10 +704,11 @@ def summarize_sm_pressure(
     else:
         subcore_warps = []
 
-    exclusive_spans, agg_status, nested_dedup, skipped_ambig = filter_exclusive_sm_spans(
-        spans, profiles, profiles_by_site=profiles_by_site,
+    exclusive_spans, agg_status, nested_dedup, skipped_ambig = (
+        gap_attribution.exclusive.get(core_id, ([], 'ok', 0, [])) if gap_attribution is not None else
+        filter_exclusive_sm_spans(spans, profiles, profiles_by_site=profiles_by_site)
     )
-    if agg_status == 'ambiguous_crossing_pc_ranges':
+    if agg_status == 'ambiguous_crossing_pc_ranges' and not gap_visits:
         return {
             'sm_id': core_id,
             'window_start_ns': min_ts,
@@ -625,8 +739,8 @@ def summarize_sm_pressure(
     bound_by_job: dict[tuple[str, int], int] = {}
     unprofiled_spans = 0
 
-    for span in sorted(exclusive_spans, key=lambda s: s.start_ns):
-        profile = resolve_span_profile(span, profiles, profiles_by_site)
+    work_visits = hardware_work_visits(exclusive_spans, profiles, profiles_by_site, core_id, gap_attribution)
+    for span, profile in sorted(work_visits, key=lambda item: item[0].start_ns):
         if profile is None:
             unprofiled_spans += 1
             continue
@@ -634,19 +748,24 @@ def summarize_sm_pressure(
             pass
         # Match in each warp's program order. A new issue supersedes the previous
         # one even if other warps of the same WG have yet to reach its marker.
-        for unit_name in profile.collective_work:
-            pending_issues[span.cta, span.warp_in_cta, unit_name] = span
-        for unit_name, completion in profile.collective_completion.items():
-            if completion != 'drained' or unit_name in profile.collective_work:
-                continue
-            else:
-                key = (span.cta, span.warp_in_cta, unit_name)
-            issue = pending_issues.get(key)
-            if issue is None or issue.end_ns > span.start_ns:
-                continue
-            else:
-                wait_ends[issue, unit_name] = span.end_ns
-                del pending_issues[key]
+        if isinstance(profile, SpanWorkProfile) and isinstance(span, MeasuredSpan):
+            for unit_name in profile.collective_work:
+                pending_issues[span.cta, span.warp_in_cta, unit_name] = span
+            for unit_name, completion in profile.collective_completion.items():
+                if completion != 'drained' or unit_name in profile.collective_work:
+                    continue
+                else:
+                    key = (span.cta, span.warp_in_cta, unit_name)
+                issue = pending_issues.get(key)
+                if issue is None or issue.end_ns > span.start_ns:
+                    continue
+                else:
+                    wait_ends[issue, unit_name] = span.end_ns
+                    del pending_issues[key]
+        elif isinstance(profile, TransitionProfile) and profile.collective_pcs:
+            pending_issues.pop((span.cta, span.warp_in_cta, 'tensor_core'), None)
+        else:
+            pass
         sc = subcore_map[(span.cta, span.warp_in_cta)] if subcore_map is not None else None
         for unit_name, work in profile.observed_unit_work.items():
             sm_total_work[unit_name] += work
@@ -857,18 +976,31 @@ def compute_sm_pressure_series(
     unfiltered_max_concurrent_ctas: int | None = None,
     profiles_by_site: Mapping[str, SpanWorkProfile] | None = None,
     block_is_1d: bool = True,
+    transitions: Sequence[MeasuredTransition] = (),
+    transition_profiles: Mapping[str, TransitionProfile] | None = None,
+    gap_attribution: GapAttribution | None = None,
 ) -> SmPressureSeries:
     """Compute time-windowed SMSP avg/max and SM-shared pressure counters for Perfetto."""
-    if not spans:
+    if gap_attribution is None and transition_profiles:
+        gap_attribution = GapAttribution.prepare({core_id: spans}, profiles, profiles_by_site, transitions, transition_profiles)
+    else:
+        pass
+    timed: Sequence[MeasuredSpan | MeasuredTransition] = spans
+    gap_visits = gap_attribution.by_sm.get(core_id, ()) if gap_attribution is not None else ()
+    if gap_visits:
+        timed = [*spans, *gap_visits]
+    else:
+        pass
+    if not timed:
         return SmPressureSeries(core_id, 'empty', 'empty', 1, 0, (), {}, {}, {}, {}, {})
     else:
         pass
 
-    min_ts = min(s.start_ns for s in spans)
-    max_ts = max(s.end_ns for s in spans)
+    min_ts = min(s.start_ns for s in timed)
+    max_ts = max(s.end_ns for s in timed)
     total_ns = max(1, max_ts - min_ts)
     if bucket_ns is None:
-        durs = sorted(max(1, s.end_ns - s.start_ns) for s in spans)
+        durs = sorted(max(1, s.end_ns - s.start_ns) for s in timed)
         median_dur = durs[len(durs) // 2]
         raw_bucket = max(100, median_dur // 2, int(math.ceil(total_ns / max_buckets)))
         resolved_bucket = max(1, raw_bucket)
@@ -876,14 +1008,15 @@ def compute_sm_pressure_series(
         resolved_bucket = max(1, bucket_ns)
 
     num_buckets = max(1, int(math.ceil(total_ns / resolved_bucket)))
-    span_conc = max_concurrent_ctas_from_spans(spans)
+    span_conc = max_concurrent_ctas_from_spans(timed)
     max_conc = max(span_conc, unfiltered_max_concurrent_ctas) if unfiltered_max_concurrent_ctas is not None else span_conc
-    mapping_mode, subcore_map = resolve_subcore_mapping(spans, spec, max_conc)
+    mapping_mode, subcore_map = resolve_subcore_mapping(timed, spec, max_conc)
 
-    exclusive_spans, agg_status, _nested, _skipped_ambig = filter_exclusive_sm_spans(
-        spans, profiles, profiles_by_site=profiles_by_site,
+    exclusive_spans, agg_status, _nested, _skipped_ambig = (
+        gap_attribution.exclusive.get(core_id, ([], 'ok', 0, [])) if gap_attribution is not None else
+        filter_exclusive_sm_spans(spans, profiles, profiles_by_site=profiles_by_site)
     )
-    if agg_status == 'ambiguous_crossing_pc_ranges':
+    if agg_status == 'ambiguous_crossing_pc_ranges' and not gap_visits:
         return SmPressureSeries(core_id, mapping_mode, agg_status, resolved_bucket, max_ts, (), {}, {}, {}, {}, {})
     else:
         pass
@@ -939,8 +1072,7 @@ def compute_sm_pressure_series(
                 else:
                     continue
 
-    for span in exclusive_spans:
-        profile = resolve_span_profile(span, profiles, profiles_by_site)
+    for span, profile in hardware_work_visits(exclusive_spans, profiles, profiles_by_site, core_id, gap_attribution):
         if profile is None:
             continue
         else:
@@ -1437,6 +1569,9 @@ def summarize_launch_tma_memory(
     partial_observation_reasons: Sequence[str] = (),
     bucket_ns: int | None = None,
     block_is_1d: bool = True,
+    gap_attribution: GapAttribution | None = None,
+    transitions: Sequence[MeasuredTransition] = (),
+    transition_profiles: Mapping[str, TransitionProfile] | None = None,
 ) -> DeviceMemorySummary:
     """Aggregate logical TMA demand. Hits count observed enclosing span visits."""
     reasons = set(partial_observation_reasons)
@@ -1446,22 +1581,43 @@ def summarize_launch_tma_memory(
     total_expect = total_read = total_write = unknown_loads = unknown_stores = 0
     lo: int | None = None
     hi: int | None = None
-    for spans in spans_by_sm.values():
-        if not spans:
+    if gap_attribution is None and transition_profiles:
+        gap_attribution = GapAttribution.prepare(spans_by_sm, profiles, profiles_by_site, transitions, transition_profiles)
+    else:
+        pass
+    if gap_attribution is not None:
+        if gap_attribution.coverage['unattributed_visits']:
+            reasons.add('unattributed_transition')
+        else:
+            pass
+        reasons.update(gap_attribution.coverage['skipped_warps'])
+    else:
+        pass
+    sm_ids = spans_by_sm.keys() if gap_attribution is None else spans_by_sm.keys() | gap_attribution.by_sm.keys()
+    for sm in sm_ids:
+        spans = spans_by_sm.get(sm, ())
+        timed: Sequence[MeasuredSpan | MeasuredTransition] = spans
+        if gap_attribution is not None and sm in gap_attribution.by_sm:
+            timed = [*spans, *gap_attribution.by_sm[sm]]
+        else:
+            pass
+        if not timed:
             continue
         else:
-            start = min(span.start_ns for span in spans)
-            end = max(span.end_ns for span in spans)
+            start = min(span.start_ns for span in timed)
+            end = max(span.end_ns for span in timed)
             lo = min(lo, start) if lo is not None else start
             hi = max(hi, end) if hi is not None else end
         reasons.update('ring_wrapped' for span in spans if span.ring_wrapped)
-        exclusive, status, _, _ = filter_exclusive_sm_spans(spans, profiles, profiles_by_site=profiles_by_site)
+        exclusive, status, _, _ = (
+            gap_attribution.exclusive.get(sm, ([], 'ok', 0, [])) if gap_attribution is not None else
+            filter_exclusive_sm_spans(spans, profiles, profiles_by_site=profiles_by_site)
+        )
         if status != 'ok':
             reasons.add(status)
         else:
             pass
-        for span in exclusive:
-            profile = resolve_span_profile(span, profiles, profiles_by_site)
+        for span, profile in hardware_work_visits(exclusive, profiles, profiles_by_site, sm, gap_attribution):
             if profile is None:
                 reasons.add('unprofiled_span')
                 continue
@@ -1472,11 +1628,12 @@ def summarize_launch_tma_memory(
                     pass
                 continue
             else:
+                phase_name = span.name if isinstance(span, MeasuredSpan) else f'gap {span.key}'
                 read_bytes = write_bytes = 0
             for op in profile.tma_ops:
                 if op.pc not in rows:
                     rows[op.pc] = TmaTrafficRow(
-                        pc=op.pc, phase_name=span.name, kind=op.kind, opcode=op.opcode,
+                        pc=op.pc, phase_name=phase_name, kind=op.kind, opcode=op.opcode,
                         direction=op.direction, guard_status=op.guard_status, byte_source=op.byte_source,
                         bytes_per_hit=op.logical_bytes, observed_hits=0, conditional_hits=0,
                         supplemental_read=op.supplemental_read, total_bytes=0, unknown_hits=0,
@@ -1484,7 +1641,7 @@ def summarize_launch_tma_memory(
                 else:
                     pass
                 row = rows[op.pc]
-                phase_names[op.pc].add(span.name)
+                phase_names[op.pc].add(phase_name)
                 row['observed_hits'] += 1
                 amount = op.observed_bytes_for_warp(span.warp_in_cta, block_is_1d=block_is_1d)
                 is_conditional = (
@@ -1551,6 +1708,9 @@ def analyze_hardware_trace(
     trace_arch: int | None = None,
     profiles_by_site: Mapping[str, SpanWorkProfile] | None = None,
     block_is_1d: bool = True,
+    transitions: Sequence[MeasuredTransition] = (),
+    transition_profiles: Mapping[str, TransitionProfile] | None = None,
+    skipped_warps: Mapping[str, int] | None = None,
 ) -> dict[str, object]:
     """Run Layer 1 hardware-unit analysis: WG skew, 4-SMSP pressure, and phase diagnosis."""
     if trace_arch is not None and trace_arch != spec.arch:
@@ -1567,6 +1727,14 @@ def analyze_hardware_trace(
     wg_skew = compute_wg_phase_skew(spans, clock_mhz=clock_mhz, group_size=group_size)
     phase_diag = diagnose_phases(spans, profiles, spec, clock_mhz, profiles_by_site=profiles_by_site)
 
+    gaps = None
+    total_work: dict[str, float] = defaultdict(float)
+    if transition_profiles:
+        gaps = GapAttribution.prepare(by_sm, profiles, profiles_by_site, transitions, transition_profiles, skipped_warps)
+        for sm in gaps.by_sm:
+            by_sm.setdefault(sm, [])
+    else:
+        pass
     if by_sm:
         if representative_sm is not None and representative_sm in by_sm:
             rep_sm = representative_sm
@@ -1577,7 +1745,7 @@ def analyze_hardware_trace(
         rep_summary = summarize_sm_pressure(
             rep_sm, by_sm[rep_sm], profiles, spec, clock_mhz=clock_mhz,
             cta_filtered=cta_filtered, unfiltered_max_concurrent_ctas=rep_conc,
-            profiles_by_site=profiles_by_site, block_is_1d=block_is_1d,
+            profiles_by_site=profiles_by_site, block_is_1d=block_is_1d, gap_attribution=gaps,
         )
         per_sm_max_pressure: dict[str, list[float]] = defaultdict(list)
         per_sm_avg_pressure: dict[str, list[float]] = defaultdict(list)
@@ -1586,12 +1754,16 @@ def analyze_hardware_trace(
             sm_sum = rep_summary if sm_id == rep_sm else summarize_sm_pressure(
                 sm_id, sm_spans, profiles, spec, clock_mhz=clock_mhz,
                 cta_filtered=cta_filtered, unfiltered_max_concurrent_ctas=unfilt_conc,
-                profiles_by_site=profiles_by_site, block_is_1d=block_is_1d,
+                profiles_by_site=profiles_by_site, block_is_1d=block_is_1d, gap_attribution=gaps,
             )
             sm_units = sm_sum['units']
             if isinstance(sm_units, Mapping):
                 for unit_name, ustats in sm_units.items():
                     if isinstance(ustats, Mapping):
+                        if gaps is not None:
+                            total_work[str(unit_name)] += float(cast(float, ustats['total_work']))
+                        else:
+                            pass
                         avg_val = ustats.get('avg_pressure', ustats.get('pressure'))
                         max_val = ustats.get('max_pressure')
                         if isinstance(avg_val, (int, float)):
@@ -1619,7 +1791,7 @@ def analyze_hardware_trace(
         rep_summary = None
         device_unit_pressure = {}
 
-    return {
+    result: dict[str, object] = {
         'schema_version': 1,
         'machine': spec.name,
         'arch': spec.arch,
@@ -1634,7 +1806,16 @@ def analyze_hardware_trace(
         'device_memory': summarize_launch_tma_memory(
             by_sm, profiles, spec, profiles_by_site=profiles_by_site, window=memory_window,
             partial_observation_reasons=tuple(partial_observation_reasons) + (('cta_filtered',) if cta_filtered else ()),
-            block_is_1d=block_is_1d,
+            block_is_1d=block_is_1d, gap_attribution=gaps,
         ),
         'phases': phase_diag,
     }
+    if gaps is not None:
+        breakdown = gaps.coverage['work_breakdown']
+        for unit, total in total_work.items():
+            row = breakdown.setdefault(unit, {'user_work': 0.0, 'gap_mandatory_work': 0.0, 'gap_predicated_work': 0.0})
+            row['user_work'] = total - row['gap_mandatory_work'] - row['gap_predicated_work']
+        result['transition_coverage'] = gaps.coverage
+    else:
+        pass
+    return result

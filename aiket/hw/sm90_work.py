@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 import re
 from typing import cast
@@ -11,7 +11,7 @@ from ..flow import control_flow
 from ..isa import Control, Instruction
 from ..pipeline import infer_phase_and_name
 from .spec import (DEFAULT_SM90_SPEC, CollectiveCompletion, MachineSpec, SpanWorkProfile,
-                   TmaByteSource, TmaDirection, TmaGuard, TmaKind, TmaOpRecord)
+                   TmaByteSource, TmaDirection, TmaGuard, TmaKind, TmaOpRecord, TransitionProfile)
 
 SYNC_FAMILIES = frozenset({
     'BAR', 'BSYNC', 'WARPSYNC', 'SYNCS', 'DEPBAR', 'LDGDEPBAR',
@@ -29,16 +29,18 @@ ALU_FAMILIES = frozenset({
     # Other modifiers inherit the family estimate.
     'F2FP', 'I2FP', 'FMNMX', 'FSEL', 'FSETP', 'HSETP2', 'IADD', 'IADD3', 'LEA', 'LOP3',
     'SHF', 'PRMT', 'SEL', 'ISETP', 'PLOP3', 'MOV', 'RPCMOV', 'VOTE', 'REDUX', 'MATCH',
-    'BREV', 'FLO', 'BFE', 'BFI', 'SGXT', 'VIADDMNMX', 'VIMNMX', 'IABS', 'P2R', 'R2P',
+    # H100 probe4 places CS2R.32 on ALU; S2R uses LSU.
+    'CS2R', 'BREV', 'FLO', 'BFE', 'BFI', 'SGXT', 'VIADDMNMX', 'VIMNMX', 'IABS', 'P2R', 'R2P',
 })
 SFU_ALU_LATENCY_FAMILIES = frozenset({'F2I', 'POPC'})
 LSU_NONMEM_FAMILIES = frozenset({'SHFL', 'S2R'})
 SCALAR_FAMILIES = frozenset({
     'UIADD3', 'UIMAD', 'ULEA', 'ULOP3', 'USHF', 'UPRMT', 'USEL', 'UISETP', 'UPLOP3',
-    'UMOV', 'UFSEL', 'UFSETP', 'UFMUL', 'UFLO', 'UPOPC', 'UBREV', 'USGXT', 'UVIMNMX',
+    'UFSEL', 'UFSETP', 'UFMUL', 'UFLO', 'UPOPC', 'UBREV', 'USGXT', 'UVIMNMX',
 })
 UNBILLED_DATA_FAMILIES = frozenset({
-    'LDC', 'LDCU', 'R2UR', 'CS2R', 'DADD', 'DMUL', 'DFMA', 'DSETP', 'F2F', 'I2F',
+    # H100 probe4 observed zero uniform-pipe work for UMOV.
+    'UMOV', 'LDC', 'LDCU', 'R2UR', 'DADD', 'DMUL', 'DFMA', 'DSETP', 'F2F', 'I2F',
     'UF2I', 'F2IP', 'UI2F', 'UI2FP', 'ULDC', 'S2UR', 'CS2UR', 'ELECT', 'VOTEU', 'REDUXU',
     'UP2UR', 'UR2P', 'UGETNEXTWORKID',
 })
@@ -500,7 +502,8 @@ def classify_sm90_instruction(instruction: Instruction, spec: MachineSpec) -> In
     elif family in SCALAR_FAMILIES:
         return InstructionEffect('scalar.udp', 1.0, spec.units['scalar.udp'].latency_cycles, 1, (), False, None, None)
     elif family in UNBILLED_DATA_FAMILIES:
-        return InstructionEffect(None, 0.0, spec.units['vec.alu'].latency_cycles, 1, (), False, None, family,
+        latency_unit = 'scalar.udp' if family == 'UMOV' else 'vec.alu'
+        return InstructionEffect(None, 0.0, spec.units[latency_unit].latency_cycles, 1, (), False, None, family,
                                  unbilled_data=True)
     elif family in CONTROL_OR_MISC_FAMILIES:
         return InstructionEffect(None, 0.0, 1.0, 1, (), False, None, family)
@@ -818,24 +821,30 @@ def profile_sm90_span(
     )
 
 
-def select_profiled_read_basis(profiles: dict[str, SpanWorkProfile]) -> dict[str, SpanWorkProfile]:
-    """Issue-only site plans can use read overrides even if other kernel PCs declare budgets."""
-    if any(p.confidence == 'ambiguous_duplicate_name' or any(op.kind == 'expect_tx' and op.logical_bytes
-                                                             for op in p.tma_ops) for p in profiles.values()):
-        return profiles
+def select_profiled_read_basis(
+    profiles: dict[str, SpanWorkProfile], *, has_budget: bool | None = None,
+) -> dict[str, SpanWorkProfile]:
+    """Attribute overlapping read evidence once across the selected observations."""
+    if has_budget is None:
+        if any(p.confidence == 'ambiguous_duplicate_name' or any(op.kind == 'expect_tx' and op.logical_bytes
+                                                                for op in p.tma_ops) for p in profiles.values()):
+            return profiles
+        else:
+            has_budget = False
     else:
-        for label, profile in profiles.items():
-            if not any(op.supplemental_read for op in profile.tma_ops):
-                continue
-            else:
-                ops = tuple(replace(op, supplemental_read=False) if op.supplemental_read else op
-                            for op in profile.tma_ops)
-                restored = sum(op.logical_bytes or 0 for op in profile.tma_ops if op.supplemental_read)
-                projected = dict(profile.memory_bytes)
-                for tier in ('l2', 'smem'):
-                    projected[tier] = projected.get(tier, 0) + restored
-                profiles[label] = replace(profile, tma_ops=ops, memory_bytes=projected)
-        return profiles
+        pass
+    for key, profile in profiles.items():
+        ops = tuple(op.with_read_basis(has_budget) for op in profile.tma_ops)
+        if ops == profile.tma_ops:
+            continue
+        else:
+            delta = sum((int(old.supplemental_read) - int(new.supplemental_read)) * (old.logical_bytes or 0)
+                        for old, new in zip(profile.tma_ops, ops))
+            memory = dict(profile.memory_bytes)
+            for tier in ('smem', 'l2'):
+                memory[tier] = memory.get(tier, 0) + delta
+            profiles[key] = replace(profile, tma_ops=ops, memory_bytes=memory)
+    return profiles
 
 
 def profile_site_pairs(
@@ -984,3 +993,160 @@ def profile_site_ranges(
         else:
             profiles[name] = prof
     return select_profiled_read_basis(profiles)
+
+
+def direct_transition_regions(
+    instructions: Sequence[Instruction], sites: Sequence[Mapping[str, object]], successors: Mapping[int, set[int]],
+) -> Iterator[tuple[str, tuple[int, ...], int, bool]]:
+    """Yield direct boundary pairs, their dominating original PCs, optional PC count and cycle flag."""
+    if not instructions:
+        return
+    else:
+        by_pc_sites: dict[int, list[str]] = defaultdict(list)
+    for site in sites:
+        by_pc_sites[int(cast(int, site['original_pc']))].append(str(site['site_id']))
+
+    # PC nodes execute U instructions. Boundary and conditional-exit selector nodes execute no U work.
+    graph: dict[int | str, tuple[int | str, ...]] = {}
+    targets: dict[int, int | str] = {}
+    boundaries = {'exit'}
+    for row in instructions:
+        first: int | str = row.pc
+        if row.flow == 'exit':
+            first = f'exit@{row.pc}'
+            graph[first] = ('exit', row.pc) if row.predicate is not None else ('exit',)
+        else:
+            pass
+        for site_id in reversed(by_pc_sites[row.pc]):
+            graph[site_id] = (first,)
+            boundaries.add(site_id)
+            first = site_id
+        targets[row.pc] = first
+    for row in instructions:
+        graph[row.pc] = tuple(targets[pc] for pc in sorted(successors[row.pc]))
+    graph['entry'] = (targets[instructions[0].pc],)
+    sources = deque(['entry'])
+    discovered = {'entry'}
+    while sources:
+        source = sources.popleft()
+        # Separate the source occurrence from a later visit to the same site.
+        local: dict[int | str, tuple[int | str, ...]] = {'after': graph[source]}
+        parents: dict[int | str, list[int | str]] = defaultdict(list)
+        stack: list[tuple[int | str, Iterator[int | str]]] = [('after', iter(graph[source]))]
+        postorder: list[int | str] = []
+        sinks: list[str] = []
+        while stack:
+            node, children = stack[-1]
+            child = next(children, None)
+            if child is None:
+                stack.pop()
+                postorder.append(node)
+                continue
+            else:
+                parents[child].append(node)
+            if child in local:
+                continue
+            elif isinstance(child, str) and child in boundaries:
+                sinks.append(child)
+                local[child] = ()
+            else:
+                local[child] = graph[child]
+            stack.append((child, iter(local[child])))
+
+        # Immediate dominators in reverse postorder, shared by every destination.
+        order = list(reversed(postorder))
+        rank = {node: i for i, node in enumerate(order)}
+        idom: dict[int | str, int | str] = {'after': 'after'}
+        changed = True
+        while changed:
+            changed = False
+            for node in order[1:]:
+                known = (pred for pred in parents[node] if pred in idom)
+                common = next(known)
+                for pred in known:
+                    while pred != common:
+                        if rank[pred] > rank[common]:
+                            pred = idom[pred]
+                        else:
+                            common = idom[common]
+                if idom.get(node) == common:
+                    continue
+                else:
+                    idom[node] = common
+                    changed = True
+
+        # Nodes left by topological peeling are on, or downstream of, a reachable cycle.
+        indegree = {node: len(parents[node]) for node in local}
+        ready: deque[int | str] = deque(['after'])
+        while ready:
+            for child in local[ready.popleft()]:
+                indegree[child] -= 1
+                if indegree[child] == 0:
+                    ready.append(child)
+                else:
+                    continue
+        for sink in sinks:
+            ancestors: set[int | str] = {sink}
+            work: list[int | str] = [sink]
+            while work:
+                for pred in parents[work.pop()]:
+                    if pred in ancestors:
+                        continue
+                    else:
+                        ancestors.add(pred)
+                        work.append(pred)
+            mandatory: list[int] = []
+            node = idom[sink]
+            while node != 'after':
+                if isinstance(node, int):
+                    mandatory.append(node)
+                else:
+                    pass
+                node = idom[node]
+            optional = sum(isinstance(pc, int) for pc in ancestors) - len(mandatory)
+            yield f'{source}:{sink}', tuple(sorted(mandatory)), optional, indegree[sink] > 0
+            if sink != 'exit' and sink not in discovered:
+                sources.append(sink)
+                discovered.add(sink)
+            else:
+                continue
+
+
+def profile_site_transitions(
+    instructions: Sequence[Instruction], sites: Sequence[Mapping[str, object]], *,
+    successors: Mapping[int, set[int]] | None = None, tma_analysis: TmaKernelAnalysis | None = None,
+    spec: MachineSpec = DEFAULT_SM90_SPEC,
+) -> dict[str, TransitionProfile]:
+    """Count mandatory original instructions once per direct transition, including cyclic regions."""
+    if not instructions:
+        return {}
+    else:
+        cfg = control_flow(instructions) if successors is None else successors
+        analysis = TmaKernelAnalysis.build(instructions, successors=cfg) if tma_analysis is None else tma_analysis
+    by_pc = {row.pc: row for row in instructions}
+    profiles: dict[str, TransitionProfile] = {}
+    for key, mandatory, optional, cyclic in direct_transition_regions(instructions, sites, cfg):
+        unit_work: dict[str, float] = defaultdict(float)
+        predicated: dict[str, float] = defaultdict(float)
+        memory_bytes: Counter[str] = Counter()
+        collectives: list[int] = []
+        for pc in mandatory:
+            row = by_pc[pc]
+            effect = classify_sm90_instruction(row, spec)
+            if effect.collective_size > 1:
+                collectives.append(pc)
+            elif effect.unit is not None and effect.work > 0:
+                billed = unit_work if row.predicate is None else predicated
+                billed[effect.unit] += effect.work
+            else:
+                pass
+            if row.predicate is None:
+                for tier, count in effect.memory_transfers:
+                    memory_bytes[tier] += count
+            else:
+                continue
+        profiles[key] = TransitionProfile(
+            key, len(mandatory), optional, cyclic, dict(unit_work), dict(predicated), dict(memory_bytes),
+            tuple(analysis.ops[pc] for pc in mandatory if pc in analysis.ops), tuple(collectives),
+        )
+    return profiles

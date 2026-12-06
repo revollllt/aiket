@@ -17,6 +17,10 @@ from aiket.hw import (
     DEFAULT_SM90_SPEC,
     MachineSpec,
     MeasuredSpan,
+    MeasuredTransition,
+    TransitionProfile,
+    TmaOpRecord,
+    profile_site_transitions,
     MemoryTier,
     SpanWorkProfile,
     analyze_hardware_trace,
@@ -28,10 +32,10 @@ from aiket.hw import (
 )
 from aiket.hw.analyze import (DeviceMemorySummary, compute_device_memory_series, compute_sm_pressure_series, deduplicate_collective_spans,
                               diagnose_phases, summarize_launch_tma_memory)
-from aiket.hw.sm90_work import TmaKernelAnalysis, classify_sm90_instruction
+from aiket.hw.sm90_work import TmaKernelAnalysis, classify_sm90_instruction, direct_transition_regions
 from aiket.isa import Control, Instruction
 from aiket.isa.emit import SR_VIRTID, encode_lea_rr, encode_lop3_and_imm, encode_s2r
-from aiket.pftrace import write_pftrace_from_dir
+from aiket.pftrace import write_pftrace_from_buffer, write_pftrace_from_dir
 from aiket.show import format_hardware_summary, load_decoded_or_raw
 from aiket.standalone import _build_init_words
 
@@ -328,17 +332,192 @@ class TmaAccountingTests(unittest.TestCase):
         self.assertIsNone(mixed.mbarrier_phase)
 
 
+class TransitionProfilingTests(unittest.TestCase):
+    def test_cut_cfg_dominators_cycles_and_shared_boundaries(self) -> None:
+        # Branch at 16 skips 32. The self-loop at 48 must execute at least once.
+        rows = [make_inst(pc, 'IADD3') for pc in range(0, 96, 16)] + [make_inst(96, 'EXIT', flow='exit')]
+        cfg = {0: {16}, 16: {32, 48}, 32: {48}, 48: {48, 64}, 64: {80}, 80: {0, 96}, 96: set()}
+        sites = [{'site_id': 9, 'original_pc': 0}, {'site_id': 5, 'requested_pc': 32, 'original_pc': 64},
+                 {'site_id': 2, 'original_pc': 64, 'phase': 'sync'}]
+        regions = {key: (pcs, optional, cyclic)
+                   for key, pcs, optional, cyclic in direct_transition_regions(rows, sites, cfg)}
+        self.assertEqual(regions, {
+            'entry:9': ((), 0, False), '9:5': ((0, 16, 48), 1, True), '5:2': ((), 0, False),
+            '2:9': ((64, 80), 0, False), '2:exit': ((64, 80), 0, False),
+        })
+        backedge = {**cfg, 80: {64, 96}}
+        profiles = profile_site_transitions(rows, sites, successors=backedge)
+        self.assertEqual(profiles['2:5'].mandatory_instruction_count, 2)
+        self.assertNotIn('2:2', profiles)
+        single = profile_site_transitions(rows, sites[:2], successors=backedge)
+        self.assertEqual(single['5:5'].unit_work, {'vec.alu': 2.0})
+
+    def test_exit_alternatives_keep_optional_only_edges(self) -> None:
+        rows = [make_inst(0, 'EXIT', predicate='P1', flow='exit'), make_inst(16, 'FADD'),
+                make_inst(32, 'EXIT', flow='exit')]
+        cfg = {0: {16}, 16: {32}, 32: set()}
+        self.assertEqual(list(direct_transition_regions(rows, [], cfg)), [('entry:exit', (), 2, False)])
+        profiles = profile_site_transitions(rows, [{'site_id': 1, 'original_pc': 16}], successors=cfg)
+        self.assertEqual(profiles['entry:1'].mandatory_instruction_count, 1)  # the predicated EXIT fell through
+        self.assertEqual(profiles['entry:exit'].mandatory_instruction_count, 0)
+        self.assertEqual(profiles['1:exit'].unit_work, {'vec.fma': 1.0})
+
+    def capture(
+        self, ids: list[int], *, capacity: int = 16, ring: bool = False, exit_ns: int = 1500,
+    ) -> tuple[bytes, dict[str, object]]:
+        site_defs = [('A', 'start'), ('A', 'end'), ('B', 'push'), ('B', 'pop'),
+                     ('p', 'point'), ('clock', 'sync'), ('C', 'start'), ('C', 'end')]
+        sites = [{'site_id': i, 'name': name, 'phase': phase} for i, (name, phase) in enumerate(site_defs, 1)]
+        slab = 32 + 8 * capacity
+        raw = bytearray(slab)
+        struct.pack_into('<QIIQII', raw, 0, 1000, 1000, 5, exit_ns, 1500, 32)
+        slot = 0
+        for i, sid in enumerate(ids, 1):
+            clock = 1000 + 10 * i
+            struct.pack_into('<II', raw, 32 + slot * 8, (clock << 6) | sid, clock if sid == 6 else 0)
+            slot += 1
+            if sid == 6:
+                struct.pack_into('<II', raw, 32 + slot * 8, clock, 0)
+                slot += 1
+            else:
+                continue
+        keys = ['entry:5', '5:6', '6:1', '2:5', '5:exit', 'entry:exit', 'entry:1', '4:exit', '2:exit']
+        return bytes(raw), {
+            'kernel': 'k', 'sites': sites, 'arch': 90, 'warp_header_bytes': 32, 'warp_record_bytes': 8,
+            'capacity_per_warp': capacity, 'warp_slab_bytes': slab, 'overflow_mode': 'ring' if ring else 'stop',
+            'transition_profiles': {k: TransitionProfile(k, 1, 0, False, {'vec.alu': 1}, {}, {}, (), ()).to_dict()
+                                    for k in keys},
+        }
+
+    def test_decode_open_instances_sync_and_invalid_warps(self) -> None:
+        for ids, expected, skip, cap, ring, exit_ns in (
+            ([5, 6, 1, 1, 3, 5, 2, 4, 2, 5], ['entry:5', '5:6', '6:1', '2:5', '5:exit'], None, 16, False, 1500),
+            ([1, 7, 2, 3, 8, 4], ['entry:1', '4:exit'], None, 16, False, 1500),
+            ([], ['entry:exit'], None, 16, False, 1500), ([], [], 'missing_or_inverted_exit', 16, False, 999),
+            ([5, 5], [], 'overflow', 2, False, 1500), ([5, 5], [], 'wrapped', 2, True, 1500),
+            ([5, 1], [], 'unmatched', 16, False, 1500), ([2], [], 'unmatched', 16, False, 1500),
+            ([5], ['entry:5'], 'missing_or_inverted_exit', 16, False, 0),
+        ):
+            with self.subTest(ids=ids, capacity=cap, ring=ring, exit_ns=exit_ns):
+                raw, report = self.capture(ids, capacity=cap, ring=ring, exit_ns=exit_ns)
+                scan = StandaloneScan(raw, report, (1, 1, 1), (32, 1, 1), sm_clock_mhz=1000)
+                warp, = scan.warps(include_events=True, include_transitions=True)
+                self.assertEqual([g.key for g in warp.transitions], expected)
+                self.assertEqual(warp.transition_skip, skip)
+                self.assertTrue(all(g.cycles >= 0 and g.start_ns <= g.end_ns for g in warp.transitions))
+                ordinary, = scan.warps(include_events=True)
+                self.assertEqual((warp.ranges, warp.events, warp.event_count),
+                                 (ordinary.ranges, ordinary.events, ordinary.event_count))
+                del report['transition_profiles']
+                legacy = StandaloneScan(raw, report, (1, 1, 1), (32, 1, 1))
+                self.assertFalse(next(legacy.warps(include_transitions=True)).transitions)
+                old = collect_trace(legacy, include_hw=True)
+                self.assertNotIn('transition_coverage', cast(dict[str, object], old['hardware_analysis']))
+                empty = StandaloneScan(raw, dict(report, transition_profiles={}), (1, 1, 1), (32, 1, 1))
+                self.assertEqual(collect_trace(empty, include_hw=True), old)
+
+    def test_deferred_collectives_and_launch_read_basis(self) -> None:
+        arrive = 'SYNCS.ARRIVE.TRANS64'
+        insts = [make_inst(0, 'UMOV', 'UMOV UR6, 32768', writes=frozenset({'UR6'})),
+                 make_inst(16, 'MOV', 'MOV R3, UR6', writes=frozenset({'R3'})),
+                 make_inst(32, arrive, f'{arrive} RZ, [R2], R3'),
+                 make_inst(48, 'HGMMA.64x128x16.F32.BF16'), make_inst(64, 'FFMA', predicate='P0'),
+                 make_inst(80, 'LDS'), make_inst(96, 'UTMALDG.4D'), make_inst(112, 'EXIT', flow='exit')]
+        sites = [{'site_id': 1, 'phase': 'start', 'name': 'loads', 'original_pc': 96},
+                 {'site_id': 2, 'phase': 'end', 'name': 'loads', 'original_pc': 112}]
+        static = TmaKernelAnalysis.build(insts, {96: 32768})
+        gaps = profile_site_transitions(insts, sites, tma_analysis=static)
+        gap = gaps['entry:1']
+        self.assertEqual(TransitionProfile.from_dict(gap.to_dict()), gap)
+        self.assertEqual(gap.collective_pcs, (48,))
+        self.assertEqual(gap.memory_bytes, {'smem': 128})
+        self.assertEqual(gap.predicated_unit_work, {'vec.fma': 1})
+        load = profile_site_pairs(insts, sites, tma_analysis=static)['1:2']
+        self.assertFalse(load.tma_ops[0].supplemental_read)  # Promoted by the old issue-only plan.
+        spans = [MeasuredSpan(5, (0, 0, 0), 0, 'loads', 200, 300, 100, 0)]
+        # Two different gaps cross the same WGMMA. Neither submits a FIFO job.
+        gaps['7:1'] = replace(gap, key='7:1', tma_ops=())
+        visits = [MeasuredTransition(5, (0, 0, 0), w, key, 100, 200, 100)
+                  for w, key in enumerate(('entry:1', '7:1', 'missing'))]
+        hw = analyze_hardware_trace(spans, {'loads': load}, clock_mhz=1000, transitions=visits,
+                                    transition_profiles=gaps, skipped_warps={'overflow': 1})
+        coverage = cast(dict[str, object], hw['transition_coverage'])
+        self.assertEqual((coverage['observed_visits'], coverage['unattributed_visits']), (3, 1))
+        self.assertEqual((coverage['deferred_collective_pcs'], coverage['deferred_collective_visits']), ([48], 2))
+        self.assertEqual(coverage['skipped_warps'], {'overflow': 1})
+        breakdown = cast(dict[str, dict[str, float]], coverage['work_breakdown'])
+        self.assertEqual(breakdown['vec.fma'], {'user_work': 0.0, 'gap_mandatory_work': 0.0, 'gap_predicated_work': 2.0})
+        self.assertEqual(breakdown['tma']['user_work'], 1.0)
+        rep = cast(dict[str, object], hw['representative_sm'])
+        self.assertEqual(rep['window_ns'], 200)
+        units = cast(dict[str, dict[str, object]], rep['units'])
+        self.assertNotIn('tensor_core', units)
+        self.assertEqual(units['vec.fma']['total_work'], 2)
+        self.assertEqual(set(cast(dict[str, object], hw['phases'])), {'loads'})
+        memory = cast(DeviceMemorySummary, hw['device_memory'])
+        self.assertEqual(memory['known_read_bytes'], 32768)
+        self.assertEqual(sum(memory['series']['read_bytes_per_bin']), 32768)
+        self.assertEqual(cast(dict[str, dict[str, float]], rep['memory_tiers'])['smem']['static_bytes'], 32768 + 256)
+        series = compute_sm_pressure_series(5, spans, {'loads': load}, DEFAULT_SM90_SPEC, clock_mhz=1000,
+                                            transitions=visits, transition_profiles=gaps, bucket_ns=100)
+        self.assertEqual(series.timestamps_ns, (100, 200))
+        self.assertEqual(series.subcore_avg_pct['vec.alu'], (1, 0))
+        self.assertIn('Inter-Span CFG Gaps', '\n'.join(format_hardware_summary(hw)))
+        # A budget in the static graph alone cannot suppress an observed issue override.
+        issue_only = summarize_launch_tma_memory({5: spans}, {'loads': load}, transition_profiles=gaps)
+        self.assertEqual((issue_only['known_expect_tx_bytes'], issue_only['known_read_bytes']), (0, 32768))
+
+    def test_gap_only_warp_perfetto_and_cli(self) -> None:
+        raw, report = self.capture([])
+        key = 'entry:exit'
+        gap = TransitionProfile(key, 100, 2, True, {'vec.fma': 100.0}, {}, {},
+                                (TmaOpRecord(64, 'store', 'UTMASTG.5D', 1000, 'override', None,
+                                             'unconditional', 'write'),), ())
+        report['transition_profiles'] = {key: gap.to_dict()}
+        scan = StandaloneScan(raw, report, (1, 1, 1), (32, 1, 1))
+        decoded = collect_trace(scan, include_hw=True)
+        self.assertEqual(decoded['phase_stats'], {})
+        hw = cast(dict[str, object], decoded['hardware_analysis'])
+        self.assertEqual(hw['phases'], {})
+        self.assertEqual(cast(dict[str, object], hw['wg_phase_skew'])['phases'], {})
+        memory = cast(DeviceMemorySummary, hw['device_memory'])
+        self.assertEqual(memory['write_gb_per_s'], 2.0)
+        coverage = cast(dict[str, object], hw['transition_coverage'])
+        self.assertEqual((coverage['cyclic_visits'], coverage['optional_branch_visits']), (1, 1))
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / 'gap.pftrace'
+            write_pftrace_from_buffer(raw, report, target, grid=(1, 1, 1), block=(32, 1, 1), hw_view=True)
+            tracks: dict[int, str] = {}
+            samples: dict[str, list[int | float]] = defaultdict(list)
+            for packet in parse_wire(target.read_bytes())[1]:
+                fields = parse_wire(cast(bytes, packet))
+                if 60 in fields:
+                    desc = parse_wire(cast(bytes, fields[60][0]))
+                    tracks[cast(int, desc[1][0])] = cast(bytes, desc[2][0]).decode()
+                elif 11 in fields:
+                    event = parse_wire(cast(bytes, fields[11][0]))
+                    if event[9][0] != 4:
+                        continue
+                    else:
+                        value = struct.unpack('<d', cast(bytes, event[44][0]))[0] if 44 in event else cast(int, event[30][0])
+                        samples[tracks[cast(int, event[11][0])]].append(value)
+                else:
+                    continue
+            self.assertEqual(samples['Device L2 Logical Write (GB/s)'], memory['series']['write_gb_per_s'] + [0.0])
+            self.assertEqual(samples['vec.fma (4-SMSP avg %)'], [5, 5, 0])
+
+
 class Sm90WorkMapperTests(unittest.TestCase):
     def test_sm90_pipe_attribution(self) -> None:
         cases: tuple[tuple[str | None, tuple[str, ...]], ...] = (
             ('vec.fma', ('HFMA2', 'VIADD', 'IMAD', 'IMAD.U32', 'IMAD.X', 'IMAD.SHL.U32', 'IMAD.IADD',
                          'IMAD.MOV.U32', 'IMAD.WIDE.U32', 'IDP.4A.U8.U8', 'IDP.4A.S8.S8')),
-            ('vec.alu', ('VIADDMNMX', 'MOV', 'F2FP.BF16.F32.PACK_AB', 'F2FP.F16.F32.PACK_AB',
+            ('vec.alu', ('VIADDMNMX', 'MOV', 'CS2R', 'CS2R.32', 'F2FP.BF16.F32.PACK_AB', 'F2FP.F16.F32.PACK_AB',
                          'I2FP.F32.U32', 'I2FP.F32.S32', 'LEA.HI.X')),
             ('sfu', ('MUFU.EX2', 'F2I.TRUNC.NTZ', 'POPC')),
             ('lsu', ('SHFL.BFLY', 'SHFL.IDX', 'SHFL.UP', 'SHFL.DOWN', 'S2R')),
             ('scalar.udp', ('UIADD3',)),
-            (None, ('HFMA2.MMA', 'LDC', 'LDCU', 'CS2R', 'R2UR', 'ULDC', 'DADD', 'BRA', 'EXIT')),
+            (None, ('HFMA2.MMA', 'LDC', 'LDCU', 'UMOV', 'R2UR', 'ULDC', 'DADD', 'BRA', 'EXIT')),
         )
         for unit, opcodes in cases:
             for opcode in opcodes:
@@ -349,6 +528,10 @@ class Sm90WorkMapperTests(unittest.TestCase):
                     self.assertIsNone(effect.unmodeled_opcode)
                     if opcode in ('HFMA2.MMA', 'MUFU.EX2'):
                         self.assertEqual(effect.summary_key, opcode)
+                    elif opcode == 'UMOV':
+                        self.assertEqual(effect.summary_key, 'UMOV')
+                        self.assertTrue(effect.unbilled_data)
+                        self.assertEqual(effect.raw_latency, DEFAULT_SM90_SPEC.units['scalar.udp'].latency_cycles)
                     elif unit == 'scalar.udp':
                         self.assertIsNone(effect.summary_key)
                     else:

@@ -1321,7 +1321,7 @@ def splice_standalone_sm_clock(
     else:
         pass
 
-    from .hw.sm90_work import TmaKernelAnalysis, profile_site_pairs, profile_site_ranges
+    from .hw.sm90_work import TmaKernelAnalysis, profile_site_pairs, profile_site_ranges, profile_site_transitions
 
     container.replace_text(b''.join(word.to_bytes(16, 'little') for word in emitted), pc_map, entry_map=branch_entry_map)
     output_bytes = container.to_bytes()
@@ -1378,6 +1378,11 @@ def splice_standalone_sm_clock(
         pass
     if span_profiles_by_site:
         report['span_profiles_by_site'] = {key: prof.to_dict() for key, prof in span_profiles_by_site.items()}
+    else:
+        pass
+    if original.arch == 90:
+        transitions = profile_site_transitions(rows, site_reports, successors=successors, tma_analysis=tma_analysis)
+        report['transition_profiles'] = {key: profile.to_dict() for key, profile in transitions.items()}
     else:
         pass
     return output_bytes, report
