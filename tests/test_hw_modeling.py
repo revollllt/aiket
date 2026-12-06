@@ -738,6 +738,56 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
             ]
             self.assertTrue(any('verified_hw_slot' in name for name in td_names))
 
+    def test_fifo_async_tensor_core_queue_bounds_utilization_and_tracks_wait(self) -> None:
+        # Realistic 61-bit epoch timestamp (~1.8e18 ns) to prove zero float64 precision loss!
+        epoch_base = 1_796_555_679_000_000_000
+        # Two WGs issue 600-cycle (600 ns @ 1000 MHz) WGMMA ops at t=0 and t=400 ns (both issue spans 500 ns).
+        # Naive smearing would produce 120%..240% pressure; FIFO queue MUST keep utilization <= 100%,
+        # queue WG2 for exactly 200 ns, execute WG2 on [600, 1200), and report queue_depth=2 in [400, 600).
+        prof = {
+            'wgmma': SpanWorkProfile(
+                name='wgmma', start_pc=0x0, end_pc=0x100, confidence='async_unbounded',
+                instruction_count=10, unit_work={}, collective_work={'tensor_core': 600.0 * 4096.0},
+                collective_size=4, memory_bytes={}, critical_path_cycles=600.0, opex_stall_sum=20,
+                sync_opcodes={'WARPGROUP.DEPBAR.LE': 1}, opcode_summary={'HGMMA.64x128x16': 10},
+                latency_basis=DEFAULT_SM90_SPEC.latency_signature(),
+            ),
+        }
+        spans: list[MeasuredSpan] = []
+        # WG0 (W0..W3) arrives at +0 ns, issue ends at +500 ns.
+        for w in range(4):
+            spans.append(MeasuredSpan(0, (0, 0, 0), w, 'wgmma', epoch_base, epoch_base + 500, 500, 0))
+        # WG1 (W4..W7) arrives at +400 ns, issue ends at +900 ns; window ends at +1400 ns (trailing span).
+        for w in range(4, 8):
+            spans.append(MeasuredSpan(0, (0, 0, 0), w, 'wgmma', epoch_base + 400, epoch_base + 900, 500, 1))
+        spans.append(MeasuredSpan(0, (0, 0, 0), 0, 'idle_tail', epoch_base + 1300, epoch_base + 1400, 100, 0))
+
+        rep = summarize_sm_pressure(0, spans, prof, DEFAULT_SM90_SPEC, clock_mhz=1000.0)
+        tc = cast(dict[str, dict[str, object]], rep['units'])['tensor_core']
+        self.assertEqual(tc['execution_model'], 'queued_fifo')
+        qsum = cast(dict[str, object], tc['queue_summary'])
+        self.assertEqual(qsum['job_count'], 2)
+        self.assertEqual(qsum['queued_jobs'], 1)
+        self.assertAlmostEqual(float(cast(float, qsum['max_wait_ns'])), 200.0, places=1)
+        self.assertEqual(qsum['max_queue_depth'], 2)
+
+        series = compute_sm_pressure_series(0, spans, prof, DEFAULT_SM90_SPEC, clock_mhz=1000.0, bucket_ns=100)
+        tc_avg = series.subcore_avg_pct['tensor_core']
+        tc_max = series.subcore_max_pct['tensor_core']
+        # Physical utilization MUST NEVER exceed 100%!
+        self.assertLessEqual(max(tc_avg), 100)
+        self.assertLessEqual(max(tc_max), 100)
+        # First 12 buckets [0..1200) must be 100% busy (600+600 ns conserved), last 2 buckets [1200..1400) idle (0%).
+        self.assertEqual(tc_avg[:12], (100,) * 12)
+        self.assertEqual(tc_avg[12:14], (0, 0))
+        q_unit, q_depths = series.shared_metrics['tensor_core_queue_depth']
+        self.assertEqual(q_unit, 'ops')
+        # [0..400): depth 1; [400..600): depth 2 (WG2 waiting in queue!); [600..1200): depth 1; [1200..1400): 0.
+        self.assertEqual(q_depths[:4], (1, 1, 1, 1))
+        self.assertEqual(q_depths[4:6], (2, 2))
+        self.assertEqual(q_depths[6:12], (1, 1, 1, 1, 1, 1))
+        self.assertEqual(q_depths[12:14], (0, 0))
+
 
 if __name__ == '__main__':
     unittest.main()

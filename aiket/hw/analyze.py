@@ -14,6 +14,101 @@ IMBALANCE_EXPAND_THRESHOLD = 1.15
 
 
 @dataclass(frozen=True)
+class QueuedJobResult:
+    """One scheduled async operation on a work-conserving FIFO hardware unit."""
+
+    arrive_rel_ns: float
+    exec_start_rel_ns: float
+    exec_end_rel_ns: float
+    queue_wait_ns: float
+    subcore: int | None
+
+
+def schedule_fifo_unit_jobs(
+    jobs: Sequence[tuple[float, float, int | None]],
+    subcore_count: int,
+) -> list[QueuedJobResult]:
+    """Schedule async jobs (arrive_rel_ns, service_ns, subcore_or_none) on a FIFO server.
+
+    Collective jobs (`subcore is None`) acquire all `subcore_count` subcores together
+    (e.g., SM90 4-warp WGMMA); per-subcore jobs acquire their own subcore server.
+    Scheduled intervals per server are strictly non-overlapping, guaranteeing physical
+    utilization <= 100% while excess arrivals wait in the queue.
+    """
+    ordered = sorted(jobs, key=lambda item: (item[0], item[1], -1 if item[2] is None else item[2]))
+    server_free = [0.0] * max(1, subcore_count)
+    results: list[QueuedJobResult] = []
+    for arrive, service, sc in ordered:
+        if service <= 0.0:
+            continue
+        elif sc is None:
+            ready = max(server_free)
+            exec_start = arrive if arrive >= ready else ready
+            exec_end = exec_start + service
+            for idx in range(len(server_free)):
+                server_free[idx] = exec_end
+            results.append(QueuedJobResult(arrive, exec_start, exec_end, exec_start - arrive, None))
+        else:
+            ready = server_free[sc]
+            exec_start = arrive if arrive >= ready else ready
+            exec_end = exec_start + service
+            server_free[sc] = exec_end
+            results.append(QueuedJobResult(arrive, exec_start, exec_end, exec_start - arrive, sc))
+    return results
+
+
+def fifo_peak_queue_depths(
+    scheduled: Sequence[QueuedJobResult],
+    bucket_rel_starts: Sequence[float],
+    bucket_rel_ends: Sequence[float],
+) -> tuple[tuple[int, ...], int]:
+    """Compute per-bucket peak in-flight queue depth and overall max depth via sweep-line."""
+    events: list[tuple[float, int]] = []
+    for job in scheduled:
+        events.append((job.arrive_rel_ns, 1))
+        events.append((job.exec_end_rel_ns, -1))
+    # Process exits (-1) before arrivals (+1) at equal timestamps so handoffs never double-count.
+    events.sort(key=lambda item: (item[0], item[1]))
+    num_buckets = len(bucket_rel_starts)
+    depths: list[int] = [0] * num_buckets
+    cur = 0
+    overall_max = 0
+    ev_idx = 0
+    n_events = len(events)
+    for b in range(num_buckets):
+        b_lo = bucket_rel_starts[b]
+        b_hi = bucket_rel_ends[b]
+        while ev_idx < n_events and events[ev_idx][0] <= b_lo:
+            cur += events[ev_idx][1]
+            if cur > overall_max:
+                overall_max = cur
+            else:
+                pass
+            ev_idx += 1
+        peak = cur
+        while ev_idx < n_events and events[ev_idx][0] < b_hi:
+            cur += events[ev_idx][1]
+            if cur > peak:
+                peak = cur
+            else:
+                pass
+            if cur > overall_max:
+                overall_max = cur
+            else:
+                pass
+            ev_idx += 1
+        depths[b] = peak
+    while ev_idx < n_events:
+        cur += events[ev_idx][1]
+        if cur > overall_max:
+            overall_max = cur
+        else:
+            pass
+        ev_idx += 1
+    return tuple(depths), overall_max
+
+
+@dataclass(frozen=True)
 class SmPressureSeries:
     """Bucketed hardware resource pressure time series for one physical core (SM)."""
 
@@ -514,6 +609,7 @@ def summarize_sm_pressure(
     subcore_work: list[dict[str, float]] = [defaultdict(float) for _ in range(spec.subcore_count)]
     sm_total_work: dict[str, float] = defaultdict(float)
     sm_mem_bytes: dict[str, float] = defaultdict(float)
+    fifo_jobs: dict[str, list[tuple[float, float, int | None]]] = defaultdict(list)
     unprofiled_spans = 0
 
     for span in exclusive_spans:
@@ -526,8 +622,18 @@ def summarize_sm_pressure(
         sc = subcore_map[(span.cta, span.warp_in_cta)] if subcore_map is not None else None
         for unit_name, work in profile.unit_work.items():
             sm_total_work[unit_name] += work
-            if sc is not None and unit_name in spec.units and spec.units[unit_name].scope == 'subcore':
-                subcore_work[sc][unit_name] += work
+            if unit_name in spec.units:
+                unit = spec.units[unit_name]
+                if sc is not None and unit.scope == 'subcore':
+                    subcore_work[sc][unit_name] += work
+                else:
+                    pass
+                if unit.execution_model == 'queued_fifo' and work > 0.0:
+                    eff_subcores = 1 if (sc is not None or unit.scope != 'subcore') else spec.subcore_count
+                    svc_ns = spec.service_cycles(unit_name, work, collective_subcores=eff_subcores) * 1000.0 / clock_mhz
+                    fifo_jobs[unit_name].append((float(span.start_ns - min_ts), svc_ns, sc if unit.scope == 'subcore' else None))
+                else:
+                    pass
             else:
                 continue
         for tier_name, nbytes in profile.memory_bytes.items():
@@ -536,13 +642,26 @@ def summarize_sm_pressure(
     logical_collectives, partial_collective_groups = deduplicate_collective_spans(
         exclusive_spans, profiles, profiles_by_site=profiles_by_site,
     )
-    for _phase_name, _s_ns, _e_ns, _participants, profile in logical_collectives:
+    for _phase_name, s_ns, _e_ns, _participants, profile in logical_collectives:
         for unit_name, work in profile.collective_work.items():
             sm_total_work[unit_name] += work
-            if unit_name in spec.units and spec.units[unit_name].scope == 'subcore':
-                share = work / float(spec.subcore_count)
-                for sc_idx in range(spec.subcore_count):
-                    subcore_work[sc_idx][unit_name] += share
+            if unit_name in spec.units:
+                unit = spec.units[unit_name]
+                if unit.scope == 'subcore':
+                    share = work / float(spec.subcore_count)
+                    for sc_idx in range(spec.subcore_count):
+                        subcore_work[sc_idx][unit_name] += share
+                else:
+                    pass
+                if unit.execution_model == 'queued_fifo' and work > 0.0:
+                    svc_ns = (
+                        spec.service_cycles(unit_name, work, collective_subcores=spec.subcore_count)
+                        * 1000.0
+                        / clock_mhz
+                    )
+                    fifo_jobs[unit_name].append((float(s_ns - min_ts), svc_ns, None))
+                else:
+                    pass
             else:
                 continue
 
@@ -551,6 +670,24 @@ def summarize_sm_pressure(
         total_w = sm_total_work.get(unit_name, 0.0)
         if total_w <= 0.0:
             continue
+        else:
+            pass
+        queue_summary: dict[str, object] | None = None
+        if unit.execution_model == 'queued_fifo' and fifo_jobs.get(unit_name):
+            scheduled = schedule_fifo_unit_jobs(fifo_jobs[unit_name], spec.subcore_count)
+            if scheduled:
+                waits = sorted(job.queue_wait_ns for job in scheduled)
+                _depths, max_qdepth = fifo_peak_queue_depths(scheduled, (0.0,), (float(window_ns),))
+                queue_summary = {
+                    'job_count': len(scheduled),
+                    'queued_jobs': sum(1 for w in waits if w > 0.5),
+                    'p50_wait_ns': round(waits[len(waits) // 2], 1),
+                    'p95_wait_ns': round(waits[min(len(waits) - 1, int(len(waits) * 0.95))], 1),
+                    'max_wait_ns': round(waits[-1], 1),
+                    'max_queue_depth': max_qdepth,
+                }
+            else:
+                pass
         else:
             pass
         if unit.scope == 'subcore':
@@ -568,8 +705,9 @@ def summarize_sm_pressure(
                 imbalance = None
                 subcore_vals = None
                 subcore_cyc_vals = None
-            units_out[unit_name] = {
+            entry_out: dict[str, object] = {
                 'scope': 'subcore',
+                'execution_model': unit.execution_model,
                 'work_unit': unit.work_unit,
                 'evidence': 'static_derived',
                 'total_work': round(total_w, 2),
@@ -580,16 +718,27 @@ def summarize_sm_pressure(
                 'subcore_pressures': subcore_vals,
                 'subcore_service_cycles': subcore_cyc_vals,
             }
+            if queue_summary is not None:
+                entry_out['queue_summary'] = queue_summary
+            else:
+                pass
+            units_out[unit_name] = entry_out
         else:
             service_cyc = total_w / unit.rate_per_cycle
-            units_out[unit_name] = {
+            core_entry: dict[str, object] = {
                 'scope': 'core',
+                'execution_model': unit.execution_model,
                 'work_unit': unit.work_unit,
                 'evidence': 'static_derived',
                 'total_work': round(total_w, 2),
                 'service_cycles': round(service_cyc, 2),
                 'pressure': round(service_cyc / window_cycles, 4),
             }
+            if queue_summary is not None:
+                core_entry['queue_summary'] = queue_summary
+            else:
+                pass
+            units_out[unit_name] = core_entry
 
     tiers_out: dict[str, dict[str, object]] = {}
     for tier_name, tier in spec.memory_tiers.items():
@@ -690,8 +839,11 @@ def compute_sm_pressure_series(
         pass
 
     bucket_starts = [min_ts + b * resolved_bucket for b in range(num_buckets)]
+    bucket_rel_starts = [float(b * resolved_bucket) for b in range(num_buckets)]
+    bucket_rel_ends = [float(min(total_ns, (b + 1) * resolved_bucket)) for b in range(num_buckets)]
+    bucket_durs_ns = [max(1.0, bucket_rel_ends[b] - bucket_rel_starts[b]) for b in range(num_buckets)]
     bucket_cycles = [
-        max(1.0, (min(max_ts, bucket_starts[b] + resolved_bucket) - bucket_starts[b]) * clock_mhz / 1000.0)
+        max(1.0, bucket_durs_ns[b] * clock_mhz / 1000.0)
         for b in range(num_buckets)
     ]
 
@@ -701,6 +853,7 @@ def compute_sm_pressure_series(
     }
     sm_unit_acc: dict[str, list[float]] = {name: [0.0] * num_buckets for name in spec.units}
     mem_acc: dict[str, list[float]] = {name: [0.0] * num_buckets for name in spec.memory_tiers}
+    fifo_jobs: dict[str, list[tuple[float, float, int | None]]] = defaultdict(list)
 
     def distribute_range(start_ns: int, end_ns: int) -> list[tuple[int, float]]:
         span_dur = end_ns - start_ns
@@ -720,6 +873,22 @@ def compute_sm_pressure_series(
                     continue
             return out
 
+    def accumulate_rel_interval(target: list[float], rel_start: float, rel_end: float) -> None:
+        if rel_end <= 0.0 or rel_start >= float(total_ns) or rel_end <= rel_start:
+            return
+        else:
+            clamped_lo = max(0.0, rel_start)
+            clamped_hi = min(float(total_ns), rel_end)
+            b0 = min(num_buckets - 1, max(0, int(clamped_lo // resolved_bucket)))
+            b1 = min(num_buckets - 1, max(0, int(math.ceil(clamped_hi / resolved_bucket)) - 1))
+            for b in range(b0, b1 + 1):
+                lo = max(clamped_lo, bucket_rel_starts[b])
+                hi = min(clamped_hi, bucket_rel_ends[b])
+                if hi > lo:
+                    target[b] += hi - lo
+                else:
+                    continue
+
     for span in exclusive_spans:
         profile = resolve_span_profile(span, profiles, profiles_by_site)
         if profile is None:
@@ -727,32 +896,58 @@ def compute_sm_pressure_series(
         else:
             weights = distribute_range(span.start_ns, span.end_ns)
             sc = subcore_map[(span.cta, span.warp_in_cta)] if subcore_map is not None else None
-        for b, frac in weights:
-            for unit_name, work in profile.unit_work.items():
-                if unit_name not in spec.units:
-                    continue
+        for unit_name, work in profile.unit_work.items():
+            if unit_name not in spec.units:
+                continue
+            elif spec.units[unit_name].execution_model == 'queued_fifo':
+                if work > 0.0:
+                    eff_subcores = 1 if (sc is not None or spec.units[unit_name].scope != 'subcore') else spec.subcore_count
+                    svc_ns = (
+                        spec.service_cycles(unit_name, work, collective_subcores=eff_subcores) * 1000.0 / clock_mhz
+                    )
+                    fifo_jobs[unit_name].append((
+                        float(span.start_ns - min_ts),
+                        svc_ns,
+                        sc if spec.units[unit_name].scope == 'subcore' else None,
+                    ))
                 else:
+                    pass
+                continue
+            else:
+                for b, frac in weights:
                     sm_unit_acc[unit_name][b] += work * frac
                     if sc is not None and spec.units[unit_name].scope == 'subcore':
                         subcore_acc[unit_name][sc][b] += work * frac
                     else:
                         pass
-            for tier_name, nbytes in profile.memory_bytes.items():
-                if tier_name in mem_acc:
+        for tier_name, nbytes in profile.memory_bytes.items():
+            if tier_name in mem_acc:
+                for b, frac in weights:
                     mem_acc[tier_name][b] += nbytes * frac
-                else:
-                    continue
+            else:
+                continue
 
     logical_collectives, _partial = deduplicate_collective_spans(
         exclusive_spans, profiles, profiles_by_site=profiles_by_site,
     )
     for _phase_name, s_ns, e_ns, _participants, profile in logical_collectives:
         weights = distribute_range(s_ns, e_ns)
-        for b, frac in weights:
-            for unit_name, work in profile.collective_work.items():
-                if unit_name not in spec.units:
-                    continue
+        for unit_name, work in profile.collective_work.items():
+            if unit_name not in spec.units:
+                continue
+            elif spec.units[unit_name].execution_model == 'queued_fifo':
+                if work > 0.0:
+                    svc_ns = (
+                        spec.service_cycles(unit_name, work, collective_subcores=spec.subcore_count)
+                        * 1000.0
+                        / clock_mhz
+                    )
+                    fifo_jobs[unit_name].append((float(s_ns - min_ts), svc_ns, None))
                 else:
+                    pass
+                continue
+            else:
+                for b, frac in weights:
                     sm_unit_acc[unit_name][b] += work * frac
                     if spec.units[unit_name].scope == 'subcore':
                         share = (work * frac) / float(spec.subcore_count)
@@ -766,22 +961,73 @@ def compute_sm_pressure_series(
     max_pct: dict[str, tuple[int, ...]] = {}
     per_part_pct: dict[str, tuple[tuple[int, ...], ...]] = {}
     max_imbalance: dict[str, float | None] = {}
+    shared_metrics: dict[str, tuple[str, tuple[int, ...]]] = {}
 
     for unit_name in subcore_units:
         unit = spec.units[unit_name]
-        if max(sm_unit_acc[unit_name], default=0.0) <= 0.0:
+        if unit.execution_model == 'queued_fifo':
+            raw_jobs = fifo_jobs.get(unit_name, [])
+            if not raw_jobs:
+                continue
+            else:
+                scheduled = schedule_fifo_unit_jobs(raw_jobs, spec.subcore_count)
+            active_ns_per_sc: list[list[float]] = [[0.0] * num_buckets for _ in range(spec.subcore_count)]
+            for job in scheduled:
+                if job.subcore is None:
+                    for sc_idx in range(spec.subcore_count):
+                        accumulate_rel_interval(active_ns_per_sc[sc_idx], job.exec_start_rel_ns, job.exec_end_rel_ns)
+                else:
+                    accumulate_rel_interval(active_ns_per_sc[job.subcore], job.exec_start_rel_ns, job.exec_end_rel_ns)
+            avg_vals = tuple(
+                min(
+                    100,
+                    int(round(
+                        100.0
+                        * (sum(active_ns_per_sc[sc][b] for sc in range(spec.subcore_count)) / float(spec.subcore_count))
+                        / bucket_durs_ns[b]
+                    )),
+                )
+                for b in range(num_buckets)
+            )
+            avg_pct[unit_name] = avg_vals
+            if subcore_map is not None:
+                part_series = tuple(
+                    tuple(
+                        min(100, int(round(100.0 * active_ns_per_sc[sc][b] / bucket_durs_ns[b])))
+                        for b in range(num_buckets)
+                    )
+                    for sc in range(spec.subcore_count)
+                )
+                max_vals = tuple(max(part_series[sc][b] for sc in range(spec.subcore_count)) for b in range(num_buckets))
+                ratios = [
+                    max_vals[b] / float(avg_vals[b])
+                    for b in range(num_buckets)
+                    if avg_vals[b] >= 5
+                ]
+                max_pct[unit_name] = max_vals
+                per_part_pct[unit_name] = part_series
+                max_imbalance[unit_name] = round(max(ratios), 3) if ratios else None
+            else:
+                max_imbalance[unit_name] = None
+            q_depths, _max_q = fifo_peak_queue_depths(scheduled, bucket_rel_starts, bucket_rel_ends)
+            shared_metrics[f'{unit_name}_queue_depth'] = ('ops', q_depths)
+            continue
+        elif max(sm_unit_acc[unit_name], default=0.0) <= 0.0:
             continue
         else:
             pass
         avg_vals = tuple(
-            int(round(100.0 * (sm_unit_acc[unit_name][b] / (unit.rate_per_cycle * spec.subcore_count)) / bucket_cycles[b]))
+            min(
+                100,
+                int(round(100.0 * (sm_unit_acc[unit_name][b] / (unit.rate_per_cycle * spec.subcore_count)) / bucket_cycles[b])),
+            )
             for b in range(num_buckets)
         )
         avg_pct[unit_name] = avg_vals
         if subcore_map is not None:
             part_series = tuple(
                 tuple(
-                    int(round(100.0 * (subcore_acc[unit_name][sc][b] / unit.rate_per_cycle) / bucket_cycles[b]))
+                    min(100, int(round(100.0 * (subcore_acc[unit_name][sc][b] / unit.rate_per_cycle) / bucket_cycles[b])))
                     for b in range(num_buckets)
                 )
                 for sc in range(spec.subcore_count)
@@ -798,7 +1044,6 @@ def compute_sm_pressure_series(
         else:
             max_imbalance[unit_name] = None
 
-    shared_metrics: dict[str, tuple[str, tuple[int, ...]]] = {}
     if 'tma' in sm_unit_acc and sum(sm_unit_acc['tma']) > 0.0:
         shared_metrics['tma_issues'] = ('count', round_conserving_counts(sm_unit_acc['tma']))
     else:

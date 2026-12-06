@@ -253,6 +253,19 @@ def format_hardware_summary(hw: Mapping[str, object]) -> list[str]:
                 else:
                     parts_s = '-'
                 lines.append(f'{str(unit_name):<14} {scope:<8} {avg_s:>7} {max_s:>7} {imb_s:>6}  {parts_s}')
+            for unit_name, ustats in sorted(units.items()):
+                if not isinstance(ustats, Mapping):
+                    continue
+                else:
+                    qsum = ustats.get('queue_summary')
+                if isinstance(qsum, Mapping):
+                    lines.append(
+                        f'  {unit_name} FIFO queue: {qsum.get("queued_jobs", 0)}/{qsum.get("job_count", 0)} queued, '
+                        f'p50 wait={qsum.get("p50_wait_ns", 0)} ns, p95 wait={qsum.get("p95_wait_ns", 0)} ns, '
+                        f'max depth={qsum.get("max_queue_depth", 0)}'
+                    )
+                else:
+                    continue
         else:
             pass
     else:

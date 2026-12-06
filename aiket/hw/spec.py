@@ -18,6 +18,7 @@ from typing import cast
 
 VALID_UNIT_CATEGORIES = frozenset({'matrix', 'vector', 'sfu', 'scalar', 'memory_engine', 'custom'})
 VALID_SCOPES = frozenset({'subcore', 'core', 'device'})
+VALID_EXECUTION_MODELS = frozenset({'synchronous', 'queued_fifo'})
 VALID_CONFIDENCES = frozenset({
     'exact_bb',
     'predicated',
@@ -108,12 +109,15 @@ class ExecUnit:
     rate_per_cycle: float
     latency_cycles: float
     work_unit: str
+    execution_model: str = 'synchronous'
 
     def __post_init__(self) -> None:
         if self.category not in VALID_UNIT_CATEGORIES:
             raise ValueError(f'Unsupported execution unit category: {self.category!r}')
         elif self.scope not in ('subcore', 'core'):
             raise ValueError(f'Execution unit scope must be subcore or core, got {self.scope!r}')
+        elif self.execution_model not in VALID_EXECUTION_MODELS:
+            raise ValueError(f'Unsupported execution_model for {self.name!r}: {self.execution_model!r}')
         elif self.rate_per_cycle <= 0.0:
             raise ValueError(f'Execution unit {self.name!r} rate_per_cycle must be positive')
         elif self.latency_cycles < 0.0:
@@ -129,6 +133,7 @@ class ExecUnit:
             'rate_per_cycle': self.rate_per_cycle,
             'latency_cycles': self.latency_cycles,
             'work_unit': self.work_unit,
+            'execution_model': self.execution_model,
         }
 
     @classmethod
@@ -140,6 +145,7 @@ class ExecUnit:
             rate_per_cycle=float(cast(int | float | str, raw['rate_per_cycle'])),
             latency_cycles=float(cast(int | float | str, raw['latency_cycles'])),
             work_unit=str(raw['work_unit']),
+            execution_model=str(raw.get('execution_model', 'synchronous')),
         )
 
 
@@ -349,7 +355,10 @@ SM90_H100_SXM5 = MachineSpec(
     units={
         # 4 Tensor Cores per SM (1 per SMSP): 1024 BF16-equiv FLOPs/cyc/SMSP = 4096 FLOPs/cyc/SM.
         # H100 silicon calibration: 65.8 cyc sustained stream (995.6 FLOPs/cyc/SMSP), 143.2 cyc wait latency.
-        'tensor_core': ExecUnit('tensor_core', 'matrix', 'subcore', 1024.0, 143.2, 'bf16_equiv_flops'),
+        # Asynchronous hardware queue (WGMMA): instructions wait in FIFO queue instead of exceeding 100% util.
+        'tensor_core': ExecUnit(
+            'tensor_core', 'matrix', 'subcore', 1024.0, 143.2, 'bf16_equiv_flops', execution_model='queued_fifo'
+        ),
         # 32 FP32 FMA lanes per SMSP -> 1 warp-inst / cycle / SMSP (NCU FA3 verified: 1.02 cyc/warp, ~4.3 cyc lat).
         'vec.fma': ExecUnit('vec.fma', 'vector', 'subcore', 1.0, 4.3, 'warp_inst'),
         # 16 INT32/FP-cmp ALU lanes per SMSP -> 0.5 warp-inst / cycle / SMSP (NCU FA3 verified: 2.03 cyc/warp, ~4.6 cyc lat).

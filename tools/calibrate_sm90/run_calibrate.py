@@ -89,7 +89,7 @@ def raw_calibration_to_machine_spec(
         subcore_slot_rule=verified_slot_rule,
         units={
             'tensor_core': ExecUnit('tensor_core', 'matrix', 'subcore', round(tc_per_smsp, 2), round(wgmma_lat, 2),
-                                    'bf16_equiv_flops'),
+                                    'bf16_equiv_flops', execution_model='queued_fifo'),
             'vec.fma': ExecUnit('vec.fma', 'vector', 'subcore', round(fma_rate, 4), round(fma_lat, 2), 'warp_inst'),
             'vec.alu': ExecUnit('vec.alu', 'vector', 'subcore', round(alu_rate, 4), round(alu_lat, 2), 'warp_inst'),
             'sfu': ExecUnit('sfu', 'sfu', 'subcore', round(sfu_rate, 4), round(sfu_lat, 2), 'warp_inst'),
