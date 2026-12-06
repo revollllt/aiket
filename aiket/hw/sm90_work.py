@@ -11,11 +11,11 @@ from ..flow import control_flow
 from ..isa import Control, Instruction
 from ..pipeline import infer_phase_and_name
 from .spec import (DEFAULT_SM90_SPEC, CollectiveCompletion, MachineSpec, SpanWorkProfile,
-                   TmaByteSource, TmaDirection, TmaGuard, TmaKind, TmaOpRecord, TransitionProfile)
+                   TmaByteSource, TmaDirection, TmaGuard, TmaKind, TmaOpRecord, TmaReadSummary, TransitionProfile)
 
 SYNC_FAMILIES = frozenset({
     'BAR', 'BSYNC', 'WARPSYNC', 'SYNCS', 'DEPBAR', 'LDGDEPBAR',
-    'MEMBAR', 'FENCE', 'UCGABAR_WAIT', 'ACQBULK',
+    'MEMBAR', 'FENCE', 'UCGABAR_WAIT', 'UCGABAR_ARV', 'ACQBULK',
 })
 MEM_WAIT_FAMILIES = frozenset({
     'BAR', 'BSYNC', 'WARPSYNC', 'SYNCS', 'DEPBAR', 'LDGDEPBAR',
@@ -253,11 +253,16 @@ class TmaKernelAnalysis:
 
     ops: Mapping[int, TmaOpRecord]
     successors: Mapping[int, set[int]]
+    read_summary: TmaReadSummary
 
     @classmethod
     def build(cls, instructions: Sequence[Instruction], tma_bytes_by_pc: Mapping[int, int] | None = None,
               *, tma_tile_bytes: int = 0, successors: Mapping[int, set[int]] | None = None) -> TmaKernelAnalysis:
         overrides = dict(tma_bytes_by_pc or {})
+        summary = TmaReadSummary(budget_pcs=[], unicast=False, multicast_masks=[], unresolved_multicast=False,
+                                 cluster_opcodes=any(row.opcode.startswith(('UCGABAR', 'CGAERRBAR'))
+                                                     or 'CLUSTER' in row.opcode or 'MULTICAST' in row.opcode
+                                                     for row in instructions))
         for pc, count in overrides.items():
             if type(count) is not int or count < 0:
                 raise ValueError(f'Expected a nonnegative TMA byte override at {pc:#x}')
@@ -268,7 +273,7 @@ class TmaKernelAnalysis:
             if overrides:
                 raise ValueError('TMA byte overrides require an instruction at each specified PC')
             else:
-                return cls({}, {})
+                return cls({}, {}, summary)
         elif successors is None:
             successors = control_flow(instructions)
         else:
@@ -322,7 +327,7 @@ class TmaKernelAnalysis:
                     kind, direction = 'reduce', 'write' if family == 'UTMAREDG' or '.G.S' in opcode else 'none'
                 else:
                     kind = 'bulk_copy'
-                    direction = 'read' if opcode == 'UBLKCP.S.G' else 'write' if opcode == 'UBLKCP.G.S' else 'none'
+                    direction = 'read' if opcode in ('UBLKCP.S.G', 'UBLKCP.S.G.MULTICAST') else 'write' if opcode == 'UBLKCP.G.S' else 'none'
                 amount = overrides.pop(row.pc, tma_tile_bytes or None)
                 if amount is not None and (amount < 0 or direction == 'none'):
                     raise ValueError(f'Invalid TMA byte override for {opcode} at {row.pc:#x}: {amount!r}')
@@ -345,8 +350,33 @@ class TmaKernelAnalysis:
                     tid_match = (fact[1], fact[2])
                 else:
                     status = 'predicated_unknown'
+            mask = None
+            if direction == 'read' and kind != 'expect_tx':
+                if 'MULTICAST' not in opcode.split('.'):
+                    summary['unicast'] = True
+                else:
+                    if ((re.fullmatch(r'UTMALDG\.[1-5]D\.MULTICAST', opcode) or opcode == 'UBLKCP.S.G.MULTICAST')
+                            and len(operands) in (3, 4)
+                            and all(re.fullmatch(r'\[UR\d+\]', operand) for operand in operands[:2])
+                            and re.fullmatch(r'UR\d+', operands[2])
+                            and (len(operands) == 3 or re.fullmatch(r'desc\[UR\d+\]', operands[3]))):
+                        mask_fact = facts.constants.get(operands[2])
+                        if mask_fact and mask_fact[1] in (None, guard):
+                            mask = (mask_fact[0] >> 16) & 0xffff or None
+                        else:
+                            pass
+                    else:
+                        pass
+                    if mask is None:
+                        summary['unresolved_multicast'] = True
+                    elif mask not in summary['multicast_masks']:
+                        summary['multicast_masks'].append(mask)
+                    else:
+                        pass
+            else:
+                pass
             ops[row.pc] = TmaOpRecord(row.pc, kind, opcode, amount, source, guard, status, direction,
-                                      tid_mask_match=tid_match)
+                                      tid_mask_match=tid_match, multicast_mask=mask)
 
         if overrides:
             raise ValueError(f'TMA byte overrides must identify transfer instructions: {sorted(overrides)}')
@@ -357,7 +387,8 @@ class TmaKernelAnalysis:
                    if op.direction == 'read' and op.kind != 'expect_tx' and op.byte_source == 'override' else op for pc, op in ops.items()}
         else:
             pass
-        return cls(ops, successors)
+        summary['budget_pcs'] = [pc for pc, op in ops.items() if op.kind == 'expect_tx' and op.direction == 'read']
+        return cls(ops, successors, summary)
 
 
 def normalize_range_name(raw_name: str) -> str:
@@ -410,7 +441,8 @@ def classify_sm90_instruction(instruction: Instruction, spec: MachineSpec) -> In
         is_sync = sub == 'DEPBAR'
         return InstructionEffect(None, 0.0, 1.0, 1, (), is_sync, None, opcode if is_sync else None)
     elif family in SYNC_FAMILIES:
-        return InstructionEffect(None, 0.0, 1.0, 1, (), True, None, family)
+        summary_key = opcode if opcode == 'MEMBAR.ALL.CLUSTER' else family
+        return InstructionEffect(None, 0.0, 1.0, 1, (), True, None, summary_key)
     elif family == 'HGMMA':
         if is_disabled_wgmma_commit(instruction):
             return InstructionEffect(None, 0.0, 1.0, 1, (), False, None, 'HGMMA.COMMIT_ONLY')
@@ -533,13 +565,13 @@ def can_revisit(
     return reaches_node(graph[pc], pc, graph, allowed)
 
 
-def exactly_once_span_pcs(
+def span_tma_path_facts(
     instructions: Sequence[Instruction], successors: Mapping[int, set[int]],
-    start_pc: int, end_pc: int, candidates: Collection[int],
-) -> set[int]:
+    start_pc: int, end_pc: int, candidates: Collection[int], other_budgets: set[int],
+) -> tuple[set[int], bool]:
     """Prove visit counts on completed paths, stopping before the first end instruction."""
-    if not candidates or start_pc not in successors or start_pc == end_pc:
-        return set()
+    if not (candidates or other_budgets) or start_pc not in successors or start_pc == end_pc:
+        return set(), bool(other_budgets)
     else:
         last = instructions[-1]
     falls_through = (last.flow in ('fallthrough', 'reconverge', 'warpsync') or last.predicate is not None
@@ -562,7 +594,7 @@ def exactly_once_span_pcs(
             parents[child].append(pc)
             pending.append(child)
     if end_pc not in graph:
-        return set()
+        return set(), bool(other_budgets)
     else:
         corridor = {end_pc}
         pending = [end_pc]
@@ -573,11 +605,20 @@ def exactly_once_span_pcs(
             else:
                 corridor.add(parent)
                 pending.append(parent)
+    untracked = not other_budgets.isdisjoint(corridor - {end_pc})
     if can_revisit(start_pc, graph, corridor):
-        return set()
+        return set(), untracked
     else:
         return {pc for pc in candidates if pc in corridor and not can_revisit(pc, graph, corridor)
-                and not reaches_node((start_pc,), end_pc, graph, corridor - {pc})}
+                and not reaches_node((start_pc,), end_pc, graph, corridor - {pc})}, untracked
+
+
+def exactly_once_span_pcs(
+    instructions: Sequence[Instruction], successors: Mapping[int, set[int]],
+    start_pc: int, end_pc: int, candidates: Collection[int],
+) -> set[int]:
+    mandatory, _ = span_tma_path_facts(instructions, successors, start_pc, end_pc, candidates, set())
+    return mandatory
 
 
 def profile_sm90_span(
@@ -669,7 +710,7 @@ def profile_sm90_span(
             pass
 
         if effect.is_sync:
-            sync_opcodes[row.opcode if row.opcode.startswith(('WARPGROUP.', 'SYNCS.PHASECHK')) else family] += 1
+            sync_opcodes[row.opcode if row.opcode.startswith(('WARPGROUP.', 'SYNCS.PHASECHK', 'MEMBAR.ALL.CLUSTER')) else family] += 1
         else:
             pass
 
@@ -731,7 +772,8 @@ def profile_sm90_span(
                 has_wgmma_drain = True
             else:
                 pass
-        elif family in MEM_WAIT_FAMILIES and row.predicate is None:
+        elif (family in MEM_WAIT_FAMILIES and row.predicate is None
+              and row.opcode not in ('MEMBAR.ALL.CLUSTER', 'UCGABAR_WAIT')):
             pending_async_mem = False
         else:
             pass
@@ -782,7 +824,11 @@ def profile_sm90_span(
             pass
 
     tma_pcs = [row.pc for row in span_rows if row.pc in tma_analysis.ops]
-    exactly_once = exactly_once_span_pcs(instructions, tma_analysis.successors, start_pc, end_pc, tma_pcs)
+    # A cold path may declare receiver bytes outside the lexical range.
+    other_budgets = (set(tma_analysis.read_summary['budget_pcs']) - set(tma_pcs)
+                     if tma_analysis.read_summary['multicast_masks'] else set())
+    exactly_once, untracked = span_tma_path_facts(instructions, tma_analysis.successors, start_pc, end_pc,
+                                                  tma_pcs, other_budgets)
     tma_ops = tuple(tma_analysis.ops[pc] if pc in exactly_once else replace(tma_analysis.ops[pc], path_required=False)
                     for pc in tma_pcs)
     checks = [row for row in span_rows if row.opcode.startswith('SYNCS.PHASECHK.')]
@@ -822,10 +868,15 @@ def profile_sm90_span(
             pass
     else:
         pass
-    transfer_bytes = sum(op.logical_bytes or 0 for op in tma_ops if op.direction != 'none' and not op.supplemental_read)
+    if ('UCGABAR_WAIT' in sync_opcodes and any(row.opcode == 'UCGABAR_WAIT' and row.predicate is None for row in span_rows)
+            and all(row.opcode in ('UCGABAR_WAIT', 'UCGABAR_ARV', 'NOP', 'CGAERRBAR', 'MEMBAR.ALL.CLUSTER')
+                    for row in span_rows)):
+        mbarrier_phase = 'sync_wait:cluster'
+    else:
+        pass
+    transfer_bytes = sum(op.logical_bytes or 0 for op in tma_ops if op.projects_local_smem)
     if transfer_bytes:
         memory_bytes['smem'] += transfer_bytes
-        memory_bytes['l2'] += transfer_bytes
     else:
         pass
 
@@ -877,7 +928,7 @@ def profile_sm90_span(
         latency_basis=lat_sig,
         collective_completion=collective_completion,
         tma_ops=tma_ops,
-        mbarrier_phase=mbarrier_phase,
+        mbarrier_phase=mbarrier_phase, untracked_receiver_budget=untracked,
         notes=tuple(notes),
     )
 
@@ -900,10 +951,12 @@ def select_profiled_read_basis(
             continue
         else:
             delta = sum((int(old.supplemental_read) - int(new.supplemental_read)) * (old.logical_bytes or 0)
-                        for old, new in zip(profile.tma_ops, ops))
+                        for old, new in zip(profile.tma_ops, ops) if not old.is_multicast)
             memory = dict(profile.memory_bytes)
-            for tier in ('smem', 'l2'):
-                memory[tier] = memory.get(tier, 0) + delta
+            if delta:
+                memory['smem'] = memory.get('smem', 0) + delta
+            else:
+                pass
             profiles[key] = replace(profile, tma_ops=ops, memory_bytes=memory)
     return profiles
 
@@ -1060,14 +1113,14 @@ def direct_transition_regions(
     instructions: Sequence[Instruction], sites: Sequence[Mapping[str, object]], successors: Mapping[int, set[int]],
 ) -> Iterator[tuple[str, tuple[int, ...], int, bool]]:
     """Yield direct boundary pairs, their dominating original PCs, optional PC count and cycle flag."""
-    for key, mandatory, optional, cyclic, _ in transition_region_facts(instructions, sites, successors, ()):
+    for key, mandatory, optional, cyclic, _, _ in transition_region_facts(instructions, sites, successors, ()):
         yield key, mandatory, optional, cyclic
 
 
 def transition_region_facts(
     instructions: Sequence[Instruction], sites: Sequence[Mapping[str, object]], successors: Mapping[int, set[int]],
-    revisit_candidates: Collection[int],
-) -> Iterator[tuple[str, tuple[int, ...], int, bool, set[int]]]:
+    revisit_candidates: Collection[int], budget_pcs: Collection[int] = (),
+) -> Iterator[tuple[str, tuple[int, ...], int, bool, set[int], bool]]:
     """Include revisitable candidate PCs in the same boundary-cut graph as the dominance proof."""
     if not instructions:
         return
@@ -1177,7 +1230,8 @@ def transition_region_facts(
             cyclic = indegree[sink] > 0
             repeated = {pc for pc in mandatory if cyclic and pc in revisit_candidates
                         and can_revisit(pc, local, ancestors)}
-            yield f'{source}:{sink}', tuple(sorted(mandatory)), optional, cyclic, repeated
+            untracked = bool(ancestors.intersection(budget_pcs).difference(mandatory))
+            yield f'{source}:{sink}', tuple(sorted(mandatory)), optional, cyclic, repeated, untracked
             if sink != 'exit' and sink not in discovered:
                 sources.append(sink)
                 discovered.add(sink)
@@ -1198,8 +1252,8 @@ def profile_site_transitions(
         analysis = TmaKernelAnalysis.build(instructions, successors=cfg) if tma_analysis is None else tma_analysis
     by_pc = {row.pc: row for row in instructions}
     profiles: dict[str, TransitionProfile] = {}
-    regions = transition_region_facts(instructions, sites, cfg, analysis.ops)
-    for key, mandatory, optional, cyclic, repeated in regions:
+    regions = transition_region_facts(instructions, sites, cfg, analysis.ops, analysis.read_summary['budget_pcs'])
+    for key, mandatory, optional, cyclic, repeated, untracked in regions:
         unit_work: dict[str, float] = defaultdict(float)
         predicated: dict[str, float] = defaultdict(float)
         memory_bytes: Counter[str] = Counter()
@@ -1222,6 +1276,6 @@ def profile_site_transitions(
         profiles[key] = TransitionProfile(
             key, len(mandatory), optional, cyclic, dict(unit_work), dict(predicated), dict(memory_bytes),
             tuple(replace(analysis.ops[pc], path_required=False) if pc in repeated else analysis.ops[pc]
-                  for pc in mandatory if pc in analysis.ops), tuple(collectives),
+                  for pc in mandatory if pc in analysis.ops), tuple(collectives), untracked,
         )
     return profiles

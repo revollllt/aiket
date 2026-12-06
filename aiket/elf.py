@@ -125,6 +125,28 @@ class Cubin:
     changed: bool = False
     dropped_debug_sections: list[str] = field(default_factory=list)
 
+    def required_cluster_dims(self) -> tuple[int, int, int] | None:
+        attrs = [a for a in decode_attributes(self.sections[self.info_index].data) if a.kind == 0x3d]
+        if not attrs:
+            return None
+        elif len(attrs) != 1 or attrs[0].format != 4 or not isinstance(attrs[0].value, bytes) or len(attrs[0].value) != 12:
+            raise ValueError('Invalid EIATTR_CTA_PER_CLUSTER')
+        else:
+            x, y, z = struct.unpack('<III', attrs[0].value)
+        if min(x, y, z) == 0:
+            raise ValueError('Required cluster dimensions must be positive')
+        else:
+            return x, y, z
+
+    def has_explicit_cluster(self) -> bool:
+        attrs = [a for a in decode_attributes(self.sections[self.info_index].data) if a.kind == 0x3e]
+        if not attrs:
+            return False
+        elif len(attrs) != 1 or attrs[0].format != 1 or attrs[0].value != 0:
+            raise ValueError('Invalid EIATTR_EXPLICIT_CLUSTER')
+        else:
+            return True
+
     @classmethod
     def parse(cls, image: bytes, kernel: str) -> Cubin:
         if len(image) < 64 or image[:7] != b"\x7fELF\x02\x01\x01":

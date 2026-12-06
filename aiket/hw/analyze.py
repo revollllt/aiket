@@ -9,7 +9,7 @@ import math
 import statistics
 from typing import TypedDict, cast
 
-from .spec import DEFAULT_SM90_SPEC, MachineSpec, MeasuredSpan, MeasuredTransition, SpanWorkProfile, TransitionProfile
+from .spec import DEFAULT_SM90_SPEC, MachineSpec, MeasuredSpan, MeasuredTransition, SpanWorkProfile, TmaReadSummary, TransitionProfile
 from .sm90_work import select_profiled_read_basis
 
 IMBALANCE_EXPAND_THRESHOLD = 1.15
@@ -135,6 +135,153 @@ def percentile_int(sorted_vals: Sequence[int], frac: float) -> int:
     else:
         idx = min(len(sorted_vals) - 1, max(0, int(len(sorted_vals) * frac)))
         return sorted_vals[idx]
+
+
+Dimensions = tuple[int, int, int]
+
+
+def resolve_cluster(grid: Dimensions | None, override: Sequence[int] | None = None,
+                    launch: Sequence[int] | None = None, static: Sequence[int] | None = None,
+                    *, existing: tuple[Dimensions | None, str] = (None, 'unknown')) -> tuple[Dimensions | None, str]:
+    selected, source = existing
+    precedence = ('override', 'launch', 'static_elf', 'unknown')
+    for name, dims in (('override', override), ('launch', launch), ('static_elf', static)):
+        if dims is None:
+            continue
+        elif not isinstance(dims, Sequence) or len(dims) != 3 or any(type(v) is not int or v <= 0 for v in dims):
+            raise ValueError(f'{name} cluster must have three positive integer dimensions: {dims}')
+        else:
+            shape = dims[0], dims[1], dims[2]
+        if selected is not None and selected != shape:
+            raise ValueError(f'{source} cluster {selected} conflicts with {name} cluster {shape}')
+        elif selected is None or precedence.index(name) < precedence.index(source):
+            selected, source = shape, name
+        else:
+            continue
+    if selected and grid and any(n % c for n, c in zip(grid, selected)):
+        raise ValueError(f'grid {grid} is not divisible by {source} cluster {selected}')
+    else:
+        return selected, source
+
+
+@dataclass
+class CtaWindow:
+    entry_ns: int
+    exit_ns: int
+    sm: int
+    observed_warps: int
+    clean_events: bool
+
+
+def cluster_location(cta: Dimensions, cluster: Dimensions) -> tuple[Dimensions, int]:
+    x, y, z = cta
+    cx, cy, cz = cluster
+    return (x // cx, y // cy, z // cz), x % cx + cx * (y % cy + cy * (z % cz))
+
+
+def cluster_statistics(samples: Sequence[int]) -> dict[str, int | None]:
+    ordered = sorted(samples)
+    return {label: percentile_int(ordered, fraction) if ordered else None
+            for label, fraction in (('p50', 0.50), ('p95', 0.95), ('max', 1.0))}
+
+
+def summarize_clusters(cluster: Dimensions, grid: Dimensions | None, windows: Mapping[Dimensions, CtaWindow],
+                       warps_per_cta: int, spans: Sequence[MeasuredSpan]) -> dict[str, object]:
+    size = math.prod(cluster)
+    members: dict[Dimensions, dict[int, Dimensions]] = defaultdict(dict)
+    for cta in windows:
+        cid, rank = cluster_location(cta, cluster)
+        members[cid][rank] = cta
+    # A site's role is the set of local warps that executed that same site pair.
+    visits: dict[Dimensions, dict[str, dict[int, list[MeasuredSpan]]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(list)))
+    for span in spans:
+        if span.profile_key is None:
+            continue
+        else:
+            visits[span.cta][span.profile_key][span.warp_in_cta].append(span)
+
+    starts: list[int] = []
+    ends: list[int] = []
+    overlaps: list[int] = []
+    placement: list[dict[str, object]] = []
+    placements: Counter[int] = Counter()
+    worst: dict[str, object] = {}
+    phase_skews: dict[str, list[int]] = defaultdict(list)
+    unaligned: Counter[str] = Counter()
+    phase_worst: dict[str, dict[str, object]] = {}
+    worst_phase_ns: dict[str, int] = {}
+    max_exit = -1
+    for cid, ranks in sorted(members.items()):
+        complete = len(ranks) == size and all(windows[c].observed_warps == warps_per_cta for c in ranks.values())
+        if complete:
+            lifetimes = [windows[ranks[r]] for r in range(size)]
+            entries = [w.entry_ns for w in lifetimes]
+            exits = [w.exit_ns for w in lifetimes]
+            starts.append(max(entries) - min(entries))
+            ends.append(max(exits) - min(exits))
+            overlaps.append(max(0, min(exits) - max(entries)))
+            sms = [w.sm for w in lifetimes]
+            placement.append(dict(cluster_id=cid, sm_ids_by_rank=sms))
+            placements[len(set(sms))] += 1
+            if ends[-1] > max_exit:
+                max_exit = ends[-1]
+                worst = dict(cluster_id=cid, sm_ids_by_rank=sms, exit_skew_ns=max_exit)
+            else:
+                pass
+        else:
+            pass
+        pairs = {pair for c in ranks.values() for pair in visits[c]}
+        for site_pair in sorted(pairs):
+            roles = [visits[c].get(site_pair, {}) for c in ranks.values()]
+            participant_warps = sorted(set.union(*(set(role) for role in roles)))
+            pair = f'{site_pair} [warps {",".join(map(str, participant_warps))}]'
+            streams = [stream for role in roles for stream in role.values()]
+            count = max(len(stream) for stream in streams)
+            if (not complete or any(not windows[c].clean_events for c in ranks.values())
+                    or any(role.keys() != roles[0].keys() for role in roles)
+                    or any(s.ring_wrapped for stream in streams for s in stream)):
+                unaligned[pair] += count
+                continue
+            elif count == 1:
+                instance = [stream[0] for stream in streams]
+                if len({s.payload for s in instance if s.has_payload}) > 1:
+                    unaligned[pair] += 1
+                    continue
+                else:
+                    instances = [instance]
+            elif all(all(s.has_payload for s in stream) and len({s.payload for s in stream}) == len(stream)
+                     for stream in streams):
+                keyed = [{s.payload: s for s in stream} for stream in streams]
+                common = set.intersection(*(set(group) for group in keyed))
+                instances = [[group[key] for group in keyed] for key in sorted(common)]
+                unaligned[pair] += len(set.union(*(set(group) for group in keyed)) - common)
+            else:
+                unaligned[pair] += count
+                continue
+            for instance in instances:
+                # Latest participating warp gives the CTA phase end.
+                cta_ends: dict[Dimensions, int] = {}
+                for s in instance:
+                    cta_ends[s.cta] = max(s.end_ns, cta_ends.get(s.cta, s.end_ns))
+                last_rank = max(sorted(ranks), key=lambda r: cta_ends[ranks[r]])
+                last_cta = ranks[last_rank]
+                skew = cta_ends[last_cta] - min(cta_ends.values())
+                phase_skews[pair].append(skew)
+                if skew > worst_phase_ns.get(pair, -1):
+                    worst_phase_ns[pair] = skew
+                    phase_worst[pair] = dict(cluster_id=cid, rank=last_rank, cta=last_cta, sm=windows[last_cta].sm,
+                                             name=instance[0].name, end_skew_ns=skew, payload=instance[0].payload)
+                else:
+                    continue
+    total = math.prod(grid) // size if grid else len(members)
+    return dict(complete_clusters=len(ends), partial_clusters=total - len(ends), observed_clusters=len(members),
+                placement=placement, sms_per_cluster_histogram=dict(sorted(placements.items())),
+                entry_skew_ns=cluster_statistics(starts),
+                exit_skew_ns=cluster_statistics(ends), common_overlap_ns=cluster_statistics(overlaps), worst_cluster=worst,
+                phase_skew={k: dict(matched=len(phase_skews[k]), unaligned=unaligned[k],
+                                    end_skew_ns=cluster_statistics(phase_skews[k]), worst=phase_worst.get(k))
+                            for k in sorted(phase_skews.keys() | unaligned.keys())})
 
 
 def payloads_are_shared_iteration_keys(ordered: Mapping[int, Sequence[MeasuredSpan]]) -> bool:
@@ -1297,13 +1444,13 @@ def _diagnose_one_phase(
     bw_cycles: dict[str, float] = {}
     bw_regimes: dict[str, str] = {}
     synchronous_bw_cycles: dict[str, float] = {}
-    tma_bytes = sum(op.observed_bytes or 0 for op in profile.tma_ops if op.direction != 'none' and not op.supplemental_read)
+    tma_bytes = sum(op.observed_bytes or 0 for op in profile.tma_ops if op.projects_local_smem)
     for tier_name, nbytes in profile.observed_memory_bytes.items():
         if tier_name in spec.memory_tiers and nbytes > 0:
             bw_cycles[tier_name] = spec.tier_cycles(tier_name, float(nbytes), clock_mhz=clock_mhz)
             bw_regimes[tier_name] = spec.memory_tiers[tier_name].sharing_regime()
             # TMA demand can extend beyond the observation; it cannot set an issue span's time floor.
-            synchronous_bytes = nbytes - tma_bytes if tier_name in ('smem', 'l2') else nbytes
+            synchronous_bytes = nbytes - tma_bytes if tier_name == 'smem' else nbytes
             synchronous_bw_cycles[tier_name] = spec.tier_cycles(tier_name, synchronous_bytes, clock_mhz=clock_mhz)
         else:
             continue
@@ -1469,7 +1616,7 @@ def compute_device_memory_series(
     window_start_ns: int,
     window_end_ns: int,
     *,
-    l2_ref_gb_per_s: float | None,
+    l2_ref_gb_per_s: float | None = None,
     bucket_ns: int | None = None,
     partial_observation: bool = False,
 ) -> DeviceMemorySeries:
@@ -1522,12 +1669,13 @@ def compute_device_memory_series(
         window_end_ns=window_end_ns, bucket_ns=width,
         read_bytes_per_bin=whole[0], write_bytes_per_bin=whole[1],
         read_gb_per_s=rates[0], write_gb_per_s=rates[1], total_gb_per_s=total_rates,
-        l2_pct_of_ref=[100 * rate / l2_ref_gb_per_s for rate in total_rates] if l2_ref_gb_per_s else None,
+        l2_pct_of_ref=None,  # The grid describes destination demand, including multicast replicas.
         partial_observation=partial_observation,
     )
 
 
 class TmaTrafficRow(TypedDict):
+    multicast_mask: int | None
     pc: int
     phase_name: str
     kind: str
@@ -1544,6 +1692,12 @@ class TmaTrafficRow(TypedDict):
 
 
 class DeviceMemorySummary(TypedDict):
+    source_read_min_bytes: int | None
+    source_read_max_bytes: int | None
+    source_read_min_gb_per_s: float | None
+    source_read_max_gb_per_s: float | None
+    source_read_basis: str
+    read_fanout_range: tuple[int, int] | None
     rows: list[TmaTrafficRow]
     known_read_bytes: int
     known_write_bytes: int
@@ -1564,6 +1718,8 @@ def summarize_launch_tma_memory(
     profiles: Mapping[str, SpanWorkProfile],
     spec: MachineSpec = DEFAULT_SM90_SPEC,
     *,
+    read_summary: TmaReadSummary | None = None,
+    cluster: Dimensions | None = None,
     profiles_by_site: Mapping[str, SpanWorkProfile] | None = None,
     window: tuple[int, int] | None = None,
     partial_observation_reasons: Sequence[str] = (),
@@ -1573,31 +1729,32 @@ def summarize_launch_tma_memory(
     transitions: Sequence[MeasuredTransition] = (),
     transition_profiles: Mapping[str, TransitionProfile] | None = None,
 ) -> DeviceMemorySummary:
-    """Aggregate logical TMA demand. Hits count observed enclosing span visits."""
+    """Aggregate receiver budgets and per-issue source payload on their respective interfaces."""
+    cluster, _ = resolve_cluster(None, cluster)
     reasons = set(partial_observation_reasons)
     rows: dict[int, TmaTrafficRow] = {}
     phase_names: dict[int, set[str]] = defaultdict(set)
     intervals: list[tuple[int, int, int, int]] = []
+    issued_fill = issued_source = 0
+    unknown_budget = budget_observed = False
+    receiving_ranks: dict[Dimensions, int] = defaultdict(int)
     total_expect = total_read = total_write = unknown_loads = unknown_stores = 0
     lo: int | None = None
     hi: int | None = None
-    if gap_attribution is None and transition_profiles:
-        gap_attribution = GapAttribution.prepare(spans_by_sm, profiles, profiles_by_site, transitions, transition_profiles)
+    if gap_attribution is None:
+        gap_attribution = GapAttribution.prepare(spans_by_sm, profiles, profiles_by_site, transitions, transition_profiles or {})
     else:
         pass
-    if gap_attribution is not None:
-        if gap_attribution.coverage['unattributed_visits']:
-            reasons.add('unattributed_transition')
-        else:
-            pass
-        reasons.update(gap_attribution.coverage['skipped_warps'])
+    if gap_attribution.coverage['unattributed_visits']:
+        reasons.add('unattributed_transition')
     else:
         pass
-    sm_ids = spans_by_sm.keys() if gap_attribution is None else spans_by_sm.keys() | gap_attribution.by_sm.keys()
+    reasons.update(gap_attribution.coverage['skipped_warps'])
+    sm_ids = spans_by_sm.keys() | gap_attribution.by_sm.keys()
     for sm in sm_ids:
         spans = spans_by_sm.get(sm, ())
         timed: Sequence[MeasuredSpan | MeasuredTransition] = spans
-        if gap_attribution is not None and sm in gap_attribution.by_sm:
+        if sm in gap_attribution.by_sm:
             timed = [*spans, *gap_attribution.by_sm[sm]]
         else:
             pass
@@ -1609,10 +1766,7 @@ def summarize_launch_tma_memory(
             lo = min(lo, start) if lo is not None else start
             hi = max(hi, end) if hi is not None else end
         reasons.update('ring_wrapped' for span in spans if span.ring_wrapped)
-        exclusive, status, _, _ = (
-            gap_attribution.exclusive.get(sm, ([], 'ok', 0, [])) if gap_attribution is not None else
-            filter_exclusive_sm_spans(spans, profiles, profiles_by_site=profiles_by_site)
-        )
+        exclusive, status, _, _ = gap_attribution.exclusive.get(sm, ([], 'ok', 0, []))
         if status != 'ok':
             reasons.add(status)
         else:
@@ -1621,7 +1775,9 @@ def summarize_launch_tma_memory(
             if profile is None:
                 reasons.add('unprofiled_span')
                 continue
-            elif not profile.tma_ops:
+            else:
+                unknown_budget |= profile.untracked_receiver_budget
+            if not profile.tma_ops:
                 if profile.unit_work.get('tma'):
                     reasons.add('legacy_tma_profile')
                 else:
@@ -1635,7 +1791,7 @@ def summarize_launch_tma_memory(
                     rows[op.pc] = TmaTrafficRow(
                         pc=op.pc, phase_name=phase_name, kind=op.kind, opcode=op.opcode,
                         direction=op.direction, guard_status=op.guard_status, byte_source=op.byte_source,
-                        bytes_per_hit=op.logical_bytes, observed_hits=0, conditional_hits=0,
+                        multicast_mask=op.multicast_mask, bytes_per_hit=op.logical_bytes, observed_hits=0, conditional_hits=0,
                         supplemental_read=op.supplemental_read, total_bytes=0, unknown_hits=0,
                     )
                 else:
@@ -1651,6 +1807,8 @@ def summarize_launch_tma_memory(
                         and op.tid_mask_match[0] > 0x1f and not block_is_1d)
                 )
                 row['conditional_hits'] += int(is_conditional)
+                budget_observed |= op.kind == 'expect_tx' and op.direction == 'read'
+                unknown_budget |= op.kind == 'expect_tx' and amount is None
                 if amount is None:
                     row['unknown_hits'] += 1
                     unknown_loads += int(op.kind != 'expect_tx' and op.direction == 'read')
@@ -1658,11 +1816,29 @@ def summarize_launch_tma_memory(
                     continue
                 else:
                     row['total_bytes'] += amount
-                if op.supplemental_read:
+                if op.direction == 'read' and op.kind != 'expect_tx':
+                    fanout = op.fanout
+                    if op.is_multicast and (fanout is None or cluster is None or
+                                            (op.multicast_mask or 0).bit_length() > math.prod(cluster)):
+                        unknown_loads += 1
+                        continue
+                    else:
+                        delivery = amount * (fanout or 1)
+                        issued_fill += delivery
+                        issued_source += amount
+                    if not op.supplemental_read and not (op.is_multicast and reasons):
+                        read_bytes += delivery
+                    else:
+                        pass
                     continue
-                elif op.direction == 'read':
+                elif op.kind == 'expect_tx' and op.direction == 'read':
                     read_bytes += amount
-                    total_expect += amount if op.kind == 'expect_tx' else 0
+                    total_expect += amount
+                    if cluster and amount:
+                        cid, rank = cluster_location(span.cta, cluster)
+                        receiving_ranks[cid] |= 1 << rank
+                    else:
+                        pass
                 elif op.direction == 'write':
                     write_bytes += amount
                 else:
@@ -1680,12 +1856,66 @@ def summarize_launch_tma_memory(
     l2 = spec.memory_tiers.get('l2')
     reference = l2.bw_gb_per_s_total if l2 is not None else None
     series = compute_device_memory_series(intervals, window_start, window_end, bucket_ns=bucket_ns,
-                                          l2_ref_gb_per_s=reference, partial_observation=bool(reasons))
+                                          partial_observation=bool(reasons))
     read_rate = total_read / duration if duration else 0.0
     write_rate = total_write / duration if duration else 0.0
+    lower: int | None = None
+    upper: int | None = None
+    fanout_range: tuple[int, int] | None = None
+    if read_summary is None:
+        basis = 'missing_kernel_read_summary'
+    elif read_summary['unresolved_multicast']:
+        basis = 'unresolved_multicast_mask'
+    elif read_summary['multicast_masks'] and cluster is None:
+        basis = 'unknown_cluster_geometry'
+    elif cluster and any(mask.bit_length() > math.prod(cluster) for mask in read_summary['multicast_masks']):
+        basis = 'mask_outside_cluster'
+    else:
+        fanouts = {mask.bit_count() for mask in read_summary['multicast_masks']}
+        if read_summary['unicast']:
+            fanouts.add(1)
+        else:
+            pass
+        if fanouts:
+            fanout_range = min(fanouts), max(fanouts)
+        else:
+            pass
+        if not fanouts:
+            basis = 'no_known_read_form'
+        elif reasons:
+            basis = 'partial_observation'
+        elif fanouts == {1}:
+            lower = upper = total_read
+            basis = 'uniform_fanout' if read_summary['multicast_masks'] else 'unicast'
+        elif unknown_budget or (issued_fill > total_expect and budget_observed):
+            basis = 'incomplete_receiver_budget'
+        elif not budget_observed:
+            if unknown_loads:
+                basis = 'incomplete_issue_payload'
+            else:
+                lower = upper = issued_source
+                basis = 'observed_issue_payload'
+        elif (not set(read_summary['budget_pcs']).issubset(rows)
+              or any(mask & ~observed for observed in receiving_ranks.values() for mask in read_summary['multicast_masks'])):
+            basis = 'incomplete_receiver_budget'
+        else:
+            # Overrides measure source bytes per issue, even when supplemental to a receiver budget.
+            residual = total_expect - issued_fill
+            lower = issued_source + (residual + max(fanouts) - 1) // max(fanouts)
+            upper = issued_source + residual // min(fanouts)
+            if lower > upper:
+                lower = upper = None
+                basis = 'inconsistent_receiver_budget'
+            elif not residual and issued_source:
+                basis = 'reconciled_issue_payload'
+            else:
+                basis = 'uniform_fanout' if len(fanouts) == 1 else 'mixed_fanout'
     return DeviceMemorySummary(
-        logical_interfaces_gb_per_s={'l2': {'read': read_rate, 'write': write_rate},
-                                     'smem': {'read': write_rate, 'write': read_rate}},
+        source_read_min_bytes=lower, source_read_max_bytes=upper, source_read_basis=basis,
+        source_read_min_gb_per_s=lower / duration if lower is not None and duration else None,
+        source_read_max_gb_per_s=upper / duration if upper is not None and duration else None,
+        read_fanout_range=fanout_range,
+        logical_interfaces_gb_per_s={'smem': {'read': write_rate, 'write': read_rate}},
         rows=[rows[pc] for pc in sorted(rows)], known_read_bytes=total_read, known_write_bytes=total_write,
         known_expect_tx_bytes=total_expect, unknown_load_issues=unknown_loads, unknown_store_issues=unknown_stores,
         window_ns=duration, read_gb_per_s=read_rate, write_gb_per_s=write_rate, l2_ref_gb_per_s=reference,
@@ -1699,6 +1929,12 @@ def analyze_hardware_trace(
     *,
     spec: MachineSpec = DEFAULT_SM90_SPEC,
     clock_mhz: float,
+    grid: Dimensions | None = None,
+    cluster: Dimensions | None = None,
+    cluster_source: str = 'override',
+    cta_windows: Mapping[Dimensions, CtaWindow] | None = None,
+    warps_per_cta: int = 0,
+    read_summary: TmaReadSummary | None = None,
     group_size: int = 4,
     representative_sm: int | None = None,
     cta_filtered: bool = False,
@@ -1720,6 +1956,7 @@ def analyze_hardware_trace(
     else:
         pass
 
+    cluster, _ = resolve_cluster(grid, cluster)
     by_sm: dict[int, list[MeasuredSpan]] = defaultdict(list)
     for span in spans:
         by_sm[span.core_id].append(span)
@@ -1799,17 +2036,24 @@ def analyze_hardware_trace(
         'clock_mhz': round(clock_mhz, 3),
         'analyzed_sms': len(by_sm),
         'analyzed_spans': len(spans),
+        'cluster_opcodes': bool(read_summary and read_summary['cluster_opcodes']),
+        'cluster': cluster, 'cluster_source': cluster_source if cluster else 'unknown',
         'cta_filtered_demand_only': cta_filtered,
         'wg_phase_skew': wg_skew,
         'representative_sm': rep_summary,
         'device_unit_pressure': device_unit_pressure,
         'device_memory': summarize_launch_tma_memory(
             by_sm, profiles, spec, profiles_by_site=profiles_by_site, window=memory_window,
+            read_summary=read_summary, cluster=cluster,
             partial_observation_reasons=tuple(partial_observation_reasons) + (('cta_filtered',) if cta_filtered else ()),
             block_is_1d=block_is_1d, gap_attribution=gaps,
         ),
         'phases': phase_diag,
     }
+    if cluster and math.prod(cluster) > 1:
+        result['cluster_analysis'] = summarize_clusters(cluster, grid, cta_windows or {}, warps_per_cta, spans)
+    else:
+        pass
     if gaps is not None:
         breakdown = gaps.coverage['work_breakdown']
         for unit, total in total_work.items():

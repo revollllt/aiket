@@ -30,7 +30,7 @@ from aiket.hw import (
     profile_sm90_span,
     summarize_sm_pressure,
 )
-from aiket.hw.analyze import (DeviceMemorySummary, compute_device_memory_series, compute_sm_pressure_series, deduplicate_collective_spans,
+from aiket.hw.analyze import (CtaWindow, DeviceMemorySummary, resolve_cluster, summarize_clusters, compute_device_memory_series, compute_sm_pressure_series, deduplicate_collective_spans,
                               diagnose_phases, summarize_launch_tma_memory)
 from aiket.hw.sm90_work import TmaKernelAnalysis, classify_sm90_instruction, direct_transition_regions
 from aiket.isa import Control, Instruction
@@ -185,6 +185,212 @@ class MachineSpecAndCalibrationTests(unittest.TestCase):
             raw_calibration_to_machine_spec(bad_zero)
 
 
+class ClusterModelTests(unittest.TestCase):
+    def test_geometry_provenance_and_conflicts(self) -> None:
+        grid, dims = (4, 6, 1), (2, 3, 1)
+        for args, source in (((dims, dims, dims), 'override'), ((None, dims, dims), 'launch'),
+                             ((None, None, dims), 'static_elf'), ((None, None, None), 'unknown')):
+            with self.subTest(source=source):
+                self.assertEqual(resolve_cluster(grid, *args), (None if source == 'unknown' else dims, source))
+        with self.assertRaisesRegex(ValueError, r'launch cluster .* conflicts with static_elf'):
+            resolve_cluster(grid, None, dims, (1, 1, 1))
+        with self.assertRaisesRegex(ValueError, 'override.*launch'):
+            resolve_cluster(grid, (1, 1, 1), dims)
+        for bad in [(2, 4, 1), (0, 3, 1), (2, 1), (True, 3, 1)]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                resolve_cluster(grid, bad)
+
+    def test_multicast_operands_guards_and_kernel_census(self) -> None:
+        for opcode in ('UTMALDG.2D.MULTICAST', 'UBLKCP.S.G.MULTICAST'):
+            for suffix in ('', ', desc[UR14]'):
+                for definition, predicate, expected in (
+                    ('0x50010', None, 5), ('0x30000', 'P1', 3), ('0x10000', '!P1', None),
+                    ('UR9', None, None), ('0', None, None),
+                ):
+                    with self.subTest(opcode=opcode, suffix=suffix, definition=definition, predicate=predicate):
+                        rows = [make_inst(0, 'UMOV', f'UMOV UR8, {definition}', writes=frozenset({'UR8'}),
+                                          predicate=predicate),
+                                make_inst(16, opcode, f'{opcode} [UR2], [UR4], UR8{suffix}', predicate='P1'),
+                                make_inst(32, 'UTMALDG.4D'), make_inst(48, 'UCGABAR_WAIT')]
+                        analysis = TmaKernelAnalysis.build(rows)
+                        issue = analysis.ops[16]
+                        self.assertEqual((issue.direction, issue.multicast_mask, issue.fanout),
+                                         ('read', expected, expected.bit_count() if expected else None))
+                        self.assertEqual(TmaOpRecord.from_dict(issue.to_dict()), issue)
+                        self.assertTrue(analysis.read_summary['unicast'])
+                        self.assertTrue(analysis.read_summary['cluster_opcodes'])
+                        self.assertEqual(analysis.read_summary['unresolved_multicast'], expected is None)
+
+    def test_rank_read_in_unicast_addressing_needs_no_cluster_geometry(self) -> None:
+        rank = make_inst(0, 'S2UR', 'S2UR UR5, SR_CgaCtaId', writes=frozenset({'UR5'}))
+        for opcode, needs_geometry in (('UTMALDG.2D', False), ('UTMALDG.2D.MULTICAST', True),
+                                       ('UCGABAR_ARV', True), ('UCGABAR_WAIT', True), ('CGAERRBAR', True),
+                                       ('MEMBAR.ALL.CLUSTER', True)):
+            with self.subTest(opcode=opcode):
+                read_summary = TmaKernelAnalysis.build([rank, make_inst(16, opcode)]).read_summary
+                self.assertEqual(read_summary['cluster_opcodes'], needs_geometry)
+                hw = analyze_hardware_trace([], {}, clock_mhz=1000.0, read_summary=read_summary)
+                self.assertEqual('Cluster geometry unknown' in format_hardware_summary(hw), needs_geometry)
+
+    def test_receiver_budgets_source_payload_and_issue_overrides(self) -> None:
+        amt = make_inst(0, 'MOV', 'MOV R8, 64', writes=frozenset({'R8'}))
+        arrive = 'SYNCS.ARRIVE.TRANS64'
+        base = [amt, make_inst(16, arrive, f'{arrive} RZ, [R12], R8'),
+                make_inst(32, 'UMOV', 'UMOV UR4, 0x30000', writes=frozenset({'UR4'}))]
+        mc = 'UTMALDG.2D.MULTICAST'
+        issues = [make_inst(48, mc, f'{mc} [UR8], [UR12], UR4'), make_inst(64, 'UTMALDG.2D')]
+        store = profile_sm90_span('store', [make_inst(80, 'UTMASTG.5D')], 80, 96, tma_bytes_by_pc={80: 32})
+        visit = MeasuredSpan(2, (0, 0, 0), 0, 'budget', 10, 110, 100, 0)
+        peer = replace(visit, cta=(1, 0, 0), core_id=3)
+        for reads, bounds in ((issues[:1], (64, 64)), (issues[1:], (128, 128)), (issues, (64, 128))):
+            with self.subTest(bounds=bounds):
+                analysis = TmaKernelAnalysis.build(base + reads)
+                budget = profile_sm90_span('budget', base + reads, 16, 32, tma_analysis=analysis)
+                observed = {2: [visit, replace(visit, name='store', warp_in_cta=1)], 3: [peer]}
+                memory = summarize_launch_tma_memory(observed, {'budget': budget, 'store': store}, cluster=(2, 1, 1),
+                                                     read_summary=analysis.read_summary)
+                self.assertEqual(memory['known_read_bytes'], 128)
+                self.assertEqual((memory['source_read_min_bytes'], memory['source_read_max_bytes']), bounds)
+                self.assertEqual((memory['source_read_min_gb_per_s'], memory['source_read_max_gb_per_s']),
+                                 (bounds[0] / 100, bounds[1] / 100))
+                self.assertIsNone(memory['series']['l2_pct_of_ref'])
+                memory['l2_ref_gb_per_s'] = 2.0
+                lines = format_hardware_summary({'device_memory': memory})
+                if bounds[0] == bounds[1]:
+                    pct = 48.0 if bounds == (64, 64) else 80.0
+                    self.assertIn(f'  Source payload rate / calibrated L2 reference: {pct:.1f}% (2.0 GB/s) [read + write]', lines)
+                else:
+                    self.assertIn('  Calibrated L2 reference: 2.0 GB/s', lines)
+                    self.assertFalse(any('Source payload rate /' in line for line in lines))
+                if bounds == (128, 128):
+                    self.assertIn('TMA fill / source payload (unicast)', '\n'.join(lines))
+                else:
+                    pass
+                self.assertNotIn('l2', budget.observed_memory_bytes)
+
+        rows = base + issues
+        analysis = TmaKernelAnalysis.build(rows, {48: 40, 64: 24})
+        budget = profile_sm90_span('budget', rows, 16, 32, tma_analysis=analysis)
+        load = profile_sm90_span('mc', rows, 48, 64, tma_analysis=analysis)
+        single = profile_sm90_span('single', rows, 64, 80, tma_analysis=analysis)
+        # Rank 0 issues one multicast. Each rank issues one unicast, and declares 64 receiver bytes.
+        observed = {2: [visit, replace(visit, name='mc', start_ns=110, end_ns=130),
+                        replace(visit, name='single', start_ns=130, end_ns=150)],
+                    3: [peer, replace(peer, name='single', start_ns=120, end_ns=150)]}
+        profiles = {'budget': budget, 'single': single, 'mc': load}
+        summary = summarize_launch_tma_memory(observed, profiles, cluster=(2, 1, 1), read_summary=analysis.read_summary)
+        self.assertEqual((summary['known_read_bytes'], summary['source_read_min_bytes'], summary['source_read_max_bytes']),
+                         (128, 88, 88))
+        self.assertEqual(sum(summary['series']['read_bytes_per_bin']), 128)
+        for geometry, reasons, read_summary, basis in (
+            ((2, 1, 1), ('cta_filtered',), analysis.read_summary, 'partial_observation'),
+            ((1, 1, 1), (), analysis.read_summary, 'mask_outside_cluster'),
+            (None, (), analysis.read_summary, 'unknown_cluster_geometry'),
+            ((2, 1, 1), (), None, 'missing_kernel_read_summary'),
+        ):
+            with self.subTest(basis=basis):
+                incomplete = summarize_launch_tma_memory(observed, profiles, cluster=geometry, read_summary=read_summary,
+                                                         partial_observation_reasons=reasons)
+                self.assertEqual((incomplete['known_read_bytes'], incomplete['source_read_min_bytes'],
+                                  incomplete['source_read_basis']), (128, None, basis))
+        partial = summarize_launch_tma_memory({2: [visit]}, profiles, cluster=(2, 1, 1), read_summary=analysis.read_summary)
+        self.assertEqual(partial['source_read_basis'], 'incomplete_receiver_budget')
+        unknown = summarize_launch_tma_memory(observed, profiles, cluster=(2, 1, 1),
+                                              read_summary={**analysis.read_summary, 'unresolved_multicast': True})
+        self.assertEqual((unknown['source_read_min_bytes'], unknown['known_read_bytes']), (None, 128))
+        # Splitting an issue into a gap changes neither interface total.
+        gap = TransitionProfile('4:5', 1, 0, False, {}, {}, {}, load.tma_ops, ())
+        split = summarize_launch_tma_memory({2: [observed[2][0], observed[2][2]], 3: observed[3]}, profiles,
+                                            cluster=(2, 1, 1), read_summary=analysis.read_summary,
+                                            transitions=[MeasuredTransition(2, visit.cta, 0, '4:5', 110, 130, 20)],
+                                            transition_profiles={'4:5': gap})
+        self.assertEqual((split['known_read_bytes'], split['source_read_min_bytes'], split['source_read_max_bytes']),
+                         (128, 88, 88))
+        # Legacy JSON includes a projected L2 budget beside genuine LSU demand.
+        raw = budget.to_dict()
+        del raw['tma_separate_l2']
+        raw['memory_bytes'] = {'l2': 80, 'smem': 64}
+        self.assertEqual(SpanWorkProfile.from_dict(raw).observed_memory_bytes, {'l2': 16, 'smem': 64})
+
+    def test_optional_receiver_budget_blocks_a_multicast_estimate(self) -> None:
+        arrive = 'SYNCS.ARRIVE.TRANS64'
+        mc = 'UTMALDG.2D.MULTICAST'
+        rows = [make_inst(0, 'MOV', 'MOV R8, 64', writes=frozenset({'R8'})),
+                make_inst(16, 'UMOV', 'UMOV UR4, 0x30000', writes=frozenset({'UR4'})),
+                make_inst(32, arrive, f'{arrive} RZ, [R12], R8'),
+                replace(make_inst(48, 'BRA', flow='branch', predicate='P0'), target=96),
+                make_inst(64, mc, f'{mc} [UR8], [UR12], UR4'),
+                make_inst(80, 'EXIT', flow='exit'),
+                make_inst(96, arrive, f'{arrive} RZ, [R12], R8'),
+                replace(make_inst(112, 'BRA', flow='branch'), target=64)]
+        analysis = TmaKernelAnalysis.build(rows)
+        named = profile_sm90_span('hot', rows, 32, 80, tma_analysis=analysis)
+        gap = profile_site_transitions(rows, [], tma_analysis=analysis)['entry:exit']
+        self.assertTrue(named.untracked_receiver_budget)
+        self.assertTrue(gap.untracked_receiver_budget)
+        self.assertEqual([op.pc for op in gap.tma_ops], [32, 64])
+        visits = [MeasuredTransition(r, (r, 0, 0), 0, gap.key, 100, 200, 100) for r in range(2)]
+        memory = summarize_launch_tma_memory({}, {}, transitions=visits, transition_profiles={gap.key: gap},
+                                             cluster=(2, 1, 1), read_summary=analysis.read_summary)
+        self.assertEqual((memory['known_read_bytes'], memory['source_read_min_bytes'], memory['source_read_basis']),
+                         (128, None, 'incomplete_receiver_budget'))
+
+    def test_issue_only_multicast_counts_source_once(self) -> None:
+        op = 'UBLKCP.S.G.MULTICAST'
+        rows = [make_inst(0, 'UMOV', 'UMOV UR6, 0x50010', writes=frozenset({'UR6'})),
+                make_inst(16, op, f'{op} [UR8], [UR12], UR6')]
+        analysis = TmaKernelAnalysis.build(rows, {16: 256})
+        profile = profile_sm90_span('issue', rows, 16, 32, tma_analysis=analysis)
+        issuer = MeasuredSpan(7, (1, 0, 0), 0, 'issue', 0, 128, 128, 0)
+        summary = summarize_launch_tma_memory({7: [issuer]}, {'issue': profile}, cluster=(2, 2, 1),
+                                              read_summary=analysis.read_summary)
+        self.assertEqual((summary['known_read_bytes'], summary['source_read_min_bytes'], summary['source_read_max_bytes']),
+                         (512, 256, 256))
+        self.assertEqual(profile.observed_memory_bytes, {})
+
+    def test_cluster_lifetimes_rank_roles_and_payload_matching(self) -> None:
+        cluster = (2, 3, 1)
+        windows = {(x, y, 0): CtaWindow(100 + x, 200 + x + 10*y, 80 - x - 3*y, 2, True)
+                   for y in range(3) for x in range(2)}
+        windows[(2, 0, 0)] = CtaWindow(100, 250, 90, 1, False)
+        spans = []
+        for cta, window in windows.items():
+            if cta[0] >= 2:
+                continue
+            else:
+                visit = MeasuredSpan(window.sm, cta, 0, 'phase', 110, window.exit_ns, 80, 0, profile_key='1:2')
+            for warp in (0, 1):
+                spans.append(replace(visit, warp_in_cta=warp, end_ns=visit.end_ns - warp))
+                for payload in (4, 8):
+                    spans.append(replace(visit, profile_key='3:4', warp_in_cta=warp, has_payload=True, payload=payload))
+                    spans.append(replace(visit, profile_key='5:6', warp_in_cta=warp))
+        summary = summarize_clusters(cluster, (4, 3, 1), windows, 2, spans)
+        self.assertEqual((summary['complete_clusters'], summary['partial_clusters']), (1, 1))
+        self.assertEqual(summary['sms_per_cluster_histogram'], {6: 1})
+        self.assertEqual(summary['common_overlap_ns'], dict(p50=99, p95=99, max=99))
+        phases = cast(dict[str, dict[str, object]], summary['phase_skew'])
+        self.assertEqual(phases['1:2 [warps 0,1]']['end_skew_ns'], dict(p50=21, p95=21, max=21))
+        worst = cast(dict[str, object], phases['1:2 [warps 0,1]']['worst'])
+        self.assertEqual((worst['rank'], worst['cta'], worst['sm']), (5, (1, 2, 0), 73))
+        self.assertEqual((phases['3:4 [warps 0,1]']['matched'], phases['5:6 [warps 0,1]']['matched'], phases['5:6 [warps 0,1]']['unaligned']), (2, 0, 2))
+        display = format_hardware_summary({'cluster_analysis': summary, 'cluster': cluster, 'cluster_source': 'launch'})
+        self.assertIn('  Sites 5:6 [warps 0,1]: 0 matched, 2 unaligned', display)
+        self.assertTrue(any('1 matched, 0 unaligned, end skew p50/p95/max 21/21/21 ns' in row for row in display))
+        self.assertFalse(any('None/None/None' in row for row in display))
+
+    def test_cluster_barrier_classification(self) -> None:
+        rows = [make_inst(i*16, opcode) for i, opcode in enumerate(
+            ('MEMBAR.ALL.CLUSTER', 'UCGABAR_ARV', 'CGAERRBAR', 'UCGABAR_WAIT'))]
+        profile = profile_sm90_span('barrier', rows, 0, 64)
+        self.assertEqual(profile.mbarrier_phase, 'sync_wait:cluster')
+        self.assertIn('MEMBAR.ALL.CLUSTER', profile.sync_opcodes)
+        self.assertIn('UCGABAR_ARV', profile.sync_opcodes)
+        self.assertIn('CGAERRBAR', profile.opcode_summary)
+        span = MeasuredSpan(0, (0, 0, 0), 0, 'barrier', 0, 200, 200, 0)
+        hw = analyze_hardware_trace([span], {'barrier': profile}, clock_mhz=1000)
+        self.assertEqual(cast(dict[str, dict[str, object]], hw['phases'])['barrier']['diagnosis'], 'sync_wait:cluster')
+
+
 class TmaAccountingTests(unittest.TestCase):
     def test_expect_tx_reaching_value_and_election(self) -> None:
         arrive = 'SYNCS.ARRIVE.TRANS64'
@@ -201,8 +407,8 @@ class TmaAccountingTests(unittest.TestCase):
                 op, = profile.tma_ops
                 self.assertEqual((op.logical_bytes, op.guard_status, op.byte_source), (32768, status, 'static_expect_tx'))
                 self.assertEqual(SpanWorkProfile.from_dict(profile.to_dict()), profile)
-                self.assertEqual(profile.memory_bytes['l2'], 32768)
-                self.assertEqual(profile.observed_memory_bytes['l2'], 32768 if guard == 'P3' else 0)
+                self.assertEqual(profile.memory_bytes['smem'], 32768)
+                self.assertEqual(profile.observed_memory_bytes['smem'], 32768 if guard == 'P3' else 0)
                 for clobber in (
                     make_inst(224, 'ISETP.EQ.AND', writes=frozenset({'P3'})),
                     make_inst(224, 'LDG', writes=frozenset({'R2'})),
@@ -396,7 +602,7 @@ class TmaAccountingTests(unittest.TestCase):
         profiles = {name: profile_sm90_span(name, instructions, lo, hi, tma_analysis=analysis)
                     for name, lo, hi in (('expect', 16, 32), ('issue', 32, 64), ('loop', 16, 64),
                                          ('store', 80, 96), ('epilogue', 64, 112))}
-        self.assertEqual(profiles['expect'].memory_bytes, {'smem': 32768, 'l2': 32768})
+        self.assertEqual(profiles['expect'].memory_bytes, {'smem': 32768})
         self.assertEqual(profiles['issue'].memory_bytes, {})
         self.assertEqual(profiles['store'].tma_ops[0].byte_source, 'override')
         with self.assertRaisesRegex(ValueError, 'override'):
@@ -426,13 +632,13 @@ class TmaAccountingTests(unittest.TestCase):
             self.assertEqual(memory['series']['write_gb_per_s'][1], memory['series']['write_bytes_per_bin'][1])
         # A corroborating issue size cannot add the same bytes as the barrier a second time.
         mixed = profile_sm90_span('mixed', instructions, 16, 64, tma_bytes_by_pc={32: 16384, 48: 16384})
-        self.assertEqual(mixed.memory_bytes, {'l2': 32768, 'smem': 32768})
+        self.assertEqual(mixed.memory_bytes, {'smem': 32768})
         self.assertEqual([op.logical_bytes for op in mixed.tma_ops], [32768, 16384, 16384])
 
         load_sites = [{'site_id': 1, 'phase': 'start', 'name': 'loads', 'original_pc': 32},
                       {'site_id': 2, 'phase': 'end', 'name': 'loads', 'original_pc': 64}]
         issue_only = profile_site_pairs(instructions, load_sites, tma_bytes_by_pc={32: 16384, 48: 16384})['1:2']
-        self.assertEqual(issue_only.observed_memory_bytes, {'l2': 32768, 'smem': 32768})
+        self.assertEqual(issue_only.observed_memory_bytes, {'smem': 32768})
         self.assertFalse(any(op.supplemental_read for op in issue_only.tma_ops))
 
     def test_site_pair_override_directions_and_read_ownership(self) -> None:
@@ -460,7 +666,7 @@ class TmaAccountingTests(unittest.TestCase):
                                                partial_observation=True)
         self.assertEqual(series['read_bytes_per_bin'], [1, 9001])
         self.assertEqual(series['total_gb_per_s'], [1.0, 9001.0])
-        self.assertGreater(cast(list[float], series['l2_pct_of_ref'])[1], 100)
+        self.assertIsNone(series['l2_pct_of_ref'])
         self.assertTrue(series['partial_observation'])
 
     def test_phase_check_wait_and_async_load(self) -> None:
@@ -614,6 +820,41 @@ class TransitionProfilingTests(unittest.TestCase):
         issue_only = summarize_launch_tma_memory({5: spans}, {'loads': load}, transition_profiles=gaps)
         self.assertEqual((issue_only['known_expect_tx_bytes'], issue_only['known_read_bytes']), (0, 32768))
 
+    def test_cluster_capture_cli_json_and_perfetto(self) -> None:
+        raw, report = self.capture([1, 2])
+        # A complete two-CTA capture; both declare 50,176 B. Sparse sites see no issue PC.
+        raw = raw + raw
+        budget = profile_sm90_span('A', [make_inst(0, 'MOV', 'MOV R8, 0xc400', writes=frozenset({'R8'})),
+                                  make_inst(16, 'SYNCS.ARRIVE.TRANS64', 'SYNCS.ARRIVE.TRANS64 RZ, [R12], R8')],
+                                  16, 32)
+        report['span_profiles_by_site'] = {'1:2': budget.to_dict()}
+        report['tma_read_summary'] = dict(unicast=True, multicast_masks=[3], unresolved_multicast=False,
+                                          cluster_opcodes=True, budget_pcs=[16])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'trace.bin').write_bytes(raw)
+            (root / 'launch.json').write_text(json.dumps(dict(grid=[2, 1, 1], block=[32, 1, 1], cluster=[2, 1, 1])))
+            (root / 'patched.json').write_text(json.dumps(report))
+            output = root / 'result.json'
+            pftrace = root / 'memory.pftrace'
+            cmd = [sys.executable, '-m', 'aiket', 'decode', str(root), '--cluster', '2', '1', '1',
+                   '--json', str(output), '--hw-view', '--pftrace', str(pftrace)]
+            cli = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+            decoded = json.loads(output.read_text())
+            self.assertEqual((decoded['cluster_source'], decoded['cluster']), ('override', [2, 1, 1]))
+            hw = decoded['hardware_analysis']
+            memory = hw['device_memory']
+            self.assertEqual((memory['known_read_bytes'], memory['source_read_min_bytes'], memory['source_read_max_bytes']),
+                             (100352, 50176, 100352))
+            self.assertEqual(hw['cluster_analysis']['complete_clusters'], 1)
+            self.assertIn('TMA source payload estimate 0.050–0.100 MB', cli)
+            self.assertNotIn('logical demand', cli)
+            self.assertIn(b'Device TMA destination fill (GB/s)', pftrace.read_bytes())
+            self.assertNotIn(b'Device L2 Logical Read', pftrace.read_bytes())
+            display = subprocess.run([sys.executable, '-m', 'aiket', 'show', str(root), '--hw',
+                                      '--cluster', '2', '1', '1'], check=True, capture_output=True, text=True).stdout
+            self.assertIn('TMA source payload estimate 0.050–0.100 MB', display)
+
     def test_gap_only_warp_perfetto_and_cli(self) -> None:
         raw, report = self.capture([])
         key = 'entry:exit'
@@ -650,7 +891,7 @@ class TransitionProfilingTests(unittest.TestCase):
                         samples[tracks[cast(int, event[11][0])]].append(value)
                 else:
                     continue
-            self.assertEqual(samples['Device L2 Logical Write (GB/s)'], memory['series']['write_gb_per_s'] + [0.0])
+            self.assertEqual(samples['Device TMA write payload (GB/s)'], memory['series']['write_gb_per_s'] + [0.0])
             self.assertEqual(samples['vec.fma (4-SMSP avg %)'], [5, 5, 0])
 
 
@@ -833,7 +1074,7 @@ class Sm90WorkMapperTests(unittest.TestCase):
         prof_tma = profile_sm90_span('tma_2x', tma_rows, 0x10, 0x40, tma_tile_bytes=1024)
         self.assertEqual(prof_tma.confidence, 'async_unbounded')
         self.assertEqual(prof_tma.memory_bytes['smem'], 2048)
-        self.assertEqual(prof_tma.memory_bytes['l2'], 2048)
+        self.assertNotIn('l2', prof_tma.memory_bytes)
 
         # Range names 'A start'/'A end' normalize to 'A', and duplicate distinct PC ranges fail closed.
         norm_insts = [make_inst(0x10 * i, 'FFMA', 'FFMA R1, R2, R3, R4') for i in range(1, 6)]
@@ -1188,9 +1429,9 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
             self.assertTrue(any('scalar.udp SMSP0 (%)' in name for name in track_names))
             self.assertFalse(any('tensor_core SMSP0 (%)' in name for name in track_names))
             self.assertEqual(max_counter_ts, 5000)  # Device demand uses the captured launch lifetime.
-            self.assertIn('Device L2 Logical Write (GB/s)', track_names)
+            self.assertIn('Device TMA write payload (GB/s)', track_names)
             write_pftrace_from_dir(root, pf_path, hw_view=True, sm=5)
-            self.assertIn(b'Device L2 Logical Write (GB/s) [partial]', pf_path.read_bytes())
+            self.assertIn(b'Device TMA write payload (GB/s) [partial]', pf_path.read_bytes())
             self.assertTrue(any('straggler=W7 (+400ns)' in lbl for lbl in skew_labels))
 
             show_out = subprocess.run(
@@ -1198,7 +1439,7 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
                 check=True, text=True, capture_output=True,
             ).stdout
             self.assertIn('Memory & TMA Traffic Summary', show_out)
-            self.assertIn('Known logical TMA read (per-CTA fill)', show_out)
+            self.assertIn('Known TMA destination fill', show_out)
             self.assertIn('prod/UTMASTG.5D', show_out)
             self.assertIn('write 0.016 MB', show_out)
             self.assertIn('Worst straggler: work on SM 5 CTA [0, 0, 0] WG1 W7 (+400 ns)', show_out)

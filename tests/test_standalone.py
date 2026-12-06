@@ -78,6 +78,17 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(report['window_shifted_sites'], 0)
         return [int.from_bytes(emitted.text[i:i + 16], 'little') for i in range(0, len(emitted.text), 16)], report
 
+    def test_splice_reports_static_cluster_geometry(self) -> None:
+        body = [('EXIT', encode_exit(7, False, Control(stall=1, yield_flag=False)))]
+        attrs = (NvAttribute(4, 0x3d, struct.pack('<III', 2, 3, 1)), NvAttribute(1, 0x3e, 0))
+        _, report = self.splice_kernel(90, body, [StandaloneSite(0, 'entry')], attributes=attrs)
+        self.assertEqual(report['static_cluster'], [2, 3, 1])
+        self.assertIs(report['explicit_cluster'], True)
+        self.assertIn('tma_read_summary', report)
+        for invalid in ((NvAttribute(4, 0x3d, bytes(4)),), (NvAttribute(1, 0x3e, 1),), (attrs[0], attrs[0])):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'EIATTR'):
+                self.splice_kernel(90, body, [StandaloneSite(0, 'entry')], attributes=invalid)
+
     def test_sm90_encodings_match_observed_nvcc_words(self) -> None:
         """Verify exact 128-bit bitfields against observed CUDA 13.1 SM90a words."""
         # ULDC UR62, c[0x0][0x10]

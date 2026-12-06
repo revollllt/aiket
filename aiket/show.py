@@ -303,18 +303,65 @@ def format_hardware_summary(hw: Mapping[str, object]) -> list[str]:
     else:
         pass
 
+    cluster_info = hw.get('cluster_analysis')
+    if isinstance(cluster_info, Mapping):
+        shape = hw['cluster']
+        lines.append(f'Cluster {shape} ({hw["cluster_source"]}): {cluster_info["complete_clusters"]} complete, '
+                     f'{cluster_info["partial_clusters"]} partial')
+        for label in ('entry_skew_ns', 'exit_skew_ns', 'common_overlap_ns'):
+            stats = cast(Mapping[str, int | None], cluster_info[label])
+            lines.append(f'  {label} p50/p95/max: {stats["p50"]}/{stats["p95"]}/{stats["max"]}')
+        for pair, phase in cast(Mapping[str, Mapping[str, object]], cluster_info['phase_skew']).items():
+            lines.append(f'  Sites {pair}: {phase["matched"]} matched, {phase["unaligned"]} unaligned')
+            skew = cast(Mapping[str, int | None], phase['end_skew_ns'])
+            if trace_int(phase['matched']) == 0 or None in (skew['p50'], skew['p95'], skew['max']):
+                continue
+            else:
+                lines[-1] += f', end skew p50/p95/max {skew["p50"]}/{skew["p95"]}/{skew["max"]} ns'
+            worst = phase['worst']
+            if isinstance(worst, Mapping):
+                lines[-1] += f' ({worst["name"]}, CTA {worst["cta"]}, rank {worst["rank"]}, SM {worst["sm"]})'
+            else:
+                continue
+    elif hw.get('cluster_opcodes') and hw.get('cluster') is None:
+        lines.append('Cluster geometry unknown')
+    else:
+        pass
+
     if 'device_memory' in hw:
         memory = cast(DeviceMemorySummary, hw['device_memory'])
         reasons = ', '.join(memory['partial_observation_reasons'])
         scope = f' [partial: {reasons}]' if reasons else ''
-        reference = memory['l2_ref_gb_per_s']
-        bandwidth = memory['read_gb_per_s'] + memory['write_gb_per_s']
+        basis = memory.get('source_read_basis', 'missing_kernel_read_summary')
+        label = 'TMA fill / source payload (unicast)' if basis == 'unicast' else 'Known TMA destination fill'
         lines.extend(['', 'Memory & TMA Traffic Summary' + scope,
-                      f'  Known logical TMA read (per-CTA fill) {memory["known_read_bytes"] / 1e6:.3f} MB ({memory["read_gb_per_s"]:.2f} GB/s), '
+                      f'  {label} {memory["known_read_bytes"] / 1e6:.3f} MB ({memory["read_gb_per_s"]:.2f} GB/s), '
                       f'write {memory["known_write_bytes"] / 1e6:.3f} MB ({memory["write_gb_per_s"]:.2f} GB/s) '
                       f'over {memory["window_ns"]} ns'])
-        if reference:
-            lines.append(f'  L2 reference {reference:.1f} GB/s, logical demand {100 * bandwidth / reference:.1f}%')
+        lower, upper = memory.get('source_read_min_bytes'), memory.get('source_read_max_bytes')
+        low_rate, high_rate = memory.get('source_read_min_gb_per_s'), memory.get('source_read_max_gb_per_s')
+        if basis == 'unicast' or not memory['known_read_bytes']:
+            pass
+        elif lower is None or upper is None:
+            lines.append(f'  TMA source payload unresolved ({basis})')
+        else:
+            size = f'{lower / 1e6:.3f}' if lower == upper else f'{lower / 1e6:.3f}–{upper / 1e6:.3f}'
+            fanouts = memory['read_fanout_range']
+            fanout_note = f', {fanouts[0]}×–{fanouts[1]}×' if fanouts and fanouts[0] != fanouts[1] else ''
+            if low_rate is not None and high_rate is not None:
+                rate = f'{low_rate:.2f}' if low_rate == high_rate else f'{low_rate:.2f}–{high_rate:.2f}'
+                rate_note = f'{rate} GB/s, '
+            else:
+                rate_note = ''
+            lines.append(f'  TMA source payload estimate {size} MB ({rate_note}{basis.replace("_", " ")}{fanout_note})')
+        reference = memory.get('l2_ref_gb_per_s')
+        if reference and low_rate is not None and high_rate is not None:
+            if low_rate == high_rate:
+                total_rate = low_rate + memory['write_gb_per_s']
+                lines.append(f'  Source payload rate / calibrated L2 reference: '
+                             f'{100 * total_rate / reference:.1f}% ({reference:.1f} GB/s) [read + write]')
+            else:
+                lines.append(f'  Calibrated L2 reference: {reference:.1f} GB/s')
         else:
             pass
         lines.append(f'  Unknown issue visits: {memory["unknown_load_issues"]} read, {memory["unknown_store_issues"]} write')
@@ -404,17 +451,20 @@ def load_decoded_or_raw(
     meta: Path | None = None,
     grid: tuple[int, int, int] | None = None,
     block: tuple[int, int, int] | None = None,
+    cluster: tuple[int, int, int] | None = None,
     include_hw: bool = False,
     machine_spec: MachineSpec | None = None,
 ) -> dict[str, object]:
     """Load a pre-decoded JSON file, or decode a raw .bin/.bin.gz trace on the fly."""
     if primary.is_dir():
         summary = primary / 'summary.json'
-        if summary.is_file() and not include_hw and machine_spec is None:
+        if summary.is_file() and not include_hw and machine_spec is None and cluster is None:
             return json.loads(summary.read_text())
         if (primary / 'ranks').is_dir():
             report = json.loads((meta or primary / 'patched.json').read_text())
             captures = rank_captures(primary / 'ranks', report)
+            for capture in captures:
+                capture.cluster_override = cluster
             if captures:
                 return summarize_captures(captures, include_hw=include_hw, machine_spec=machine_spec)
             else:
@@ -424,7 +474,9 @@ def load_decoded_or_raw(
         primary = primary / 'trace.bin'
     else:
         pass
-    if primary.suffix == '.json':
+    if primary.suffix == '.json' and cluster is not None:
+        raise ValueError('A cluster override requires a raw capture')
+    elif primary.suffix == '.json':
         if machine_spec is not None:
             raise ValueError(
                 f'Cannot recompute hardware analysis with --machine on pre-decoded JSON {primary}; '
@@ -443,5 +495,5 @@ def load_decoded_or_raw(
         launch['block'] = block
     else:
         pass
-    with Capture(primary, report, launch).scan() as scan:
+    with Capture(primary, report, launch, cluster).scan() as scan:
         return collect_trace(scan, launch_meta=launch, include_hw=include_hw, machine_spec=machine_spec)

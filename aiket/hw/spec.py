@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass, field, replace
 from functools import cached_property
 import json
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, TypedDict, cast
 
 CollectiveCompletion = Literal['committed', 'drained']
 
@@ -253,6 +253,14 @@ TmaGuard = Literal['unconditional', 'elected_single_lane', 'tid_single_lane', 'p
 TmaDirection = Literal['read', 'write', 'none']
 
 
+class TmaReadSummary(TypedDict):
+    budget_pcs: list[int]
+    unicast: bool
+    multicast_masks: list[int]
+    unresolved_multicast: bool
+    cluster_opcodes: bool
+
+
 @dataclass(frozen=True)
 class TmaOpRecord:
     pc: int
@@ -269,6 +277,23 @@ class TmaOpRecord:
     supplemental_read: bool = False
     # Proven (mask, target) for (SR_TID.X & mask) == target single-lane guards (mask & 0x1f == 0x1f).
     tid_mask_match: tuple[int, int] | None = None
+    multicast_mask: int | None = None
+
+    @property
+    def is_multicast(self) -> bool:
+        return 'MULTICAST' in self.opcode.split('.')
+
+    @property
+    def fanout(self) -> int | None:
+        if self.is_multicast:
+            return self.multicast_mask.bit_count() if self.multicast_mask else None
+        else:
+            return 1
+
+    @property
+    def projects_local_smem(self) -> bool:
+        # A multicast issue can target other CTAs, including a set excluding the issuer.
+        return self.direction != 'none' and not self.supplemental_read and not self.is_multicast
 
     def with_read_basis(self, has_budget: bool) -> TmaOpRecord:
         if (self.byte_source == 'override' and self.kind != 'expect_tx' and self.direction == 'read'
@@ -326,7 +351,7 @@ class TmaOpRecord:
             predicate=cast(str | None, raw['predicate']), guard_status=cast(TmaGuard, raw['guard_status']),
             direction=cast(TmaDirection, raw['direction']), path_required=bool(raw.get('path_required', True)),
             supplemental_read=bool(raw.get('supplemental_read', False)),
-            tid_mask_match=tid_match,
+            tid_mask_match=tid_match, multicast_mask=cast(int | None, raw.get('multicast_mask')),
         )
 
 
@@ -355,7 +380,8 @@ class SpanWorkProfile:
     collective_completion: Mapping[str, CollectiveCompletion] = field(default_factory=dict)
 
     tma_ops: tuple[TmaOpRecord, ...] = ()
-    mbarrier_phase: Literal['mbarrier_check', 'sync_wait:mbarrier'] | None = None
+    mbarrier_phase: Literal['mbarrier_check', 'sync_wait:mbarrier', 'sync_wait:cluster'] | None = None
+    untracked_receiver_budget: bool = False
 
     def __post_init__(self) -> None:
         if self.confidence not in VALID_CONFIDENCES:
@@ -369,11 +395,11 @@ class SpanWorkProfile:
     def observed_memory_bytes(self) -> Mapping[str, int]:
         """Remove conditional TMA projections before multiplying by measured visits."""
         conditional = sum(op.logical_bytes or 0 for op in self.tma_ops
-                          if op.direction != 'none' and not op.supplemental_read and op.observed_bytes is None)
+                          if op.projects_local_smem and op.observed_bytes is None)
         if not conditional:
             return self.memory_bytes
         else:
-            return {tier: count - conditional if tier in ('smem', 'l2') else count
+            return {tier: count - conditional if tier == 'smem' else count
                     for tier, count in self.memory_bytes.items()}
 
     def observed_memory_bytes_for_warp(self, warp_in_cta: int, *, block_is_1d: bool = True) -> Mapping[str, int]:
@@ -383,7 +409,7 @@ class SpanWorkProfile:
         else:
             excluded = 0
             for op in self.tma_ops:
-                if op.direction == 'none' or op.supplemental_read or not op.logical_bytes:
+                if not op.projects_local_smem or not op.logical_bytes:
                     continue
                 else:
                     actual = op.observed_bytes_for_warp(warp_in_cta, block_is_1d=block_is_1d)
@@ -394,7 +420,7 @@ class SpanWorkProfile:
             if not excluded:
                 return self.memory_bytes
             else:
-                return {tier: max(0, count - excluded) if tier in ('smem', 'l2') else count
+                return {tier: max(0, count - excluded) if tier == 'smem' else count
                         for tier, count in self.memory_bytes.items()}
 
     @cached_property
@@ -416,6 +442,7 @@ class SpanWorkProfile:
             'unit_work': {k: round(v, 4) for k, v in sorted(self.unit_work.items())},
             'collective_work': {k: round(v, 4) for k, v in sorted(self.collective_work.items())},
             'collective_size': self.collective_size,
+            'tma_separate_l2': True,
             'memory_bytes': {k: int(v) for k, v in sorted(self.memory_bytes.items())},
             'critical_path_cycles': round(self.critical_path_cycles, 2),
             'opex_stall_sum': self.opex_stall_sum,
@@ -427,6 +454,7 @@ class SpanWorkProfile:
             'collective_completion': dict(self.collective_completion),
             'tma_ops': [op.to_dict() for op in self.tma_ops],
             'mbarrier_phase': self.mbarrier_phase,
+            'untracked_receiver_budget': self.untracked_receiver_budget,
             'notes': list(self.notes),
         }
 
@@ -435,6 +463,21 @@ class SpanWorkProfile:
         raw_uwork = cast(Mapping[str, int | float], raw.get('unit_work', {}))
         raw_cwork = cast(Mapping[str, int | float], raw.get('collective_work', {}))
         raw_mem = cast(Mapping[str, int], raw.get('memory_bytes', {}))
+        ops = tuple(TmaOpRecord.from_dict(op) for op in cast(list[Mapping[str, object]], raw.get('tma_ops', [])))
+        memory = dict(raw_mem)
+        if not raw.get('tma_separate_l2') and not ops and 'tma' in raw_uwork:
+            # An older aggregate cannot separate LSU and TMA bytes at this interface.
+            memory.pop('l2', None)
+        elif ops and not raw.get('tma_separate_l2'):
+            for tier in ('l2', 'smem'):
+                projected = sum(op.logical_bytes or 0 for op in ops if op.direction != 'none'
+                                and not op.supplemental_read and (tier == 'l2' or op.is_multicast))
+                if projected and tier in memory:
+                    memory[tier] = max(0, memory[tier] - projected)
+                else:
+                    continue
+        else:
+            pass
         raw_sync = cast(Mapping[str, int], raw.get('sync_opcodes', {}))
         raw_ops = cast(Mapping[str, int], raw.get('opcode_summary', {}))
         raw_unmodeled = cast(Mapping[str, int], raw.get('unmodeled_opcodes', {}))
@@ -449,7 +492,7 @@ class SpanWorkProfile:
             unit_work={str(k): float(v) for k, v in raw_uwork.items()},
             collective_work={str(k): float(v) for k, v in raw_cwork.items()},
             collective_size=int(cast(int | str, raw.get('collective_size', 1))),
-            memory_bytes={str(k): int(v) for k, v in raw_mem.items()},
+            memory_bytes=memory,
             critical_path_cycles=float(cast(int | float | str, raw.get('critical_path_cycles', 0.0))),
             opex_stall_sum=int(cast(int | str, raw.get('opex_stall_sum', 0))),
             sync_opcodes={str(k): int(v) for k, v in raw_sync.items()},
@@ -458,8 +501,8 @@ class SpanWorkProfile:
             unmodeled_opcodes={str(k): int(v) for k, v in raw_unmodeled.items()},
             latency_basis={str(k): float(v) for k, v in raw_lat_basis.items()},
             collective_completion=dict(cast(Mapping[str, CollectiveCompletion], raw.get('collective_completion', {}))),
-            mbarrier_phase=cast(Literal['mbarrier_check', 'sync_wait:mbarrier'] | None, raw.get('mbarrier_phase')),
-            tma_ops=tuple(TmaOpRecord.from_dict(op) for op in cast(list[Mapping[str, object]], raw.get('tma_ops', []))),
+            mbarrier_phase=cast(Literal['mbarrier_check', 'sync_wait:mbarrier', 'sync_wait:cluster'] | None, raw.get('mbarrier_phase')),
+            tma_ops=ops, untracked_receiver_budget=bool(raw.get('untracked_receiver_budget')),
             notes=tuple(str(n) for n in raw_notes),
         )
 
@@ -475,6 +518,7 @@ class TransitionProfile:
     memory_bytes: Mapping[str, int]
     tma_ops: tuple[TmaOpRecord, ...]
     collective_pcs: tuple[int, ...]
+    untracked_receiver_budget: bool = False
 
     @cached_property
     def observed_unit_work(self) -> Mapping[str, float]:
@@ -483,12 +527,11 @@ class TransitionProfile:
 
     def observed_memory_bytes_for_warp(self, warp_in_cta: int, *, block_is_1d: bool = True) -> Mapping[str, int]:
         count = sum(op.observed_bytes_for_warp(warp_in_cta, block_is_1d=block_is_1d) or 0
-                    for op in self.tma_ops if op.direction != 'none' and not op.supplemental_read)
+                    for op in self.tma_ops if op.projects_local_smem)
         if not count:
             return self.memory_bytes
         else:
-            return {**self.memory_bytes, 'l2': self.memory_bytes.get('l2', 0) + count,
-                    'smem': self.memory_bytes.get('smem', 0) + count}
+            return {**self.memory_bytes, 'smem': self.memory_bytes.get('smem', 0) + count}
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -496,7 +539,7 @@ class TransitionProfile:
             'optional_instruction_count': self.optional_instruction_count, 'has_cycle': self.has_cycle,
             'unit_work': dict(self.unit_work), 'predicated_unit_work': dict(self.predicated_unit_work),
             'memory_bytes': dict(self.memory_bytes), 'tma_ops': [op.to_dict() for op in self.tma_ops],
-            'collective_pcs': list(self.collective_pcs),
+            'collective_pcs': list(self.collective_pcs), 'untracked_receiver_budget': self.untracked_receiver_budget,
         }
 
     @classmethod
@@ -507,7 +550,7 @@ class TransitionProfile:
             dict(cast(Mapping[str, float], raw['unit_work'])), dict(cast(Mapping[str, float], raw['predicated_unit_work'])),
             dict(cast(Mapping[str, int], raw['memory_bytes'])),
             tuple(TmaOpRecord.from_dict(op) for op in cast(list[Mapping[str, object]], raw['tma_ops'])),
-            tuple(cast(list[int], raw['collective_pcs'])),
+            tuple(cast(list[int], raw['collective_pcs'])), bool(raw.get('untracked_receiver_budget')),
         )
 
 
@@ -538,6 +581,7 @@ class MeasuredSpan:
     entry_hw_warp_id: int | None = None
     ring_wrapped: bool = False
     profile_key: str | None = None
+    has_payload: bool = False
 
 
 SM90_H100_SXM5 = MachineSpec(

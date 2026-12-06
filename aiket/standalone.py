@@ -1372,6 +1372,15 @@ def splice_standalone_sm_clock(
         'sites': site_reports,
         'exits': exit_reports,
     }
+    static_cluster = original.required_cluster_dims()
+    if static_cluster is not None:
+        report['static_cluster'] = list(static_cluster)
+    else:
+        pass
+    if original.has_explicit_cluster():
+        report['explicit_cluster'] = True
+    else:
+        pass
     if span_profiles:
         report['span_profiles'] = {name: prof.to_dict() for name, prof in span_profiles.items()}
     else:
@@ -1381,6 +1390,7 @@ def splice_standalone_sm_clock(
     else:
         pass
     if original.arch == 90:
+        report['tma_read_summary'] = tma_analysis.read_summary
         transitions = profile_site_transitions(rows, site_reports, successors=successors, tma_analysis=tma_analysis)
         report['transition_profiles'] = {key: profile.to_dict() for key, profile in transitions.items()}
     else:

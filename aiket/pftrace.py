@@ -231,8 +231,9 @@ class TrackWriter:
             memory = summarize_launch_tma_memory(
                 spans_by_sm, scan.span_profiles, spec, profiles_by_site=scan.span_profiles_by_site,
                 window=(window_start, window_end) if window_start is not None and window_end is not None else None,
-                partial_observation_reasons=memory_observation_reasons(cta, sms, warps, wrapped, overflow, unmatched),
-                block_is_1d=block_is_1d, gap_attribution=gaps,
+                partial_observation_reasons=memory_observation_reasons(cta, sms, warps, wrapped, overflow, unmatched,
+                                                                       scan.missing_warp_lifetimes()),
+                block_is_1d=block_is_1d, gap_attribution=gaps, cluster=scan.cluster, read_summary=scan.read_summary,
             )
             if memory['rows']:
                 series = memory['series']
@@ -240,9 +241,9 @@ class TrackWriter:
                 device_name = 'Device TMA demand' if rank is None else f'Rank {rank} Device TMA demand'
                 self.descriptor(device_id, device_name, b'')
                 suffix = ' [partial]' if series['partial_observation'] else ''
-                for label, rates in (('Read', series['read_gb_per_s']), ('Write', series['write_gb_per_s'])):
+                for label, rates in (('destination fill', series['read_gb_per_s']), ('write payload', series['write_gb_per_s'])):
                     track = next(self.uuids)
-                    self.counter_descriptor(track, f'Device L2 Logical {label} (GB/s){suffix}', device_id, 'GB/s')
+                    self.counter_descriptor(track, f'Device TMA {label} (GB/s){suffix}', device_id, 'GB/s')
                     for timestamp, rate in zip(series['timestamps_ns'], rates):
                         self.counter_event(track, timestamp + offset, rate)
                     self.counter_event(track, series['window_end_ns'] + offset, 0.0)
@@ -358,12 +359,13 @@ class TrackWriter:
 
 
 def write_pftrace_from_buffer(raw: Buffer, report: Mapping[str, object], output_path: str | Path, *,
-                              grid: Dimensions, block: Dimensions, cta_filter: Dimensions | None = None,
+                              grid: Dimensions, block: Dimensions, cluster: Dimensions | None = None,
+                              cta_filter: Dimensions | None = None,
                               sm_filter: set[int] | None = None, warp_filter: set[int] | None = None,
                               time_offset_ns: int = 0, rank_label: str | int | None = None,
                               hw_view: bool = False, machine_spec: MachineSpec | None = None,
                               expand_smsp: bool = False) -> dict[str, int]:
-    scan = StandaloneScan(raw, report, grid, block)
+    scan = StandaloneScan(raw, report, grid, block, cluster=cluster)
     with packet_stream(output_path) as stream:
         writer = TrackWriter(stream)
         writer.scan(scan, cta_filter, sm_filter, warp_filter, time_offset_ns, rank_label,
@@ -371,11 +373,14 @@ def write_pftrace_from_buffer(raw: Buffer, report: Mapping[str, object], output_
         return writer.counts()
 
 
-def write_pftrace_from_dir(trace_dir: str | Path, output_path: str | Path, *, cta: Sequence[int] | None = None,
+def write_pftrace_from_dir(trace_dir: str | Path, output_path: str | Path, *, cluster: Dimensions | None = None,
+                           cta: Sequence[int] | None = None,
                            sm: int | Sequence[int] | None = None, warps: Sequence[int] | None = None,
                            hw_view: bool = False, machine_spec: MachineSpec | None = None,
                            expand_smsp: bool = False) -> dict[str, int]:
-    with Capture.from_dir(trace_dir).scan() as scan, packet_stream(output_path) as stream:
+    capture = Capture.from_dir(trace_dir)
+    capture.cluster_override = cluster
+    with capture.scan() as scan, packet_stream(output_path) as stream:
         writer = TrackWriter(stream)
         writer.scan(scan, dimensions(cta) if cta is not None else None,
                     {sm} if isinstance(sm, int) else set(sm) if sm is not None else None,

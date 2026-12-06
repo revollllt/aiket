@@ -105,13 +105,16 @@ def export_capture(options: argparse.Namespace) -> None:
     expand_smsp = bool(options.expand_smsp)
     if options.command == 'export' and options.pftrace is None and options.json is None:
         raise SystemExit('export requires -o FILE or --json FILE')
+    cluster = tuple(options.cluster) if options.cluster is not None else None
     if path.is_dir():
         captures = captures_from_dir(path)
+        for capture in captures:
+            capture.cluster_override = cluster
         multi_rank = len(captures) > 1
         if multi_rank and options.sm_clock_mhz is not None:
             raise SystemExit('Select one rank buffer with --meta and --launch for a clock override')
         if options.json is not None and (multi_rank or options.command == 'export'):
-            write_json(options.json, load_trace(path, cta=options.cta, sm=options.sm,
+            write_json(options.json, load_trace(path, cluster=cluster, cta=options.cta, sm=options.sm,
                                                 include_events=options.include_events,
                                                 include_hw=include_hw, machine_spec=machine_spec))
             if multi_rank:
@@ -132,7 +135,7 @@ def export_capture(options: argparse.Namespace) -> None:
         elif options.command == 'export':
             if options.pftrace is not None:
                 write_pftrace_from_dir(
-                    path, options.pftrace, cta=options.cta, sm=options.sm,
+                    path, options.pftrace, cluster=cluster, cta=options.cta, sm=options.sm,
                     hw_view=hw_view, machine_spec=machine_spec, expand_smsp=expand_smsp,
                 )
             else:
@@ -153,7 +156,7 @@ def export_capture(options: argparse.Namespace) -> None:
                 raise SystemExit(f'Provide --launch FILE or --{key} for {path}')
             else:
                 continue
-        capture = Capture(path, json.loads(meta.read_text()), launch)
+        capture = Capture(path, json.loads(meta.read_text()), launch, cluster)
 
     clock_mhz = DEFAULT_SM_CLOCK_MHZ if options.sm_clock_mhz is None else options.sm_clock_mhz
     with capture.scan(clock_mhz) as scan:
@@ -220,6 +223,7 @@ def _run_subcommand(argv: list[str]) -> None:
     p_decode.add_argument('--meta', type=Path)
     p_decode.add_argument('--launch', type=Path)
     p_decode.add_argument('--grid', type=int, nargs=3, metavar=('GX', 'GY', 'GZ'))
+    p_decode.add_argument('--cluster', type=int, nargs=3, metavar=('CX', 'CY', 'CZ'))
     p_decode.add_argument('--block', type=int, nargs=3, metavar=('BX', 'BY', 'BZ'))
     p_decode.add_argument('--sm-clock-mhz', type=float, help='Fallback SM clock rate for a single capture')
     p_decode.add_argument('--pftrace', type=Path)
@@ -228,7 +232,7 @@ def _run_subcommand(argv: list[str]) -> None:
     p_export = sub.add_parser('export', help='Export a capture to Perfetto or decoded JSON')
     p_export.add_argument('trace', type=Path, help='Trace directory')
     p_export.add_argument('-o', '--output', dest='pftrace', type=Path, help='Binary .pftrace or .pftrace.gz')
-    p_export.set_defaults(summary=None, sm_clock_mhz=None)
+    p_export.set_defaults(summary=None, sm_clock_mhz=None, cluster=None)
     for command in (p_decode, p_export):
         command.add_argument('--json', type=Path, help='Write selected ranges and lifetimes to FILE')
         command.add_argument('--cta', type=parse_cta, metavar='X,Y,Z')
@@ -243,6 +247,7 @@ def _run_subcommand(argv: list[str]) -> None:
     p_show.add_argument('trace', type=Path, help='Decoded .json or raw .bin/.bin.gz trace')
     p_show.add_argument('--meta', type=Path, default=None, help='Metadata JSON (required if trace is raw)')
     p_show.add_argument('--grid', type=int, nargs=3, default=None, metavar=('GX', 'GY', 'GZ'))
+    p_show.add_argument('--cluster', type=int, nargs=3, metavar=('CX', 'CY', 'CZ'))
     p_show.add_argument('--block', type=int, nargs=3, default=None, metavar=('BX', 'BY', 'BZ'))
     p_show.add_argument('--top', type=int, default=5, help='Number of slowest range instances to display')
     p_show.add_argument('--hw', action='store_true', help='Compute and print Layer 1 hardware-unit and WG skew tables')
@@ -345,6 +350,7 @@ def _run_subcommand(argv: list[str]) -> None:
             options.trace,
             meta=options.meta,
             grid=tuple(options.grid) if options.grid is not None else None,
+            cluster=tuple(options.cluster) if options.cluster is not None else None,
             block=tuple(options.block) if options.block is not None else None,
             include_hw=bool(options.hw) or options.machine is not None,
             machine_spec=machine_spec,
@@ -532,3 +538,5 @@ def main(argv: list[str] | None = None) -> None:
 
 if __name__ == '__main__':
     main()
+else:
+    pass

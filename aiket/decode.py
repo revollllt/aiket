@@ -16,12 +16,11 @@ import struct
 from typing import NamedTuple, TypeVar, cast
 
 from .calibration import AnchorCalibrator, ClockAnchor, DEFAULT_SM_CLOCK_MHZ
-from .hw.analyze import analyze_hardware_trace
-from .hw.spec import DEFAULT_SM90_SPEC, MachineSpec, MeasuredSpan, MeasuredTransition, SpanWorkProfile, TransitionProfile
+from .hw.analyze import CtaWindow, Dimensions, analyze_hardware_trace, resolve_cluster
+from .hw.spec import DEFAULT_SM90_SPEC, MachineSpec, MeasuredSpan, MeasuredTransition, SpanWorkProfile, TmaReadSummary, TransitionProfile
 from .trace_format import SITE_ID_BITS, SITE_ID_MASK, WARP_HEADER_BYTES, WARP_RECORD_BYTES
 
 MASK26 = (1 << (32 - SITE_ID_BITS)) - 1
-Dimensions = tuple[int, int, int]
 Buffer = bytes | bytearray | memoryview | mmap
 HEADER = struct.Struct('<QIIQII')
 RECORD = struct.Struct('<II')
@@ -102,10 +101,14 @@ class StandaloneScan:
     """Calibrate once across the device, then visit only selected slabs."""
 
     def __init__(self, raw: Buffer, report: Mapping[str, object], grid: Dimensions,
-                 block: Dimensions, sm_clock_mhz: float = DEFAULT_SM_CLOCK_MHZ) -> None:
+                 block: Dimensions, sm_clock_mhz: float = DEFAULT_SM_CLOCK_MHZ, *,
+                 cluster: Sequence[int] | None = None, launch_cluster: Sequence[int] | None = None) -> None:
         self.raw = raw
         self.grid = grid
         self.block = block
+        self.cluster, self.cluster_source = resolve_cluster(grid, cluster, launch_cluster,
+                                                           cast(Sequence[int] | None, report.get('static_cluster')))
+        self.read_summary = cast(TmaReadSummary | None, report.get('tma_read_summary'))
         self.kernel = report['kernel']
         self.capacity = int(report['capacity_per_warp'])
         self.slab = int(report['warp_slab_bytes'])
@@ -203,6 +206,9 @@ class StandaloneScan:
                     self.calibrators[sm] = AnchorCalibrator(anchors[sm], fallback_ns_per_cycle=fallback)
         else:
             pass
+
+    def missing_warp_lifetimes(self) -> bool:
+        return any(not entry or end < entry for entry, _, _, end, _, _ in self.headers)
 
     def slot_spans(self, index: int, head: int) -> tuple[tuple[range, ...], bool]:
         head_slot = (head - HEADER.size) // RECORD.size
@@ -383,26 +389,29 @@ class StandaloneScan:
 
 def memory_observation_reasons(
     cta: Dimensions | None, sms: set[int] | None, warps: set[int] | None,
-    wrapped: int, overflow: int, unmatched: int,
+    wrapped: int, overflow: int, unmatched: int, missing_lifetimes: bool = False,
 ) -> list[str]:
     return [reason for reason, active in (
         ('cta_filtered', cta is not None), ('sm_filtered', sms is not None), ('warp_filtered', warps is not None),
-        ('ring_wrapped', wrapped > 0), ('overflow', overflow > 0), ('unmatched_events', unmatched > 0),
+        ('missing_warp_lifetimes', missing_lifetimes), ('ring_wrapped', wrapped > 0), ('overflow', overflow > 0), ('unmatched_events', unmatched > 0),
     ) if active]
 
 
 def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_events: bool = False,
                   cta_filter: Dimensions | None = None, sm_filter: set[int] | None = None,
                   warp_filter: set[int] | None = None, top_k: int = 10,
-                  launch_meta: Mapping[str, object] | None = None,
+                  launch_meta: Mapping[str, object] | None = None, cluster: Dimensions | None = None,
                   combined_durations: dict[str, list[int]] | None = None,
                   include_hw: bool = False,
                   machine_spec: MachineSpec | None = None) -> dict[str, object]:
+    cluster, cluster_source = resolve_cluster(scan.grid, cluster,
+                                              cast(Sequence[int] | None, (launch_meta or {}).get('cluster')),
+                                              existing=(scan.cluster, scan.cluster_source))
     durations: dict[str, list[int]] = defaultdict(list)
     cycles: dict[str, list[int]] = defaultdict(list)
     slowest: list[tuple[int, int, Interval, int, Dimensions, int]] = []
     payloads: set[int] = set()
-    cta_windows: dict[Dimensions, tuple[int, int, int]] = {}
+    cta_windows: dict[Dimensions, CtaWindow] = {}
     lifetimes: list[int] = []
     lifetime_rows: list[dict[str, object]] = []
     event_rows: list[dict[str, object]] = []
@@ -430,9 +439,12 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
             latest = warp.last_ns if latest is None else max(latest, warp.last_ns)
         else:
             pass
-        if warp.exit:
-            start, end, sm = cta_windows.get(warp.cta, (warp.entry, warp.exit, warp.sm))
-            cta_windows[warp.cta] = min(start, warp.entry), max(end, warp.exit), sm
+        if warp.exit >= warp.entry:
+            lifetime = cta_windows.setdefault(warp.cta, CtaWindow(warp.entry, warp.exit, warp.sm, 0, True))
+            lifetime.entry_ns = min(lifetime.entry_ns, warp.entry)
+            lifetime.exit_ns = max(lifetime.exit_ns, warp.exit)
+            lifetime.observed_warps += 1
+            lifetime.clean_events &= not (warp.wrapped or warp.unmatched or warp.overflow)
             lifetimes.append(warp.exit - warp.entry)
         else:
             pass
@@ -479,7 +491,7 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
                     payload=interval.payload,
                     entry_hw_warp_id=warp.entry_hw_warp_id,
                     ring_wrapped=warp.wrapped,
-                    profile_key=prof_key,
+                    profile_key=prof_key, has_payload=scan.sites[interval.start_site_id].has_payload,
                 ))
             else:
                 pass
@@ -512,7 +524,7 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
             continue
     span = latest - earliest if earliest is not None and latest is not None else 0
     lifetimes.sort()
-    windows = sorted((end - start, cta, sm) for cta, (start, end, sm) in cta_windows.items())
+    windows = sorted((w.exit_ns - w.entry_ns, cta, w.sm) for cta, w in cta_windows.items())
     n = len(windows)
     lifetime_stats = dict(min_ns=lifetimes[0] if lifetimes else 0, max_ns=lifetimes[-1] if lifetimes else 0,
                           p50_ns=lifetimes[len(lifetimes) // 2] if lifetimes else 0, kernel_span_ns=span)
@@ -523,7 +535,7 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
         overflow_mode=scan.mode, capacity_per_warp=scan.capacity, total_events=events, total_ranges=ranges,
         unmatched_events=unmatched, overflow_warps=overflow, ring_wrapped_warps=wrapped, phase_stats=phase_stats,
         clock_bounds=dict(min_ts_ns=earliest, max_ts_ns=latest, kernel_span_ns=span),
-        launch_meta=dict(launch_meta or {}),
+        launch_meta=dict(launch_meta or {}), cluster=cluster, cluster_source=cluster_source,
         top_slowest=[dict(name=r.name, duration_ns=d, cycles=r.cycles, sm_id=sm, cta_id=list(cta),
                           warp_in_cta=w, payload=r.payload) for d, _, r, sm, cta, w in sorted(slowest, reverse=True)],
         payload_summary=dict(unique_count=len(payloads), min=min(payloads, default=None),
@@ -540,11 +552,12 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
             hw_spans,
             scan.span_profiles,
             spec=DEFAULT_SM90_SPEC if machine_spec is None else machine_spec,
-            clock_mhz=scan.mhz,
+            clock_mhz=scan.mhz, grid=scan.grid, cluster=cluster, cluster_source=cluster_source,
+            read_summary=scan.read_summary, cta_windows=cta_windows, warps_per_cta=scan.warps_per_cta,
             representative_sm=median_sm,
             cta_filtered=cta_filter is not None,
             partial_observation_reasons=memory_observation_reasons(cta_filter, sm_filter, warp_filter,
-                                                                   wrapped, overflow, unmatched),
+                                                                   wrapped, overflow, unmatched, scan.missing_warp_lifetimes()),
             memory_window=(earliest, latest) if earliest is not None and latest is not None else None,
             sm_concurrent_ctas=scan.sm_max_concurrent_ctas(),
             trace_arch=scan.arch,
@@ -568,15 +581,19 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
 def decode_standalone_buffer(raw: Buffer, report: Mapping[str, object], *, grid: Dimensions, block: Dimensions,
                              sm_clock_mhz: float | None = None, cta_filter: Dimensions | None = None,
                              sm_filter: set[int] | None = None, warp_filter: set[int] | None = None,
-                             include_events: bool = True) -> dict[str, object]:
-    scan = StandaloneScan(raw, report, grid, block, DEFAULT_SM_CLOCK_MHZ if sm_clock_mhz is None else sm_clock_mhz)
-    return collect_trace(scan, detailed=True, include_events=include_events, cta_filter=cta_filter,
+                             include_events: bool = True, cluster: Dimensions | None = None,
+                             include_hw: bool = False) -> dict[str, object]:
+    scan = StandaloneScan(raw, report, grid, block, DEFAULT_SM_CLOCK_MHZ if sm_clock_mhz is None else sm_clock_mhz, cluster=cluster)
+    return collect_trace(scan, detailed=True, include_events=include_events, include_hw=include_hw, cta_filter=cta_filter,
                          sm_filter=sm_filter, warp_filter=warp_filter)
 
 
 def summarize_standalone_buffer(raw: Buffer, report: Mapping[str, object], *, grid: Dimensions, block: Dimensions,
-                                launch_meta: Mapping[str, object] | None = None, top_k: int = 10) -> dict[str, object]:
-    return collect_trace(StandaloneScan(raw, report, grid, block), launch_meta=launch_meta, top_k=top_k)
+                                launch_meta: Mapping[str, object] | None = None, top_k: int = 10,
+                                cluster: Dimensions | None = None) -> dict[str, object]:
+    scan = StandaloneScan(raw, report, grid, block, cluster=cluster,
+                          launch_cluster=cast(Sequence[int] | None, (launch_meta or {}).get('cluster')))
+    return collect_trace(scan, launch_meta=launch_meta, top_k=top_k)
 
 
 @dataclass
@@ -584,6 +601,7 @@ class Capture:
     path: Path
     report: Mapping[str, object]
     launch: Mapping[str, object]
+    cluster_override: Dimensions | None = None
 
     @classmethod
     def from_dir(cls, directory: str | Path) -> Capture:
@@ -606,7 +624,8 @@ class Capture:
     def scan(self, sm_clock_mhz: float = DEFAULT_SM_CLOCK_MHZ) -> Iterator[StandaloneScan]:
         with self.buffer() as raw:
             yield StandaloneScan(raw, self.report, dimensions(cast(Sequence[int], self.launch['grid'])),
-                                 dimensions(cast(Sequence[int], self.launch['block'])), sm_clock_mhz)
+                                 dimensions(cast(Sequence[int], self.launch['block'])), sm_clock_mhz,
+                                 cluster=self.cluster_override, launch_cluster=cast(Sequence[int] | None, self.launch.get('cluster')))
 
 
 def rank_captures(directory: Path, report: Mapping[str, object]) -> list[Capture]:
@@ -631,12 +650,13 @@ def captures_from_dir(directory: Path) -> list[Capture]:
     ]
 
 
-def load_trace(trace_dir: str | Path, *, cta: Sequence[int] | None = None,
+def load_trace(trace_dir: str | Path, *, cluster: Dimensions | None = None, cta: Sequence[int] | None = None,
                sm: int | Sequence[int] | None = None, warps: Sequence[int] | None = None,
                include_events: bool = True, include_hw: bool = False,
                machine_spec: MachineSpec | None = None) -> dict[str, object]:
     """Load calibrated rows for a capture. Warp numbers are local to each CTA."""
     capture = Capture.from_dir(trace_dir)
+    capture.cluster_override = cluster
     with capture.scan() as scan:
         return collect_trace(scan, detailed=True, include_events=include_events, launch_meta=capture.launch,
                              cta_filter=dimensions(cta) if cta is not None else None,
@@ -820,3 +840,5 @@ def main() -> None:
 
 if __name__ == '__main__':
     main()
+else:
+    pass

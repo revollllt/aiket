@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -51,6 +52,7 @@ struct ContextState {
     size_t last_trace_bytes = 0;
     uint32_t grid[3] = {0, 0, 0};
     uint32_t block[3] = {0, 0, 0};
+    std::array<unsigned int, 3> cluster{};
     uint64_t launch_count = 0;
     int device_ordinal = -1;
     std::string device_uuid;
@@ -258,7 +260,7 @@ uint64_t fnv1a_64(const uint8_t* data, size_t len, uint64_t seed = 1469598103934
 std::string make_cache_key(const std::vector<uint8_t>& cubin, const std::string& kernel_name) {
     uint64_t h1 = fnv1a_64(cubin.data(), cubin.size());
     // Python includes SHA-256 digests of explicit file inputs in the serialized config.
-    std::string cfg = kernel_name + "\n" + g_splice_config_text;
+    std::string cfg = "cluster-report-v2\n" + kernel_name + "\n" + g_splice_config_text;
     uint64_t h2 = fnv1a_64(reinterpret_cast<const uint8_t*>(cfg.data()), cfg.size(),
                            0x9e3779b97f4a7c15ULL);
     std::ostringstream oss;
@@ -528,12 +530,16 @@ void copy_func_attributes(CUfunction src, CUfunction dst, unsigned int shared_me
     }
 }
 
+bool rewrite_launch_arguments(CUfunction orig_func, ContextState* state, void** orig_kernel_params,
+                              void** orig_extra, void*** out_kernel_params, void*** out_extra);
+
 ContextState* ensure_patched_context(CUcontext ctx, CUfunction orig_func,
                                      const std::string& exact_kernel_name,
                                      unsigned int shared_mem_bytes,
                                      uint32_t gx, uint32_t gy, uint32_t gz,
                                      uint32_t bx, uint32_t by, uint32_t bz,
-                                     size_t& out_trace_bytes) {
+                                     size_t& out_trace_bytes, void**& kernel_params, void**& extra,
+                                     bool is_direct_launch, const CUlaunchConfig* config = nullptr) {
     if (g_auto_splice && !ensure_auto_spliced_cubin_locked(exact_kernel_name)) {
         return nullptr;
     }
@@ -557,6 +563,50 @@ ContextState* ensure_patched_context(CUcontext ctx, CUfunction orig_func,
     }
     copy_func_attributes(orig_func, state.patched_func, shared_mem_bytes);
 
+    std::array<unsigned int, 3> cluster{};
+    constexpr CUfunction_attribute axes[] = {
+        CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH, CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT,
+        CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH
+    };
+    for (size_t axis = 0; axis < cluster.size(); ++axis) {
+        int patched = 0;
+        if (cuFuncGetAttribute(&patched, axes[axis], state.patched_func) != CUDA_SUCCESS) {
+            std::fprintf(stderr, "[aiket_inject] cannot read patched cluster dimension %zu\n", axis);
+            return nullptr;
+        }
+        // CUPTI can supply a CUDART handle that the Driver attribute API cannot query.
+        // The patched module retains the original cubin's static cluster dimensions.
+        int original = 0;
+        const CUresult orig_st = cuFuncGetAttribute(&original, axes[axis], orig_func);
+        if (orig_st == CUDA_SUCCESS && original != patched &&
+            (cuFuncSetAttribute(state.patched_func, axes[axis], original) != CUDA_SUCCESS ||
+             cuFuncGetAttribute(&patched, axes[axis], state.patched_func) != CUDA_SUCCESS ||
+             original != patched)) {
+            std::fprintf(stderr, "[aiket_inject] required cluster dimension %zu differs: %d vs %d\n",
+                         axis, original, patched);
+            return nullptr;
+        } else {
+            cluster[axis] = static_cast<unsigned int>(patched);
+        }
+    }
+    for (unsigned int i = 0; config && i < config->numAttrs; ++i) {
+        const auto& attr = config->attrs[i];
+        if (attr.id == CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION) {
+            const auto& dim = attr.value.clusterDim;
+            std::array<unsigned int, 3> configured{dim.x, dim.y, dim.z};
+            if (configured == std::array<unsigned int, 3>{}) {
+                continue;
+            } else if (cluster[0] && cluster != configured) {
+                std::fprintf(stderr, "[aiket_inject] launch and required function cluster dimensions disagree\n");
+                return nullptr;
+            } else {
+                cluster = configured;
+                break;
+            }
+        } else {
+            continue;
+        }
+    }
     uint64_t threads_per_cta = static_cast<uint64_t>(bx) * by * bz;
     uint64_t warps_per_cta = (threads_per_cta + 31ULL) / 32ULL;
     uint64_t total_warps = static_cast<uint64_t>(gx) * gy * gz * warps_per_cta;
@@ -569,12 +619,21 @@ ContextState* ensure_patched_context(CUcontext ctx, CUfunction orig_func,
             cuMemFree(state.trace_buf);
             state.trace_buf = 0;
             state.trace_capacity = 0;
+            state.last_trace_bytes = 0;
+            state.dirty = false;
         }
         if (cuMemAlloc(&state.trace_buf, needed) != CUDA_SUCCESS) {
             std::fprintf(stderr, "[aiket_inject] cuMemAlloc(%zu) failed\n", needed);
             return nullptr;
         }
         state.trace_capacity = needed;
+    }
+    if (!rewrite_launch_arguments(orig_func, &state, kernel_params, extra, &kernel_params, &extra)) {
+        return nullptr;
+    } else if (is_direct_launch && cluster == std::array<unsigned int, 3>{}) {
+        state.cluster = {1, 1, 1};
+    } else {
+        state.cluster = cluster;
     }
     state.last_trace_bytes = needed;
     state.grid[0] = gx;
@@ -712,6 +771,12 @@ void flush_context_locked(ContextState& state) {
     } else {
         meta_ss << "null";
     }
+    if (state.cluster[0] && state.cluster[1] && state.cluster[2]) {
+        meta_ss << ",\n  \"cluster\": [" << state.cluster[0] << ", " << state.cluster[1]
+                << ", " << state.cluster[2] << "]";
+    } else {
+        // No concrete cluster dimensions belong to this capture.
+    }
     meta_ss << ",\n"
             << "  \"hostname\": \"" << json_escape(host_name) << "\",\n"
             << "  \"host_launch_monotonic_ns\": " << state.host_launch_mono_ns << ",\n"
@@ -815,21 +880,21 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
         std::lock_guard<std::mutex> lock(g_mutex);
         g_in_internal_call = true;
         size_t trace_bytes = 0;
+        void** new_kp = params->kernelParams;
+        void** new_extra = params->extra;
         ContextState* state = ensure_patched_context(
             cb->context, params->f, exact_kernel, params->sharedMemBytes,
             params->gridDimX, params->gridDimY, params->gridDimZ,
             params->blockDimX, params->blockDimY, params->blockDimZ,
-            trace_bytes);
-        if (state != nullptr) {
-            void** new_kp = nullptr;
-            void** new_extra = nullptr;
-            if (rewrite_launch_arguments(params->f, state, params->kernelParams, params->extra,
-                                         &new_kp, &new_extra)) {
-                cuMemsetD8Async(state->trace_buf, 0, trace_bytes, params->hStream);
-                params->f = state->patched_func;
-                params->kernelParams = new_kp;
-                params->extra = new_extra;
-            }
+            trace_bytes, new_kp, new_extra, true);
+        if (state == nullptr) {
+            g_in_internal_call = false;
+            return;
+        } else {
+            cuMemsetD8Async(state->trace_buf, 0, trace_bytes, params->hStream);
+            params->f = state->patched_func;
+            params->kernelParams = new_kp;
+            params->extra = new_extra;
         }
         g_in_internal_call = false;
         return;
@@ -847,20 +912,20 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
         std::lock_guard<std::mutex> lock(g_mutex);
         g_in_internal_call = true;
         size_t trace_bytes = 0;
+        void** new_kp = params->kernelParams;
+        void** new_extra = nullptr;
         ContextState* state = ensure_patched_context(
             cb->context, params->f, exact_kernel, params->sharedMemBytes,
             params->gridDimX, params->gridDimY, params->gridDimZ,
             params->blockDimX, params->blockDimY, params->blockDimZ,
-            trace_bytes);
-        if (state != nullptr) {
-            void** new_kp = nullptr;
-            void** new_extra = nullptr;
-            if (rewrite_launch_arguments(params->f, state, params->kernelParams, nullptr,
-                                         &new_kp, &new_extra)) {
-                cuMemsetD8Async(state->trace_buf, 0, trace_bytes, params->hStream);
-                params->f = state->patched_func;
-                params->kernelParams = new_kp;
-            }
+            trace_bytes, new_kp, new_extra, true);
+        if (state == nullptr) {
+            g_in_internal_call = false;
+            return;
+        } else {
+            cuMemsetD8Async(state->trace_buf, 0, trace_bytes, params->hStream);
+            params->f = state->patched_func;
+            params->kernelParams = new_kp;
         }
         g_in_internal_call = false;
         return;
@@ -880,21 +945,21 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
         g_in_internal_call = true;
         size_t trace_bytes = 0;
         const CUlaunchConfig* cfg = params->config;
+        void** new_kp = params->kernelParams;
+        void** new_extra = params->extra;
         ContextState* state = ensure_patched_context(
             cb->context, params->f, exact_kernel, cfg->sharedMemBytes,
             cfg->gridDimX, cfg->gridDimY, cfg->gridDimZ,
             cfg->blockDimX, cfg->blockDimY, cfg->blockDimZ,
-            trace_bytes);
-        if (state != nullptr) {
-            void** new_kp = nullptr;
-            void** new_extra = nullptr;
-            if (rewrite_launch_arguments(params->f, state, params->kernelParams, params->extra,
-                                         &new_kp, &new_extra)) {
-                cuMemsetD8Async(state->trace_buf, 0, trace_bytes, cfg->hStream);
-                params->f = state->patched_func;
-                params->kernelParams = new_kp;
-                params->extra = new_extra;
-            }
+            trace_bytes, new_kp, new_extra, true, cfg);
+        if (state == nullptr) {
+            g_in_internal_call = false;
+            return;
+        } else {
+            cuMemsetD8Async(state->trace_buf, 0, trace_bytes, cfg->hStream);
+            params->f = state->patched_func;
+            params->kernelParams = new_kp;
+            params->extra = new_extra;
         }
         g_in_internal_call = false;
         return;
@@ -912,23 +977,23 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
         g_in_internal_call = true;
         const CUDA_KERNEL_NODE_PARAMS_v1* orig = params->nodeParams;
         size_t trace_bytes = 0;
+        void** new_kp = orig->kernelParams;
+        void** new_extra = orig->extra;
         ContextState* state = ensure_patched_context(
             cb->context, orig->func, exact_kernel, orig->sharedMemBytes,
             orig->gridDimX, orig->gridDimY, orig->gridDimZ,
             orig->blockDimX, orig->blockDimY, orig->blockDimZ,
-            trace_bytes);
-        if (state != nullptr) {
-            void** new_kp = nullptr;
-            void** new_extra = nullptr;
-            if (rewrite_launch_arguments(orig->func, state, orig->kernelParams, orig->extra,
-                                         &new_kp, &new_extra)) {
-                cuMemsetD8(state->trace_buf, 0, trace_bytes);
-                g_tl_node_params_v1 = *orig;
-                g_tl_node_params_v1.func = state->patched_func;
-                g_tl_node_params_v1.kernelParams = new_kp;
-                g_tl_node_params_v1.extra = new_extra;
-                params->nodeParams = &g_tl_node_params_v1;
-            }
+            trace_bytes, new_kp, new_extra, false);
+        if (state == nullptr) {
+            g_in_internal_call = false;
+            return;
+        } else {
+            cuMemsetD8(state->trace_buf, 0, trace_bytes);
+            g_tl_node_params_v1 = *orig;
+            g_tl_node_params_v1.func = state->patched_func;
+            g_tl_node_params_v1.kernelParams = new_kp;
+            g_tl_node_params_v1.extra = new_extra;
+            params->nodeParams = &g_tl_node_params_v1;
         }
         g_in_internal_call = false;
         return;
@@ -946,23 +1011,23 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
         g_in_internal_call = true;
         const CUDA_KERNEL_NODE_PARAMS_v2* orig = params->nodeParams;
         size_t trace_bytes = 0;
+        void** new_kp = orig->kernelParams;
+        void** new_extra = orig->extra;
         ContextState* state = ensure_patched_context(
             cb->context, orig->func, exact_kernel, orig->sharedMemBytes,
             orig->gridDimX, orig->gridDimY, orig->gridDimZ,
             orig->blockDimX, orig->blockDimY, orig->blockDimZ,
-            trace_bytes);
-        if (state != nullptr) {
-            void** new_kp = nullptr;
-            void** new_extra = nullptr;
-            if (rewrite_launch_arguments(orig->func, state, orig->kernelParams, orig->extra,
-                                         &new_kp, &new_extra)) {
-                cuMemsetD8(state->trace_buf, 0, trace_bytes);
-                g_tl_node_params_v2 = *orig;
-                g_tl_node_params_v2.func = state->patched_func;
-                g_tl_node_params_v2.kernelParams = new_kp;
-                g_tl_node_params_v2.extra = new_extra;
-                params->nodeParams = &g_tl_node_params_v2;
-            }
+            trace_bytes, new_kp, new_extra, false);
+        if (state == nullptr) {
+            g_in_internal_call = false;
+            return;
+        } else {
+            cuMemsetD8(state->trace_buf, 0, trace_bytes);
+            g_tl_node_params_v2 = *orig;
+            g_tl_node_params_v2.func = state->patched_func;
+            g_tl_node_params_v2.kernelParams = new_kp;
+            g_tl_node_params_v2.extra = new_extra;
+            params->nodeParams = &g_tl_node_params_v2;
         }
         g_in_internal_call = false;
         return;
@@ -979,6 +1044,8 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
             cuMemsetD8Async(it->second.trace_buf, 0, it->second.last_trace_bytes,
                             params != nullptr ? params->hStream : nullptr);
             g_in_internal_call = false;
+            // An executable graph can have different attributes from the last direct launch.
+            it->second.cluster = {};
             it->second.dirty = true;
             it->second.launch_count += 1;
             it->second.host_launch_mono_ns = monotonic_now_ns();
