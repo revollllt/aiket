@@ -23,15 +23,15 @@
 
 ## 22.2 案例一：H100 FlashAttention-3 Forward（`H=64, D=128`, Causal BF16）
 
-这是 Llama-3 70B / Qwen-72B prefill 的典型形状（`B=1, S=4096, H=64, D=128`，2,048 个动态 causal Q-tile 铺满 H100 全部 132 个 SM，每 CTA 12 个 warp = 1,584 个活跃 warp）。AIKET 以 **`GPR 168 → 168 (+0)`、`Unmatched = 0`、`max_abs_diff = 0.0`** 录下了全部 5 个经静态指令审计校验的阶段（单次采集 GPU 全核跨度 `409.9 µs` vs. Stock `U` 30 次 CUPTI 中位数 `394.4 µs`，`+3.9%`；有效 SM 频率 `1679.7 MHz`，各阶段周期中位数与纳秒中位数的内部一致性偏差均 `≤ 0.34%`）：
+这是 Llama-3 70B / Qwen-72B prefill 的典型形状（`B=1, S=4096, H=64, D=128`，2,048 个动态 causal Q-tile 铺满 H100 全部 132 个 SM，每 CTA 12 个 warp = 1,584 个活跃 warp）。AIKET 以 **`GPR 168 → 168 (+0)`、`Unmatched = 0`、`max_abs_diff = 0.0`** 录下了与 Official IKET 严格对齐的 5 个阶段共 **`809,984`** 个动态区间（5 轮热身 GPU 跨度中位数 `409.2 µs` vs. Stock `U` 前后夹心 CUPTI 中位数 `393.5 µs`，`+4.0%`；同批 Official IKET 为 `432.0 µs`，`+9.8%`；有效 SM 频率 `1678.6 MHz`，各阶段周期中位数与纳秒中位数的内部一致性偏差均 `≤ 0.13%`）：
 
 ![H100 FlashAttention-3 Forward 全 12 Warp 时间线](../images/trace_fa3_fwd_h100.png)
 
 用四步读图法立刻能看到三个教科书级微架构现象：
 
-1. **生产者班组（`WG0 W0–W3`）的真实形态**：`W1–W3` 在执行第 12 章讲过的 `USETMAXREG.DEALLOC 24` 释放寄存器后立刻提前退出（因此 `W1–W3` 几乎空白），只留下 **`W0` 单个 warp 专职发异步 TMA K/V 加载**（灰蓝色块，中位数 `1,310 ns` / `2,200 cyc`，须落在 Lane-0 专属块内以避开 `W0` 子 warp 分叉）；
-2. **动态 Causal Q-Tile 的长短变化**：代表 CTA `#33`（`SM71`）清晰可见 15 条玫红色竖带（`final_rescale`，全采集 p50 `862 ns` / `1,443 cyc`），每条竖带代表一个 Q-tile 完成 `1/L` 归一化与 TMA-O 写回；因为是 causal mask，不同 Q-tile 的 KV 块数随位置动态变化，持续长度差异显著；
-3. **2-WG Ping-Pong 完美错峰与 `MUFU.EX2` 跨屏障流水（看底部放大图 `175.0..184.8 µs`）**：在干净 `U.cubin` 中，`nvcc` 将稳态循环的 `66` 条 `MUFU.EX2` 跨 `WARPGROUP.DEPBAR.LE` 软流水拆分（`13` 条落在 `softmax_max_early_exp`，橙色 `302 ns` / `508 cyc ≥ 104` 下界；`53` 条落在 `pv_wait_exp_rescale`，蓝色 `484 ns` / `814 cyc ≥ 424` 下界）。当 `WG1`（`W4–W7`）执行这两段 softmax/rescale 时，`WG2`（`W8–W11`）恰好在 Tensor Core 上执行 `qk_pv_wgmma`（青色 `556 ns` / `933 cyc`），下一拍精准互换角色；在 Tile #4 的粉色 `final_rescale` 于约 `180.3 µs` 结束后，约 `181.4 µs` 处 `W0` 开启下一轮 Tile #5 的 TMA K/V 预取。
+1. **生产者班组（`WG0 W0–W3`）的真实形态**：`W1–W3` 在执行第 12 章讲过的 `USETMAXREG.DEALLOC 24` 释放寄存器后立刻提前退出（因此 `W1–W3` 几乎空白），只留下 **`W0` 单个 warp 专职发异步 TMA K/V 加载**（灰蓝色块，中位数 `1,295 ns` / `2,174 cyc`，须落在 3 个 Lane-0 专属展开块内以避开 `W0` 子 warp 分叉）；
+2. **动态 Causal Q-Tile 的长短变化**：代表 CTA `#59`（`SM29`）清晰可见 16 条玫红色竖带（`final_rescale`，全采集 p50 `850 ns` / `1,428 cyc`），每条竖带代表一个 Q-tile 完成 `1/L` 归一化与 TMA-O 写回；因为是 causal mask，不同 Q-tile 的 KV 块数随位置动态变化，持续长度差异显著；
+3. **2-WG Ping-Pong 完美错峰与 `MUFU.EX2` 跨屏障流水（看底部放大图 `176.2..186.0 µs`）**：在干净 `U.cubin` 中，`nvcc` 将稳态循环的 `66` 条 `MUFU.EX2` 跨 `WARPGROUP.DEPBAR.LE` 软流水拆分（`13` 条落在 `softmax_online`，橙色 `309 ns` / `518 cyc ≥ 104` 下界；`53` 条落在 `pv_wait_rescale`，蓝色 `488 ns` / `819 cyc ≥ 424` 下界）。当 `WG1`（`W4–W7`）执行这两段 softmax/rescale 时，`WG2`（`W8–W11`）恰好在 Tensor Core 上执行 `qk_pv_wgmma`（青色 `530 ns` / `889 cyc`），下一拍精准互换角色；在 Tile #5 的粉色 `final_rescale` 于约 `181.7 µs` 结束后，约 `182.6 µs` 处 `W0` 开启下一轮 Tile #6 的 TMA K/V 预取。
 
 ---
 

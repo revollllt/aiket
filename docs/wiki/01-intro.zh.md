@@ -57,15 +57,15 @@
 2. **寄存器压力上升甚至溢出（Spill）**：每个插桩点都要保存时间戳、事件 ID、写缓冲区地址，多占几个通用寄存器（GPR）就可能突破硬件配额（例如 H100 上 `168` 或 `240` 个寄存器），迫使编译器把寄存器溢写到慢速 Local Memory（栈溢出），直接改变内核原有的执行形态。
 3. **全局时钟量化台阶**：如果在每个记录点都直接读 GPU 全局时钟 `SR_GLOBALTIMERLO`，在 Hopper（SM90）上该计数器的硬件步进粒度是 **`32 ns`**。对于 `softmax_exp` 这样只有 `~190 ns` 的微阶段，时间读数会被粗糙地量化为 `192 ns` / `224 ns`，带来明显的台阶量化误差。
 
-我们在 **NVIDIA H100 80GB HBM3（132 个 SM）** 上，对生产级 **FlashAttention-3 Forward**（`B=1, S=4096, H=64, D=128`, Causal BF16，覆盖全部 12 个 warp = `1,584` 个活跃 warp）做了实测对比（Stock `U` 为 30 次热身 CUPTI 中位数，AIKET 为同轮热身单次采集的 GPU `clock_bounds.kernel_span_ns`，Official IKET 为源码插宏 `M.cubin` 的对照采集，两者阶段划分边界不同）：
+我们在同一张 **NVIDIA H100 80GB HBM3（132 个 SM，CUDA 13.1，同一 Slurm 作业）** 上，对生产级 **FlashAttention-3 Forward**（`B=1, S=4096, H=64, D=128`, Causal BF16，覆盖全部 12 个 warp = `1,584` 个活跃 warp）做了严格控制变量的同口径实测：**完全相同的 5 个源码阶段**与**完全相同的 `809,984` 个动态区间**（`tma_kv_load` `31,744`、`qk_pv_wgmma` `253,952`、`softmax_online` `253,952`、`pv_wait_rescale` `253,952`、`final_rescale` `16,384`；Stock `U` 为前后夹心预热后各测 30 次 CUPTI 中位数 `393.36 / 393.56 µs`，前后仅差 `0.20 µs` / `0.05%`；AIKET 与 Official IKET 均取 5 轮热身后的同口径 GPU `SR_GLOBALTIMER` 全核跨度中位数）：
 
-| 方案 | 构建与工作流 | GPR / Spill | 时间戳分辨率 | H100 内核耗时 | 相对原版 `U` |
-| :--- | :--- | :---: | :---: | ---: | ---: |
-| **原版 `U`**（CUPTI 中位数） | 未修改的 `U.cubin` | `168` / `0 B` | — | `394.4 µs` | `0.0%` |
-| **AIKET**（standalone span） | 零源码改动，单份 `U.cubin` | `168 → 168 (+0)` / `0 B` | `~0.60 ns`（1 个 SM 周期） | **`409.9 µs`** | **`+3.9%`** |
-| **Official IKET**（参考采集） | 源码插宏重编 `M.cubin` + 两遍 `run-iket` | `168` / `0 B`（`+208` 条指令槽） | `32 ns`（`globaltimer` 台阶） | **`469.4 µs`** | **`+19.0%`** |
+| 方案 | 构建与工作流 | GPR / Spill | 动态区间数 | 时间戳分辨率 | H100 内核耗时 | 相对原版 `U` |
+| :--- | :--- | :---: | ---: | :---: | ---: | ---: |
+| **原版 `U`**（CUPTI 中位数） | 未修改的 `U.cubin` | `168` / `0 B` | — | — | `393.5 µs` | `0.0%` |
+| **AIKET**（standalone） | 零源码改动，单份 `U.cubin` | `168 → 168 (+0)` / `0 B` | `809,984` | `~0.60 ns`（1 个 SM 周期） | **`409.2 µs`** | **`+4.0%`** |
+| **Official IKET**（`run-iket`） | 相同 5 组宏重编 `M.cubin` + 两遍 `run-iket` | `168` / `0 B` | `809,984` | `32 ns`（`globaltimer` 台阶） | **`432.0 µs`** | **`+9.8%`**（额外开销为 AIKET 的 `2.4×`） |
 
-下面这张实测对比图把两份采集的代表 CTA（AIKET `SM71 CTA #33` 15 个动态 causal tile；Official IKET `SM87 CTA #35` 16 个 tile）放在完全相同的 `0..476 µs` 横轴上，能一眼看出扰动与分辨率差异：
+下面这张实测对比图把两份采集各自的中位代表 CTA（AIKET `SM29 CTA #59` 与 Official IKET `SM86 CTA #66`，均含 16 个动态 causal Q-tile、相同 5 阶段配色）放在完全相同的 `0..462 µs` 横轴上，底部 4.8 µs 放大窗更直接暴露出：Official IKET 插在 `warpgroup_wait<0>()` 前的源码宏屏障使 `nvcc` 将全部 `66` 条 `MUFU.EX2` 排在 `softmax_online` 内（两阶段中位数之和 `768 + 160 = 928 ns`），而 AIKET 保留了干净 `U.cubin` 的 `13 + 53` 跨屏障排布（两阶段中位数之和 `309 + 488 = 797 ns`，相差 `131 ns`）：
 
 ![AIKET 与 Official IKET 在 H100 FlashAttention-3 上的同口径对比](../images/aiket_vs_iket_fa3_h100.png)
 

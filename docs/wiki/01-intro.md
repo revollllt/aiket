@@ -57,15 +57,15 @@ On a CPU that is often harmless. On a **register-saturated, tightly scheduled GP
 2. **Register pressure climbs or spills**: Holding timestamps, event IDs, and buffer pointers consumes extra General-Purpose Registers (GPRs), easily pushing a kernel past its hardware tier (such as `168` or `240` registers on H100) and forcing slow Local Memory spills that change the kernel's execution shape.
 3. **Global-timer quantization steps**: Reading `SR_GLOBALTIMERLO` at every event suffers a **`32 ns` hardware step** on Hopper (SM90). For a micro-phase like `softmax_exp` lasting ~`190 ns`, timestamps snap crudely to `192 ns` or `224 ns`, introducing visible step quantization error.
 
-On **NVIDIA H100 80GB HBM3 (132 SMs)**, we measured production **FlashAttention-3 Forward** (`B=1, S=4096, H=64, D=128`, Causal BF16, tracing all 12 warps = `1,584` active warps; Stock `U` is the 30-iteration warmed-up CUPTI median, AIKET is the single-capture GPU `clock_bounds.kernel_span_ns` from the same warmed-up run, and Official IKET is the reference macro-compiled `M.cubin` run with Official IKET's phase boundaries):
+On the **same NVIDIA H100 80GB HBM3 (132 SMs, CUDA 13.1, same Slurm job)**, we ran a strictly controlled comparison on production **FlashAttention-3 Forward** (`B=1, S=4096, H=64, D=128`, Causal BF16, all 12 warps = `1,584` active warps) using the **exact same 5 source phases and `809,984` dynamic ranges** (`tma_kv_load` `31,744`, `qk_pv_wgmma` `253,952`, `softmax_online` `253,952`, `pv_wait_rescale` `253,952`, `final_rescale` `16,384`; Stock `U` is the mean of sandwiched 30-iteration post-warmup CUPTI medians `393.36 / 393.56 µs`, differing by `0.20 µs` / `0.05%`; AIKET and Official IKET are 5-run warmed-up medians of the identical on-GPU `SR_GLOBALTIMER` kernel span):
 
-| Approach | Build & Workflow | GPR / Spill | Timestamp Resolution | H100 Kernel Time | vs. Stock `U` |
-| :--- | :--- | :---: | :---: | ---: | ---: |
-| **Stock `U`** (CUPTI median) | Unmodified `U.cubin` | `168` / `0 B` | — | `394.4 µs` | `0.0%` |
-| **AIKET** (standalone span) | Zero source edits, single `U.cubin` | `168 → 168 (+0)` / `0 B` | `~0.60 ns` (1 SM cycle) | **`409.9 µs`** | **`+3.9%`** |
-| **Official IKET** (reference run) | Recompiled `M.cubin` + two-pass `run-iket` | `168` / `0 B` (`+208` slots) | `32 ns` (`globaltimer` steps) | **`469.4 µs`** | **`+19.0%`** |
+| Approach | Build & Workflow | GPR / Spill | Dynamic Ranges | Timestamp Resolution | H100 Kernel Time | vs. Stock `U` |
+| :--- | :--- | :---: | ---: | :---: | ---: | ---: |
+| **Stock `U`** (CUPTI median) | Unmodified `U.cubin` | `168` / `0 B` | — | — | `393.5 µs` | `0.0%` |
+| **AIKET** (standalone) | Zero source edits, single `U.cubin` | `168 → 168 (+0)` / `0 B` | `809,984` | `~0.60 ns` (1 SM cycle) | **`409.2 µs`** | **`+4.0%`** |
+| **Official IKET** (`run-iket`) | Same 5 macros `M.cubin` + two-pass `run-iket` | `168` / `0 B` | `809,984` | `32 ns` (`globaltimer` steps) | **`432.0 µs`** | **`+9.8%`** (`2.4×` AIKET excess) |
 
-Plotting each capture's representative CTA (AIKET `SM71 CTA #33` with 15 dynamic causal Q-tiles; Official IKET `SM87 CTA #35` with 16 tiles) on an identical `0..476 µs` horizontal axis makes the perturbation and resolution difference immediately visible:
+Plotting each capture's median representative CTA (AIKET `SM29 CTA #59` and Official IKET `SM86 CTA #66`, both with 16 dynamic causal Q-tiles and identical 5-phase colors) on the same `0..462 µs` axis—and zooming into a 4.8 µs steady-state window—directly exposes the compiler observer effect: Official IKET's source macro barrier before `warpgroup_wait<0>()` places all `66` `MUFU.EX2` ops inside `softmax_online` (sum of phase medians `768 + 160 = 928 ns`), whereas AIKET preserves untouched `U.cubin`'s `13 + 53` cross-barrier placement (sum of phase medians `309 + 488 = 797 ns`, `131 ns` lower):
 
 ![AIKET vs. Official IKET on H100 FlashAttention-3](../images/aiket_vs_iket_fa3_h100.png)
 

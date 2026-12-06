@@ -439,42 +439,45 @@ python3 -m aiket profile \
 Actual terminal output:
 
 ```text
-{"backend": "standalone", "original_slots": 3216, "new_slots": 3320,
+{"backend": "standalone", "original_slots": 3216, "new_slots": 3336,
  "original_register_count": 168, "candidate_register_count": 168, "warp_slab_bytes": 32800}
 AIKET Standalone Trace Summary
 ==============================================================================
 Kernel         : _ZN7cutlass13device_kernelIN5flash11enable_sm90INS1_16FlashAttnFwdSm90INS1_...
-Active warps   : 1584   Anchored SMs : 132   Effective SM clock : 1679.69 MHz
-Events / Ranges: 1617920 / 808960   Unmatched : 0   Overflow warps : 0
+Active warps   : 1584   Anchored SMs : 132   Effective SM clock : 1678.62 MHz
+Events / Ranges: 1619968 / 809984   Unmatched : 0   Overflow warps : 0
 
 Phase Latencies (calibrated SM clock -> ns)
 Phase                      Count        Min        p50        p95        Max   p50 cyc
 --------------------------------------------------------------------------------------
-tma_kv_load                30720     116 ns    1310 ns    1479 ns    8105 ns      2200
-final_rescale              16384     422 ns     862 ns    1340 ns    1496 ns      1443
-qk_pv_wgmma               253952     370 ns     556 ns     748 ns    3159 ns       933
-pv_wait_exp_rescale       253952     286 ns     484 ns     514 ns     597 ns       814
-softmax_max_early_exp     253952     249 ns     302 ns     331 ns     513 ns       508
+tma_kv_load                31744     116 ns    1295 ns    1473 ns    8209 ns      2174
+final_rescale              16384     420 ns     850 ns    1293 ns    1602 ns      1428
+qk_pv_wgmma               253952     370 ns     530 ns     728 ns    3290 ns       889
+pv_wait_rescale           253952     286 ns     488 ns     524 ns     590 ns       819
+softmax_online            253952     259 ns     309 ns     333 ns     518 ns       518
 
 Top 5 Slowest Instances
 Phase                    Duration   Cycles   SM CTA          Warp  Payload
 --------------------------------------------------------------------------
-tma_kv_load               8105 ns    13478  130 6,0,0           0        0
-tma_kv_load               7993 ns    13426   62 80,0,0          0        0
-tma_kv_load               7842 ns    13178  119 89,0,0          0        0
-tma_kv_load               7841 ns    13175  118 88,0,0          0        0
-tma_kv_load               7840 ns    13300   28 58,0,0          0        0
+tma_kv_load               8209 ns    13908  121 73,0,0          0        0
+tma_kv_load               8088 ns    13702  120 72,0,0          0        0
+tma_kv_load               7940 ns    13321   31 77,0,0          0        0
+tma_kv_load               7821 ns    13122  119 89,0,0          0        0
+tma_kv_load               7725 ns    13091   89 67,0,0          0        0
 ```
 
 Export the timeline with `aiket export fa3_out -o fa3.pftrace`.
-Across all 12 warps (`WG0 W0` Lane-0 TMA producer,
-`W1–W3` early-exit producer warps, and `WG1`/`WG2` ping-pong consumers),
-`nvcc` software-pipelines the 66 `MUFU.EX2` instructions across
-`WARPGROUP.DEPBAR.LE` (`13` inside `softmax_max_early_exp`, `p50 = 508 cyc ≥ 104`
-floor, and `53` inside `pv_wait_exp_rescale`, `p50 = 814 cyc ≥ 424` floor).
-The trace captures all causal persistent Q-tiles (`394.4 µs` Stock `U`
-CUPTI median vs. `409.9 µs` AIKET GPU span, `+3.9%`, vs. `+19.0%` / `469.4 µs`
-for Official IKET on H100; see the
+The capture traces all 12 warps (`WG0 W0` Lane-0 TMA producer,
+`W1–W3` early-exit producer warps, and `WG1`/`WG2` `W4–W11` ping-pong consumers).
+In the consumer steady-state loop (`W4–W11`), `nvcc` places the 66 `MUFU.EX2`
+instructions across `WARPGROUP.DEPBAR.LE` (`13` inside `softmax_online`,
+`p50 = 518 cyc ≥ 104` floor, and `53` inside `pv_wait_rescale`,
+`p50 = 819 cyc ≥ 424` floor).
+In the strictly controlled same-GPU, same-job comparison over the exact same 5
+phases and `809,984` ranges, Stock `U` runs in `393.5 µs` (mean of sandwiched
+30-iter post-warmup CUPTI medians: `393.36` before / `393.56` after), AIKET runs
+in `409.2 µs` (5-run median GPU span, `+4.0%`), and Official IKET runs in
+`432.0 µs` (5-run median GPU span, `+9.8%`, `2.4×` AIKET's excess—see the
 [AIKET vs. Official IKET comparison](docs/images/aiket_vs_iket_fa3_h100.png) in
 [README.md](README.md)):
 
