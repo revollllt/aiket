@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from types import MappingProxyType
 from typing import cast
 
@@ -37,6 +38,7 @@ from aiket.hw import (
 )
 from aiket.hw.analyze import (CtaWindow, DeviceMemorySummary, resolve_cluster, summarize_clusters, compute_device_memory_series, compute_sm_pressure_series, deduplicate_collective_spans,
                               diagnose_phases, summarize_launch_tma_memory)
+from aiket.hw.replay import FifoServicePolicy, QueuedJobResult, ServicePolicy, ServiceRequest, SmReplay, SpanDemandPolicy
 from aiket.hw.sm90_work import TmaKernelAnalysis, classify_sm90_instruction, direct_transition_regions
 from aiket.hw.static import PcOp, SyncAction, compile_sm90
 from aiket.isa import Control, Instruction
@@ -551,6 +553,8 @@ class CompiledPcTests(unittest.TestCase):
             forbidden = {'aiket.pipeline', 'aiket.standalone'}
             if path.parent.name == 'static':
                 forbidden.add('aiket.hw.analyze')
+            elif 'replay' in path.relative_to(root).parts:
+                forbidden.update(('aiket.hw.analyze', 'aiket.hw.static', 'aiket.hw.sm90_work'))
             else:
                 pass
             for node in ast.walk(ast.parse(path.read_text())):
@@ -561,7 +565,8 @@ class CompiledPcTests(unittest.TestCase):
                     imports = {alias.name for alias in node.names}
                 else:
                     continue
-                self.assertFalse(imports & forbidden, (module, imports & forbidden))
+                violations = {name for name in imports if any(name == f or name.startswith(f + '.') for f in forbidden)}
+                self.assertFalse(violations, (module, violations))
 
 
 class TmaAccountingTests(unittest.TestCase):
@@ -1311,6 +1316,67 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
                 opcode_summary={'FFMA': 32, 'MUFU.RCP': 2}, latency_basis=lat_sig,
             ),
         }
+
+    def test_service_policies_preserve_input_order_and_schedule_by_readiness(self) -> None:
+        spec = DEFAULT_SM90_SPEC
+        rate = spec.units['tensor_core'].rate_per_cycle
+        epoch = 2**60
+        first = ServiceRequest('tensor_core', rate * 10, 'one_subcore', 1, epoch, epoch + 40, epoch + 3, None)
+        other = replace(first, subcore=0)
+        group = replace(first, work=rate * spec.subcore_count * 12, partition_mode='all_subcores', subcore=None,
+                        ready_ns=epoch + 7)
+        # Tied single-partition issues run concurrently. The collective waits for both.
+        requests = (group, first, other)
+        expected = (
+            QueuedJobResult(3, 3, 13, 0, 0, 2), QueuedJobResult(3, 3, 13, 0, 1, 1),
+            QueuedJobResult(7, 13, 25, 6, None, 0),
+        )
+        policies: tuple[ServicePolicy, ServicePolicy] = SpanDemandPolicy(), FifoServicePolicy()
+        for policy, scheduled in zip(policies, ((), expected)):
+            with self.subTest(policy=type(policy).__name__):
+                plan = policy.plan(requests, spec, epoch, 1000.0)
+                self.assertEqual(plan.requests, requests)
+                self.assertEqual(plan.scheduled, scheduled)
+                self.assertEqual(policy.plan(requests, spec, epoch, 1000.0), plan)
+
+    def test_replay_reuses_plans_across_summary_and_bucket_widths(self) -> None:
+        spec = DEFAULT_SM90_SPEC
+        epoch = 2**60
+        profile = replace(self._fa3_profiles()['qk_pv_wgmma'], unit_work={'tma': 1.0, 'vec.alu': 2.0},
+                          collective_work={'tensor_core': 100 * spec.subcore_count * spec.units['tensor_core'].rate_per_cycle})
+        spans = [MeasuredSpan(0, (0, 0, 0), warp, profile.name, epoch + start, epoch + end, end - start, 0)
+                 for warps, start, end in ((range(4), 0, 120), (range(4, 8), 20, 130)) for warp in warps]
+        spans.append(replace(spans[0], name='idle', start_ns=epoch + 200, end_ns=epoch + 250, cycles=50))
+        profiles = {profile.name: profile}
+        with (patch.object(FifoServicePolicy, 'plan', autospec=True, side_effect=FifoServicePolicy.plan) as fifo,
+              patch.object(SpanDemandPolicy, 'plan', autospec=True, side_effect=SpanDemandPolicy.plan) as synchronous):
+            replay = SmReplay(0, spans, profiles, spec, clock_mhz=1000.0)
+            summary = replay.summary()
+            series = replay.series(bucket_ns=50)
+            self.assertEqual(replay.series(bucket_ns=100).subcore_avg_pct['tensor_core'], (100, 100, 0))
+            self.assertEqual(replay.summary(), summary)
+            self.assertEqual(fifo.call_count, sum(u.execution_model == 'queued_fifo' for u in spec.units.values()))
+            self.assertEqual(fifo.call_count + synchronous.call_count, len(spec.units))
+        self.assertEqual(summary, summarize_sm_pressure(0, spans, profiles, spec, clock_mhz=1000.0))
+        self.assertEqual(series, compute_sm_pressure_series(0, spans, profiles, spec, clock_mhz=1000.0, bucket_ns=50))
+        self.assertEqual(series.subcore_avg_pct['tensor_core'], (100, 100, 100, 100, 0))
+        _, depths = series.shared_metrics['tensor_core_queue_depth']
+        self.assertEqual(depths, (2, 2, 1, 1, 0))
+        tc = cast(dict[str, dict[str, object]], summary['units'])['tensor_core']
+        self.assertEqual(tc['queue_summary'], {
+            'timing_model': 'fifo_service_estimate', 'job_count': 2, 'queued_jobs': 1,
+            'p50_wait_ns': 80.0, 'p95_wait_ns': 80.0, 'max_wait_ns': 80.0, 'max_queue_depth': max(depths),
+            'completion_contradictions': 1, 'max_contradiction_ns': 70.0,
+        })
+        self.assertEqual([r.completion_bound_ns for r in replay.plans['tensor_core'].requests], [epoch + 120, epoch + 130])
+        self.assertEqual({(r.partition_mode, r.subcore) for r in replay.plans['tma'].requests}, {('core', None)})
+        self.assertEqual({(r.partition_mode, r.subcore) for r in replay.plans['vec.alu'].requests},
+                         {('one_subcore', sc) for sc in range(spec.subcore_count)})
+        unmapped = SmReplay(0, spans, profiles, spec, clock_mhz=1000.0, unfiltered_max_concurrent_ctas=2)
+        self.assertEqual({(r.partition_mode, r.subcore) for r in unmapped.plans['vec.alu'].requests}, {('unmapped', None)})
+        for instance in (replay, unmapped):
+            self.assertEqual({(r.partition_mode, r.subcore) for r in instance.plans['tensor_core'].requests},
+                             {('all_subcores', None)})
 
     def test_fa3_dedup_wgmma_smsp_asymmetry_and_w11_skew(self) -> None:
         clock_mhz = 1680.0
