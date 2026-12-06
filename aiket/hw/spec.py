@@ -490,15 +490,16 @@ SM90_H100_SXM5 = MachineSpec(
         'tensor_core': ExecUnit(
             'tensor_core', 'matrix', 'subcore', 1024.0, 143.2, 'bf16_equiv_flops', execution_model='queued_fifo'
         ),
-        # 32 FP32 FMA lanes per SMSP -> 1 warp-inst / cycle / SMSP (NCU FA3 verified: 1.02 cyc/warp, ~4.3 cyc lat).
+        # Aggregate FMA heavy/lite throughput includes FP arithmetic, IMAD and integer dot products.
+        # H100 FP32 calibration: 1.02 cycles/warp, ~4.3 cycles dependency latency.
         'vec.fma': ExecUnit('vec.fma', 'vector', 'subcore', 1.0, 4.3, 'warp_inst'),
-        # 16 INT32/FP-cmp ALU lanes per SMSP -> 0.5 warp-inst / cycle / SMSP (NCU FA3 verified: 2.03 cyc/warp, ~4.6 cyc lat).
+        # ALU covers integer logic, FP comparisons and packing/conversion. H100: 2.03 cycles/warp.
         'vec.alu': ExecUnit('vec.alu', 'vector', 'subcore', 0.5, 4.6, 'warp_inst'),
         # 4 SFU (XU) pipelines per SMSP -> 0.125 warp-inst / cycle / SMSP (H100 calibrated: 8.19 cyc/warp, 17.1 cyc lat).
         'sfu': ExecUnit('sfu', 'sfu', 'subcore', 0.125, 17.1, 'warp_inst'),
-        # Uniform datapath & control flow: 1 uniform op / cycle / SMSP.
+        # Uniform arithmetic/logic throughput: 1 warp instruction/cycle/SMSP.
         'scalar.udp': ExecUnit('scalar.udp', 'scalar', 'subcore', 1.0, 3.0, 'warp_inst'),
-        # 8 LSU lanes per SMSP -> 0.25 warp-inst / cycle / SMSP issue rate (4 cycles / warp).
+        # LSU issue demand includes shuffles and S2R. Only memory operations contribute transfer bytes.
         'lsu': ExecUnit('lsu', 'memory_engine', 'subcore', 0.25, 30.1, 'warp_inst'),
         # Async Tensor Memory Accelerator shared at SM scope.
         'tma': ExecUnit('tma', 'memory_engine', 'core', 1.0, 250.0, 'tma_issue'),

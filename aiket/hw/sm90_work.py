@@ -22,25 +22,29 @@ MEM_WAIT_FAMILIES = frozenset({
     'MEMBAR', 'FENCE', 'UCGABAR_WAIT', 'ACQBULK',
 })
 FMA_FAMILIES = frozenset({
-    'FFMA', 'FADD', 'FMUL', 'HFMA2', 'HADD2', 'HMUL2',
-    'F2FP', 'F2F', 'F2I', 'UF2I', 'F2IP', 'I2F', 'UI2F', 'I2FP', 'UI2FP',
-    'DADD', 'DMUL', 'DFMA', 'DSETP',
+    'FFMA', 'FADD', 'FMUL', 'HFMA2', 'HADD2', 'HMUL2', 'IMAD', 'VIADD', 'IDP',
 })
 ALU_FAMILIES = frozenset({
-    # On SM90 (NCU-verified on H100 FA3), FP compare/min-max/select (FMNMX/FSEL/FSETP/HSETP2)
-    # execute on the 16-wide ALU pipe (2 cyc/warp), not the 32-wide FMA pipe.
-    'IADD', 'IADD3', 'IMAD', 'IDP', 'LEA', 'LOP3', 'SHF', 'PRMT', 'SEL', 'ISETP', 'PLOP3',
-    'FMNMX', 'FSEL', 'FSETP', 'HSETP2',
-    'MOV', 'RPCMOV', 'SHFL', 'VOTE', 'REDUX', 'MATCH', 'POPC', 'BREV', 'FLO', 'BFE', 'BFI',
-    'SGXT', 'VIADD', 'VIADDMNMX', 'VIMNMX', 'IABS', 'P2R', 'R2P', 'S2R', 'CS2R', 'R2UR',
-    'BPT', 'LDC', 'LDCU',
+    # H100 probes cover F2FP.{BF16,F16}.F32.PACK_AB and I2FP.F32.{U32,S32}.
+    # Other modifiers inherit the family estimate.
+    'F2FP', 'I2FP', 'FMNMX', 'FSEL', 'FSETP', 'HSETP2', 'IADD', 'IADD3', 'LEA', 'LOP3',
+    'SHF', 'PRMT', 'SEL', 'ISETP', 'PLOP3', 'MOV', 'RPCMOV', 'VOTE', 'REDUX', 'MATCH',
+    'BREV', 'FLO', 'BFE', 'BFI', 'SGXT', 'VIADDMNMX', 'VIMNMX', 'IABS', 'P2R', 'R2P',
 })
+SFU_ALU_LATENCY_FAMILIES = frozenset({'F2I', 'POPC'})
+LSU_NONMEM_FAMILIES = frozenset({'SHFL', 'S2R'})
 SCALAR_FAMILIES = frozenset({
     'UIADD3', 'UIMAD', 'ULEA', 'ULOP3', 'USHF', 'UPRMT', 'USEL', 'UISETP', 'UPLOP3',
-    'UMOV', 'ULDC', 'S2UR', 'CS2UR', 'ELECT', 'VOTEU', 'REDUXU', 'UFSEL', 'UFSETP',
-    'UFMUL', 'UFLO', 'UPOPC', 'UBREV', 'USGXT', 'UVIMNMX', 'UP2UR', 'UR2P',
-    'UGETNEXTWORKID', 'USETMAXREG', 'BRA', 'BREAK', 'BRX', 'BSSY', 'CALL', 'RET',
-    'EXIT', 'PREEXIT', 'NOP', 'YIELD', 'PMTRIG', 'ENDCOLLECTIVE', 'NANOSLEEP',
+    'UMOV', 'UFSEL', 'UFSETP', 'UFMUL', 'UFLO', 'UPOPC', 'UBREV', 'USGXT', 'UVIMNMX',
+})
+UNBILLED_DATA_FAMILIES = frozenset({
+    'LDC', 'LDCU', 'R2UR', 'CS2R', 'DADD', 'DMUL', 'DFMA', 'DSETP', 'F2F', 'I2F',
+    'UF2I', 'F2IP', 'UI2F', 'UI2FP', 'ULDC', 'S2UR', 'CS2UR', 'ELECT', 'VOTEU', 'REDUXU',
+    'UP2UR', 'UR2P', 'UGETNEXTWORKID',
+})
+CONTROL_OR_MISC_FAMILIES = frozenset({
+    'BRA', 'BREAK', 'BRX', 'BSSY', 'CALL', 'RET', 'EXIT', 'PREEXIT', 'NOP', 'YIELD',
+    'PMTRIG', 'ENDCOLLECTIVE', 'NANOSLEEP', 'BPT', 'USETMAXREG',
     'CCTL', 'UTMACCTL', 'UTMACMDFLUSH', 'UTMAPF', 'UCGABAR_ARV', 'ARRIVES', 'ERRBAR', 'CGAERRBAR',
 })
 TMA_FAMILIES = frozenset({'UTMALDG', 'UTMASTG', 'UTMAREDG', 'UBLKCP', 'UBLKRED'})
@@ -68,6 +72,7 @@ class InstructionEffect:
     async_kind: str | None  # 'wgmma', 'mem', or None
     summary_key: str | None
     unmodeled_opcode: str | None = None
+    unbilled_data: bool = False
 
 
 def _parse_int_literal(token: str) -> int | None:
@@ -457,6 +462,10 @@ def classify_sm90_instruction(instruction: Instruction, spec: MachineSpec) -> In
     elif family == 'MUFU':
         key = '.'.join(opcode.split('.')[:2])
         return InstructionEffect('sfu', 1.0, spec.units['sfu'].latency_cycles, 1, (), False, None, key)
+    elif family in SFU_ALU_LATENCY_FAMILIES:
+        return InstructionEffect('sfu', 1.0, spec.units['vec.alu'].latency_cycles, 1, (), False, None, family)
+    elif family in LSU_NONMEM_FAMILIES:
+        return InstructionEffect('lsu', 1.0, spec.units['vec.alu'].latency_cycles, 1, (), False, None, family)
     elif family in TMA_FAMILIES:
         return InstructionEffect('tma', 1.0, spec.units['tma'].latency_cycles, 1, (), False, 'mem', family)
     elif family in SMEM_FAMILIES:
@@ -477,12 +486,24 @@ def classify_sm90_instruction(instruction: Instruction, spec: MachineSpec) -> In
             'lsu', 1.0, spec.memory_tiers['l2'].latency_cycles, 1,
             transfers, False, 'mem' if family == 'LDGSTS' else None, family,
         )
+    elif family == 'HFMA2' and modifiers.partition('.')[0] == 'MMA':
+        # H100 NCU observes pipe_tensor; BF16-equivalent FLOPs for this form are unknown.
+        return InstructionEffect(None, 0.0, spec.units['vec.fma'].latency_cycles, 1, (), False, None, opcode,
+                                 unbilled_data=True)
     elif family in FMA_FAMILIES:
-        return InstructionEffect('vec.fma', 1.0, spec.units['vec.fma'].latency_cycles, 1, (), False, None, family)
+        # Pipe counters establish throughput attribution. Retain the prior dependency latency proxies.
+        latency_unit = 'vec.alu' if family in ('IMAD', 'VIADD', 'IDP') else 'vec.fma'
+        return InstructionEffect('vec.fma', 1.0, spec.units[latency_unit].latency_cycles, 1, (), False, None, family)
     elif family in ALU_FAMILIES:
-        return InstructionEffect('vec.alu', 1.0, spec.units['vec.alu'].latency_cycles, 1, (), False, None, family)
+        latency_unit = 'vec.fma' if family in ('F2FP', 'I2FP') else 'vec.alu'
+        return InstructionEffect('vec.alu', 1.0, spec.units[latency_unit].latency_cycles, 1, (), False, None, family)
     elif family in SCALAR_FAMILIES:
         return InstructionEffect('scalar.udp', 1.0, spec.units['scalar.udp'].latency_cycles, 1, (), False, None, None)
+    elif family in UNBILLED_DATA_FAMILIES:
+        return InstructionEffect(None, 0.0, spec.units['vec.alu'].latency_cycles, 1, (), False, None, family,
+                                 unbilled_data=True)
+    elif family in CONTROL_OR_MISC_FAMILIES:
+        return InstructionEffect(None, 0.0, 1.0, 1, (), False, None, family)
     else:
         # Fail closed on unrecognized opcodes (e.g., IMMA/BMMA/custom forms) instead of billing vec.alu.
         return InstructionEffect(None, 0.0, 1.0, 1, (), False, None, None, unmodeled_opcode=opcode)
@@ -564,7 +585,8 @@ def profile_sm90_span(
             pass
 
         if row.predicate is not None and (
-            effect.unit is not None or effect.unmodeled_opcode is not None or row.pc in tma_analysis.ops
+            effect.unit is not None or effect.unbilled_data or effect.unmodeled_opcode is not None
+            or row.pc in tma_analysis.ops
         ):
             predicated_compute_or_mem += 1
         else:

@@ -28,7 +28,7 @@ from aiket.hw import (
 )
 from aiket.hw.analyze import (DeviceMemorySummary, compute_device_memory_series, compute_sm_pressure_series, deduplicate_collective_spans,
                               diagnose_phases, summarize_launch_tma_memory)
-from aiket.hw.sm90_work import TmaKernelAnalysis
+from aiket.hw.sm90_work import TmaKernelAnalysis, classify_sm90_instruction
 from aiket.isa import Control, Instruction
 from aiket.isa.emit import SR_VIRTID, encode_lea_rr, encode_lop3_and_imm, encode_s2r
 from aiket.pftrace import write_pftrace_from_dir
@@ -329,6 +329,74 @@ class TmaAccountingTests(unittest.TestCase):
 
 
 class Sm90WorkMapperTests(unittest.TestCase):
+    def test_sm90_pipe_attribution(self) -> None:
+        cases: tuple[tuple[str | None, tuple[str, ...]], ...] = (
+            ('vec.fma', ('HFMA2', 'VIADD', 'IMAD', 'IMAD.U32', 'IMAD.X', 'IMAD.SHL.U32', 'IMAD.IADD',
+                         'IMAD.MOV.U32', 'IMAD.WIDE.U32', 'IDP.4A.U8.U8', 'IDP.4A.S8.S8')),
+            ('vec.alu', ('VIADDMNMX', 'MOV', 'F2FP.BF16.F32.PACK_AB', 'F2FP.F16.F32.PACK_AB',
+                         'I2FP.F32.U32', 'I2FP.F32.S32', 'LEA.HI.X')),
+            ('sfu', ('MUFU.EX2', 'F2I.TRUNC.NTZ', 'POPC')),
+            ('lsu', ('SHFL.BFLY', 'SHFL.IDX', 'SHFL.UP', 'SHFL.DOWN', 'S2R')),
+            ('scalar.udp', ('UIADD3',)),
+            (None, ('HFMA2.MMA', 'LDC', 'LDCU', 'CS2R', 'R2UR', 'ULDC', 'DADD', 'BRA', 'EXIT')),
+        )
+        for unit, opcodes in cases:
+            for opcode in opcodes:
+                with self.subTest(opcode=opcode):
+                    effect = classify_sm90_instruction(make_inst(0, opcode), DEFAULT_SM90_SPEC)
+                    self.assertEqual(effect.unit, unit)
+                    self.assertEqual(effect.work, 1.0 if unit is not None else 0.0)
+                    self.assertIsNone(effect.unmodeled_opcode)
+                    if opcode in ('HFMA2.MMA', 'MUFU.EX2'):
+                        self.assertEqual(effect.summary_key, opcode)
+                    elif unit == 'scalar.udp':
+                        self.assertIsNone(effect.summary_key)
+                    else:
+                        self.assertEqual(effect.summary_key, opcode.partition('.')[0])
+
+    def test_nonmemory_pipe_work_preserves_data_dependencies(self) -> None:
+        units = dict(DEFAULT_SM90_SPEC.units)
+        units['vec.alu'] = replace(units['vec.alu'], latency_cycles=7.5)
+        spec = replace(DEFAULT_SM90_SPEC, units=units)
+        result_reg = frozenset({'R7'})
+        consumer = make_inst(16, 'IADD3', reads=result_reg)
+        for opcode in ('SHFL.BFLY', 'S2R', 'LDC', 'F2I.TRUNC.NTZ', 'POPC'):
+            with self.subTest(opcode=opcode):
+                producer = make_inst(0, opcode, writes=result_reg)
+                effect = classify_sm90_instruction(producer, spec)
+                self.assertEqual(effect.collective_size, 1)
+                self.assertEqual(effect.memory_transfers, ())
+                self.assertIsNone(effect.async_kind)
+                profile = profile_sm90_span('dependent', [producer, consumer], 0, 32, spec=spec)
+                self.assertEqual(profile.critical_path_cycles, 8.5)
+                self.assertEqual(profile.memory_bytes, {})
+                self.assertEqual(profile.collective_work, {})
+                self.assertEqual(profile.confidence, 'exact_bb')
+
+    def test_predicated_unbilled_data_control_and_unknown(self) -> None:
+        for opcode in ('LDC', 'HFMA2.MMA', 'DADD', 'F2F'):
+            with self.subTest(opcode=opcode):
+                profile = profile_sm90_span('data', [make_inst(0, opcode, predicate='P0')], 0, 16)
+                self.assertEqual(profile.predicated_instructions, 1)
+                self.assertEqual(profile.confidence, 'predicated')
+                self.assertEqual(profile.unit_work, {})
+                self.assertEqual(profile.opcode_summary, {opcode: 1})
+                self.assertEqual(profile.unmodeled_opcodes, {})
+
+        for opcode, flow, confidence in (('BRA', 'branch', 'cfg_branch'), ('EXIT', 'exit', 'cfg_branch'),
+                                         ('NOP', 'fallthrough', 'exact_bb'), ('BAR.SYNC', 'fallthrough', 'exact_bb')):
+            with self.subTest(opcode=opcode):
+                profile = profile_sm90_span('control', [make_inst(0, opcode, predicate='P0', flow=flow)], 0, 16)
+                self.assertEqual(profile.predicated_instructions, 0)
+                self.assertEqual(profile.confidence, confidence)
+                self.assertEqual(profile.unit_work, {})
+                self.assertEqual(profile.sync_opcodes, {'BAR': 1} if opcode == 'BAR.SYNC' else {})
+
+        opcode = 'IMMA.16832.S32.S8.S8'
+        profile = profile_sm90_span('unknown', [make_inst(0, opcode, predicate='P0')], 0, 16)
+        self.assertEqual(profile.confidence, 'unmodeled_op')
+        self.assertEqual(profile.unmodeled_opcodes, {opcode: 1})
+
     def test_committed_issue_and_predicated_epilogue_with_full_drain(self) -> None:
         opcode = 'HGMMA.64x128x16.F32.BF16'
         mma = f'{opcode} R0, R8, gdesc[UR6], R0'
