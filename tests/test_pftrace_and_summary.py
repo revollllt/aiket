@@ -190,6 +190,68 @@ class BinaryTraceTests(unittest.TestCase):
                     anchors.append(ClockAnchor(clock, tick * 32))
                 self.assertEqual(AnchorCalibrator(anchors).measured_ns_per_cycle, 0.5)
 
+    def test_tied_exit_evidence_and_short_clock_range(self) -> None:
+        capacity = 4
+        slab = 32 + capacity * 8
+        report = dict(kernel='example', capacity_per_warp=capacity, warp_slab_bytes=slab,
+                      warp_header_bytes=32, warp_record_bytes=8, sites=[
+                          dict(site_id=1, name='epilogue', phase='push'), dict(site_id=2, name='pop', phase='pop'),
+                          dict(site_id=3, name='store', phase='push')])
+        for records, phases, statuses, row_phase, label in (
+            (([1, 2], [1, 2]), ['epilogue', 'epilogue'], ['recorded', 'recorded'], 'epilogue',
+             'W0/W1 tied, last recorded phase: epilogue'),
+            (([1, 2], [3, 2]), ['epilogue', 'store'], ['recorded', 'recorded'], None, 'W0: epilogue, W1: store'),
+            (([], []), [None, None], ['no_recorded_range', 'no_recorded_range'], None, 'W0/W1 tied, no recorded range'),
+            (([1, 2, 1], [1, 2]), [None, 'epilogue'], ['incomplete_history', 'recorded'], None,
+             'W0: incomplete_history, W1: epilogue'),
+        ):
+            with self.subTest(label=label):
+                raw = bytearray(2 * slab)
+                for warp, sites in enumerate(records):
+                    struct.pack_into('<QIIQII', raw, warp*slab, 1000, 0, 7, 2184, 2951, 32 + len(sites)*8)
+                    for slot, site in enumerate(sites):
+                        struct.pack_into('<II', raw, warp*slab + 32 + slot*8, ((slot+1)*64 << 6) | site, 0)
+                decoded = summarize_standalone_buffer(raw, report, grid=(1, 1, 1), block=(64, 1, 1))
+                clock = decoded['clock_summary']
+                self.assertEqual((clock['anchored_sms'], clock['reported_mhz_sms'], clock['short_span_sms'],
+                                  clock['fallback_sms']), (1, 0, 1, 0))
+                for key in ('sm_mhz_min', 'sm_mhz_max', 'sm_mhz_p50', 'sm_mhz_spread_pct'):
+                    self.assertIsNone(clock[key])
+                row, = decoded['launch_tail']['tail_ctas']
+                self.assertIsNone(row['last_warp_in_cta'])
+                self.assertEqual(decoded['launch_tail']['last_exiting_warp_counts'], {'tied': 1})
+                self.assertEqual(row['last_phase'], row_phase)
+                self.assertEqual(row['last_warp_evidence'], [
+                    dict(warp_in_cta=w, last_phase=phases[w], status=statuses[w]) for w in range(2)])
+                rendered = format_trace_summary(decoded)
+                self.assertIn(label, rendered)
+                self.assertIn('insufficient span for MHz range (1 short-span excluded)', rendered)
+
+    def test_visit_diagnostics_decode_start_order_and_header_coverage(self) -> None:
+        capacity = 8
+        raw = bytearray(32 + capacity * 8)
+        report = dict(kernel='nested', capacity_per_warp=capacity, warp_slab_bytes=len(raw),
+                      warp_header_bytes=32, warp_record_bytes=8, sites=[
+                          dict(site_id=1, name='A', phase='push'), dict(site_id=2, name='pop', phase='pop')])
+        for i, (site, cycle) in enumerate([(1, 10), (1, 15), (2, 20), (2, 40), (1, 45), (2, 52)]):
+            struct.pack_into('<II', raw, 32 + i * 8, cycle << 6 | site, 0)
+        for exit_ns in (1100, 0):
+            struct.pack_into('<QIIQII', raw, 0, 1000, 0, 7, exit_ns, 100, 80)
+            decoded = summarize_standalone_buffer(raw, report, grid=(1, 1, 1), block=(32, 1, 1))
+            rendered = format_trace_summary(decoded)
+            self.assertIn('Launch Tail & SM Balance', rendered)
+            self.assertIn('Clock coverage (launch)', rendered)
+            self.assertIn('Repeated-Visit Cycles', rendered)
+            if exit_ns:
+                phase = decoded['visit_dynamics']['phases']['A']
+                self.assertEqual((phase['first_p50_cycles'], phase['steady_p50_cycles'], phase['last_p50_cycles']),
+                                 (30, 5, 7))
+            else:
+                self.assertEqual(decoded['visit_dynamics']['excluded_truncated_warps'], 1)
+                self.assertIn('Excluded truncated warps: 1', rendered)
+            legacy = {k: v for k, v in decoded.items() if k not in ('launch_tail', 'clock_summary', 'visit_dynamics')}
+            self.assertNotIn('Launch Tail & SM Balance', format_trace_summary(legacy))
+
     def test_summary_statistics_match_independent_reductions(self) -> None:
         for mode in ('stop', 'ring'):
             with self.subTest(mode=mode):
@@ -201,6 +263,7 @@ class BinaryTraceTests(unittest.TestCase):
                     self.assertEqual(summary[key], full[key])
                 self.assertEqual((summary['total_events'], summary['total_ranges'], summary['unmatched_events']), (56, 20, 8))
                 self.assertEqual(summary['inline_sync_anchors'], 4)
+                self.assertEqual(summary['visit_dynamics']['excluded_truncated_warps'], 4)
                 self.assertEqual(summary['overflow_warps'], 4 if mode == 'stop' else 0)
                 self.assertEqual(summary['ring_wrapped_warps'], 4 if mode == 'ring' else 0)
                 for key in ('events', 'ranges', 'warp_lifetimes'):

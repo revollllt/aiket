@@ -17,7 +17,7 @@ def trace_int(value: object) -> int:
     return int(cast(int | float | str, value))
 
 
-def format_ns(ns: int) -> str:
+def format_ns(ns: int | float) -> str:
     if ns >= 1_000_000:
         return f'{ns / 1_000_000.0:.2f} ms'
     elif ns >= 10_000:
@@ -112,7 +112,7 @@ def format_merged_summary(merged: Mapping[str, object], *, top_slowest: int = 5)
         pass
 
     for rank in ranks:
-        detail = format_range_summary(rank, top_slowest)
+        detail = format_launch_diagnostics(rank, top_slowest) + format_range_summary(rank, top_slowest)
         hw_obj = rank.get('hardware_analysis')
         if detail or isinstance(hw_obj, Mapping):
             lines.extend(['', str(rank['label'])])
@@ -127,6 +127,89 @@ def format_merged_summary(merged: Mapping[str, object], *, top_slowest: int = 5)
         else:
             continue
     return '\n'.join(lines)
+
+
+def format_launch_diagnostics(decoded: Mapping[str, object], top_slowest: int) -> list[str]:
+    lines: list[str] = []
+    clock = decoded.get('clock_summary')
+    if isinstance(clock, Mapping):
+        coverage = f"Clock coverage (launch): {clock['anchored_sms']} fitted, {clock['fallback_sms']} fallback SMs"
+        if clock['sm_mhz_min'] is not None and clock['sm_mhz_max'] is not None:
+            coverage += f", {clock['sm_mhz_min']:.1f}–{clock['sm_mhz_max']:.1f} MHz"
+        else:
+            coverage += ", insufficient span for MHz range"
+        if clock['short_span_sms']:
+            coverage += f" ({clock['short_span_sms']} short-span excluded)"
+        else:
+            pass
+        if clock['resolved_sms']:
+            coverage += f", median early-to-late change {clock['drift_pct']:+.2f}% ({clock['resolved_sms']} SMs)"
+        else:
+            coverage += ", insufficient anchor separation for drift"
+        lines.append(coverage)
+    else:
+        pass
+    tail = decoded.get('launch_tail')
+    if isinstance(tail, Mapping):
+        lines.extend(('', 'Launch Tail & SM Balance',
+                      f"Observed warp lifetimes: {tail['observed_warps']}/{tail['expected_warps']}, "
+                      f"Peak active SMs: {tail['peak_active_sms']}, time-weighted mean: {tail['time_weighted_active_sms']:.2f} "
+                      f"({tail['time_weighted_active_sm_pct']:.1f}%)"))
+        history_reasons = {'ring_wrapped', 'overflow', 'unmatched_events'}
+        header_limits = [r for r in tail['partial_observation_reasons'] if r not in history_reasons]
+        if header_limits:
+            lines.append('Lifetime coverage: ' + ', '.join(header_limits))
+        else:
+            pass
+        history_limits = [r for r in tail['partial_observation_reasons'] if r in history_reasons]
+        if history_limits:
+            lines.append('Incomplete event histories: ' + ', '.join(history_limits))
+        else:
+            pass
+        if tail['drain_tail_ns'] is not None:
+            lines.append(f"CTA exits — first-to-last: {format_ns(tail['drain_tail_ns'])}, "
+                         f"median-to-last: {format_ns(tail['median_to_last_exit_ns'])}, "
+                         f"p90-to-last: {format_ns(tail['p90_to_last_exit_ns'])}")
+            lines.append(f"Last-exiting warp counts: {tail['last_exiting_warp_counts']}")
+        else:
+            pass
+        for cta in tail['tail_ctas'][:top_slowest]:
+            winners = cta['last_warp_evidence']
+            warps = '/'.join(f"W{w['warp_in_cta']}" for w in winners)
+            label = f'{warps} tied' if len(winners) > 1 else warps
+            if cta['last_phase'] is not None:
+                evidence = f"{label}, last recorded phase: {cta['last_phase']}"
+            elif all(w['status'] == 'no_recorded_range' for w in winners):
+                evidence = f'{label}, no recorded range'
+            else:
+                evidence = ', '.join(f"W{w['warp_in_cta']}: {w['last_phase'] if w['status'] == 'recorded' else w['status']}"
+                                     for w in winners)
+            detail = f"CTA {cta['cta_id']} SM {cta['sm_id']}, {evidence}"
+            if cta.get('cluster_partner_exit_skew_ns') is not None:
+                detail += f", cluster exit skew {format_ns(cta['cluster_partner_exit_skew_ns'])}"
+            else:
+                pass
+            lines.append(detail)
+    else:
+        pass
+    visits = decoded.get('visit_dynamics')
+    if isinstance(visits, Mapping):
+        lines.extend(('', 'Repeated-Visit Cycles (First vs Steady vs Last)'))
+        if visits['excluded_truncated_warps']:
+            lines.append(f"Excluded truncated warps: {visits['excluded_truncated_warps']}")
+        else:
+            pass
+        lines.append('Phase | warps | med first | med interior | med last | med paired first Δ | med paired last Δ')
+        phases = sorted(visits['phases'].items(),
+                        key=lambda item: -max(abs(item[1]['first_delta_p50_cycles']), abs(item[1]['last_delta_p50_cycles'])))
+        for label, phase in phases[:top_slowest]:
+            roles = ' (mixed warp roles)' if phase['role_heterogeneous'] else ''
+            lines.append(f"{label}{roles} | {phase['contributing_warps']} | {phase['first_p50_cycles']:g} | "
+                         f"{phase['steady_p50_cycles']:g} | {phase['last_p50_cycles']:g} | "
+                         f"{phase['first_delta_p50_cycles']:+g} | {phase['last_delta_p50_cycles']:+g}")
+    else:
+        pass
+    return lines
 
 
 def format_trace_summary(decoded: Mapping[str, object], *, top_slowest: int = 5) -> str:
@@ -207,6 +290,7 @@ def format_trace_summary(decoded: Mapping[str, object], *, top_slowest: int = 5)
         lines.append('')
         lines.append('No paired phase ranges recorded (point-only trace).')
 
+    lines.extend(format_launch_diagnostics(decoded, top_slowest))
     lines.extend(format_range_summary(decoded, top_slowest))
     hw_obj = decoded.get('hardware_analysis')
     if isinstance(hw_obj, Mapping):
@@ -482,8 +566,7 @@ def load_decoded_or_raw(
                 f'Cannot recompute hardware analysis with --machine on pre-decoded JSON {primary}; '
                 'pass a capture directory or raw trace.bin instead.'
             )
-        else:
-            return json.loads(primary.read_text())
+        return json.loads(primary.read_text())
     report = json.loads((meta or primary.with_name('patched.json')).read_text())
     launch_path = primary.with_name('launch.json')
     launch = json.loads(launch_path.read_text()) if launch_path.exists() else {}

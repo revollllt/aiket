@@ -1,4 +1,7 @@
 """Trace-anchored SM replay, launch-wide placement, and memory accounting."""
+from .diagnostics import (
+    VisitDynamics, WarpLifetime, summarize_clock_coverage, summarize_launch_tail, summarize_visit_dynamics,
+)
 from .memory import (
     DeviceMemorySeries, DeviceMemorySummary, TmaTrafficRow, compute_device_memory_series, summarize_launch_tma_memory,
 )
@@ -22,6 +25,7 @@ from .pressure import (
 )
 
 __all__ = [
+    'VisitDynamics', 'WarpLifetime', 'summarize_clock_coverage', 'summarize_launch_tail', 'summarize_visit_dynamics',
     'DeviceMemorySeries', 'DeviceMemorySummary', 'TmaTrafficRow',
     'compute_device_memory_series', 'summarize_launch_tma_memory',
     'CollectiveSpan', 'CtaWindow', 'Dimensions', 'FifoServicePolicy', 'GapAttribution',
