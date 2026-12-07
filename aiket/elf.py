@@ -1,6 +1,7 @@
 """Read and rewrite the selected SM90 ELF image without a profiler runtime."""
 from __future__ import annotations
 
+import hashlib
 import struct
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
@@ -203,6 +204,89 @@ class Cubin:
         return cls(image, kernel, sections, text_index, info_index, constant_index,
                    symbol_table_index, symbol_index, architecture,
                    register_count, parameter_base, parameter_size, shared_size)
+
+    def kernel_identity_stream(self) -> bytes | None:
+        """Encode AIKET-KERNEL-v1 for eligible ELF sections; constant-bank use also requires disassembly."""
+        suffix = '.' + self.kernel
+        owned = ('.text', '.nv.constant0', '.nv.constant2', '.nv.shared', '.nv.info')
+        sections = {section.name: index for index, section in enumerate(self.sections)}
+        protected = {sections[name + suffix] for name in owned[:3] if name + suffix in sections}
+        symbols = self.sections[self.symbol_table_index]
+        names = self.sections[symbols.link].data
+        if symbols.name != '.symtab' or symbols.section_type != 2 or len(symbols.data) % 24:
+            return None
+        matches = []
+        symbol = self.kernel.encode()
+        for index, (offset, info, _, target, _, _) in enumerate(struct.iter_unpack('<IBBHQQ', symbols.data)):
+            if info & 15 != 2 or target != self.text_index:
+                continue
+            end = names.find(b'\0', offset)
+            if end == -1:
+                return None
+            if names[offset:end] == symbol:
+                matches.append(index)
+            else:
+                continue
+        if matches != [self.symbol_index] or sum(s.name == '.nv.info' for s in self.sections) != 1:
+            return None
+        # Reject duplicate owned names, including otherwise admissible empty relocation tables.
+        seen: set[str] = set()
+        for section in self.sections:
+            if section.section_type in (4, 9) and section.size and section.info in protected:
+                return None
+            if not section.name.endswith(suffix) or section.name.startswith(('.debug_', '.nv_debug_')):
+                continue
+            prefix = section.name[:-len(suffix)]
+            if prefix in seen:
+                return None
+            else:
+                seen.add(prefix)
+            if prefix in owned:
+                continue
+            if (prefix.startswith(('.rel.', '.rela.')) and prefix[prefix.index('.', 1):] in owned[:3]
+                    and section.section_type in (4, 9) and section.size == 0):
+                continue
+            return None
+
+        stream = bytearray(b'AIKET-KERNEL-v1\0' + struct.pack('<Q', len(symbol)) + symbol)
+        stream.extend(self.original[7:9] + self.original[48:52])  # OSABI, ABI version, e_flags
+        for prefix in owned[:4]:
+            index = sections.get(prefix + suffix)
+            if prefix in ('.nv.constant2', '.nv.shared'):
+                stream.append(int(index is not None))
+            else:
+                pass
+            if index is None:
+                continue
+            section = self.sections[index]
+            if section.section_type != (8 if prefix == '.nv.shared' else 1):
+                return None
+            stream.extend(struct.pack('<IQQQ', section.section_type, section.flags, section.alignment, section.size))
+            stream.extend(section.data)
+
+        # parse() resolved PARAM_CBANK to the selected constant0 and checked its bank size.
+        attrs = decode_attributes(self.sections[self.info_index].data)
+        banks = [attr for attr in attrs if attr.kind == 0x0a]
+        if len(banks) != 1 or any(attr.kind == 0x0f for attr in attrs):
+            return None
+        bank = banks[0]
+        if not isinstance(bank.value, bytes):
+            return None
+        bank.value = bytes(4) + bank.value[4:]
+        local = encode_attributes(attrs)
+        stream.extend(struct.pack('<Q', len(local)) + local)
+
+        records: list[NvAttribute] = []
+        for attr in decode_attributes(self.sections[sections['.nv.info']].data):
+            if attr.kind not in (0x11, 0x12, 0x13, 0x23, 0x2f) or attr.format != 4:
+                continue
+            if not isinstance(attr.value, bytes) or len(attr.value) < 4:
+                return None
+            if int.from_bytes(attr.value[:4], 'little') != self.symbol_index:
+                continue
+            records.append(NvAttribute(4, attr.kind, bytes(4) + attr.value[4:]))
+        stream.extend(struct.pack('<I', len(records)) + encode_attributes(records))
+        return bytes(stream)
 
     @property
     def text(self) -> bytes:
@@ -505,3 +589,17 @@ class Cubin:
         struct.pack_into("<Q", output, 32, program_table_offset)
         struct.pack_into("<Q", output, 40, section_table_offset)
         return bytes(output)
+
+
+def kernel_identity_stream(image: bytes, kernel: str) -> bytes | None:
+    """Return the ELF portion of the cross-module identity proof, or None for an ineligible ELF."""
+    try:
+        return Cubin.parse(image, kernel).kernel_identity_stream()
+    except (ValueError, KeyError, IndexError, StopIteration, struct.error):
+        return None
+
+
+def kernel_identity_sha256(image: bytes, kernel: str) -> str | None:
+    """Hash canonical ELF bytes. Cross-TU use also requires verified constant-bank operands in the disassembly."""
+    stream = kernel_identity_stream(image, kernel)
+    return hashlib.sha256(stream).hexdigest() if stream is not None else None

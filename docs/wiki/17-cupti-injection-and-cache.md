@@ -2,7 +2,7 @@
 
 > Language: **English** | [中文](17-cupti-injection-and-cache.zh.md) | [Handbook Home](README.md)
 >
-> **Chapter Goal**: Uncover how `aiket trace` / `aiket profile` intercepts and replaces GPU kernels without changing a single line of user host code—walking through `libaiket_inject.so`'s CUPTI callback pipeline, transparent parameter-appending across both CUDA calling conventions (`kernelParams` and packed `extra`), FNV-1a content-hashed auto-caching with anti-recursion `fork`/`exec`, and multi-rank / multi-GPU trace flushing.
+> **Chapter Goal**: Uncover how `aiket trace` / `aiket profile` intercepts and replaces GPU kernels without changing a single line of user host code—walking through `libaiket_inject.so`'s CUPTI callback pipeline, transparent parameter-appending across both CUDA calling conventions (`kernelParams` and packed `extra`), SHA-256/FNV-1a splice caching with anti-recursion `fork`/`exec`, and multi-rank / multi-GPU trace flushing.
 >
 > **Source**: [aiket/runtime/aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp), [aiket/profile.py](../../aiket/profile.py)
 
@@ -13,7 +13,7 @@
 The NVIDIA CUDA Driver exposes a built-in extension hook: whenever the environment variable **`CUDA_INJECTION64_PATH`** points to a shared library at process startup, the CUDA Driver automatically `dlopen`s that library during initialization and invokes its exported `extern "C" int InitializeInjection(void)`.
 
 `build_injector_library()` in [aiket/profile.py](../../aiket/profile.py#L62-L100) builds on this hook for transparent on-demand compilation:
-1. Reads the source bytes of [aiket/runtime/aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp) and takes the first **12 hex characters** of its SHA-256 digest;
+1. Reads [aiket/runtime/aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp) followed by the runtime headers in sorted filename order and takes the first **12 hex characters** of the SHA-256 of their concatenated bytes;
 2. Checks whether `~/.cache/aiket/libaiket_inject_<digest>.so` already exists—reusing it on a hit, or locating `CUDA_HOME` and the CUPTI headers/libraries and invoking the host C++ compiler (`g++` / `c++`) with `-O2 -std=c++17 -shared -fPIC` to build it at that path (the first build requires local CUDA, CUPTI, and a C++ compiler, and concurrent builds write to the same target path);
 3. Launches the target subprocess with `CUDA_INJECTION64_PATH` and `AIKET_*` environment variables injected by Python—**requiring zero modifications to the target program and zero recompilation of PyTorch, Triton, or C++ applications**!
 
@@ -21,20 +21,19 @@ The NVIDIA CUDA Driver exposes a built-in extension hook: whenever the environme
 
 ## 17.2 Two Runtime Modes: Pre-Spliced vs. Runtime Auto-Splicing (`AIKET_AUTO_SPLICE=1`)
 
-`InitializeInjection()` ([aiket_inject.cpp:1028-1144](../../aiket/runtime/aiket_inject.cpp#L1028-L1144)) supports two operating modes:
+`InitializeInjection()` ([aiket_inject.cpp:1478](../../aiket/runtime/aiket_inject.cpp#L1478)) supports two operating modes:
 
 | Dimension | Pre-Spliced Mode (`aiket profile`) | Runtime Auto-Splice Mode (`aiket trace` without `--cubin`; note: the CLI requires `--marked` to be paired with `--cubin`) |
 | :--- | :--- | :--- |
-| **Trigger Variables** | `AIKET_PATCHED_CUBIN=/path/to/patched.cubin` | `AIKET_AUTO_SPLICE=1` + `CUDA_MODULE_LOADING=EAGER` |
-| **Capture Timing** | Reads the pre-patched cubin bytes at startup | Subscribes to `CUPTI_CBID_RESOURCE_MODULE_LOADED`, capturing module images of length `>= 64` bytes with `\x7fELF` magic containing the target substring into `g_captured_cubins` |
-| **Splice Trigger** | Already completed offline | On the target kernel's **first launch**, `ensure_auto_spliced_cubin_locked()` searches captured ELFs in reverse order by symbol name, then queries `~/.cache/aiket/spliced/` by content hash |
-| **Cache Key** | None | `make_cache_key(cubin, exact_kernel)` (internally folds in `g_splice_config_text`; two 64-bit FNV-1a hashes concatenated into **32 hex characters**) |
+| **Trigger Variables** | `AIKET_PATCHED_CUBIN=/path/to/patched.cubin` | `AIKET_AUTO_SPLICE=1` |
+| **Capture Timing** | Reads the pre-patched cubin bytes at startup | Subscribes to `CUPTI_CBID_RESOURCE_MODULE_LOADED`, capturing module images for launch-time owner resolution |
+| **Splice Trigger** | Already completed offline | On the target kernel's **first launch**, `ensure_auto_spliced_cubin_locked()` receives the resolved module image and queries `~/.cache/aiket/spliced/` by content hash |
+| **Cache Key** | None | `<64-hex cubin SHA-256>-<16-hex FNV-1a>`. The suffix covers the version prefix, exact symbol and serialized splice configuration. |
 
 Keep three key engineering details and boundaries of auto-splice mode in mind:
-1. **Why Force `CUDA_MODULE_LOADING=EAGER`?** ([profile.py:341-343](../../aiket/profile.py#L341-L343))
-   Starting with CUDA 12.2 on Linux (and 12.3 across platforms), CUDA defaults to `LAZY` module loading, deferring module load until kernel launch—which can prevent `MODULE_LOADED` from firing before the first `cuLaunchKernel` enters `CUPTI_API_ENTER`. Forcing `EAGER` materializes modules upfront, though capture still requires the callback image to pass the `>= 64 B`, ELF magic, and target-substring filters;
-2. **Cache Invalidation Boundary**: Before writing `splice_config.json`, Python embeds the **SHA-256 digests** of explicit input files (`sources`, `sites`, `marked`) into `input_digests` and serializes deterministically with `sort_keys=True`, which C++ folds into `h2`. Note, however, that **the on-disk cache key does not currently include a splicer code version**, and auto-splicing scans captured ELFs in reverse order by symbol name (same-name kernels across distinct modules or differing kernel layouts across ranks are not supported, and multi-GPU merge likewise assumes all ranks share the same kernel image and layout; clearing `~/.cache/aiket/spliced/` is recommended after upgrading AIKET);
-3. **Preventing Recursive Injection When Calling Back into Python** ([aiket_inject.cpp:323-333](../../aiket/runtime/aiket_inject.cpp#L323-L333)):
+1. **Module loading.** Both profiling modes inherit `CUDA_MODULE_LOADING`. Leaving it unset uses the CUDA default. On CUDA 13.1, a direct CUDART launch with `LAZY` loading lets the injector associate the module image with the launching kernel during function lookup. With explicit `EAGER`, the image can load during primary-context initialization without an identifiable owner. If the injector reports `unresolved owning cubin` in this case, rerun with `CUDA_MODULE_LOADING=LAZY`.
+2. **Cache Invalidation Boundary**: Before writing `splice_config.json`, Python embeds the **SHA-256 digests** of explicit input files (`sources`, `sites`, `marked`) into `input_digests` and serializes deterministically with `sort_keys=True`, which C++ folds into `h2`. Note, however, that **the on-disk cache key does not currently include a splicer code version**, and multi-GPU merge assumes all ranks share the same kernel image and layout; clearing `~/.cache/aiket/spliced/` is recommended after upgrading AIKET.
+3. **Preventing Recursive Injection When Calling Back into Python** ([aiket_inject.cpp:398](../../aiket/runtime/aiket_inject.cpp#L398)):
    On a cache miss, C++ `fork()`s a child process and **immediately calls `unsetenv("CUDA_INJECTION64_PATH")`** before `execvp(python, "-m", "aiket", "_runtime_splice", ...)` so the splicer subprocess never loads the injector library. Spliced artifacts are written into the cache directory via PID-suffixed `.tmp.<pid>` files and `std::rename()`.
 
 ---
@@ -47,9 +46,9 @@ Because the Standalone splicer appends one `uint64_t trace_buf` parameter to the
 User invokes cuLaunchKernel / cuLaunchKernelEx / cuLaunchCooperativeKernel / cuGraphAddKernelNode[_v2]
   │
   ▼ [CUPTI_API_ENTER callback]
-  1. is_target_function() (independently locks g_mutex): locks g_locked_kernel on exact or first substring match, caches CUfunction handle
+  1. is_target_function() (independently locks g_mutex): checks the symbol and its owning image before locking the target (legacy symbol-only mode checks the name on each launch)
   2. Acquires g_mutex, sets thread_local g_in_internal_call = true, enters ensure_patched_context():
-       - Loads patched_func once per CUcontext; calls copy_func_attributes() on a best-effort basis for 4 attributes:
+       - Loads the patched function per source image in each CUcontext; calls copy_func_attributes() on a best-effort basis for 4 attributes:
          * CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES (prevents >48 KB dynamic shared-memory launch failures)
          * CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT
          * CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED
@@ -63,7 +62,7 @@ User invokes cuLaunchKernel / cuLaunchKernelEx / cuLaunchCooperativeKernel / cuG
   ▼ Driver launches patched_func directly (no wrapper trampoline kernel)
 ```
 
-Look closely at how `rewrite_launch_arguments()` ([aiket_inject.cpp:594-676](../../aiket/runtime/aiket_inject.cpp#L594-L676)) handles **both CUDA low-level parameter-passing conventions** (`kernelParams` takes precedence; `cuLaunchCooperativeKernel` uses only the pointer-array path):
+Look closely at how `rewrite_launch_arguments()` ([aiket_inject.cpp:799](../../aiket/runtime/aiket_inject.cpp#L799)) handles **both CUDA low-level parameter-passing conventions** (`kernelParams` takes precedence; `cuLaunchCooperativeKernel` uses only the pointer-array path):
 1. **Standard Pointer Array `kernelParams` (`void**`, used by most CUDA Runtime / PyTorch / CUTLASS launches)**:
    Copies the original `orig_n` parameter pointers into `thread_local std::vector<void*> g_tl_params`, stores the address of `g_tl_buf_ptr = state->trace_buf` at `g_tl_params[orig_n]`, and points `params->kernelParams = g_tl_params.data()`;
 2. **Packed Byte Buffer `extra` (`CU_LAUNCH_PARAM_BUFFER_POINTER` + `CU_LAUNCH_PARAM_BUFFER_SIZE`, common in some Driver API / JIT frameworks)**:
@@ -75,7 +74,7 @@ Look closely at how `rewrite_launch_arguments()` ([aiket_inject.cpp:594-676](../
 
 ## 17.4 Automatic Device-to-Host Flush and Multi-Rank Output (`flush_context_locked`)
 
-After kernel launch, the injector subscribes to two categories of synchronization and teardown events to trigger `flush_context_locked()` ([aiket_inject.cpp:990-1023](../../aiket/runtime/aiket_inject.cpp#L990-L1023)):
+After kernel launch, the injector subscribes to two categories of synchronization and teardown events to trigger `flush_context_locked()` ([aiket_inject.cpp:883](../../aiket/runtime/aiket_inject.cpp#L883)):
 - **On Explicit Synchronization Exit (`CUPTI_API_EXIT`)**: `cuStreamSynchronize[_ptsz]`, `cuCtxSynchronize[_v2]`, `cuEventSynchronize`—whenever the `CUcontext` is marked `dirty`, records `host_sync_monotonic_ns` / `host_sync_realtime_ns` and flushes to disk via `cuMemcpyDtoH` (note that the current implementation does not inspect the return status of the synchronization call or verify exact stream/event binding to the target launch, assuming the target launch has completed before the sync);
 - **Before Context Teardown / Reset (`CUPTI_API_ENTER`)**: `cuCtxDestroy[_v2]`, `cuDevicePrimaryCtxRelease[_v2]`, `cuDevicePrimaryCtxReset[_v2]`—if any context remains `dirty`, attempts `cuCtxSynchronize()` and flushes (effective for single-context processes; in multi-context workloads, explicit stream synchronization is recommended).
 
@@ -101,10 +100,11 @@ def fnv1a_64(data: bytes, seed: int = 14695981039346656037) -> int:
     return h
 
 def make_cache_key(cubin: bytes, kernel_name: str, splice_cfg: dict) -> str:
-    h1 = fnv1a_64(cubin)
+    cubin_digest = hashlib.sha256(cubin).hexdigest()
     cfg_text = json.dumps(splice_cfg, indent=2, sort_keys=True) + "\n"
-    h2 = fnv1a_64((kernel_name + "\n" + cfg_text).encode(), seed=0x9E3779B97F4A7C15)
-    return f"{h1:016x}{h2:016x}"
+    config_bytes = ("kernel-identity-v1-bank-check\n" + kernel_name + "\n" + cfg_text).encode()
+    h2 = fnv1a_64(config_bytes, seed=0x9E3779B97F4A7C15)
+    return f"{cubin_digest}-{h2:016x}"
 
 fake_cubin = b"\x7fELF" + b"\x00" * 60 + b"_Z4demoPf\x00"
 src_v1 = b"AIKET_RANGE_START(gemm);\n"
@@ -129,18 +129,18 @@ print(f"capacity edited : {k3} (hit={k1 == k3})")
 Expected output:
 
 ```text
-base key        : 45e83728172750f963c7a7c463d438bf
-reordered keys  : 45e83728172750f963c7a7c463d438bf (hit=True)
-source edited   : 45e83728172750f98f3b4ec635a45fbb (hit=False)
-capacity edited : 45e83728172750f914523528fd1ca3ff (hit=False)
+base key        : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-cb69d320c8f7f109
+reordered keys  : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-cb69d320c8f7f109 (hit=True)
+source edited   : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-b1150338800e186d (hit=False)
+capacity edited : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-49b207bd3fc5a14d (hit=False)
 ```
 
-Look at all three comparisons: shuffling dictionary keys still hits the exact same cache key thanks to `sort_keys=True`; modifying either a source file digest tracked in `input_digests` or the configured capacity immediately changes the low 64 bits `h2` (while the high 64 bits `h1` remain anchored to the same cubin).
+Look at all three comparisons: shuffling dictionary keys still hits the exact same cache key thanks to `sort_keys=True`; modifying either a source file digest tracked in `input_digests` or the configured capacity immediately changes the 16-hex suffix while the cubin SHA-256 stays the same.
 
 ---
 
 ## Summary & Next Chapter
 
-This chapter unpacked the internals of AIKET's CUPTI injector: source-hashed on-demand compilation, `EAGER` module capture with recursion-safe auto-splicing cache, seamless rewriting of both calling conventions (`kernelParams` and packed `extra`), and sync/teardown trace flushing.
+This chapter unpacked the internals of AIKET's CUPTI injector: source-hashed on-demand compilation, owner-resolved module capture with recursion-safe auto-splicing cache, seamless rewriting of both calling conventions (`kernelParams` and packed `extra`), and sync/teardown trace flushing.
 
 In production, however, inference and training frameworks rarely issue a lone `cuLaunchKernel`—they JIT-compile hash-suffixed Triton or DeepGEMM symbols on the fly, capture dozens of kernels into **CUDA Graphs** for tight replay loops, or embed cubins inside **CuTe DSL** MLIR LLVM IR. The next chapter, [18 Modern AI Framework Integration: Triton / DeepGEMM JIT, CUDA Graphs, and CuTe DSL](18-jit-cuda-graph-and-cute.md), tackles all three.

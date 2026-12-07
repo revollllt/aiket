@@ -26,7 +26,7 @@ from aiket.lines import (
     resolve_line_sites_from_listing,
     scan_source_markers,
 )
-from aiket.profile import run_runtime_trace
+from aiket.profile import execute_runtime_splice, run_runtime_trace, run_standalone_profile
 from aiket.show import format_trace_summary
 from aiket.isa.sm90 import Control, encode_nop
 from aiket.isa.emit import encode_bra
@@ -346,6 +346,34 @@ __global__ void k(float* x) {
             with self.assertRaises(ValueError):
                 scan_source_markers([bad_path])
 
+    def test_runtime_splice_rejects_sibling_sites(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sites, config = root / 'sites.json', root / 'config.json'
+            sites.write_text('{"kernel": "sibling", "sites": []}')
+            config.write_text(json.dumps({'sites': str(sites)}))
+            with (mock.patch('aiket.profile.optimize_standalone') as splice,
+                  self.assertRaisesRegex(ValueError, 'sibling.*target')):
+                execute_runtime_splice(root / 'orig.cubin', 'target', config, root / 'p.cubin', root / 'p.json')
+            splice.assert_not_called()
+
+    def test_conflicting_pin_preserves_existing_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'ranks').mkdir()
+            capture_files = [root / name for name in ('ranks/trace_r0.bin', 'trace.bin', 'launch.json', 'patched.json')]
+            for path in capture_files:
+                path.write_bytes(b'previous capture')
+            meta = root / 'incoming.json'
+            for kind in ('kernel', 'cubin'):
+                meta.write_text(json.dumps({'kernel': 'demo', 'warp_slab_bytes': 96, 'appended_param_ordinal': 1,
+                                            f'original_{kind}_sha256': 'ab' * 32}))
+                with (self.subTest(kind=kind),
+                      mock.patch.dict('os.environ', {f'AIKET_TARGET_{kind.upper()}_SHA256': 'cd' * 32}, clear=True),
+                      self.assertRaisesRegex(ValueError, f'Explicit {kind} SHA-256')):
+                    run_standalone_profile(root / 'p.cubin', meta, ['demo'], out_dir=root)
+                self.assertTrue(all(path.read_bytes() == b'previous capture' for path in capture_files))
+
     def test_runtime_auto_profile_contract_and_cli_validation(self) -> None:
         with self.assertRaises(SystemExit):
             _run_subcommand(['trace', '--out-dir', '/tmp/aiket_no_kernel', '--', 'echo', 'hi'])
@@ -398,17 +426,22 @@ __global__ void k(float* x) {
 
             with mock.patch('aiket.profile.build_injector_library', return_value=fake_so), \
                  mock.patch('aiket.profile.subprocess.run', side_effect=fake_run):
-                decoded = run_runtime_trace(
-                    'demo_kernel',
-                    ['echo', 'ok'],
-                    splice_config={'ranges': ['p=demo.cu:10-20'], 'capacity': 8},
-                    out_dir=out_dir,
-                    cache_dir=cache_dir,
-                    emit_pftrace=True,
-                )
+                for loading_env in ({}, {'CUDA_MODULE_LOADING': 'LAZY'}, {'CUDA_MODULE_LOADING': 'EAGER'}):
+                    with self.subTest(loading_env=loading_env), mock.patch.dict('os.environ', loading_env, clear=True):
+                        captured_env.clear()
+                        decoded = run_runtime_trace(
+                            'demo_kernel',
+                            ['echo', 'ok'],
+                            splice_config={'ranges': ['p=demo.cu:10-20'], 'capacity': 8},
+                            out_dir=out_dir,
+                            cache_dir=cache_dir,
+                            emit_pftrace=True,
+                            target_cubin_sha256='AB' * 32,
+                        )
+                        self.assertEqual(captured_env.get('CUDA_MODULE_LOADING'), loading_env.get('CUDA_MODULE_LOADING'))
 
             self.assertEqual(captured_env['AIKET_AUTO_SPLICE'], '1')
-            self.assertEqual(captured_env['CUDA_MODULE_LOADING'], 'EAGER')
+            self.assertEqual(captured_env['AIKET_TARGET_CUBIN_SHA256'], 'ab' * 32)
             self.assertEqual(captured_env['AIKET_TARGET_KERNEL'], 'demo_kernel')
             self.assertEqual(captured_env['AIKET_KERNEL_MATCH_SUBSTR'], '1')
             self.assertEqual(Path(captured_env['AIKET_CACHE_DIR']), (cache_dir / 'spliced').resolve())

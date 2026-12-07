@@ -29,7 +29,7 @@ include = ["aiket", "aiket.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-aiket = ["runtime/*.cpp", "include/*.cuh", "py.typed"]
+aiket = ["runtime/*.cpp", "runtime/*.h", "include/*.cuh", "py.typed"]
 
 [tool.setuptools.data-files]
 "include/aiket" = ["include/aiket/graph.hpp"]

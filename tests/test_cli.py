@@ -12,9 +12,35 @@ import unittest
 from unittest.mock import patch
 
 from aiket.__main__ import main
+from aiket.profile import run_standalone_profile
 
 
 class CliTests(unittest.TestCase):
+    def test_profile_selects_original_cubin_digest_from_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            meta = root / 'patched.json'
+            report = {'kernel': 'same_symbol', 'warp_slab_bytes': 96, 'appended_param_ordinal': 1}
+            source, kernel, pin = 'AB' * 32, 'CD' * 32, 'ef' * 32
+            for fields, pinned, expected_kernel, expected_source in (
+                ({}, None, None, None),
+                ({'original_cubin_sha256': source}, None, None, source.lower()),
+                ({'original_cubin_sha256': source, 'original_kernel_sha256': None}, None, None, source.lower()),
+                ({'original_cubin_sha256': source, 'original_kernel_sha256': kernel}, None, kernel.lower(), None),
+                ({'original_cubin_sha256': source, 'original_kernel_sha256': kernel}, pin, kernel.lower(), pin),
+            ):
+                inherited = {'AIKET_TARGET_CUBIN_SHA256': pinned} if pinned else {}
+                with self.subTest(fields=fields, pinned=pinned):
+                    meta.write_text(json.dumps({**report, **fields}))
+                    with (patch.dict('os.environ', inherited, clear=True),
+                          patch('aiket.profile.build_injector_library', return_value=root / 'inject.so'),
+                          patch('aiket.profile.subprocess.run', side_effect=subprocess.CalledProcessError(1, 'target')) as run,
+                          self.assertRaises(subprocess.CalledProcessError)):
+                        run_standalone_profile(root / 'patched.cubin', meta, ['target'], out_dir=root)
+                    env = run.call_args.kwargs['env']
+                    self.assertEqual(env.get('AIKET_TARGET_KERNEL_SHA256'), expected_kernel)
+                    self.assertEqual(env.get('AIKET_TARGET_CUBIN_SHA256'), expected_source)
+
     def test_root_help(self) -> None:
         for args in ([], ['--help'], ['-h']):
             with self.subTest(args=args):

@@ -1,6 +1,7 @@
 """CPU unit tests for standalone SM90 encoders, binary decoding, and SM-clock calibration."""
 from __future__ import annotations
 
+import hashlib
 import struct
 import unittest
 from typing import cast
@@ -74,8 +75,10 @@ class StandaloneTests(unittest.TestCase):
                              arch, 64, 0, 0, 64, len(sections), 1)
         image = Cubin(header, 'k', sections, 3, 4, 5, 2, 1, arch, register_count, param_base, 8, 0, changed=True)
         listing = '.text.k:\n' + '\n'.join(f'/*{16 * i:04x}*/ {asm} ;' for i, (asm, _) in enumerate(body))
-        candidate, report = splice_standalone_sm_clock(Cubin.parse(image.to_bytes(), 'k'), listing, sites,
+        original = Cubin.parse(image.to_bytes(), 'k')
+        candidate, report = splice_standalone_sm_clock(original, listing, sites,
                                                        window_shift=0, overflow_mode=overflow_mode)
+        self.assertEqual(report['original_cubin_sha256'], hashlib.sha256(original.original).hexdigest())
         emitted = Cubin.parse(candidate, 'k')
         self.assertEqual(emitted.register_count, register_count)
         self.assertEqual(report['window_shifted_sites'], 0)
@@ -93,6 +96,19 @@ class StandaloneTests(unittest.TestCase):
         self.assertIn('phase', cast(dict[str, object], report['span_profiles']))
         self.assertIn('1:2', cast(dict[str, object], report['span_profiles_by_site']))
         self.assertIn('2:exit', cast(dict[str, object], report['transition_profiles']))
+
+    def test_cross_module_digest_requires_covered_constant_banks(self) -> None:
+        # Real SM90 LDC.64 R24, c[0x4][RZ] from the CUTLASS BlockForEach kernel.
+        load = 0x000e2a0000000a0001000000ff187b82
+        exit_word = encode_exit(7, False, Control(stall=1, yield_flag=False))
+        for bank, guard, eligible in (('0x4', '', False), ('3', '', False), ('0x0', '', True),
+                                      ('0', '', True), ('0x4', '@!PT ', True)):
+            with self.subTest(bank=bank, guard=guard):
+                word = (load & ~(0x1f << 54)) | (int(bank, 0) << 54)
+                body = [(f'{guard}LDC.64 R24, c[{bank}][RZ]', word | (int(bool(guard)) << 15)),
+                        ('EXIT', exit_word)]
+                _, report = self.splice_kernel(90, body, [StandaloneSite(0, 'mark')], register_count=32)
+                self.assertEqual(report['original_kernel_sha256'] is not None, eligible)
 
     def test_disabled_branch_relocated_and_disabled_exit_has_no_anchor(self) -> None:
         ctrl = Control(stall=1, yield_flag=False)

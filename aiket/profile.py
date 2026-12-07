@@ -66,7 +66,7 @@ def build_injector_library(cache_dir: Path | None = None) -> Path:
         raise FileNotFoundError(f'Injector source missing: {source}')
     else:
         pass
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()[:12]
+    digest = hashlib.sha256(b''.join(path.read_bytes() for path in (source, *sorted(source.parent.glob('*.h'))))).hexdigest()[:12]
     target_dir = cache_dir if cache_dir is not None else Path.home() / '.cache' / 'aiket'
     target_dir.mkdir(parents=True, exist_ok=True)
     lib_path = target_dir / f'libaiket_inject_{digest}.so'
@@ -164,6 +164,29 @@ def run_standalone_profile(
     else:
         pass
     meta_obj = json.loads(meta.read_text())
+    env = dict(os.environ)
+    kernel_digest = meta_obj.get('original_kernel_sha256')
+    cubin_digest = meta_obj.get('original_cubin_sha256')
+    if ('original_kernel_sha256' in meta_obj and not kernel_digest and env.get('AIKET_TARGET_KERNEL_SHA256')):
+        raise ValueError('Explicit kernel SHA-256 conflicts with the ineligible kernel in the splice report')
+    if kernel_digest:
+        required = str(kernel_digest).lower()
+        if env.get('AIKET_TARGET_KERNEL_SHA256', required).lower() != required:
+            raise ValueError('Explicit kernel SHA-256 conflicts with the splice report')
+        else:
+            env['AIKET_TARGET_KERNEL_SHA256'] = required
+        if 'AIKET_TARGET_CUBIN_SHA256' in env:
+            env['AIKET_TARGET_CUBIN_SHA256'] = env['AIKET_TARGET_CUBIN_SHA256'].lower()
+        else:
+            pass
+    elif cubin_digest:
+        required = str(cubin_digest).lower()
+        if env.get('AIKET_TARGET_CUBIN_SHA256', required).lower() != required:
+            raise ValueError('Explicit cubin SHA-256 conflicts with the exact-module identity in the splice report')
+        else:
+            env['AIKET_TARGET_CUBIN_SHA256'] = required
+    else:
+        pass
     kernel = str(meta_obj['kernel'])
     slab_bytes = int(meta_obj['warp_slab_bytes'])
     orig_param_count = int(meta_obj['appended_param_ordinal'])
@@ -187,7 +210,6 @@ def run_standalone_profile(
             stale.unlink()
         else:
             pass
-    env = dict(os.environ)
     env['CUDA_INJECTION64_PATH'] = str(lib_path.resolve())
     env['AIKET_TARGET_KERNEL'] = kernel
     env['AIKET_PATCHED_CUBIN'] = str(cubin.resolve())
@@ -246,6 +268,9 @@ def execute_runtime_splice(
         tmp = Path(tmpdir)
         if sites_file is not None:
             sites_path = Path(str(sites_file))
+            plan_kernel = json.loads(sites_path.read_text()).get('kernel')
+            if plan_kernel != kernel:
+                raise ValueError(f'Sites plan kernel {plan_kernel!r} differs from launch symbol {kernel!r}')
         elif ranges or marks or syncs:
             plan = resolve_line_sites(
                 cubin, ranges=ranges, points=marks + syncs, payload_overrides=payloads, kernel=kernel
@@ -306,6 +331,7 @@ def run_runtime_trace(
     cache_dir: Path | None = None,
     emit_pftrace: bool = False,
     match_substr: bool = True,
+    target_cubin_sha256: str | None = None,
 ) -> dict[str, object]:
     """Run command with runtime CUPTI module interception + content-hashed auto-splice cache."""
     if not kernel:
@@ -346,10 +372,11 @@ def run_runtime_trace(
 
     env = dict(os.environ)
     env['CUDA_INJECTION64_PATH'] = str(lib_path.resolve())
-    # Ensure modules are materialized via CUPTI_CBID_RESOURCE_MODULE_LOADED
-    # before the first cuLaunchKernel CUPTI_API_ENTER callback (CUDA 12+ defaults to LAZY).
-    env['CUDA_MODULE_LOADING'] = 'EAGER'
     env['AIKET_AUTO_SPLICE'] = '1'
+    if target_cubin_sha256 is not None:
+        env['AIKET_TARGET_CUBIN_SHA256'] = target_cubin_sha256.lower()
+    else:
+        pass
     env['AIKET_TARGET_KERNEL'] = kernel
     env['AIKET_KERNEL_MATCH_SUBSTR'] = '1' if match_substr else '0'
     env['AIKET_SPLICE_PYTHON'] = sys.executable

@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+import hashlib
 import re
 import struct
 
@@ -1338,8 +1339,19 @@ def splice_standalone_sm_clock(
         raise ValueError('TMA byte overrides require an SM90 work profile')
     else:
         span_profiles, span_profiles_by_site = {}, {}
+    # Only banks whose contents are in the canonical ELF stream can match across modules.
+    bank_operand = re.compile(r'\bc(x?)\s*\[\s*([^\]]+?)\s*\]\s*\[', re.IGNORECASE)
+    allowed_bank = r'(?:0x)?0*(?:0|2)' if original.constant2_index() is not None else r'(?:0x)?0+'
+    covered = all(
+        not indirect and re.fullmatch(allowed_bank, bank, re.IGNORECASE)
+        for row in rows if row.predicate not in DISABLED_GUARDS
+        for indirect, bank in bank_operand.findall(row.text)
+    )
+    identity = original.kernel_identity_stream() if covered else None
     report: dict[str, object] = {
         'backend': 'standalone_sm_clock',
+        'original_kernel_sha256': hashlib.sha256(identity).hexdigest() if identity is not None else None,
+        'original_cubin_sha256': hashlib.sha256(original.original).hexdigest(),
         'arch': original.arch,
         'kernel': original.kernel,
         'original_slots': len(rows),

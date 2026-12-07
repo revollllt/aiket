@@ -13,7 +13,9 @@
  *      splices on cache miss via `python -m aiket _runtime_splice`, and swaps
  *      launches transparently for JIT frameworks (Triton, CuTe DSL, DeepGEMM).
  */
+#include "sha256.h"
 #include <cuda.h>
+#include "kernel_identity.h"
 #include <cupti.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -30,7 +32,10 @@
 #include <ctime>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
+#include <list>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -40,12 +45,98 @@
 namespace {
 
 struct CapturedCubin {
-    uint32_t module_id = 0;
+    std::string sha256;
+    std::unordered_map<std::string, std::string> kernel_digests;
     std::vector<uint8_t> bytes;
 };
 
-struct ContextState {
+// Module IDs belong to a context. Driver handles can be reused after unload.
+struct ModuleIdentities {
+    std::unordered_map<uint32_t, CapturedCubin> cubins;
+    std::unordered_map<CUmodule, uint32_t> modules;
+    std::unordered_map<CUfunction, std::optional<std::string>> matches;  // source digest, or a proven mismatch
+    std::unordered_map<CUfunction, CUmodule> function_modules;
+#if CUDA_VERSION >= 12000
+    std::unordered_map<CUlibrary, uint32_t> libraries;
+    std::unordered_map<CUfunction, CUlibrary> function_libraries;
+#endif
+};
+
+struct LoadEvent {
+    CUcontext context;
+    uint32_t id;
+};
+// Keep unload evidence only for driver calls in flight. All accesses use g_mutex.
+struct OwnerUnload {
+    CUcontext context;
+    std::optional<uint32_t> id;
+    CUmodule module;
+#if CUDA_VERSION >= 12000
+    CUlibrary library = nullptr;
+#endif
+    bool invalidates(CUcontext ctx, std::optional<uint32_t> image, CUmodule mod) const {
+#if CUDA_VERSION >= 12000
+        if (library) return false;  // Library handles are context independent.
+#endif
+        return context == ctx && ((!module && !id) || (id && id == image) || (module && module == mod));
+    }
+};
+
+struct PendingLoad;
+std::unordered_set<PendingLoad*> active_lookups;
+struct PendingLoad {
+    std::vector<OwnerUnload> unloads;
+    std::vector<LoadEvent> events;
+    PendingLoad() { active_lookups.insert(this); }
+    ~PendingLoad() { active_lookups.erase(this); }
+    PendingLoad(const PendingLoad&) = delete;
+    PendingLoad& operator=(const PendingLoad&) = delete;
+    bool invalidated(CUcontext ctx, std::optional<uint32_t> id, CUmodule module) const {
+        return std::any_of(unloads.begin(), unloads.end(), [&](const OwnerUnload& unload) {
+            return unload.invalidates(ctx, id, module);
+        });
+    }
+#if CUDA_VERSION >= 12000
+    bool library_unloaded(CUlibrary lib) const {
+        return lib && std::any_of(unloads.begin(), unloads.end(), [&](const OwnerUnload& unload) {
+            return unload.library == lib;
+        });
+    }
+#endif
+};
+thread_local std::list<PendingLoad> pending_loads;
+std::unordered_map<CUcontext, ModuleIdentities> g_identities;
+uint64_t g_owner_unloads = 0;  // A name lookup alone has no proven owner yet.
+void record_unload(OwnerUnload unload) {
+    ++g_owner_unloads;
+    for (auto* lookup : active_lookups) lookup->unloads.push_back(unload);
+}
+#if CUDA_VERSION >= 12000
+std::unordered_map<CUkernel, CUlibrary> g_kernel_libraries;
+#endif
+std::string g_target_cubin_sha256;
+std::string g_target_kernel_sha256;
+std::string g_locked_kernel_sha256;
+std::string g_locked_module_sha256;
+
+struct PatchedImage {
+    std::vector<uint8_t> bytes;
+    size_t slab_bytes = 544;
+    std::optional<size_t> param_count, param_offset;
+    std::string cache_base;
+    std::string verified_kernel_digest;
+};
+std::unordered_map<std::string, PatchedImage> g_patched_images;
+
+struct LoadedFunction {
     CUmodule module = nullptr;
+    CUfunction function = nullptr;
+};
+
+struct ContextState {
+    // The process locks one symbol and splice configuration; the source digest distinguishes artifacts.
+    std::unordered_map<std::string, LoadedFunction> functions;
+    const PatchedImage* active_image = nullptr;
     CUfunction patched_func = nullptr;
     CUdeviceptr trace_buf = 0;
     size_t trace_capacity = 0;
@@ -66,31 +157,23 @@ std::string g_target_kernel;
 bool g_match_substr = false;
 bool g_auto_splice = false;
 std::string g_locked_kernel;
-std::string g_cubin_path;
 std::string g_splice_python;
 std::string g_splice_config_path;
 std::string g_splice_config_text;
 std::string g_cache_dir;
 std::string g_patched_meta_out;
 std::string g_patched_cubin_out;
+std::string g_published_cache_base;
 std::string g_trace_out;
 std::string g_meta_out;
 std::string g_trace_dir;
-size_t g_slab_bytes = 544;
-size_t g_orig_param_count = 0;
-bool g_has_orig_param_count = false;
-size_t g_appended_param_offset = 0;
-bool g_has_appended_param_offset = false;
-std::vector<uint8_t> g_cubin_bytes;
-std::vector<CapturedCubin> g_captured_cubins;
 std::unordered_map<CUcontext, ContextState> g_contexts;
-std::unordered_set<CUfunction> g_known_target_funcs;
-std::unordered_set<CUfunction> g_known_other_funcs;
 CUpti_SubscriberHandle g_subscriber = nullptr;
 std::atomic<bool> g_initialized{false};
 bool g_debug = false;
 
 thread_local bool g_in_internal_call = false;
+thread_local bool g_materializing_owner = false;
 thread_local std::vector<void*> g_tl_params;
 thread_local CUdeviceptr g_tl_buf_ptr = 0;
 thread_local std::vector<uint8_t> g_tl_extra_buf;
@@ -227,27 +310,6 @@ std::string json_escape(const std::string& s) {
     return out;
 }
 
-bool buffer_contains_bytes(const uint8_t* haystack, size_t hlen,
-                           const uint8_t* needle, size_t nlen) {
-    if (nlen == 0 || hlen < nlen) {
-        return false;
-    }
-    const uint8_t* end = haystack + hlen;
-    return std::search(haystack, end, needle, needle + nlen) != end;
-}
-
-bool cubin_contains_symbol(const std::vector<uint8_t>& cubin, const std::string& sym) {
-    if (sym.empty() || cubin.size() < sym.size() + 2) {
-        return false;
-    }
-    std::vector<uint8_t> needle;
-    needle.reserve(sym.size() + 2);
-    needle.push_back(0);
-    needle.insert(needle.end(), sym.begin(), sym.end());
-    needle.push_back(0);
-    return buffer_contains_bytes(cubin.data(), cubin.size(), needle.data(), needle.size());
-}
-
 uint64_t fnv1a_64(const uint8_t* data, size_t len, uint64_t seed = 14695981039346656037ULL) {
     uint64_t h = seed;
     for (size_t i = 0; i < len; ++i) {
@@ -257,34 +319,39 @@ uint64_t fnv1a_64(const uint8_t* data, size_t len, uint64_t seed = 1469598103934
     return h;
 }
 
-std::string make_cache_key(const std::vector<uint8_t>& cubin, const std::string& kernel_name) {
-    uint64_t h1 = fnv1a_64(cubin.data(), cubin.size());
+std::string make_cache_key(const std::string& digest, const std::string& kernel_name) {
     // Python includes SHA-256 digests of explicit file inputs in the serialized config.
-    std::string cfg = "cluster-report-v2\n" + kernel_name + "\n" + g_splice_config_text;
+    std::string cfg = "kernel-identity-v1-bank-check\n" + kernel_name + "\n" + g_splice_config_text;
     uint64_t h2 = fnv1a_64(reinterpret_cast<const uint8_t*>(cfg.data()), cfg.size(),
                            0x9e3779b97f4a7c15ULL);
     std::ostringstream oss;
-    oss << std::hex << std::setfill('0') << std::setw(16) << h1 << std::setw(16) << h2;
+    oss << std::hex << std::setfill('0') << digest << "-" << std::setw(16) << h2;
     return oss.str();
 }
 
+size_t report_field(const std::string& text, const char* key) {
+    const std::string field = std::string("\"") + key + "\"";
+    int depth = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '{' || text[i] == '[') ++depth;
+        else if (text[i] == '}' || text[i] == ']') --depth;
+        else if (text[i] == '"') {
+            size_t start = i++;
+            while (i < text.size() && text[i] != '"') {
+                if (text[i] == '\\') ++i;
+                ++i;
+            }
+            if (depth != 1 || text.compare(start, i - start + 1, field) != 0) continue;
+            size_t colon = text.find_first_not_of(" \t\r\n", i + 1);
+            if (colon != std::string::npos && text[colon] == ':')
+                return text.find_first_not_of(" \t\r\n", colon + 1);
+        }
+    }
+    return std::string::npos;
+}
+
 bool extract_json_uint64(const std::string& text, const char* key, size_t& out) {
-    std::string quoted = std::string("\"") + key + "\"";
-    size_t pos = text.find(quoted);
-    if (pos == std::string::npos) {
-        return false;
-    }
-    pos += quoted.size();
-    while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos]))) {
-        ++pos;
-    }
-    if (pos >= text.size() || text[pos] != ':') {
-        return false;
-    }
-    ++pos;
-    while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos]))) {
-        ++pos;
-    }
+    size_t pos = report_field(text, key);
     if (pos >= text.size() || !std::isdigit(static_cast<unsigned char>(text[pos]))) {
         return false;
     }
@@ -347,9 +414,16 @@ bool run_runtime_splice_helper(const std::string& orig_cubin_path,
     return true;
 }
 
-bool load_spliced_metadata_locked(const std::string& meta_path) {
+bool load_spliced_metadata_locked(const std::string& meta_path, const std::string& exact_kernel_name, PatchedImage& image) {
     std::string text;
     if (!read_file_text(meta_path, text)) {
+        return false;
+    }
+    size_t symbol = report_field(text, "kernel");
+    const std::string expected = "\"" + json_escape(exact_kernel_name) + "\"";
+    if (symbol == std::string::npos || text.compare(symbol, expected.size(), expected) != 0) {
+        std::fprintf(stderr, "[aiket_inject] splice report %s does not name launch symbol %s\n",
+                     meta_path.c_str(), exact_kernel_name.c_str());
         return false;
     }
     size_t slab = 0;
@@ -359,44 +433,40 @@ bool load_spliced_metadata_locked(const std::string& meta_path) {
         std::fprintf(stderr, "[aiket_inject] invalid spliced metadata JSON: %s\n", meta_path.c_str());
         return false;
     }
-    g_slab_bytes = slab;
-    g_orig_param_count = ordinal;
-    g_has_orig_param_count = true;
+    // Python publishes a null digest when the disassembly uses an external bank.
+    size_t value = report_field(text, "original_kernel_sha256");
+    if (value == std::string::npos) return false;
+    if (text[value] == '"') {
+        size_t end = text.find('"', value + 1);
+        if (end == std::string::npos || end - value != 65) return false;
+        image.verified_kernel_digest = text.substr(value + 1, 64);
+    } else if (text.compare(value, 4, "null") == 0) {
+        image.verified_kernel_digest.clear();
+    } else {
+        return false;
+    }
+    image.slab_bytes = slab;
+    image.param_count = ordinal;
     size_t param_off = 0;
     if (extract_json_uint64(text, "appended_param_offset", param_off)) {
-        g_appended_param_offset = param_off;
-        g_has_appended_param_offset = true;
+        image.param_offset = param_off;
     }
     return true;
 }
 
-bool ensure_auto_spliced_cubin_locked(const std::string& exact_kernel_name) {
-    if (!g_cubin_bytes.empty()) {
-        return true;
-    }
-    const CapturedCubin* matched = nullptr;
-    for (auto it = g_captured_cubins.rbegin(); it != g_captured_cubins.rend(); ++it) {
-        if (cubin_contains_symbol(it->bytes, exact_kernel_name)) {
-            matched = &(*it);
-            break;
-        }
-    }
-    if (matched == nullptr) {
-        std::fprintf(stderr, "[aiket_inject] no captured cubin contains symbol %s (captured=%zu)\n",
-                     exact_kernel_name.c_str(), g_captured_cubins.size());
-        return false;
-    }
-    std::string key = make_cache_key(matched->bytes, exact_kernel_name);
+bool ensure_auto_spliced_cubin_locked(const std::string& exact_kernel_name, const CapturedCubin& original) {
+    std::string key = make_cache_key(original.sha256, exact_kernel_name);
     std::string cached_cubin = g_cache_dir + "/" + key + ".cubin";
     std::string cached_meta = g_cache_dir + "/" + key + ".json";
-    bool cache_hit = read_file_bytes(cached_cubin, g_cubin_bytes) && load_spliced_metadata_locked(cached_meta);
+    PatchedImage image;
+    bool cache_hit = read_file_bytes(cached_cubin, image.bytes) && load_spliced_metadata_locked(cached_meta, exact_kernel_name, image);
     if (!cache_hit) {
-        g_cubin_bytes.clear();
+        image.bytes.clear();
         std::string pid_tag = std::to_string(static_cast<long>(getpid()));
         std::string orig_tmp = g_cache_dir + "/" + key + ".orig." + pid_tag + ".cubin";
         std::string cubin_tmp = g_cache_dir + "/" + key + ".cubin.tmp." + pid_tag;
         std::string meta_tmp = g_cache_dir + "/" + key + ".json.tmp." + pid_tag;
-        if (!write_file_bytes(orig_tmp, matched->bytes.data(), matched->bytes.size())) {
+        if (!write_file_bytes(orig_tmp, original.bytes.data(), original.bytes.size())) {
             std::fprintf(stderr, "[aiket_inject] failed to stage captured cubin at %s\n", orig_tmp.c_str());
             return false;
         }
@@ -412,7 +482,7 @@ bool ensure_auto_spliced_cubin_locked(const std::string& exact_kernel_name) {
             std::fprintf(stderr, "[aiket_inject] failed to commit cached spliced cubin\n");
             return false;
         }
-        if (!read_file_bytes(cached_cubin, g_cubin_bytes) || !load_spliced_metadata_locked(cached_meta)) {
+        if (!read_file_bytes(cached_cubin, image.bytes) || !load_spliced_metadata_locked(cached_meta, exact_kernel_name, image)) {
             std::fprintf(stderr, "[aiket_inject] failed to load newly spliced cubin/meta\n");
             return false;
         }
@@ -422,78 +492,151 @@ bool ensure_auto_spliced_cubin_locked(const std::string& exact_kernel_name) {
     } else if (g_debug) {
         std::fprintf(stderr, "[aiket_inject] runtime splice HIT %s\n", cached_cubin.c_str());
     }
-    g_cubin_path = cached_cubin;
-    if (!g_patched_meta_out.empty()) {
-        copy_file_exact(cached_meta, g_patched_meta_out);
-    }
-    if (!g_patched_cubin_out.empty()) {
-        copy_file_exact(cached_cubin, g_patched_cubin_out);
-    }
+    image.cache_base = g_cache_dir + "/" + key;
+    g_patched_images.emplace(original.sha256, std::move(image));
     return true;
 }
 
-bool name_matches_target_locked(const std::string& candidate) {
-    if (!g_locked_kernel.empty()) {
-        return candidate == g_locked_kernel;
-    }
-    if (g_target_kernel.empty()) {
-        return false;
-    }
-    if (candidate == g_target_kernel) {
-        g_locked_kernel = candidate;
-        return true;
-    }
-    if (g_match_substr && candidate.find(g_target_kernel) != std::string::npos) {
-        g_locked_kernel = candidate;
-        return true;
-    }
-    return false;
-}
-
-bool is_target_function(CUfunction func, const char* symbol_name, std::string& out_exact_name) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (symbol_name != nullptr && name_matches_target_locked(symbol_name)) {
-        out_exact_name = g_locked_kernel;
-        if (func != nullptr) {
-            g_known_target_funcs.insert(func);
+// The caller holds g_mutex. Only an observed owner can authorize a digest match.
+std::optional<uint32_t> resolve_owning_cubin(CUcontext ctx, CUfunction func, std::unique_lock<std::mutex>& lock) {
+    PendingLoad lookup;
+    CUmodule queried_module = nullptr;
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        const auto& state = g_identities.at(ctx);
+        auto owner = state.function_modules.find(func);
+        CUmodule module = owner == state.function_modules.end() ? queried_module : owner->second;
+        auto image = state.modules.find(module);
+        if (image != state.modules.end()) {
+            if (lookup.invalidated(ctx, image->second, module)) return std::nullopt;
+            return image->second;
         }
-        return true;
+#if CUDA_VERSION >= 12000
+        // The runtime may launch a context-independent CUkernel cast to CUfunction.
+        auto kernel = g_kernel_libraries.find(reinterpret_cast<CUkernel>(func));
+        const bool direct_kernel = kernel != g_kernel_libraries.end();
+        auto function = state.function_libraries.find(func);
+        CUlibrary library = direct_kernel ? kernel->second :
+                            function != state.function_libraries.end() ? function->second : nullptr;
+        auto materialized = state.libraries.find(library);
+        if (materialized != state.libraries.end()) {
+            if (lookup.invalidated(ctx, materialized->second, module) || lookup.library_unloaded(library))
+                return std::nullopt;
+            return materialized->second;
+        }
+#endif
+        if (attempt != 0) return std::nullopt;
+        CUresult status;
+#if CUDA_VERSION >= 12000
+        if (library) {
+            // Allow lookup/resource callbacks to acquire g_mutex and establish ownership on EXIT.
+            lock.unlock();
+            g_materializing_owner = true;
+            CUfunction resolved = nullptr;
+            CUmodule library_module = nullptr;
+            status = direct_kernel ? cuKernelGetFunction(&resolved, reinterpret_cast<CUkernel>(func)) :
+                                     cuLibraryGetModule(&library_module, library);
+            g_materializing_owner = false;
+            lock.lock();
+        } else
+#endif
+        {
+            if (module) return std::nullopt;
+            lock.unlock();
+            g_in_internal_call = true;
+            status = cuFuncGetModule(&queried_module, func);
+            g_in_internal_call = false;
+            lock.lock();
+        }
+        if (status != CUDA_SUCCESS || lookup.invalidated(ctx, std::nullopt, queried_module)) return std::nullopt;
+#if CUDA_VERSION >= 12000
+        if (lookup.library_unloaded(library)) return std::nullopt;
+#endif
     }
-    if (func == nullptr) {
-        return false;
-    }
-    if (g_known_target_funcs.count(func) > 0) {
-        out_exact_name = g_locked_kernel;
-        return true;
-    }
-    if (g_known_other_funcs.count(func) > 0) {
-        return false;
-    }
-    const char* name = nullptr;
-    CUresult st = cuFuncGetName(&name, func);
-    if (g_debug) {
-        std::fprintf(stderr, "[aiket_inject] check func=%p sym=%s st=%d name=%s target=%s\n",
-                     static_cast<void*>(func), symbol_name != nullptr ? symbol_name : "<null>",
-                     static_cast<int>(st), name != nullptr ? name : "<null>", g_target_kernel.c_str());
-    }
-    if (st == CUDA_SUCCESS && name != nullptr && name_matches_target_locked(name)) {
-        g_known_target_funcs.insert(func);
-        out_exact_name = g_locked_kernel;
-        return true;
-    }
-    if (st == CUDA_SUCCESS && name != nullptr && g_match_substr && !g_locked_kernel.empty() &&
-        std::string(name).find(g_target_kernel) != std::string::npos) {
-        std::fprintf(stderr,
-                     "[aiket_inject] note: skipping additional substring match %s (already locked to %s)\n",
-                     name, g_locked_kernel.c_str());
-    }
-    g_known_other_funcs.insert(func);
-    return false;
+    return std::nullopt;
 }
 
-size_t count_func_params(CUfunction func) {
-    if (g_has_orig_param_count) {
-        return g_orig_param_count;
+bool is_target_function(CUcontext ctx, CUfunction func, const char* symbol_name, std::string& exact_name,
+                        std::string& source_digest) {
+    if (!func || g_materializing_owner) return false;
+    const bool track_identity = g_auto_splice || !g_target_cubin_sha256.empty() || !g_target_kernel_sha256.empty();
+    std::unique_lock<std::mutex> lock(g_mutex);
+    if (track_identity) {
+        auto& identity = g_identities[ctx];
+        auto known = identity.matches.find(func);
+        if (known != identity.matches.end()) {
+            exact_name = g_locked_kernel;
+            if (!known->second) return false;
+            source_digest = *known->second;
+            return true;
+        }
+    }
+    const char* name = symbol_name;
+    if (!name) {
+        const auto unloads = g_owner_unloads;
+        lock.unlock();
+        g_in_internal_call = true;
+        CUresult status = cuFuncGetName(&name, func);
+        g_in_internal_call = false;
+        lock.lock();
+        if (status != CUDA_SUCCESS || !name || unloads != g_owner_unloads) {
+            if (g_debug) std::fprintf(stderr, "[aiket_inject] unresolved function name (%d); skipping launch\n", int(status));
+            return false;
+        }
+    }
+    exact_name = name;
+    if (exact_name != g_target_kernel && !(g_match_substr && exact_name.find(g_target_kernel) != std::string::npos)) {
+        return false;
+    }
+    if (!g_locked_kernel.empty() && exact_name != g_locked_kernel) {
+        return false;
+    }
+    if (!track_identity) {
+        g_locked_kernel = exact_name;
+        return true;
+    }
+    auto id = resolve_owning_cubin(ctx, func, lock);
+    if (!g_locked_kernel.empty() && exact_name != g_locked_kernel) return false;
+    auto context = g_identities.find(ctx);
+    if (!id || context == g_identities.end() || !context->second.cubins.count(*id) ||
+        !context->second.cubins.at(*id).kernel_digests.count(exact_name)) {
+        std::fprintf(stderr, "[aiket_inject] unresolved owning cubin for %s in context %p; skipping launch\n",
+                     exact_name.c_str(), static_cast<void*>(ctx));
+        return false;
+    }
+    auto& identity = context->second;
+    const auto& image = identity.cubins.at(*id);
+    const auto& kernel_digest = image.kernel_digests.at(exact_name);
+    if ((!g_target_cubin_sha256.empty() && g_target_cubin_sha256 != image.sha256) ||
+        (!g_target_kernel_sha256.empty() && g_target_kernel_sha256 != kernel_digest) ||
+        (!g_locked_module_sha256.empty() && g_locked_module_sha256 != image.sha256) ||
+        (!g_locked_kernel_sha256.empty() && g_locked_kernel_sha256 != kernel_digest)) {
+        identity.matches[func] = std::nullopt;
+        if (g_debug) std::fprintf(stderr, "[aiket_inject] skipping %s cubin %s kernel %s (identity mismatch)\n",
+                                  exact_name.c_str(), image.sha256.c_str(), kernel_digest.c_str());
+        return false;
+    }
+    if (g_auto_splice) {
+        source_digest = image.sha256;
+        if (!g_patched_images.count(source_digest) && !ensure_auto_spliced_cubin_locked(exact_name, image))
+            return false;
+        const auto& verified = g_patched_images.at(source_digest).verified_kernel_digest;
+        if ((!verified.empty() && verified != kernel_digest) ||
+            (verified.empty() && (!g_target_kernel_sha256.empty() || !g_locked_kernel_sha256.empty()))) {
+            std::fprintf(stderr, "[aiket_inject] splice report cannot verify kernel identity for %s\n", exact_name.c_str());
+            identity.matches[func] = std::nullopt;
+            return false;
+        }
+        if (verified.empty()) g_locked_module_sha256 = source_digest;
+        else g_locked_kernel_sha256 = verified;
+    }
+    g_locked_kernel = exact_name;
+    identity.matches[func] = source_digest;
+    return true;
+}
+
+size_t count_func_params(CUfunction func, const PatchedImage& image) {
+    if (image.param_count) {
+        return *image.param_count;
     }
     size_t idx = 0;
     while (idx < 256) {
@@ -530,19 +673,16 @@ void copy_func_attributes(CUfunction src, CUfunction dst, unsigned int shared_me
     }
 }
 
-bool rewrite_launch_arguments(CUfunction orig_func, ContextState* state, void** orig_kernel_params,
+bool rewrite_launch_arguments(CUfunction orig_func, ContextState* state, const PatchedImage& image, void** orig_kernel_params,
                               void** orig_extra, void*** out_kernel_params, void*** out_extra);
 
 ContextState* ensure_patched_context(CUcontext ctx, CUfunction orig_func,
-                                     const std::string& exact_kernel_name,
+                                     const std::string& exact_kernel_name, const std::string& source_digest,
                                      unsigned int shared_mem_bytes,
                                      uint32_t gx, uint32_t gy, uint32_t gz,
                                      uint32_t bx, uint32_t by, uint32_t bz,
                                      size_t& out_trace_bytes, void**& kernel_params, void**& extra,
                                      bool is_direct_launch, const CUlaunchConfig* config = nullptr) {
-    if (g_auto_splice && !ensure_auto_spliced_cubin_locked(exact_kernel_name)) {
-        return nullptr;
-    }
     ContextState& state = g_contexts[ctx];
     if (state.device_ordinal < 0) {
         CUdevice dev = 0;
@@ -551,16 +691,21 @@ ContextState* ensure_patched_context(CUcontext ctx, CUfunction orig_func,
             state.device_uuid = format_device_uuid(dev);
         }
     }
-    if (state.patched_func == nullptr) {
-        if (cuModuleLoadData(&state.module, g_cubin_bytes.data()) != CUDA_SUCCESS) {
-            std::fprintf(stderr, "[aiket_inject] cuModuleLoadData failed for %s\n", g_cubin_path.c_str());
+    const auto& image = g_patched_images.at(source_digest);
+    auto& loaded = state.functions[source_digest];
+    if (!loaded.function) {
+        if (cuModuleLoadData(&loaded.module, image.bytes.data()) != CUDA_SUCCESS) {
+            std::fprintf(stderr, "[aiket_inject] cuModuleLoadData failed for %s\n", exact_kernel_name.c_str());
             return nullptr;
         }
-        if (cuModuleGetFunction(&state.patched_func, state.module, exact_kernel_name.c_str()) != CUDA_SUCCESS) {
+        if (cuModuleGetFunction(&loaded.function, loaded.module, exact_kernel_name.c_str()) != CUDA_SUCCESS) {
             std::fprintf(stderr, "[aiket_inject] cuModuleGetFunction failed for %s\n", exact_kernel_name.c_str());
+            cuModuleUnload(loaded.module);
+            loaded = {};
             return nullptr;
         }
     }
+    state.patched_func = loaded.function;
     copy_func_attributes(orig_func, state.patched_func, shared_mem_bytes);
 
     std::array<unsigned int, 3> cluster{};
@@ -610,7 +755,7 @@ ContextState* ensure_patched_context(CUcontext ctx, CUfunction orig_func,
     uint64_t threads_per_cta = static_cast<uint64_t>(bx) * by * bz;
     uint64_t warps_per_cta = (threads_per_cta + 31ULL) / 32ULL;
     uint64_t total_warps = static_cast<uint64_t>(gx) * gy * gz * warps_per_cta;
-    size_t needed = static_cast<size_t>(total_warps * g_slab_bytes);
+    size_t needed = static_cast<size_t>(total_warps * image.slab_bytes);
     if (needed == 0) {
         return nullptr;
     }
@@ -628,13 +773,14 @@ ContextState* ensure_patched_context(CUcontext ctx, CUfunction orig_func,
         }
         state.trace_capacity = needed;
     }
-    if (!rewrite_launch_arguments(orig_func, &state, kernel_params, extra, &kernel_params, &extra)) {
+    if (!rewrite_launch_arguments(orig_func, &state, image, kernel_params, extra, &kernel_params, &extra)) {
         return nullptr;
     } else if (is_direct_launch && cluster == std::array<unsigned int, 3>{}) {
         state.cluster = {1, 1, 1};
     } else {
         state.cluster = cluster;
     }
+    state.active_image = &image;
     state.last_trace_bytes = needed;
     state.grid[0] = gx;
     state.grid[1] = gy;
@@ -650,10 +796,10 @@ ContextState* ensure_patched_context(CUcontext ctx, CUfunction orig_func,
     return &state;
 }
 
-bool rewrite_launch_arguments(CUfunction orig_func, ContextState* state,
+bool rewrite_launch_arguments(CUfunction orig_func, ContextState* state, const PatchedImage& image,
                               void** orig_kernel_params, void** orig_extra,
                               void*** out_kernel_params, void*** out_extra) {
-    size_t orig_n = count_func_params(orig_func);
+    size_t orig_n = count_func_params(orig_func, image);
     if (orig_kernel_params != nullptr) {
         g_tl_buf_ptr = state->trace_buf;
         g_tl_params.resize(orig_n + 1);
@@ -703,8 +849,8 @@ bool rewrite_launch_arguments(CUfunction orig_func, ContextState* state,
         if (cuFuncGetParamInfo(state->patched_func, orig_n, &param_off, &param_sz) == CUDA_SUCCESS &&
             param_sz == sizeof(CUdeviceptr)) {
             appended_offset = param_off;
-        } else if (g_has_appended_param_offset) {
-            appended_offset = g_appended_param_offset;
+        } else if (image.param_offset) {
+            appended_offset = *image.param_offset;
         } else {
             appended_offset = (orig_size + 7ULL) & ~7ULL;
         }
@@ -754,12 +900,21 @@ void flush_context_locked(ContextState& state) {
     long pid_val = static_cast<long>(getpid());
     std::string host_name = current_hostname();
 
+    const auto& image = *state.active_image;
+    if (g_auto_splice && g_published_cache_base != image.cache_base) {
+        if ((!g_patched_meta_out.empty() && !copy_file_exact(image.cache_base + ".json", g_patched_meta_out)) ||
+            (!g_patched_cubin_out.empty() && !copy_file_exact(image.cache_base + ".cubin", g_patched_cubin_out))) {
+            std::fprintf(stderr, "[aiket_inject] failed to publish cached cubin/metadata for %s\n", resolved.c_str());
+            return;
+        }
+        g_published_cache_base = image.cache_base;
+    }
     std::ostringstream meta_ss;
     meta_ss << "{\n"
             << "  \"kernel\": \"" << json_escape(resolved) << "\",\n"
             << "  \"grid\": [" << state.grid[0] << ", " << state.grid[1] << ", " << state.grid[2] << "],\n"
             << "  \"block\": [" << state.block[0] << ", " << state.block[1] << ", " << state.block[2] << "],\n"
-            << "  \"slab_bytes\": " << g_slab_bytes << ",\n"
+            << "  \"slab_bytes\": " << image.slab_bytes << ",\n"
             << "  \"trace_bytes\": " << state.last_trace_bytes << ",\n"
             << "  \"launch_count\": " << state.launch_count << ",\n"
             << "  \"pid\": " << pid_val << ",\n"
@@ -819,40 +974,228 @@ void flush_context_locked(ContextState& state) {
     state.dirty = false;
 }
 
+template<typename Map, typename Value>
+void erase_value(Map& map, Value value) {
+    for (auto it = map.begin(); it != map.end();) {
+        if (it->second == value) it = map.erase(it);
+        else ++it;
+    }
+}
+
+void forget_cubin(CUcontext ctx, ModuleIdentities& state, uint32_t id) {
+    record_unload({ctx, id, nullptr});
+    state.cubins.erase(id);
+    for (auto it = state.modules.begin(); it != state.modules.end();) {
+        if (it->second == id) {
+            record_unload({ctx, id, it->first});
+            erase_value(state.function_modules, it->first);
+            it = state.modules.erase(it);
+        } else {
+            ++it;
+        }
+    }
+#if CUDA_VERSION >= 12000
+    for (auto it = state.libraries.begin(); it != state.libraries.end();) {
+        if (it->second == id) {
+            erase_value(state.function_libraries, it->first);
+            it = state.libraries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+#endif
+    state.matches.clear();
+}
+
+constexpr CUpti_CallbackId load_callbacks[] = {
+    CUPTI_DRIVER_TRACE_CBID_cuModuleLoad, CUPTI_DRIVER_TRACE_CBID_cuModuleLoadData,
+    CUPTI_DRIVER_TRACE_CBID_cuModuleLoadDataEx, CUPTI_DRIVER_TRACE_CBID_cuModuleLoadFatBinary,
+    CUPTI_DRIVER_TRACE_CBID_cuModuleGetFunction,
+#if CUDA_VERSION >= 12040
+    CUPTI_DRIVER_TRACE_CBID_cuModuleGetFunctionCount, CUPTI_DRIVER_TRACE_CBID_cuModuleEnumerateFunctions,
+    CUPTI_DRIVER_TRACE_CBID_cuLibraryGetKernelCount, CUPTI_DRIVER_TRACE_CBID_cuLibraryEnumerateKernels,
+#endif
+#if CUDA_VERSION >= 12000
+    CUPTI_DRIVER_TRACE_CBID_cuLibraryLoadData, CUPTI_DRIVER_TRACE_CBID_cuLibraryLoadFromFile,
+    CUPTI_DRIVER_TRACE_CBID_cuLibraryGetModule, CUPTI_DRIVER_TRACE_CBID_cuLibraryGetKernel,
+    CUPTI_DRIVER_TRACE_CBID_cuKernelGetFunction,
+#endif
+};
+
+void record_load(CUpti_CallbackId cbid, const CUpti_CallbackData& cb) {
+    if (cb.callbackSite == CUPTI_API_ENTER) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        pending_loads.emplace_back();
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    // Move the stable list node out of the thread-local stack; unregister it before unlocking.
+    std::list<PendingLoad> completed;
+    completed.splice(completed.end(), pending_loads, std::prev(pending_loads.end()));
+    const auto& frame = completed.front();
+    if (*static_cast<const CUresult*>(cb.functionReturnValue) != CUDA_SUCCESS) return;
+    const void* params = cb.functionParams;
+    const auto& events = frame.events;
+    CUfunction const* functions = nullptr;
+    unsigned function_count = 0;
+    CUmodule module = nullptr;
+#if CUDA_VERSION >= 12000
+    CUlibrary library = nullptr;
+    CUkernel const* kernels = nullptr;
+    unsigned kernel_count = 0;
+#endif
+    switch (cbid) {
+        case CUPTI_DRIVER_TRACE_CBID_cuModuleLoad: module = *static_cast<const cuModuleLoad_params*>(params)->module; break;
+        case CUPTI_DRIVER_TRACE_CBID_cuModuleLoadData: module = *static_cast<const cuModuleLoadData_params*>(params)->module; break;
+        case CUPTI_DRIVER_TRACE_CBID_cuModuleLoadDataEx: module = *static_cast<const cuModuleLoadDataEx_params*>(params)->module; break;
+        case CUPTI_DRIVER_TRACE_CBID_cuModuleLoadFatBinary: module = *static_cast<const cuModuleLoadFatBinary_params*>(params)->module; break;
+        case CUPTI_DRIVER_TRACE_CBID_cuModuleGetFunction: {
+            const auto& p = *static_cast<const cuModuleGetFunction_params*>(params);
+            module = p.hmod;
+            functions = p.hfunc;
+            function_count = 1;
+            break;
+        }
+#if CUDA_VERSION >= 12040
+        case CUPTI_DRIVER_TRACE_CBID_cuModuleGetFunctionCount: module = static_cast<const cuModuleGetFunctionCount_params*>(params)->mod; break;
+        case CUPTI_DRIVER_TRACE_CBID_cuModuleEnumerateFunctions: {
+            const auto& p = *static_cast<const cuModuleEnumerateFunctions_params*>(params);
+            module = p.mod;
+            functions = p.functions;
+            function_count = p.numFunctions;
+            break;
+        }
+        case CUPTI_DRIVER_TRACE_CBID_cuLibraryGetKernelCount: library = static_cast<const cuLibraryGetKernelCount_params*>(params)->lib; break;
+        case CUPTI_DRIVER_TRACE_CBID_cuLibraryEnumerateKernels: {
+            const auto& p = *static_cast<const cuLibraryEnumerateKernels_params*>(params);
+            library = p.lib;
+            kernels = p.kernels;
+            kernel_count = p.numKernels;
+            break;
+        }
+#endif
+#if CUDA_VERSION >= 12000
+        case CUPTI_DRIVER_TRACE_CBID_cuLibraryLoadData: library = *static_cast<const cuLibraryLoadData_params*>(params)->library; break;
+        case CUPTI_DRIVER_TRACE_CBID_cuLibraryLoadFromFile: library = *static_cast<const cuLibraryLoadFromFile_params*>(params)->library; break;
+        case CUPTI_DRIVER_TRACE_CBID_cuLibraryGetModule: {
+            const auto& p = *static_cast<const cuLibraryGetModule_params*>(params);
+            library = p.library;
+            module = *p.pMod;
+            break;
+        }
+        case CUPTI_DRIVER_TRACE_CBID_cuLibraryGetKernel: {
+            const auto& p = *static_cast<const cuLibraryGetKernel_params*>(params);
+            library = p.library;
+            kernels = p.pKernel;
+            kernel_count = 1;
+            break;
+        }
+        case CUPTI_DRIVER_TRACE_CBID_cuKernelGetFunction: {
+            const auto& p = *static_cast<const cuKernelGetFunction_params*>(params);
+            auto owner = g_kernel_libraries.find(p.kernel);
+            if (owner == g_kernel_libraries.end()) return;
+            library = owner->second;
+            functions = p.pFunc;
+            function_count = 1;
+            break;
+        }
+#endif
+        default: return;
+    }
+    if (frame.invalidated(cb.context, std::nullopt, module)) return;
+#if CUDA_VERSION >= 12000
+    if (frame.library_unloaded(library)) return;
+#endif
+    for (const auto& event : events) {
+        if (event.context == cb.context && frame.invalidated(event.context, event.id, module)) return;
+    }
+    for (unsigned i = 0; i < function_count; ++i) {
+        if (!functions[i]) continue;
+        if (module) g_identities[cb.context].function_modules[functions[i]] = module;
+#if CUDA_VERSION >= 12000
+        else g_identities[cb.context].function_libraries[functions[i]] = library;
+#endif
+    }
+#if CUDA_VERSION >= 12000
+    for (unsigned i = 0; i < kernel_count; ++i) {
+        if (kernels[i]) g_kernel_libraries[kernels[i]] = library;
+    }
+#endif
+    std::unordered_map<CUcontext, unsigned> counts;
+    for (const auto& event : events) ++counts[event.context];
+    for (const auto& event : events) {
+        if (counts[event.context] != 1 || frame.invalidated(event.context, event.id, module)) continue;
+        auto& state = g_identities[event.context];
+#if CUDA_VERSION >= 12000
+        if (library) state.libraries[library] = event.id;
+#endif
+        if (module && (event.context == cb.context || (!cb.context && events.size() == 1))) {
+            state.modules[module] = event.id;
+        }
+    }
+#if CUDA_VERSION >= 12000
+    if (library && module && counts[cb.context] <= 1) {
+        auto& state = g_identities[cb.context];
+        auto image = state.libraries.find(library);
+        if (image != state.libraries.end()) state.modules[module] = image->second;
+    }
+#endif
+}
+
+void record_resource(CUpti_CallbackId cbid, const CUpti_ResourceData& res) {
+    if (cbid == CUPTI_CBID_RESOURCE_CONTEXT_DESTROY_STARTING) {
+        // Covers explicit destroy and actual primary-context release/reset, even from another current context.
+        std::lock_guard<std::mutex> lock(g_mutex);
+        record_unload({res.context, std::nullopt, nullptr});
+        g_identities.erase(res.context);
+        g_contexts.erase(res.context);
+        return;
+    }
+    const auto& mod = *static_cast<const CUpti_ModuleResourceData*>(res.resourceDescriptor);
+    if (cbid == CUPTI_CBID_RESOURCE_MODULE_UNLOAD_STARTING) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto ctx = g_identities.find(res.context);
+        if (ctx != g_identities.end()) {
+            forget_cubin(res.context, ctx->second, mod.moduleId);
+        } else {
+            record_unload({res.context, mod.moduleId, nullptr});
+        }
+        return;
+    }
+    if (!pending_loads.empty()) pending_loads.back().events.push_back({res.context, mod.moduleId});
+    const auto* bytes = reinterpret_cast<const uint8_t*>(mod.pCubin);
+    if (!bytes) return;
+    CapturedCubin image;
+    try {
+        aiket::CubinView elf({reinterpret_cast<const char*>(bytes), mod.cubinSize});
+        for (const auto& name : elf.target_symbols(g_target_kernel, g_match_substr)) {
+            std::string digest;
+            if (g_auto_splice || !g_target_kernel_sha256.empty()) {
+                auto stream = elf.kernel_identity_stream(name);
+                if (stream) digest = aiket::sha256(reinterpret_cast<const uint8_t*>(stream->data()), stream->size());
+            }
+            image.kernel_digests.emplace(name, std::move(digest));
+        }
+    } catch (const std::out_of_range&) {
+        std::fprintf(stderr, "[aiket_inject] malformed module ELF (id %u); skipping identity\n", mod.moduleId);
+        return;
+    }
+    if (image.kernel_digests.empty()) return;
+    image.sha256 = aiket::sha256(bytes, mod.cubinSize);
+    if (g_auto_splice) image.bytes.assign(bytes, bytes + mod.cubinSize);
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!pending_loads.empty() && pending_loads.back().invalidated(res.context, mod.moduleId, nullptr)) return;
+    g_identities[res.context].cubins[mod.moduleId] = std::move(image);
+}
+
 void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
                              CUpti_CallbackId cbid, const void* cbdata_raw) {
     if (g_in_internal_call) {
         return;
     }
 
-    if (domain == CUPTI_CB_DOMAIN_RESOURCE && cbid == CUPTI_CBID_RESOURCE_MODULE_LOADED) {
-        if (!g_auto_splice || cbdata_raw == nullptr) {
-            return;
-        }
-        const auto* res = static_cast<const CUpti_ResourceData*>(cbdata_raw);
-        const auto* mod = static_cast<const CUpti_ModuleResourceData*>(res->resourceDescriptor);
-        if (mod == nullptr || mod->pCubin == nullptr || mod->cubinSize < 64) {
-            return;
-        }
-        const auto* raw = reinterpret_cast<const uint8_t*>(mod->pCubin);
-        if (!(raw[0] == 0x7f && raw[1] == 'E' && raw[2] == 'L' && raw[3] == 'F')) {
-            return;
-        }
-        if (!g_target_kernel.empty() &&
-            !buffer_contains_bytes(raw, mod->cubinSize,
-                                   reinterpret_cast<const uint8_t*>(g_target_kernel.data()),
-                                   g_target_kernel.size())) {
-            return;
-        }
-        std::lock_guard<std::mutex> lock(g_mutex);
-        CapturedCubin entry;
-        entry.module_id = mod->moduleId;
-        entry.bytes.assign(raw, raw + mod->cubinSize);
-        g_captured_cubins.push_back(std::move(entry));
-        if (g_debug) {
-            std::fprintf(stderr, "[aiket_inject] captured module_id=%u cubin_size=%zu\n",
-                         mod->moduleId, mod->cubinSize);
-        }
+    if (domain == CUPTI_CB_DOMAIN_RESOURCE) {
+        record_resource(cbid, *static_cast<const CUpti_ResourceData*>(cbdata_raw));
         return;
     }
 
@@ -868,13 +1211,53 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
                      static_cast<unsigned>(cbid), static_cast<int>(cb->callbackSite));
     }
 
+    if (std::find(std::begin(load_callbacks), std::end(load_callbacks), cbid) != std::end(load_callbacks)) {
+        record_load(cbid, *cb);
+        return;
+    }
+    if (cb->callbackSite == CUPTI_API_EXIT && cb->functionReturnValue &&
+        *static_cast<const CUresult*>(cb->functionReturnValue) == CUDA_SUCCESS) {
+        const void* args = cb->functionParams;
+        switch (cbid) {
+            case CUPTI_DRIVER_TRACE_CBID_cuModuleUnload: {
+                CUmodule mod = static_cast<const cuModuleUnload_params*>(args)->hmod;
+                std::lock_guard<std::mutex> lock(g_mutex);
+                record_unload({cb->context, std::nullopt, mod});
+                auto& state = g_identities[cb->context];
+                auto image = state.modules.find(mod);
+                if (image != state.modules.end()) forget_cubin(cb->context, state, image->second);
+                erase_value(state.function_modules, mod);
+                state.matches.clear();
+                return;
+            }
+#if CUDA_VERSION >= 12000
+            case CUPTI_DRIVER_TRACE_CBID_cuLibraryUnload: {
+                CUlibrary lib = static_cast<const cuLibraryUnload_params*>(args)->library;
+                std::lock_guard<std::mutex> lock(g_mutex);
+                record_unload({nullptr, std::nullopt, nullptr, lib});
+                erase_value(g_kernel_libraries, lib);
+                for (auto& entry : g_identities) {
+                    auto& state = entry.second;
+                    auto image = state.libraries.find(lib);
+                    if (image != state.libraries.end()) forget_cubin(entry.first, state, image->second);
+                    erase_value(state.function_libraries, lib);
+                    state.matches.clear();
+                }
+                return;
+            }
+#endif
+        }
+    }
+
+    if (g_materializing_owner) return;
+
     if ((cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel ||
          cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz) &&
         cb->callbackSite == CUPTI_API_ENTER) {
         auto* params = const_cast<cuLaunchKernel_params*>(
             static_cast<const cuLaunchKernel_params*>(cb->functionParams));
-        std::string exact_kernel;
-        if (params == nullptr || !is_target_function(params->f, cb->symbolName, exact_kernel)) {
+        std::string exact_kernel, source_digest;
+        if (params == nullptr || !is_target_function(cb->context, params->f, cb->symbolName, exact_kernel, source_digest)) {
             return;
         }
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -883,7 +1266,7 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
         void** new_kp = params->kernelParams;
         void** new_extra = params->extra;
         ContextState* state = ensure_patched_context(
-            cb->context, params->f, exact_kernel, params->sharedMemBytes,
+            cb->context, params->f, exact_kernel, source_digest, params->sharedMemBytes,
             params->gridDimX, params->gridDimY, params->gridDimZ,
             params->blockDimX, params->blockDimY, params->blockDimZ,
             trace_bytes, new_kp, new_extra, true);
@@ -905,8 +1288,8 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
         cb->callbackSite == CUPTI_API_ENTER) {
         auto* params = const_cast<cuLaunchCooperativeKernel_params*>(
             static_cast<const cuLaunchCooperativeKernel_params*>(cb->functionParams));
-        std::string exact_kernel;
-        if (params == nullptr || !is_target_function(params->f, cb->symbolName, exact_kernel)) {
+        std::string exact_kernel, source_digest;
+        if (params == nullptr || !is_target_function(cb->context, params->f, cb->symbolName, exact_kernel, source_digest)) {
             return;
         }
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -915,7 +1298,7 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
         void** new_kp = params->kernelParams;
         void** new_extra = nullptr;
         ContextState* state = ensure_patched_context(
-            cb->context, params->f, exact_kernel, params->sharedMemBytes,
+            cb->context, params->f, exact_kernel, source_digest, params->sharedMemBytes,
             params->gridDimX, params->gridDimY, params->gridDimZ,
             params->blockDimX, params->blockDimY, params->blockDimZ,
             trace_bytes, new_kp, new_extra, true);
@@ -936,9 +1319,9 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
         cb->callbackSite == CUPTI_API_ENTER) {
         auto* params = const_cast<cuLaunchKernelEx_params*>(
             static_cast<const cuLaunchKernelEx_params*>(cb->functionParams));
-        std::string exact_kernel;
+        std::string exact_kernel, source_digest;
         if (params == nullptr || params->config == nullptr ||
-            !is_target_function(params->f, cb->symbolName, exact_kernel)) {
+            !is_target_function(cb->context, params->f, cb->symbolName, exact_kernel, source_digest)) {
             return;
         }
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -948,7 +1331,7 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
         void** new_kp = params->kernelParams;
         void** new_extra = params->extra;
         ContextState* state = ensure_patched_context(
-            cb->context, params->f, exact_kernel, cfg->sharedMemBytes,
+            cb->context, params->f, exact_kernel, source_digest, cfg->sharedMemBytes,
             cfg->gridDimX, cfg->gridDimY, cfg->gridDimZ,
             cfg->blockDimX, cfg->blockDimY, cfg->blockDimZ,
             trace_bytes, new_kp, new_extra, true, cfg);
@@ -968,9 +1351,9 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
     if (cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphAddKernelNode && cb->callbackSite == CUPTI_API_ENTER) {
         auto* params = const_cast<cuGraphAddKernelNode_params*>(
             static_cast<const cuGraphAddKernelNode_params*>(cb->functionParams));
-        std::string exact_kernel;
+        std::string exact_kernel, source_digest;
         if (params == nullptr || params->nodeParams == nullptr ||
-            !is_target_function(params->nodeParams->func, cb->symbolName, exact_kernel)) {
+            !is_target_function(cb->context, params->nodeParams->func, cb->symbolName, exact_kernel, source_digest)) {
             return;
         }
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -980,7 +1363,7 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
         void** new_kp = orig->kernelParams;
         void** new_extra = orig->extra;
         ContextState* state = ensure_patched_context(
-            cb->context, orig->func, exact_kernel, orig->sharedMemBytes,
+            cb->context, orig->func, exact_kernel, source_digest, orig->sharedMemBytes,
             orig->gridDimX, orig->gridDimY, orig->gridDimZ,
             orig->blockDimX, orig->blockDimY, orig->blockDimZ,
             trace_bytes, new_kp, new_extra, false);
@@ -1002,9 +1385,9 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
     if (cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphAddKernelNode_v2 && cb->callbackSite == CUPTI_API_ENTER) {
         auto* params = const_cast<cuGraphAddKernelNode_v2_params*>(
             static_cast<const cuGraphAddKernelNode_v2_params*>(cb->functionParams));
-        std::string exact_kernel;
+        std::string exact_kernel, source_digest;
         if (params == nullptr || params->nodeParams == nullptr ||
-            !is_target_function(params->nodeParams->func, cb->symbolName, exact_kernel)) {
+            !is_target_function(cb->context, params->nodeParams->func, cb->symbolName, exact_kernel, source_digest)) {
             return;
         }
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -1014,7 +1397,7 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
         void** new_kp = orig->kernelParams;
         void** new_extra = orig->extra;
         ContextState* state = ensure_patched_context(
-            cb->context, orig->func, exact_kernel, orig->sharedMemBytes,
+            cb->context, orig->func, exact_kernel, source_digest, orig->sharedMemBytes,
             orig->gridDimX, orig->gridDimY, orig->gridDimZ,
             orig->blockDimX, orig->blockDimY, orig->blockDimZ,
             trace_bytes, new_kp, new_extra, false);
@@ -1116,7 +1499,6 @@ extern "C" int InitializeInjection(void) {
 
     g_debug = (dbg != nullptr && std::strcmp(dbg, "1") == 0);
     g_auto_splice = (auto_splice != nullptr && std::strcmp(auto_splice, "1") == 0);
-    g_match_substr = (match_substr != nullptr && std::strcmp(match_substr, "1") == 0);
 
     if (g_debug) {
         std::fprintf(stderr, "[aiket_inject] InitializeInjection kernel=%s auto_splice=%d cubin=%s\n",
@@ -1129,6 +1511,12 @@ extern "C" int InitializeInjection(void) {
         return 0;
     }
     g_target_kernel = kernel;
+    const char* digest = std::getenv("AIKET_TARGET_CUBIN_SHA256");
+    g_target_cubin_sha256 = digest ? digest : "";
+    const char* kernel_digest = std::getenv("AIKET_TARGET_KERNEL_SHA256");
+    g_target_kernel_sha256 = kernel_digest ? kernel_digest : "";
+    g_match_substr = (g_auto_splice || (g_target_cubin_sha256.empty() && g_target_kernel_sha256.empty())) &&
+                     match_substr && std::strcmp(match_substr, "1") == 0;
     g_trace_out = trace_out != nullptr ? trace_out : "";
     g_meta_out = meta_out != nullptr ? meta_out : "";
     g_trace_dir = trace_dir != nullptr ? trace_dir : "";
@@ -1153,20 +1541,18 @@ extern "C" int InitializeInjection(void) {
             std::fprintf(stderr, "[aiket_inject] AIKET_PATCHED_CUBIN is required when AIKET_AUTO_SPLICE is not enabled\n");
             return 0;
         }
-        g_cubin_path = cubin;
+        auto& image = g_patched_images[""];
         if (slab != nullptr) {
-            g_slab_bytes = static_cast<size_t>(std::strtoull(slab, nullptr, 10));
+            image.slab_bytes = static_cast<size_t>(std::strtoull(slab, nullptr, 10));
         }
         if (orig_n_env != nullptr) {
-            g_orig_param_count = static_cast<size_t>(std::strtoull(orig_n_env, nullptr, 10));
-            g_has_orig_param_count = true;
+            image.param_count = static_cast<size_t>(std::strtoull(orig_n_env, nullptr, 10));
         }
         if (param_off_env != nullptr) {
-            g_appended_param_offset = static_cast<size_t>(std::strtoull(param_off_env, nullptr, 10));
-            g_has_appended_param_offset = true;
+            image.param_offset = static_cast<size_t>(std::strtoull(param_off_env, nullptr, 10));
         }
-        if (!read_file_bytes(g_cubin_path, g_cubin_bytes)) {
-            std::fprintf(stderr, "[aiket_inject] failed to read patched cubin: %s\n", g_cubin_path.c_str());
+        if (!read_file_bytes(cubin, image.bytes)) {
+            std::fprintf(stderr, "[aiket_inject] failed to read patched cubin: %s\n", cubin);
             return 0;
         }
     }
@@ -1176,8 +1562,27 @@ extern "C" int InitializeInjection(void) {
         std::fprintf(stderr, "[aiket_inject] cuptiSubscribe failed (%d)\n", static_cast<int>(st));
         return 0;
     }
-    if (g_auto_splice) {
-        cuptiEnableCallback(1, g_subscriber, CUPTI_CB_DOMAIN_RESOURCE, CUPTI_CBID_RESOURCE_MODULE_LOADED);
+    bool identity_enabled = g_auto_splice || !g_target_cubin_sha256.empty() || !g_target_kernel_sha256.empty();
+    auto enable = [](CUpti_CallbackDomain domain, CUpti_CallbackId id) {
+        if (cuptiEnableCallback(1, g_subscriber, domain, id) == CUPTI_SUCCESS) return true;
+        std::fprintf(stderr, "[aiket_inject] cannot enable CUPTI callback %u:%u\n", unsigned(domain), unsigned(id));
+        cuptiUnsubscribe(g_subscriber);
+        return false;
+    };
+    if (!enable(CUPTI_CB_DOMAIN_RESOURCE, CUPTI_CBID_RESOURCE_CONTEXT_DESTROY_STARTING)) return 0;
+    if (identity_enabled) {
+        if (!enable(CUPTI_CB_DOMAIN_RESOURCE, CUPTI_CBID_RESOURCE_MODULE_LOADED) ||
+            !enable(CUPTI_CB_DOMAIN_RESOURCE, CUPTI_CBID_RESOURCE_MODULE_UNLOAD_STARTING)) return 0;
+        for (auto id : load_callbacks) {
+            if (!enable(CUPTI_CB_DOMAIN_DRIVER_API, id)) return 0;
+        }
+        for (auto id : {CUPTI_DRIVER_TRACE_CBID_cuModuleUnload,
+#if CUDA_VERSION >= 12000
+                        CUPTI_DRIVER_TRACE_CBID_cuLibraryUnload,
+#endif
+                       }) {
+            if (!enable(CUPTI_CB_DOMAIN_DRIVER_API, id)) return 0;
+        }
     }
     const CUpti_CallbackId cbids[] = {
         CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel,
