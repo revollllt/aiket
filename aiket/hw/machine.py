@@ -289,6 +289,9 @@ class MachineSpec:
         )
 
 
+# H100 SXM5 preset: SKU topology/capacities and nominal clock, verified slot mapping,
+# architectural compute ceilings, and measured or estimated timing as labeled below.
+# Differential latency measurements used CUDA 13.1 on H100 SXM5 (Slurm 1031132).
 SM90_H100_SXM5 = MachineSpec(
     name='sm90_h100_sxm5',
     arch=90,
@@ -299,32 +302,32 @@ SM90_H100_SXM5 = MachineSpec(
     provenance='silicon_calibrated_default',
     subcore_slot_rule='mod4',
     units={
-        # 4 Tensor Cores per SM (1 per SMSP): 1024 BF16-equiv FLOPs/cyc/SMSP = 4096 FLOPs/cyc/SM.
-        # H100 silicon calibration: 65.8 cyc sustained stream (995.6 FLOPs/cyc/SMSP), 143.2 cyc wait latency.
-        # Asynchronous hardware queue (WGMMA): instructions wait in FIFO queue instead of exceeding 100% util.
+        # Dense BF16 physical ceiling: 4096 FLOPs/cycle/SM, divided across four SMSPs.
+        # BF16 m64n128k16 sustains one operation per 64 cycles. Serialized MMA/commit/wait 0 takes 108 cycles.
         'tensor_core': ExecUnit(
-            'tensor_core', 'matrix', 'subcore', 1024.0, 143.2, 'bf16_equiv_flops', execution_model='queued_fifo'
+            'tensor_core', 'matrix', 'subcore', 1024.0, 108.0, 'bf16_equiv_flops', execution_model='queued_fifo'
         ),
         # Aggregate FMA heavy/lite throughput includes FP arithmetic, IMAD and integer dot products.
-        # H100 FP32 calibration: 1.02 cycles/warp, ~4.3 cycles dependency latency.
-        'vec.fma': ExecUnit('vec.fma', 'vector', 'subcore', 1.0, 4.3, 'warp_inst'),
-        # ALU covers integer logic, FP comparisons and packing/conversion. H100: 2.03 cycles/warp.
-        'vec.alu': ExecUnit('vec.alu', 'vector', 'subcore', 0.5, 4.6, 'warp_inst'),
-        # 4 SFU (XU) pipelines per SMSP -> 0.125 warp-inst / cycle / SMSP (H100 calibrated: 8.19 cyc/warp, 17.1 cyc lat).
-        'sfu': ExecUnit('sfu', 'sfu', 'subcore', 0.125, 17.1, 'warp_inst'),
-        # Uniform arithmetic/logic throughput: 1 warp instruction/cycle/SMSP.
+        # Physical FFMA ceiling: 1 warp-inst/cycle/SMSP. The dependent FFMA chain measured 4 cycles.
+        'vec.fma': ExecUnit('vec.fma', 'vector', 'subcore', 1.0, 4.0, 'warp_inst'),
+        # Physical ALU ceiling: 0.5 warp-inst/cycle/SMSP. IADD3, LOP3.LUT and the alternating chain each measured 4 cycles.
+        'vec.alu': ExecUnit('vec.alu', 'vector', 'subcore', 0.5, 4.0, 'warp_inst'),
+        # Physical XU ceiling: 0.125 warp-inst/cycle/SMSP. The dependent MUFU.EX2 chain measured 17 cycles.
+        'sfu': ExecUnit('sfu', 'sfu', 'subcore', 0.125, 17.0, 'warp_inst'),
+        # Modeled UDP ceiling: 1 warp-inst/cycle/SMSP. Rate and latency are inherited by the calibrator.
         'scalar.udp': ExecUnit('scalar.udp', 'scalar', 'subcore', 1.0, 3.0, 'warp_inst'),
-        # LSU issue demand includes shuffles and S2R. Only memory operations contribute transfer bytes.
-        'lsu': ExecUnit('lsu', 'memory_engine', 'subcore', 0.25, 30.1, 'warp_inst'),
-        # Async Tensor Memory Accelerator shared at SM scope.
+        # LSU issue ceiling is an inherited estimate. Latency inherits the 23-cycle conflict-free LDS proxy.
+        # SHFL/S2R use the ALU latency proxy and global loads use L2 latency in the SM90 instruction rules.
+        'lsu': ExecUnit('lsu', 'memory_engine', 'subcore', 0.25, 23.0, 'warp_inst'),
+        # Async SM-wide TMA issue rate and latency are inherited estimates.
         'tma': ExecUnit('tma', 'memory_engine', 'core', 1.0, 250.0, 'tma_issue'),
     },
     memory_tiers={
-        # 228 KiB SMEM / 32 banks x 4 B/cycle shared across the entire SM (H100 calibrated: 125.6 B/cyc, 30.1 cyc lat).
-        'smem': MemoryTier('smem', 228 * 1024, 30.1, 'core', bw_bytes_per_cycle=128.0),
-        # 50 MiB L2 shared across device (H100 calibrated sustained .cg read: 7219 GB/s).
+        # SMEM bank ceiling: 32 banks x 4 B/cycle. The conflict-free LDS byte-address chase measured 23 cycles.
+        'smem': MemoryTier('smem', 228 * 1024, 23.0, 'core', bw_bytes_per_cycle=128.0),
+        # Device-wide .cg reads sustained about 7.1–7.2 TB/s from L2. Latency is an inherited estimate.
         'l2': MemoryTier('l2', 50 * 1024 * 1024, 250.0, 'device', bw_gb_per_s_total=7219.0),
-        # 80 GiB HBM3 (H100 calibrated sustained .cg read: 3183 GB/s; peak 3350 GB/s).
+        # Device-wide .cg reads sustained about 3.18 TB/s from HBM3. Latency is an inherited estimate.
         'hbm': MemoryTier('hbm', 80 * 1024 * 1024 * 1024, 420.0, 'device', bw_gb_per_s_total=3183.0),
     },
 )

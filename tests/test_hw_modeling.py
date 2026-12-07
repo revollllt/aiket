@@ -49,7 +49,8 @@ from aiket.pftrace import write_pftrace_from_buffer, write_pftrace_from_dir
 from aiket.show import format_hardware_summary, load_decoded_or_raw
 from aiket.standalone import _build_init_words
 
-from tools.calibrate_sm90.run_calibrate import raw_calibration_to_machine_spec, summarize_warpid_probes
+from tools.calibrate_sm90.run_calibrate import (PROBE_OPCODES, PROBE_WARP_COUNTS, main as calibrate_main, raw_calibration_to_machine_spec,
+                                              summarize_warpid_probes, verify_sass)
 
 
 def make_inst(
@@ -114,7 +115,39 @@ def parse_wire(blob: bytes) -> dict[int, list[int | bytes]]:
 
 class MachineSpecAndCalibrationTests(unittest.TestCase):
     def _sample_raw_calibration(self) -> dict[str, object]:
+        rows: list[dict[str, object]] = []
+        summary: dict[str, float] = {}
+        counts: dict[str, dict[str, int]] = {}
+        for probe, sweep in PROBE_WARP_COUNTS.items():
+            length = 16 if probe == 'matrix_lat' else 64
+            targets = PROBE_OPCODES[probe.split('_')[0]]
+            for n in (length, 2 * length, 3 * length):
+                counts[f'{probe}_{n}'] = {op: n // len(targets) for op in targets}
+            for warps in sweep:
+                if probe == 'smem_bw':
+                    elapsed = warps * 512 / 124
+                elif probe == 'matrix_tput':
+                    elapsed = 64.5
+                elif probe.endswith('_tput'):
+                    op = probe.split('_')[0]
+                    elapsed = {'fma': 1.015, 'add': 2.03, 'logic': 2.03, 'pair': 2.03, 'ex2': 8.08}[op] * warps / 4
+                else:
+                    elapsed = {'matrix_lat': 132.5, 'ex2_lat': 17.125, 'chase': 28.0}.get(probe, 4.125)
+                delta = round(length * elapsed)
+                slope = delta / length
+                if probe == 'smem_bw':
+                    summary[probe] = 512 * warps / slope
+                elif probe.endswith('_tput') and probe != 'matrix_tput':
+                    summary[probe] = 4 * slope / warps
+                else:
+                    summary[probe] = slope
+                rows.append(dict(probe=probe, warps=warps, lengths=[length, 2*length, 3*length], verified=True,
+                                 repeats=9, smsp_warp_counts=[1,0,0,0] if warps == 1 else [warps//4]*4,
+                                 cycles=[[100+j+delta*i for i in (1,2,3)] for j in range(9)],
+                                 median_elapsed_cycles_per_step=delta/length, bytes_per_warp_load=512))
         return {
+            'schema_version': 2, 'calibration_method': 'differential_saturated_v2', 'compiler_version': '13.1',
+            'sass_verification': {'verified': True, 'errors': [], 'target_counts': counts},
             'device_name': 'NVIDIA H100 80GB HBM3',
             'arch': 90,
             'sm_count': 132,
@@ -136,17 +169,7 @@ class MachineSpecAndCalibrationTests(unittest.TestCase):
             },
             'measurements': {
                 'measured_clock_mhz': 1680.0,
-                'vec_fma_lat_cycles': 4.0,
-                'vec_fma_cycles_per_warp': 1.0,
-                'vec_alu_lat_cycles': 4.0,
-                'vec_alu_cycles_per_warp': 2.0,
-                'sfu_lat_cycles': 22.0,
-                'sfu_cycles_per_warp': 8.0,
-                'wgmma_m64n128k16_bf16_tput_cycles': 64.0,
-                'wgmma_m64n128k16_bf16_lat_cycles': 132.0,
-                'wgmma_verified': True,
-                'smem_lat_cycles': 28.0,
-                'smem_bw_bytes_per_cycle_per_sm': 124.0,
+                'series': rows, 'differential_summary': summary, 'wgmma_verified': True, 'smem_chase_verified': True,
                 'l2_bw_gb_per_s_total': 9800.0,
                 'hbm_bw_gb_per_s_total': 2950.0,
             },
@@ -250,6 +273,9 @@ class MachineSpecAndCalibrationTests(unittest.TestCase):
         self.assertEqual(spec.provenance, 'silicon_calibrated')
         self.assertEqual(spec.subcore_slot_rule, 'mod4')
         self.assertAlmostEqual(spec.units['tensor_core'].rate_per_cycle, 1024.0, places=2)
+        self.assertEqual((spec.units['vec.fma'].rate_per_cycle, spec.units['vec.alu'].rate_per_cycle), (1.0, 0.5))
+        self.assertEqual(spec.units['sfu'].latency_cycles, round(17.125, 2))
+        self.assertEqual(spec.units['tensor_core'].latency_cycles, 132.5)
         self.assertAlmostEqual(spec.units['sfu'].rate_per_cycle, 0.125, places=4)
         self.assertIn('CTA0.W11->slot11(%4=3)', summarize_warpid_probes(raw))
 
@@ -258,7 +284,7 @@ class MachineSpecAndCalibrationTests(unittest.TestCase):
             path.write_text(json.dumps(spec.to_dict(), indent=2))
             reloaded = load_machine_spec(path)
             self.assertEqual(reloaded.name, spec.name)
-            self.assertEqual(reloaded.memory_tiers['smem'].bw_bytes_per_cycle, 124.0)
+            self.assertEqual(reloaded.memory_tiers['smem'].bw_bytes_per_cycle, round(8192 * 64 / round(8192 * 64 / 124), 2))
             self.assertEqual(reloaded.memory_tiers['hbm'].bw_gb_per_s_total, 2950.0)
 
         # Unverified or zero WGMMA must fail closed instead of substituting H100 defaults.
@@ -267,10 +293,145 @@ class MachineSpecAndCalibrationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             raw_calibration_to_machine_spec(bad_unverified)
 
-        bad_zero = self._sample_raw_calibration()
-        cast(dict[str, object], bad_zero['measurements'])['wgmma_m64n128k16_bf16_tput_cycles'] = 0.0
-        with self.assertRaises(ValueError):
-            raw_calibration_to_machine_spec(bad_zero)
+    def test_calibration_rejects_bad_sweeps(self) -> None:
+        for label, probe, warps, elapsed, scale, reason in (
+            ('historical FMA', 'fma_tput', 16, 4 * 1.420, 1, 'outside'),
+            ('historical ALU', 'pair_tput', 16, 4 * 2.264, 1, 'outside'),
+            ('folded', 'fma_tput', 16, 4 * 0.90, 1, 'outside'),
+            ('plateau', 'fma_tput', 8, 2.25, 1, 'plateau'),
+            ('nonlinear', 'matrix_tput', 4, 64.5, 1.2, 'nonlinear'),
+        ):
+            with self.subTest(label):
+                raw = self._sample_raw_calibration()
+                measurements = cast(dict[str, object], raw['measurements'])
+                rows = cast(list[dict[str, object]], measurements['series'])
+                row = next(r for r in rows if r['probe'] == probe and r['warps'] == warps)
+                delta = round(64 * elapsed)
+                row.update(median_elapsed_cycles_per_step=delta/64,
+                           cycles=[[10, 10+delta, 10+delta+round(delta*scale)] for _ in range(9)])
+                with self.assertRaisesRegex(ValueError, reason):
+                    raw_calibration_to_machine_spec(raw)
+
+    def test_calibration_accepts_diagnostic_under_saturation(self) -> None:
+        raw = self._sample_raw_calibration()
+        measurements = cast(dict[str, object], raw['measurements'])
+        rows = cast(list[dict[str, object]], measurements['series'])
+        add = next(row for row in rows if (row['probe'], row['warps']) == ('add_tput', 4))
+        # Adjacent slopes at one warp/SMSP: 174/64 and 150/64 cycles per instruction.
+        add.update(cycles=[[100, 274, 424] for _ in range(9)], median_elapsed_cycles_per_step=174 / 64)
+        fma = next(row for row in rows if (row['probe'], row['warps']) == ('fma_tput', 4))
+        fma.update(cycles=[[154, 293, 236]] + [[108, 172, 236] for _ in range(8)], median_elapsed_cycles_per_step=1.0)
+        spec = raw_calibration_to_machine_spec(raw)
+        self.assertEqual(spec.units['vec.alu'].rate_per_cycle, 0.5)
+
+        for intervals, error in (([100, 274, 274], 'nonpositive median'), ([0, 274, 424], 'positive integer')):
+            with self.subTest(intervals=intervals):
+                add['cycles'] = [intervals] * 9
+                with self.assertRaisesRegex(ValueError, error):
+                    raw_calibration_to_machine_spec(raw)
+
+    def test_calibration_requires_linear_positive_plateau(self) -> None:
+        for warps in (8, 16):
+            for reason in ('nonlinear', 'nonpositive differential'):
+                with self.subTest(warps=warps, reason=reason):
+                    raw = self._sample_raw_calibration()
+                    measurements = cast(dict[str, object], raw['measurements'])
+                    rows = cast(list[dict[str, object]], measurements['series'])
+                    add = next(row for row in rows if (row['probe'], row['warps']) == ('add_tput', warps))
+                    samples = cast(list[list[int]], add['cycles'])
+                    if reason == 'nonlinear':
+                        for sample in samples:
+                            sample[2] += (sample[1] - sample[0]) // 5
+                    else:
+                        samples[0][2] = samples[0][1]
+                    with self.assertRaisesRegex(ValueError, f'add_tput, warps={warps}: {reason}'):
+                        raw_calibration_to_machine_spec(raw)
+
+    def test_calibration_evidence_and_cli_failure(self) -> None:
+        for key, value in [('measured_clock_mhz', float('nan')), ('hbm_bw_gb_per_s_total', float('inf')),
+                           ('smem_chase_verified', False), ('wgmma_verified', None), ('series', None)]:
+            raw = self._sample_raw_calibration()
+            cast(dict[str, object], raw['measurements'])[key] = value
+            with self.subTest(key), self.assertRaises(ValueError):
+                raw_calibration_to_machine_spec(raw)
+        raw = self._sample_raw_calibration()
+        raw['sass_verification'] = {'verified': False, 'errors': ['missing FFMA']}
+        with self.assertRaisesRegex(ValueError, 'missing FFMA'):
+            raw_calibration_to_machine_spec(raw)
+        raw.pop('sass_verification')
+        with self.assertRaisesRegex(ValueError, 'SASS'):
+            raw_calibration_to_machine_spec(raw)
+        with tempfile.TemporaryDirectory() as folder:
+            source, destination, evidence = (Path(folder)/n for n in ('input', 'spec', 'raw'))
+            source.write_text('{"schema_version":1}')
+            destination.write_text('existing spec')
+            with self.assertRaisesRegex(ValueError, 'single-warp'):
+                calibrate_main(['--from-raw', str(source), '--raw-out', str(evidence), '-o', str(destination)])
+            self.assertEqual(destination.read_text(), 'existing spec')
+            self.assertEqual(json.loads(evidence.read_text()), {'schema_version': 1})
+
+    def test_calibration_rejects_unbalanced_participation_and_wrong_gpu(self) -> None:
+        raw = self._sample_raw_calibration()
+        raw['device_name'] = 'NVIDIA H20'
+        with self.assertRaisesRegex(ValueError, 'H100'):
+            raw_calibration_to_machine_spec(raw)
+        raw['device_name'] = 'NVIDIA H100 SXM5'
+        meas = cast(dict[str, object], raw['measurements'])
+        rows = cast(list[dict[str, object]], meas['series'])
+        row = next(r for r in rows if r['warps'] == 8)
+        row['smsp_warp_counts'] = [4, 2, 1, 1]
+        with self.assertRaisesRegex(ValueError, 'unbalanced SMSP'):
+            raw_calibration_to_machine_spec(raw)
+
+    def test_sass_verifier_checks_timed_interval_and_spills(self) -> None:
+        def body(length: int) -> str:
+            lines = ['ISETP.GE.U32.AND P0, PT, R5, UR6, PT', '@P0 BRA 0x30', 'BPT.TRAP 0x1',
+                     'CS2R.32 R4, SR_CLOCKLO', 'NOP', *(['FFMA R0, R0, R1, R2'] * length),
+                     'ISETP.GE.U32.AND P1, PT, R0, UR6, PT', f'@P1 BRA {16 * (length + 8):#x}',
+                     'BPT.TRAP 0x1', 'CS2R.32 R5, SR_CLOCKLO']
+            return f'Function : fma_lat_{length}\n' + ''.join(f'/*{16*i:04x}*/ {op} ;\n' for i, op in enumerate(lines))
+        listing = ''.join(body(n) for n in (64, 128, 192))
+        log = ''.join(f'Function properties for fma_lat_{n}\n0 bytes spill stores, 0 bytes spill loads\n'
+                      for n in (64,128,192))
+        with patch.dict(PROBE_WARP_COUNTS, {'fma_lat': (1,)}, clear=True):
+            self.assertTrue(verify_sass(listing, log)['verified'])
+            self.assertFalse(verify_sass(listing.replace('FFMA', 'NOP', 1), log)['verified'])
+            for original, replacement in (('BPT.TRAP 0x1', 'NOP'), ('ISETP.GE.U32.AND P1', 'NOP'),
+                                          ('@P0 BRA 0x30', '@P0 BRA 0x40'), ('@P1 BRA', '@P0 BRA'),
+                                          ('CS2R.32 R4', '@P0 CS2R.32 R4')):
+                with self.subTest(original=original, replacement=replacement):
+                    result = verify_sass(listing.replace(original, replacement, 1), log)
+                    self.assertFalse(result['verified'])
+                    self.assertIn('guarded', str(result['errors']))
+            inner_branch = verify_sass(listing.replace('NOP ;', 'BRA 0x50 ;', 1), log)
+            self.assertFalse(inner_branch['verified'])
+            self.assertIn('control flow', str(inner_branch['errors']))
+            self.assertFalse(verify_sass(listing, log.replace('0 bytes spill loads', '4 bytes spill loads'))['verified'])
+
+    def test_sass_verifier_allows_scheduled_guard_compares(self) -> None:
+        def listing(opening: str, setup: str, closing_before_target: bool = False,
+                    tail: str = 'NOP', inner: str = 'NOP') -> str:
+            sections: list[str] = []
+            for n in (64, 128, 192):
+                add = 'IADD3 R0, R1, R2, R3'
+                compare = 'ISETP.GE.U32.AND P1, PT, R0, UR6, PT'
+                lines = [opening, setup, '@P0 BRA 0x40', 'BPT.TRAP 0x1', 'CS2R.32 R4, SR_CLOCKLO',
+                         inner, *([add] * (n - 1)), *([compare, add] if closing_before_target else [add, compare]),
+                         tail, f'@P1 BRA {16 * (n + 10):#x}', 'BPT.TRAP 0x1', 'CS2R.32 R5, SR_CLOCKLO']
+                sections.append(f'Function : add_tput_{n}\n' + ''.join(
+                    f'/*{16*i:04x}*/ {op} ;\n' for i, op in enumerate(lines)))
+            return ''.join(sections)
+
+        log = ''.join(f'Function properties for add_tput_{n}\n0 bytes spill stores, 0 bytes spill loads\n'
+                      for n in (64, 128, 192))
+        opening = 'ISETP.GE.U32.AND P0, PT, R5, UR6, PT'
+        with patch.dict(PROBE_WARP_COUNTS, {'add_tput': (4, 8, 16)}, clear=True):
+            self.assertTrue(verify_sass(listing(opening, 'BAR.SYNC 0x0', tail='SEL R5, R3, R4, P1'), log)['verified'])
+            for invalid in (listing('NOP', 'BAR.SYNC 0x0'), listing(opening, 'BAR.SYNC 0x0', True),
+                            listing(opening, 'IADD3 R0, P0, R1, R2, R3'),
+                            listing(opening, 'NOP', tail='@P2 PLOP3.LUT P1, PT, P3, PT, PT, 0x80, 0x0')):
+                self.assertIn('trap-guarded', str(verify_sass(invalid, log)['errors']))
+            self.assertIn('control flow', str(verify_sass(listing(opening, 'BAR.SYNC 0x0', inner='BRA 0x60'), log)['errors']))
 
 
 class ClusterModelTests(unittest.TestCase):
@@ -1222,8 +1383,9 @@ class Sm90WorkMapperTests(unittest.TestCase):
         self.assertEqual(prof.confidence, 'exact_bb')
         self.assertEqual(prof.collective_size, 4)
         self.assertAlmostEqual(prof.collective_work['tensor_core'], 4.0 * 262144.0)
-        # 4 pipelined WGMMAs: issues at 0, 64, 128, 192 -> completes at 192 + 143.2 = 335.2 (<< 4*143.2 = 572.8).
-        self.assertAlmostEqual(prof.critical_path_cycles, 336.2, places=1)
+        spacing = DEFAULT_SM90_SPEC.service_cycles('tensor_core', 262144.0, collective_subcores=4)
+        completion = DEFAULT_SM90_SPEC.units['tensor_core'].latency_cycles
+        self.assertAlmostEqual(prof.critical_path_cycles, 3 * spacing + completion + 1, places=1)
 
     def test_async_order_tf32_unmodeled_predicated_and_range_name_normalization(self) -> None:
         # BAR.SYNC BEFORE HGMMA does NOT synchronize the trailing HGMMA -> async_unbounded!

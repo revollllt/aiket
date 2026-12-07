@@ -10,11 +10,14 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -48,9 +51,17 @@ __device__ __forceinline__ uint32_t read_clock32() {
     return v;
 }
 
+// Set to zero at runtime. Each dependent read must resolve the trap guard before reading the timer.
+__constant__ uint32_t timer_floor;
+
 __device__ __forceinline__ uint32_t read_clock32_after(uint32_t dep) {
-    uint32_t v;
-    asm volatile("mov.u32 %0, %%clock;" : "=r"(v) : "r"(dep));
+    uint32_t v = 0;
+    asm volatile("{ .reg .pred p;\n"
+                 "  setp.lt.u32 p, %1, %2;\n"
+                 "  @p trap;\n"
+                 "  mov.u32 %0, %%clock;\n"
+                 "}"
+                 : "=r"(v) : "r"(dep), "r"(timer_floor) : "memory");
     return v;
 }
 
@@ -61,8 +72,13 @@ __device__ __forceinline__ uint64_t read_globaltimer64() {
 }
 
 __device__ __forceinline__ uint64_t read_globaltimer64_after(uint32_t dep) {
-    uint64_t v;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(v) : "r"(dep));
+    uint64_t v = 0;
+    asm volatile("{ .reg .pred p;\n"
+                 "  setp.lt.u32 p, %1, %2;\n"
+                 "  @p trap;\n"
+                 "  mov.u64 %0, %%globaltimer;\n"
+                 "}"
+                 : "=l"(v) : "r"(dep), "r"(timer_floor) : "memory");
     return v;
 }
 
@@ -150,121 +166,71 @@ __global__ void bench_clock_mhz(uint32_t* out_cycles, uint64_t* out_ns, float* o
     }
 }
 
-// Per-SMSP compute pipe benchmarks: latency (ILP=1) and throughput (ILP=8, 32 ops/iter).
-// ALU alternates add.s32 + xor.b32 with live runtime operands so ptxas emits pure IADD3/LOP3
-// without folding into LEA/IMAD.
-// mode: 0=fma_lat, 1=fma_tput, 2=alu_lat, 3=alu_tput, 4=sfu_lat, 5=sfu_tput
-__global__ void bench_compute_pipe(
-    uint32_t* out_cycles,
-    float* out_sink,
-    int mode,
-    int outer_iters,
-    int32_t alu_step,
-    int32_t alu_mask,
-    float fma_mul,
-    float fma_add
-) {
-    const uint32_t lane = threadIdx.x & 31u;
-    float f0 = 0.01f * static_cast<float>(lane + 1u);
-    float f1 = f0 + 0.1f, f2 = f0 + 0.2f, f3 = f0 + 0.3f;
-    float f4 = f0 + 0.4f, f5 = f0 + 0.5f, f6 = f0 + 0.6f, f7 = f0 + 0.7f;
-    int32_t a0 = static_cast<int32_t>(lane + 1u);
-    int32_t a1 = a0 + alu_step, a2 = a1 + alu_step, a3 = a2 + alu_step;
-    int32_t a4 = a3 + alu_step, a5 = a4 + alu_step, a6 = a5 + alu_step, a7 = a6 + alu_step;
+struct WarpSample {
+    uint32_t start, end, slot, sink;
+    bool verified;
+};
 
-    __syncwarp();
-    const uint32_t c0 = read_clock32();
+enum class Pipe { fma, add, logic, pair, ex2 };
 
-    if (mode == 0) {
-        #pragma unroll 1
-        for (int i = 0; i < outer_iters; ++i) {
-            #pragma unroll
-            for (int k = 0; k < 32; ++k) {
-                asm volatile("fma.rn.f32 %0, %0, %1, %2;" : "+f"(f0) : "f"(fma_mul), "f"(fma_add));
+template<Pipe op, int count, int chains>
+__device__ __forceinline__ void compute_sample(WarpSample* out, uint32_t seed) {
+    uint32_t x[chains], y[chains], z[chains];
+    float f[chains];
+    const float multiplier = 0.999f + float(threadIdx.x & 31) * 0.000001f;
+    const float increment = float(seed + (threadIdx.x & 31)) * 0.0001f;
+    uint32_t ready = min(__float_as_uint(multiplier), __float_as_uint(increment));
+    #pragma unroll
+    for (int j = 0; j < chains; ++j) {
+        x[j] = seed + threadIdx.x + j;
+        y[j] = (threadIdx.x + 3) * (j + 1);
+        f[j] = 0.001f * float(x[j]);
+        ready = min(ready, min(x[j], min(y[j], __float_as_uint(f[j]))));
+        if constexpr (op == Pipe::add || op == Pipe::logic || op == Pipe::pair) {
+            z[j] = seed ^ ((threadIdx.x + 1u) * (2u * j + 3u));
+            ready = min(ready, z[j]);
+        } else { /* Floating-point probes use f[j]. */ }
+    }
+    const uint32_t slot = read_warpid();
+    __syncthreads();
+    uint32_t start = read_clock32_after(ready);
+    #pragma unroll
+    for (int i = 0; i < count; ++i) {
+        const int j = i % chains;
+        if constexpr (op == Pipe::fma) {
+            asm volatile("fma.rn.f32 %0, %0, %1, %2;" : "+f"(f[j]) : "f"(multiplier), "f"(increment));
+        } else if constexpr (op == Pipe::ex2) {
+            asm volatile("{ .reg .f32 neg; neg.f32 neg, %0; ex2.approx.ftz.f32 %0, neg; }" : "+f"(f[j]));
+        } else {
+            // Three live inputs select IADD3 and keep the nonlinear LUT recurrence intact.
+            uint32_t next;
+            if (op == Pipe::add || (op == Pipe::pair && ((i / chains) & 1) == 0)) {
+                asm volatile("{ .reg .u32 t; add.u32 t, %1, %2; add.u32 %0, t, %3; }"
+                             : "=r"(next) : "r"(x[j]), "r"(y[j]), "r"(z[j]));
+            } else {
+                asm volatile("lop3.b32 %0, %1, %2, %3, 0x6b;"
+                             : "=r"(next) : "r"(x[j]), "r"(y[j]), "r"(z[j]));
             }
-        }
-    } else if (mode == 1) {
-        #pragma unroll 1
-        for (int i = 0; i < outer_iters; ++i) {
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                asm volatile("fma.rn.f32 %0, %0, %1, %2;" : "+f"(f0) : "f"(fma_mul), "f"(fma_add));
-                asm volatile("fma.rn.f32 %0, %0, %1, %2;" : "+f"(f1) : "f"(fma_mul), "f"(fma_add));
-                asm volatile("fma.rn.f32 %0, %0, %1, %2;" : "+f"(f2) : "f"(fma_mul), "f"(fma_add));
-                asm volatile("fma.rn.f32 %0, %0, %1, %2;" : "+f"(f3) : "f"(fma_mul), "f"(fma_add));
-                asm volatile("fma.rn.f32 %0, %0, %1, %2;" : "+f"(f4) : "f"(fma_mul), "f"(fma_add));
-                asm volatile("fma.rn.f32 %0, %0, %1, %2;" : "+f"(f5) : "f"(fma_mul), "f"(fma_add));
-                asm volatile("fma.rn.f32 %0, %0, %1, %2;" : "+f"(f6) : "f"(fma_mul), "f"(fma_add));
-                asm volatile("fma.rn.f32 %0, %0, %1, %2;" : "+f"(f7) : "f"(fma_mul), "f"(fma_add));
-            }
-        }
-    } else if (mode == 2) {
-        #pragma unroll 1
-        for (int i = 0; i < outer_iters; ++i) {
-            #pragma unroll
-            for (int k = 0; k < 16; ++k) {
-                asm volatile("add.s32 %0, %0, %1;" : "+r"(a0) : "r"(alu_step));
-                asm volatile("xor.b32 %0, %0, %1;" : "+r"(a0) : "r"(alu_mask));
-            }
-        }
-    } else if (mode == 3) {
-        #pragma unroll 1
-        for (int i = 0; i < outer_iters; ++i) {
-            #pragma unroll
-            for (int k = 0; k < 2; ++k) {
-                asm volatile("add.s32 %0, %0, %1;" : "+r"(a0) : "r"(alu_step));
-                asm volatile("add.s32 %0, %0, %1;" : "+r"(a1) : "r"(alu_step));
-                asm volatile("add.s32 %0, %0, %1;" : "+r"(a2) : "r"(alu_step));
-                asm volatile("add.s32 %0, %0, %1;" : "+r"(a3) : "r"(alu_step));
-                asm volatile("add.s32 %0, %0, %1;" : "+r"(a4) : "r"(alu_step));
-                asm volatile("add.s32 %0, %0, %1;" : "+r"(a5) : "r"(alu_step));
-                asm volatile("add.s32 %0, %0, %1;" : "+r"(a6) : "r"(alu_step));
-                asm volatile("add.s32 %0, %0, %1;" : "+r"(a7) : "r"(alu_step));
-                asm volatile("xor.b32 %0, %0, %1;" : "+r"(a0) : "r"(alu_mask));
-                asm volatile("xor.b32 %0, %0, %1;" : "+r"(a1) : "r"(alu_mask));
-                asm volatile("xor.b32 %0, %0, %1;" : "+r"(a2) : "r"(alu_mask));
-                asm volatile("xor.b32 %0, %0, %1;" : "+r"(a3) : "r"(alu_mask));
-                asm volatile("xor.b32 %0, %0, %1;" : "+r"(a4) : "r"(alu_mask));
-                asm volatile("xor.b32 %0, %0, %1;" : "+r"(a5) : "r"(alu_mask));
-                asm volatile("xor.b32 %0, %0, %1;" : "+r"(a6) : "r"(alu_mask));
-                asm volatile("xor.b32 %0, %0, %1;" : "+r"(a7) : "r"(alu_mask));
-            }
-        }
-    } else if (mode == 4) {
-        #pragma unroll 1
-        for (int i = 0; i < outer_iters; ++i) {
-            #pragma unroll
-            for (int k = 0; k < 32; ++k) {
-                asm volatile("ex2.approx.ftz.f32 %0, %0;" : "+f"(f0));
-            }
-        }
-    } else {
-        #pragma unroll 1
-        for (int i = 0; i < outer_iters; ++i) {
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                asm volatile("ex2.approx.ftz.f32 %0, %0;" : "+f"(f0));
-                asm volatile("ex2.approx.ftz.f32 %0, %0;" : "+f"(f1));
-                asm volatile("ex2.approx.ftz.f32 %0, %0;" : "+f"(f2));
-                asm volatile("ex2.approx.ftz.f32 %0, %0;" : "+f"(f3));
-                asm volatile("ex2.approx.ftz.f32 %0, %0;" : "+f"(f4));
-                asm volatile("ex2.approx.ftz.f32 %0, %0;" : "+f"(f5));
-                asm volatile("ex2.approx.ftz.f32 %0, %0;" : "+f"(f6));
-                asm volatile("ex2.approx.ftz.f32 %0, %0;" : "+f"(f7));
-            }
+            z[j] = y[j];
+            y[j] = x[j];
+            x[j] = next;
         }
     }
-
-    const float combined = f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7
-                         + static_cast<float>(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7);
-    __syncwarp();
-    const uint32_t c1 = read_clock32_after(__float_as_uint(combined));
-    if (lane == 0) {
-        *out_cycles = c1 - c0;
-        *out_sink = combined;
-    } else {
-        return;
+    uint32_t sink = 0xffffffffu;
+    #pragma unroll
+    for (int j = 0; j < chains; ++j) {
+        if constexpr (op == Pipe::fma || op == Pipe::ex2) {
+            sink = min(sink, __float_as_uint(f[j]));
+        } else {
+            sink = min(sink, x[j]);
+        }
     }
+    uint32_t end = read_clock32_after(sink);
+    sink = __reduce_xor_sync(0xffffffffu, sink);
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) {
+        out[threadIdx.x / 32] = {start, end, slot, sink, true};
+    } else { return; }
 }
 
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -302,9 +268,8 @@ __device__ __forceinline__ void wgmma_m64n128k16_bf16_ss(float d[64], uint64_t d
 }
 #endif
 
-// Unrolled WGMMA throughput stream (64 pipelined WGMMAs, 1 commit/wait) with __launch_bounds__(128, 1)
-// so ptxas keeps full register budget and does not serialize across a loop backedge.
-__global__ __launch_bounds__(128, 1) void bench_wgmma_bf16_tput(uint32_t* out_cycles, float* out_check) {
+template<int count, bool serialized>
+__device__ __forceinline__ void matrix_sample(WarpSample* out) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
     __shared__ alignas(128) uint16_t smem_a[64 * 16];
     __shared__ alignas(128) uint16_t smem_b[128 * 16];
@@ -329,143 +294,166 @@ __global__ __launch_bounds__(128, 1) void bench_wgmma_bf16_tput(uint32_t* out_cy
 
     asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
     __syncthreads();
-    const uint32_t c0 = read_clock32();
-
+    uint32_t slot = read_warpid();
+    const uint32_t descriptor_bits = static_cast<uint32_t>(desc_a) ^ static_cast<uint32_t>(desc_a >> 32)
+                                   ^ static_cast<uint32_t>(desc_b) ^ static_cast<uint32_t>(desc_b >> 32);
+    uint32_t start = read_clock32_after(slot ^ descriptor_bits);
     #pragma unroll
-    for (int i = 0; i < 64; ++i) {
+    for (int i = 0; i < count; ++i) {
         wgmma_m64n128k16_bf16_ss(acc, desc_a, desc_b);
+        if constexpr (serialized) {
+            asm volatile("wgmma.commit_group.sync.aligned; wgmma.wait_group.sync.aligned 0;" ::: "memory");
+        } else if ((i + 1) % 16 == 0) {
+            asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+            if (i + 1 < count) {
+                asm volatile("wgmma.wait_group.sync.aligned 3;" ::: "memory");
+            } else { /* Terminal drain below. */ }
+        } else { /* Open group. */ }
     }
-    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
-    asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
-
+    if constexpr (!serialized) {
+        asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+    } else { /* Every operation already drained. */ }
+    uint32_t sink = __float_as_uint(acc[0] + acc[63]);
+    uint32_t end = read_clock32_after(sink);
+    sink = __reduce_xor_sync(0xffffffffu, sink);
     __syncthreads();
-    const uint32_t c1 = read_clock32_after(__float_as_uint(acc[0] + acc[63]));
-    if (threadIdx.x == 0) {
-        *out_cycles = c1 - c0;
-        out_check[0] = acc[0];
-        out_check[1] = acc[63];
-    } else {
-        return;
-    }
+    if ((threadIdx.x & 31) == 0) {
+        out[threadIdx.x / 32] = {start, end, slot, sink, acc[0] == 56.f * count && acc[63] == 56.f * count};
+    } else { return; }
 #else
-    if (threadIdx.x == 0) {
-        *out_cycles = 0;
-        out_check[0] = 0.0f;
-        out_check[1] = 0.0f;
-    } else {
-        return;
-    }
+    asm volatile("trap;");
 #endif
 }
 
-// Serialized WGMMA completion latency (32 back-to-back commit+wait_group 0).
-__global__ __launch_bounds__(128, 1) void bench_wgmma_bf16_lat(uint32_t* out_cycles, float* out_check, int iters) {
-#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-    __shared__ alignas(128) uint16_t smem_a[64 * 16];
-    __shared__ alignas(128) uint16_t smem_b[128 * 16];
-    for (int i = threadIdx.x; i < 64 * 16; i += blockDim.x) {
-        const bool hi_k = (i & 127) >= 64;
-        smem_a[i] = hi_k ? 0x4000u : 0x3F80u;
-    }
-    for (int i = threadIdx.x; i < 128 * 16; i += blockDim.x) {
-        const bool hi_k = (i & 127) >= 64;
-        smem_b[i] = hi_k ? 0x4040u : 0x3F80u;
-    }
-    __syncthreads();
-    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-
-    float acc[64];
-    #pragma unroll
-    for (int i = 0; i < 64; ++i) {
-        acc[i] = 0.0f;
-    }
-    const uint64_t desc_a = make_smem_desc(smem_a);
-    const uint64_t desc_b = make_smem_desc(smem_b);
-
-    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-    __syncthreads();
-    const uint32_t c0 = read_clock32();
-
-    #pragma unroll 1
-    for (int i = 0; i < iters; ++i) {
-        wgmma_m64n128k16_bf16_ss(acc, desc_a, desc_b);
-        asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
-        asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
-    }
-
-    __syncthreads();
-    const uint32_t c1 = read_clock32_after(__float_as_uint(acc[0] + acc[63]));
-    if (threadIdx.x == 0) {
-        *out_cycles = c1 - c0;
-        out_check[0] = acc[0];
-        out_check[1] = acc[63];
-    } else {
-        return;
-    }
-#else
-    if (threadIdx.x == 0) {
-        *out_cycles = 0;
-        out_check[0] = 0.0f;
-        out_check[1] = 0.0f;
-    } else {
-        return;
-    }
-#endif
-}
-
-// SMEM pointer-chase latency with explicit data dependency into the closing %clock read.
-__global__ void bench_smem_latency(uint32_t* out_cycles, uint32_t* out_sink, int iters) {
+template<int count>
+__device__ __forceinline__ void chase_sample(WarpSample* out) {
     __shared__ uint32_t chain[1024];
-    if (threadIdx.x == 0) {
-        for (int i = 0; i < 1024; ++i) {
-            chain[i] = static_cast<uint32_t>((i + 37) & 1023);
-        }
-        uint32_t idx = 0;
-        const uint32_t c0 = read_clock32();
-        #pragma unroll 1
-        for (int i = 0; i < iters; ++i) {
-            idx = chain[idx];
-        }
-        const uint32_t c1 = read_clock32_after(idx);
-        *out_cycles = c1 - c0;
-        *out_sink = idx;
-    } else {
-        return;
+    uint32_t base = __cvta_generic_to_shared(chain);
+    for (int i = threadIdx.x; i < 1024; i += blockDim.x) {
+        chain[i] = base + 4 * ((i + 37) & 1023);
     }
+    uint32_t addr = base + 4 * threadIdx.x;
+    uint32_t slot = read_warpid();
+    __syncthreads();
+    uint32_t start = read_clock32_after(addr);
+    #pragma unroll
+    for (int i = 0; i < count; ++i) {
+        asm volatile("ld.shared.u32 %0, [%0];" : "+r"(addr) :: "memory");
+    }
+    uint32_t end = read_clock32_after(addr);
+    bool all_lanes_correct = __all_sync(0xffffffffu, addr - base == 4u * ((threadIdx.x + 37 * count) & 1023));
+    if (threadIdx.x == 0) {
+        out[0] = {start, end, slot, addr - base, all_lanes_correct};
+    } else { return; }
 }
 
-// Bank-conflict-free LDS.128 per-SM bandwidth consuming all 4 vector lanes per load.
-__global__ void bench_smem_bw(uint32_t* out_cycles, uint32_t* out_sink, int iters, uint32_t step) {
-    __shared__ alignas(128) uint4 buf[256];
+template<int count>
+__device__ __forceinline__ void bandwidth_sample(WarpSample* out) {
+    __shared__ alignas(128) uint4 buf[512];
     buf[threadIdx.x] = make_uint4(threadIdx.x, threadIdx.x + 1, threadIdx.x + 2, threadIdx.x + 3);
+    uint32_t addr = __cvta_generic_to_shared(buf + threadIdx.x);
+    uint32_t slot = read_warpid();
+    uint32_t sums[4] = {};
     __syncthreads();
+    uint32_t start = read_clock32_after(addr);
+    #pragma unroll
+    for (int i = 0; i < count; ++i) {
+        uint32_t x, y, z, w;
+        asm volatile("ld.volatile.shared.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "r"(addr) : "memory");
+        sums[i % 4] ^= x ^ y ^ z ^ w;
+    }
+    uint32_t sink = sums[0] ^ sums[1] ^ sums[2] ^ sums[3];
+    uint32_t end = read_clock32_after(sink);
+    sink = __reduce_xor_sync(0xffffffffu, sink);
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) {
+        out[threadIdx.x / 32] = {start, end, slot, sink, true};
+    } else { return; }
+}
 
-    uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(&buf[0]));
-    uint32_t idx = threadIdx.x;
-    uint32_t acc = 0;
-    const uint32_t c0 = read_clock32();
-    #pragma unroll 1
-    for (int i = 0; i < iters; ++i) {
-        const uint32_t a0 = base + (((idx + 0u) & 255u) << 4);
-        const uint32_t a1 = base + (((idx + 32u) & 255u) << 4);
-        const uint32_t a2 = base + (((idx + 64u) & 255u) << 4);
-        const uint32_t a3 = base + (((idx + 96u) & 255u) << 4);
-        uint32_t x0, y0, z0, w0, x1, y1, z1, w1, x2, y2, z2, w2, x3, y3, z3, w3;
-        asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(x0), "=r"(y0), "=r"(z0), "=r"(w0) : "r"(a0));
-        asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(x1), "=r"(y1), "=r"(z1), "=r"(w1) : "r"(a1));
-        asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(x2), "=r"(y2), "=r"(z2), "=r"(w2) : "r"(a2));
-        asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(x3), "=r"(y3), "=r"(z3), "=r"(w3) : "r"(a3));
-        acc ^= (x0 ^ y0 ^ z0 ^ w0) ^ (x1 ^ y1 ^ z1 ^ w1) ^ (x2 ^ y2 ^ z2 ^ w2) ^ (x3 ^ y3 ^ z3 ^ w3);
-        idx = (idx + step) & 255u;
+// Stable function names identify both the measured binary and its timed SASS.
+#define COMPUTE(name, op, chains, n) \
+extern "C" __global__ void name##_##n(WarpSample* out, uint32_t seed) { compute_sample<Pipe::op, n, chains>(out, seed); }
+#define LENGTHS(name, op, chains) COMPUTE(name, op, chains, 64) COMPUTE(name, op, chains, 128) COMPUTE(name, op, chains, 192)
+LENGTHS(fma_lat, fma, 1)
+LENGTHS(fma_tput, fma, 8)
+LENGTHS(add_lat, add, 1)
+LENGTHS(add_tput, add, 8)
+LENGTHS(logic_lat, logic, 1)
+LENGTHS(logic_tput, logic, 8)
+LENGTHS(pair_lat, pair, 1)
+LENGTHS(pair_tput, pair, 8)
+LENGTHS(ex2_lat, ex2, 1)
+LENGTHS(ex2_tput, ex2, 8)
+
+#define MEMORY(name, probe, n) \
+extern "C" __global__ void name##_##n(WarpSample* out, uint32_t) { probe<n>(out); }
+#define MATRIX(name, n, serial) \
+extern "C" __global__ __launch_bounds__(128, 1) void name##_##n(WarpSample* out, uint32_t) { matrix_sample<n, serial>(out); }
+MEMORY(chase, chase_sample, 64) MEMORY(chase, chase_sample, 128) MEMORY(chase, chase_sample, 192)
+MEMORY(smem_bw, bandwidth_sample, 64) MEMORY(smem_bw, bandwidth_sample, 128) MEMORY(smem_bw, bandwidth_sample, 192)
+MATRIX(matrix_tput, 64, false) MATRIX(matrix_tput, 128, false) MATRIX(matrix_tput, 192, false)
+MATRIX(matrix_lat, 16, true) MATRIX(matrix_lat, 32, true) MATRIX(matrix_lat, 48, true)
+
+using Probe = void (*)(WarpSample*, uint32_t);
+struct PairedMeasurement {
+    double elapsed_cycles_per_step;
+    bool verified;
+};
+
+static PairedMeasurement measure_series(const char* name, std::array<Probe, 3> probes, int n, int warps, WarpSample* device) {
+    std::array<WarpSample, 16> samples{};
+    int cycles[9][3] = {};
+    std::array<int, 4> counts{};
+    bool verified = true;
+    uint32_t seed = 7;
+    void* args[] = {&device, &seed};
+    for (int pass = 0; pass < 2; ++pass) {
+        for (Probe probe : probes) {
+            CUDA_CHECK(cudaLaunchKernel((const void*)probe, 1, warps * 32, args, 0, nullptr));
+        }
     }
-    __syncthreads();
-    const uint32_t c1 = read_clock32_after(acc);
-    if (threadIdx.x == 0) {
-        *out_cycles = c1 - c0;
-        *out_sink = acc;
-    } else {
-        return;
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    for (int repeat = 0; repeat < 9; ++repeat) {
+        for (int step = 0; step < 3; ++step) {
+            int length = (step + repeat + 1) % 3;
+            CUDA_CHECK(cudaLaunchKernel((const void*)probes[length], 1, warps * 32, args, 0, nullptr));
+            CUDA_CHECK(cudaMemcpy(samples.data(), device, warps * sizeof(WarpSample), cudaMemcpyDeviceToHost));
+            counts.fill(0);
+            // Signed offsets from one warp's start also work across a clock32 wrap.
+            int first = 0, last = 0;
+            for (int w = 0; w < warps; ++w) {
+                const WarpSample& sample = samples[w];
+                first = std::min(first, int32_t(sample.start - samples[0].start));
+                last = std::max(last, int32_t(sample.end - samples[0].start));
+                ++counts[sample.slot % 4];
+                verified &= sample.verified && sample.end != sample.start;
+                if (!std::strcmp(name, "chase")) {
+                    verified &= sample.sink == 4u * ((37 * n * (length + 1)) & 1023);
+                } else { /* The other probes consume register results. */ }
+            }
+            verified &= warps == 1 || std::all_of(counts.begin(), counts.end(),
+                                                  [warps](int count) { return count == warps / 4; });
+            cycles[repeat][length] = last - first;
+        }
     }
+    std::printf("{\"probe\":\"%s\",\"warps\":%d,\"lengths\":[%d,%d,%d],\"repeats\":9,"
+                "\"smsp_warp_counts\":[%d,%d,%d,%d],\"verified\":%s,\"cycles\":[",
+                name, warps, n, 2*n, 3*n, counts[0], counts[1], counts[2], counts[3], verified ? "true" : "false");
+    std::array<double, 9> slopes{};
+    for (int i = 0; i < 9; ++i) {
+        std::printf("%s[%d,%d,%d]", i ? "," : "", cycles[i][0], cycles[i][1], cycles[i][2]);
+        slopes[i] = double(cycles[i][1] - cycles[i][0]) / n;
+    }
+    std::sort(slopes.begin(), slopes.end());
+    std::printf("],\"median_elapsed_cycles_per_step\":%.9f", slopes[4]);
+    if (!std::strcmp(name, "smem_bw")) {
+        std::printf(",\"bytes_per_warp_load\":512");
+    } else { /* Instruction units. */ }
+    std::printf("}");
+    return {slopes[4], verified};
 }
 
 // Streaming uint4 global reads using ld.global.cg (L1 bypass -> targets L2 / HBM).
@@ -630,10 +618,12 @@ int main(int argc, char** argv) {
     bool warpid_only = (argc > 1 && std::strcmp(argv[1], "--warpid-only") == 0);
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+    const uint32_t zero = 0;
+    CUDA_CHECK(cudaMemcpyToSymbol(timer_floor, &zero, sizeof(zero)));
     const int sm_count = prop.multiProcessorCount;
     const int arch = prop.major * 10 + prop.minor;
 
-    std::printf("{\n");
+    std::printf("{\n  \"schema_version\": 2, \"calibration_method\": \"differential_saturated_v2\", \"compiler_version\": \"%d.%d\",\n", __CUDACC_VER_MAJOR__, __CUDACC_VER_MINOR__);
     std::printf("  \"device_name\": \"%s\",\n", prop.name);
     std::printf("  \"arch\": %d,\n", arch);
     std::printf("  \"sm_count\": %d,\n", sm_count);
@@ -657,15 +647,15 @@ int main(int argc, char** argv) {
     uint32_t* d_cyc = nullptr;
     uint64_t* d_ns = nullptr;
     float* d_fsink = nullptr;
-    float* d_wgmma_chk = nullptr;
     uint32_t* d_usink = nullptr;
     CUDA_CHECK(cudaMalloc(&d_cyc, sizeof(uint32_t)));
     CUDA_CHECK(cudaMalloc(&d_ns, sizeof(uint64_t)));
     CUDA_CHECK(cudaMalloc(&d_fsink, sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_wgmma_chk, 2 * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_usink, 256 * sizeof(uint32_t)));
 
     // 1. Measured SM clock (MHz).
+    bench_clock_mhz<<<1, 32>>>(d_cyc, d_ns, d_fsink, 200000u, 1.00001f, 0.0001f);
+    CUDA_CHECK(cudaDeviceSynchronize());
     bench_clock_mhz<<<1, 32>>>(d_cyc, d_ns, d_fsink, 200000u, 1.00001f, 0.0001f);
     CUDA_CHECK(cudaDeviceSynchronize());
     uint32_t clk_cyc = 0;
@@ -676,57 +666,43 @@ int main(int argc, char** argv) {
         ? (static_cast<double>(clk_cyc) * 1000.0) / static_cast<double>(clk_ns)
         : 0.0;
 
-    // 2. Per-SMSP compute pipes (32 ops per outer_iter).
-    auto run_pipe = [&](int mode, int outer) -> double {
-        bench_compute_pipe<<<1, 32>>>(d_cyc, d_fsink, mode, outer, 3, 0x5A5A5A5A, 0.9999f, 0.0001f);
-        CUDA_CHECK(cudaDeviceSynchronize());
-        uint32_t c = 0;
-        CUDA_CHECK(cudaMemcpy(&c, d_cyc, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-        return static_cast<double>(c) / static_cast<double>(outer * 32);
+    WarpSample* device_samples;
+    CUDA_CHECK(cudaMalloc(&device_samples, 16 * sizeof(WarpSample)));
+    std::printf(",\n  \"measurements\": {\"series\":[");
+    bool first = true;
+    std::map<std::string, double> summaries;
+    auto measure = [&](const char* name, std::array<Probe, 3> kernels, int n, int warps) {
+        std::printf("%s",first?"":",");
+        first = false;
+        const PairedMeasurement sample = measure_series(name, kernels, n, warps, device_samples);
+        const std::string probe(name);
+        if (probe == "smem_bw") {
+            summaries[probe] = sample.elapsed_cycles_per_step > 0 ? 512.0 * warps / sample.elapsed_cycles_per_step : 0.0;
+        } else if (probe.find("_tput") != std::string::npos && probe != "matrix_tput") {
+            summaries[probe] = 4.0 * sample.elapsed_cycles_per_step / warps;
+        } else {
+            summaries[probe] = sample.elapsed_cycles_per_step;
+        }
+        return sample.verified;
     };
-    const double fma_lat_cyc = run_pipe(0, 256);
-    const double fma_cyc_per_warp = run_pipe(1, 256);
-    const double alu_lat_cyc = run_pipe(2, 256);
-    const double alu_cyc_per_warp = run_pipe(3, 256);
-    const double sfu_lat_cyc = run_pipe(4, 128);
-    const double sfu_cyc_per_warp = run_pipe(5, 128);
-
-    // 3. WGMMA m64n128k16 BF16 throughput stream & completion latency + exact numerical check.
-    uint32_t wgmma_tput_c = 0, wgmma_lat_c = 0;
-    float h_chk_tput[2] = {0.0f, 0.0f};
-    float h_chk_lat[2] = {0.0f, 0.0f};
-    bench_wgmma_bf16_tput<<<1, 128>>>(d_cyc, d_wgmma_chk);
-    CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaMemcpy(&wgmma_tput_c, d_cyc, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_chk_tput, d_wgmma_chk, 2 * sizeof(float), cudaMemcpyDeviceToHost));
-    bench_wgmma_bf16_lat<<<1, 128>>>(d_cyc, d_wgmma_chk, 32);
-    CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaMemcpy(&wgmma_lat_c, d_cyc, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_chk_lat, d_wgmma_chk, 2 * sizeof(float), cudaMemcpyDeviceToHost));
-    const double wgmma_m64n128k16_tput_cyc = static_cast<double>(wgmma_tput_c) / 64.0;
-    const double wgmma_m64n128k16_lat_cyc = static_cast<double>(wgmma_lat_c) / 32.0;
-    const float exp_tput = 56.0f * 64.0f;
-    const float exp_lat = 56.0f * 32.0f;
-    const bool wgmma_verified = (
-        wgmma_tput_c > 0 && wgmma_lat_c > 0
-        && std::fabs(h_chk_tput[0] - exp_tput) < 1e-2f
-        && std::fabs(h_chk_tput[1] - exp_tput) < 1e-2f
-        && std::fabs(h_chk_lat[0] - exp_lat) < 1e-2f
-        && std::fabs(h_chk_lat[1] - exp_lat) < 1e-2f
-    );
-
-    // 4. SMEM latency & per-SM bandwidth.
-    uint32_t smem_lat_c = 0, smem_bw_c = 0;
-    bench_smem_latency<<<1, 32>>>(d_cyc, d_usink, 2048);
-    CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaMemcpy(&smem_lat_c, d_cyc, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-    bench_smem_bw<<<1, 256>>>(d_cyc, d_usink, 512, 16u);
-    CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaMemcpy(&smem_bw_c, d_cyc, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-    const double smem_lat_cyc = static_cast<double>(smem_lat_c) / 2048.0;
-    const double smem_bw_b_per_cyc = (smem_bw_c > 0)
-        ? (256.0 * 4.0 * 16.0 * 512.0) / static_cast<double>(smem_bw_c)
-        : 0.0;
+#define SERIES(name, warps) measure(#name, {name##_64, name##_128, name##_192}, 64, warps)
+    SERIES(fma_lat, 1);
+    SERIES(add_lat, 1);
+    SERIES(logic_lat, 1);
+    SERIES(pair_lat, 1);
+    SERIES(ex2_lat, 1);
+    for (int warps : {4,8,16}) {
+        SERIES(fma_tput, warps);
+        SERIES(add_tput, warps);
+        SERIES(logic_tput, warps);
+        SERIES(pair_tput, warps);
+        SERIES(ex2_tput, warps);
+    }
+    bool chase_ok = SERIES(chase, 1);
+    for (int warps : {8,16}) SERIES(smem_bw, warps);
+    bool matrix_ok = SERIES(matrix_tput, 4);
+    matrix_ok &= measure("matrix_lat", {matrix_lat_16,matrix_lat_32,matrix_lat_48},16,4);
+    CUDA_CHECK(cudaFree(device_samples));
 
     // 5. L2 (16 MiB working set with L1-bypass .cg loads) & HBM (512 MiB working set) aggregate bandwidth.
     const size_t l2_bytes = 16ull * 1024ull * 1024ull;
@@ -741,24 +717,17 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaFree(d_cyc));
     CUDA_CHECK(cudaFree(d_ns));
     CUDA_CHECK(cudaFree(d_fsink));
-    CUDA_CHECK(cudaFree(d_wgmma_chk));
     CUDA_CHECK(cudaFree(d_usink));
 
-    std::printf(",\n  \"measurements\": {\n");
-    std::printf("    \"measured_clock_mhz\": %.3f,\n", measured_clock_mhz);
-    std::printf("    \"vec_fma_lat_cycles\": %.3f,\n", fma_lat_cyc);
-    std::printf("    \"vec_fma_cycles_per_warp\": %.3f,\n", fma_cyc_per_warp);
-    std::printf("    \"vec_alu_lat_cycles\": %.3f,\n", alu_lat_cyc);
-    std::printf("    \"vec_alu_cycles_per_warp\": %.3f,\n", alu_cyc_per_warp);
-    std::printf("    \"sfu_lat_cycles\": %.3f,\n", sfu_lat_cyc);
-    std::printf("    \"sfu_cycles_per_warp\": %.3f,\n", sfu_cyc_per_warp);
-    std::printf("    \"wgmma_m64n128k16_bf16_tput_cycles\": %.3f,\n", wgmma_m64n128k16_tput_cyc);
-    std::printf("    \"wgmma_m64n128k16_bf16_lat_cycles\": %.3f,\n", wgmma_m64n128k16_lat_cyc);
-    std::printf("    \"wgmma_verified\": %s,\n", wgmma_verified ? "true" : "false");
-    std::printf("    \"wgmma_check_observed\": [%.2f, %.2f, %.2f, %.2f],\n",
-                h_chk_tput[0], h_chk_tput[1], h_chk_lat[0], h_chk_lat[1]);
-    std::printf("    \"smem_lat_cycles\": %.3f,\n", smem_lat_cyc);
-    std::printf("    \"smem_bw_bytes_per_cycle_per_sm\": %.3f,\n", smem_bw_b_per_cyc);
+    std::printf("],\n    \"measured_clock_mhz\": %.3f,\n", measured_clock_mhz);
+    std::printf("    \"differential_summary\": {");
+    first = true;
+    for (const auto& item : summaries) {
+        std::printf("%s\"%s\":%.9f", first ? "" : ",", item.first.c_str(), item.second);
+        first = false;
+    }
+    std::printf("},\n");
+    std::printf("    \"wgmma_verified\": %s, \"smem_chase_verified\": %s,\n", matrix_ok?"true":"false", chase_ok?"true":"false");
     std::printf("    \"l2_bw_gb_per_s_total\": %.3f,\n", l2_gbps);
     std::printf("    \"hbm_bw_gb_per_s_total\": %.3f\n", hbm_gbps);
     std::printf("  }\n}\n");
