@@ -76,8 +76,15 @@ def _diagnose_one_phase(
         else:
             continue
 
-    # Reject stale critical-path DAG cycles if the active MachineSpec latencies differ from profile creation.
-    lat_stale = bool(profile.latency_basis) and dict(profile.latency_basis) != dict(spec_lat_sig)
+    expected_basis = dict(spec_lat_sig)
+    rate_key = 'rate:tensor_core_effective'
+    tc = spec.units.get('tensor_core')
+    if rate_key in profile.latency_basis and tc is not None:
+        width = profile.collective_size if tc.scope == 'subcore' else 1
+        expected_basis[rate_key] = round(tc.rate_per_cycle * width, 3)
+    else:
+        pass
+    lat_stale = bool(profile.latency_basis) and profile.latency_basis != expected_basis
     crit_lat_usable = 0.0 if lat_stale else profile.critical_path_cycles
     dom_unit, max_tput = max(tput_cycles.items(), key=lambda kv: kv[1]) if tput_cycles else ('none', 0.0)
     dom_tier, max_bw = max(synchronous_bw_cycles.items(), key=lambda kv: kv[1], default=('none', 0.0))
@@ -112,7 +119,9 @@ def _diagnose_one_phase(
     else:
         diagnosis = 'mixed_or_dynamic_residual'
 
-    if lat_stale:
+    if rate_key in profile.latency_basis and profile.latency_basis[rate_key] != expected_basis.get(rate_key):
+        notes.append('stored critical_path_lat uses a different effective Tensor Core rate; re-profile the cubin')
+    elif lat_stale:
         notes.append(
             'stored critical_path_lat was built against different unit/tier latencies; '
             're-profile cubin against target MachineSpec to evaluate latency bound'
@@ -143,6 +152,10 @@ def _diagnose_one_phase(
         'opcode_summary': dict(profile.opcode_summary),
         'notes': notes,
     }
+    if profile.dependency_witness is not None and not lat_stale:
+        entry['dependency_witness'] = profile.dependency_witness.to_dict()
+    else:
+        pass
     if site_pair is not None:
         entry['phase_name'] = phase_name if phase_name is not None else profile.name
         entry['site_pair'] = site_pair

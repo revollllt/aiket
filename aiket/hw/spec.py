@@ -19,6 +19,7 @@ from .machine import (
     load_machine_spec,
 )
 from .profiles import (
+    CriticalEdge, DependencyEdgeKind, DependencyWitness, LatencyKind,
     VALID_CONFIDENCES,
     CollectiveCompletion,
     MeasuredSpan,
@@ -36,6 +37,7 @@ from .profiles import (
 )
 
 __all__ = [
+    'CriticalEdge', 'DependencyEdgeKind', 'DependencyWitness', 'LatencyKind',
     'BUILTIN_MACHINE_SPECS',
     'DEFAULT_SM90_SPEC',
     'SM90_H100_SXM5',

@@ -61,37 +61,44 @@ def mma_effect(instruction: Instruction, spec: MachineSpec) -> InstructionEffect
             if bf16_match is not None:
                 n_dim = int(bf16_match.group(1))
                 flops = float(2 * 64 * n_dim * 16)
-                return InstructionEffect('tensor_core', flops, lat, 4, (), False, 'wgmma', f'HGMMA.64x{n_dim}x16')
+                return InstructionEffect('tensor_core', flops, lat, 4, (), False, 'wgmma', f'HGMMA.64x{n_dim}x16',
+                                         latency_source='unit:tensor_core')
             elif tf32_match is not None:
                 # SM90 TF32 Tensor Core peak is 0.5x BF16 -> 2x BF16-equivalent FLOPs per TF32 FLOP.
                 n_dim = int(tf32_match.group(1))
                 bf16_equiv_flops = float(2 * 64 * n_dim * 8 * 2)
                 return InstructionEffect(
-                    'tensor_core', bf16_equiv_flops, lat, 4, (), False, 'wgmma', f'HGMMA.64x{n_dim}x8'
+                    'tensor_core', bf16_equiv_flops, lat, 4, (), False, 'wgmma', f'HGMMA.64x{n_dim}x8',
+                    latency_source='unit:tensor_core',
                 )
             else:
-                return InstructionEffect(None, 0.0, 1.0, 1, (), False, 'wgmma', None, unmodeled_opcode=opcode)
+                return InstructionEffect(None, 0.0, 1.0, 1, (), False, 'wgmma', None, unmodeled_opcode=opcode,
+                                         latency_source='unmodeled')
     elif family == 'QGMMA':
         match = QGMMA_SHAPE_RE.match(opcode)
         if match is None:
-            return InstructionEffect(None, 0.0, 1.0, 1, (), False, 'wgmma', None, unmodeled_opcode=opcode)
+            return InstructionEffect(None, 0.0, 1.0, 1, (), False, 'wgmma', None, unmodeled_opcode=opcode,
+                                     latency_source='unmodeled')
         else:
             n_dim = int(match.group(1))
             # SM90 FP8 tensor rate is 2x BF16; normalize to BF16-equivalent FLOPs.
             bf16_equiv_flops = float(64 * n_dim * 32)
             lat = spec.units['tensor_core'].latency_cycles
-            return InstructionEffect('tensor_core', bf16_equiv_flops, lat, 4, (), False, 'wgmma', f'QGMMA.64x{n_dim}x32')
+            return InstructionEffect('tensor_core', bf16_equiv_flops, lat, 4, (), False, 'wgmma', f'QGMMA.64x{n_dim}x32',
+                                     latency_source='unit:tensor_core')
     elif family == 'HMMA':
         match = HMMA_SHAPE_RE.match(opcode)
         if match is None:
-            return InstructionEffect(None, 0.0, 1.0, 1, (), False, None, None, unmodeled_opcode=opcode)
+            return InstructionEffect(None, 0.0, 1.0, 1, (), False, None, None, unmodeled_opcode=opcode,
+                                     latency_source='unmodeled')
         else:
             k_dim = int(match.group(1))
             flops = float(2 * 16 * 8 * k_dim)
             return InstructionEffect('tensor_core', flops, 24.0, 1, (), False, None, f'HMMA.168{k_dim}')
     else:  # QMMA
         if QMMA_SHAPE_RE.match(opcode) is None:
-            return InstructionEffect(None, 0.0, 1.0, 1, (), False, None, None, unmodeled_opcode=opcode)
+            return InstructionEffect(None, 0.0, 1.0, 1, (), False, None, None, unmodeled_opcode=opcode,
+                                     latency_source='unmodeled')
         else:
             bf16_equiv_flops = float(16 * 8 * 32)
             return InstructionEffect('tensor_core', bf16_equiv_flops, 24.0, 1, (), False, None, 'QMMA.16832')
@@ -109,14 +116,16 @@ def decode_hfma2(row: Instruction, spec: MachineSpec) -> DecodedEffect:
     if row.opcode.split('.')[1:2] == ['MMA']:
         # H100 observes tensor issue; the BF16-equivalent work of this form is unknown.
         return InstructionEffect(None, 0.0, spec.units['vec.fma'].latency_cycles, 1, (), False, None,
-                                 row.opcode, unbilled_data=True), ()
+                                 row.opcode, unbilled_data=True, latency_source='unit:vec.fma'), ()
     else:
-        return InstructionEffect('vec.fma', 1.0, spec.units['vec.fma'].latency_cycles, 1, (), False, None, 'HFMA2'), ()
+        return InstructionEffect('vec.fma', 1.0, spec.units['vec.fma'].latency_cycles, 1, (), False, None, 'HFMA2',
+                                 latency_source='unit:vec.fma'), ()
 
 
 def decode_mufu(row: Instruction, spec: MachineSpec) -> DecodedEffect:
     key = '.'.join(row.opcode.split('.')[:2])
-    return InstructionEffect('sfu', 1.0, spec.units['sfu'].latency_cycles, 1, (), False, None, key), ()
+    return InstructionEffect('sfu', 1.0, spec.units['sfu'].latency_cycles, 1, (), False, None, key,
+                             latency_source='unit:sfu'), ()
 
 
 def shared_memory_transfers(opcode: str) -> tuple[tuple[str, int], ...]:

@@ -12,6 +12,7 @@ from .machine import (
     MemoryScope, MemoryTier, SmModel, SubcoreModel, SyncScope, UnitScope, load_machine_spec,
 )
 from .profiles import (
+    CriticalEdge, DependencyEdgeKind, DependencyWitness, LatencyKind,
     MeasuredSpan,
     MeasuredTransition,
     SpanWorkProfile,
@@ -22,6 +23,7 @@ from .profiles import (
 )
 
 __all__ = [
+    'CriticalEdge', 'DependencyEdgeKind', 'DependencyWitness', 'LatencyKind',
     'ArchWorkModel', 'CompiledKernel', 'DeviceMemorySeries', 'DeviceMemorySummary', 'FifoServicePolicy',
     'GpuReplay', 'PcOp', 'ServicePlan', 'ServicePolicy', 'ServiceRequest', 'SmPressureSeries',
     'SmReplay', 'SpanDemandPolicy', 'SyncAction', 'compile_sm90',

@@ -1433,6 +1433,121 @@ class Sm90WorkMapperTests(unittest.TestCase):
         self.assertEqual(open_group.confidence, 'async_unbounded')
         self.assertEqual(open_group.collective_completion, {})
 
+    def test_lds_dependency_witness_exposed_and_hidden(self) -> None:
+        loaded = frozenset({'R1'})
+        accumulator = frozenset({'R2'})
+        load = make_inst(0, 'LDS', writes=loaded, wb=1)
+        consumer = make_inst(16, 'IADD3', reads=loaded, wait_mask=2)
+        profile = profile_sm90_span('load', [load, consumer], 0, 32)
+        witness = profile.dependency_witness
+        assert witness is not None
+        self.assertEqual((witness.dominant_material_kind, witness.variable_proxy_cycles), ('variable_proxy', 23))
+        self.assertEqual((witness.total_cycles, witness.fixed_cycles, witness.unmodeled_cycles), (24, 1, 0))
+        self.assertEqual((witness.path_edge_count, witness.ambiguous_ties, witness.endpoint_pc), (1, False, 16))
+        edge, = witness.limiting_edges
+        self.assertEqual((edge.producer_opcode, edge.consumer_opcode, edge.latency_source, edge.edge_kind),
+                         ('LDS', 'IADD3', 'tier:smem', 'scoreboard_wait'))
+        self.assertEqual(SpanWorkProfile.from_dict(json.loads(json.dumps(profile.to_dict()))), profile)
+        legacy = profile.to_dict()
+        del legacy['dependency_witness']
+        spans = [MeasuredSpan(0, (0, 0, 0), 0, 'load', 0, 60, 60, 0)]
+        current = analyze.diagnose_phases(spans, {'load': profile}, DEFAULT_SM90_SPEC, 1000)['load']
+        self.assertEqual(current.pop('dependency_witness'), witness.to_dict())
+        restored = SpanWorkProfile.from_dict(legacy)
+        self.assertNotIn('dependency_witness', restored.to_dict())
+        self.assertEqual(current, analyze.diagnose_phases(spans, {'load': restored}, DEFAULT_SM90_SPEC, 1000)['load'])
+
+        chain = [make_inst(16*i, 'FFMA', reads=accumulator, writes=accumulator) for i in range(1, 9)]
+        rows = [load, *chain, replace(consumer, pc=144, reads=loaded | accumulator)]
+        hidden = profile_sm90_span('hidden', rows, 0, 160).dependency_witness
+        assert hidden is not None
+        self.assertEqual((hidden.dominant_material_kind, hidden.variable_proxy_cycles, hidden.fixed_cycles),
+                         ('modeled_fixed', 0, 34))
+        self.assertEqual(hidden.issue_spacing_cycles, 2)  # LDS-to-first-FFMA issue step plus endpoint.
+        self.assertEqual([edge.producer_pc for edge in hidden.limiting_edges], [16, 32, 48])
+
+    def test_dependency_witness_sources_and_endpoint_accounting(self) -> None:
+        reg = frozenset({'R2'})
+        for opcode, source in [('LDGSTS', 'tier:l2'), ('S2R', 'unit:vec.alu'),
+                               ('POPC', 'unit:vec.alu'), ('LDC', 'unit:vec.alu')]:
+            with self.subTest(opcode=opcode):
+                rows = [make_inst(0, opcode, writes=reg), make_inst(16, 'IADD3', reads=reg)]
+                profile = profile_sm90_span('dependent', rows, 0, 32)
+                witness = profile.dependency_witness
+                assert witness is not None
+                self.assertEqual(witness.limiting_edges[0].latency_source, source)
+                self.assertEqual(witness.variable_proxy_cycles + 1, profile.critical_path_cycles)
+
+        rows = [make_inst(0, 'IMMA', writes=reg), make_inst(16, 'IADD3', reads=reg)]
+        unmodeled = profile_sm90_span('unknown', rows, 0, 32).dependency_witness
+        assert unmodeled is not None
+        self.assertEqual((unmodeled.fixed_cycles, unmodeled.unmodeled_cycles, unmodeled.total_cycles), (1, 1, 2))
+        self.assertEqual((unmodeled.dominant_material_kind, unmodeled.limiting_edges), ('issue_spacing', ()))
+
+    def test_witness_keeps_latency_source_separate_from_execution_pipe(self) -> None:
+        units = dict(DEFAULT_SM90_SPEC.units)
+        units['vec.alu'] = replace(units['vec.alu'], latency_cycles=7.0)
+        spec = replace(DEFAULT_SM90_SPEC, units=units)
+        reg = frozenset({'R1'})
+        for producer, consumer, source, cycles in [('IMAD', 'IADD3', 'unit:vec.alu', 7.0),
+                                                   ('F2FP', 'FFMA', 'unit:vec.fma', 4.0)]:
+            with self.subTest(producer=producer):
+                rows = [make_inst(0, producer, writes=reg), make_inst(16, consumer, reads=reg)]
+                witness = profile_sm90_span('dep', rows, 0, 32, spec=spec).dependency_witness
+                assert witness is not None
+                edge, = witness.limiting_edges
+                self.assertEqual((edge.latency_source, edge.cycles, edge.latency_kind), (source, cycles, 'modeled_fixed'))
+
+    def test_register_readiness_can_outlive_an_intervening_write(self) -> None:
+        reg = frozenset({'R1'})
+        rows = [make_inst(0, 'LDS', writes=reg), make_inst(16, 'MOV', writes=reg), make_inst(32, 'IADD3', reads=reg)]
+        witness = profile_sm90_span('overwrite', rows, 0, 48).dependency_witness
+        assert witness is not None
+        edge, = witness.limiting_edges
+        self.assertEqual((edge.producer_pc, edge.consumer_pc, edge.edge_kind), (0, 32, 'reg_ready'))
+
+    def test_wgmma_service_rate_in_dag_basis(self) -> None:
+        spec = DEFAULT_SM90_SPEC
+        rows = [make_inst(pc, 'HGMMA.64x128x16.F32.BF16') for pc in (0, 16)]
+        profile = profile_sm90_span('mma', rows, 0, 32, spec=spec)
+        self.assertEqual(profile.latency_basis['rate:tensor_core_effective'], 4096)
+        self.assertEqual(profile.critical_path_cycles, 65)
+        units = dict(spec.units)
+        units['tensor_core'] = replace(units['tensor_core'], rate_per_cycle=512)
+        slower = replace(spec, units=units)
+        self.assertEqual(profile_sm90_span('mma', rows, 0, 32, spec=slower).critical_path_cycles, 129)
+        phases = {'mma': profile}
+        matched = analyze.diagnose_phases([], phases, spec, 1000)['mma']
+        self.assertIn('dependency_witness', matched)
+        stale = analyze.diagnose_phases([], phases, slower, 1000)['mma']
+        self.assertEqual(stale['bounds_cycles']['critical_path_status'], 'stale_machine_mismatch')
+        self.assertNotIn('dependency_witness', stale)
+
+        # Core-scoped service has no SMSP multiplier; an absent Tensor Core cannot match either.
+        core_units = {**spec.units, 'tensor_core': replace(units['tensor_core'], scope='core', rate_per_cycle=4096)}
+        same_capacity = replace(spec, units=core_units)
+        self.assertEqual(profile_sm90_span('mma', rows, 0, 32, spec=same_capacity).latency_basis, profile.latency_basis)
+        self.assertIn('dependency_witness', analyze.diagnose_phases([], phases, same_capacity, 1000)['mma'])
+        missing = replace(spec, units={k: v for k, v in units.items() if k != 'tensor_core'})
+        self.assertNotIn('dependency_witness', analyze.diagnose_phases([], phases, missing, 1000)['mma'])
+
+        # Legacy DAGs did not record service capacity and retain their latency-only comparison.
+        legacy = replace(profile, latency_basis=spec.latency_signature(), dependency_witness=None)
+        entry = analyze.diagnose_phases([], {'mma': legacy}, slower, 1000)['mma']
+        self.assertEqual(entry['bounds_cycles']['critical_path_status'], 'matched')
+
+    def test_dependency_witness_distinct_tied_producers(self) -> None:
+        # LDS at 0 and MUFU at 6 both release at cycle 23; tie on both the register and the barrier.
+        rows = [make_inst(0, 'LDS', writes=frozenset({'R1'}), wb=1)]
+        rows.extend(make_inst(16*i, 'NOP') for i in range(1, 6))
+        rows.extend([make_inst(96, 'MUFU.EX2', writes=frozenset({'R1'}), wb=1),
+                     make_inst(112, 'IADD3', reads=frozenset({'R1'}), wait_mask=2)])
+        witness = profile_sm90_span('tie', rows, 0, 128).dependency_witness
+        assert witness is not None
+        edge, = witness.limiting_edges
+        self.assertTrue(witness.ambiguous_ties)
+        self.assertEqual((edge.producer_pc, edge.edge_kind, edge.tied_alternatives), (0, 'scoreboard_wait', 1))
+
     def test_pipelined_wgmma_accumulators_and_commit_sentinel(self) -> None:
         # Four back-to-back HGMMAs reusing R0..R3 must pipeline at 64 cyc spacing, NOT serialize at 4*128 cyc!
         acc = frozenset({'R0', 'R1', 'R2', 'R3'})
@@ -1462,6 +1577,13 @@ class Sm90WorkMapperTests(unittest.TestCase):
         spacing = DEFAULT_SM90_SPEC.service_cycles('tensor_core', 262144.0, collective_subcores=4)
         completion = DEFAULT_SM90_SPEC.units['tensor_core'].latency_cycles
         self.assertAlmostEqual(prof.critical_path_cycles, 3 * spacing + completion + 1, places=1)
+        witness = prof.dependency_witness
+        assert witness is not None
+        self.assertEqual((witness.fixed_cycles, witness.variable_proxy_cycles, witness.total_cycles),
+                         (3 * spacing + 1, completion, prof.critical_path_cycles))
+        self.assertEqual([(edge.edge_kind, edge.latency_kind, edge.cycles) for edge in witness.limiting_edges],
+                         [('wgmma_wait_group', 'wgmma_completion_proxy', completion),
+                          ('wgmma_pipe', 'wgmma_service', spacing), ('wgmma_pipe', 'wgmma_service', spacing)])
 
     def test_async_order_tf32_unmodeled_predicated_and_range_name_normalization(self) -> None:
         # BAR.SYNC BEFORE HGMMA does NOT synchronize the trailing HGMMA -> async_unbounded!
@@ -1824,6 +1946,7 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
         p_bounds = cast(dict[str, object], cast(dict[str, dict[str, object]], diag['phases'])['dep_sfu']['bounds_cycles'])
         self.assertEqual(p_bounds['critical_path_status'], 'stale_machine_mismatch')
         self.assertIsNone(p_bounds['critical_path_lat'])
+        self.assertNotIn('dependency_witness', diag['phases']['dep_sfu'])
 
         # Arch mismatch (SM120 trace analyzed against SM90 spec) must fail closed.
         with self.assertRaises(ValueError):

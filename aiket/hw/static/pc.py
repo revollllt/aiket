@@ -34,6 +34,7 @@ class InstructionEffect:
     summary_key: str | None
     unmodeled_opcode: str | None = None
     unbilled_data: bool = False
+    latency_source: str = 'constant'
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,13 +65,16 @@ class InstructionRule:
         source = self.latency_source
         if not isinstance(source, str):
             latency = source
+            provenance = 'constant'
         elif self.transfer_decoder is not None:
             latency = spec.memory_tiers[source].latency_cycles
+            provenance = f'tier:{source}'
         else:
             latency = spec.units[source].latency_cycles
+            provenance = f'unit:{source}'
         transfers = self.transfer_decoder(opcode) if self.transfer_decoder is not None else ()
         return InstructionEffect(self.unit, self.work, latency, 1, transfers, self.is_sync,
-                                 self.async_kind, self.summary_key, unbilled_data=self.unbilled_data)
+                                 self.async_kind, self.summary_key, unbilled_data=self.unbilled_data, latency_source=provenance)
 
 
 DecodedEffect = tuple[InstructionEffect, tuple[SyncAction, ...]]
@@ -95,7 +99,8 @@ class ArchWorkModel:
         if isinstance(rule, InstructionRule):
             return rule.resolve(row.opcode, spec), rule.sync_actions
         elif rule is None:
-            return InstructionEffect(None, 0.0, 1.0, 1, (), False, None, None, unmodeled_opcode=row.opcode), ()
+            return InstructionEffect(None, 0.0, 1.0, 1, (), False, None, None, unmodeled_opcode=row.opcode,
+                                     latency_source='unmodeled'), ()
         else:
             return rule(row, spec)
 

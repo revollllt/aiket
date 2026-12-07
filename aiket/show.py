@@ -522,6 +522,20 @@ def format_hardware_summary(hw: Mapping[str, object]) -> list[str]:
                     f'{pname:<{name_w}} {str(pstats.get("confidence", "")):<18} {p50_cyc:>7} '
                     f'{max_tput:>7.1f} {lat_s:>7} {resid:>7.1f}  {pstats.get("diagnosis", "")}'
                 )
+                witness = pstats.get('dependency_witness')
+                if not isinstance(witness, Mapping) or not witness['limiting_edges']:
+                    continue
+                edge = witness['limiting_edges'][0]
+                tie = 'tie on selected path' if witness['ambiguous_ties'] else 'no distinct-producer tie on selected path'
+                edge_ties = f", edge ties: {edge['tied_alternatives']}" if edge['tied_alternatives'] else ''
+                lines.append(
+                    f"  Largest modeled edge: {edge['producer_pc']:#x} {edge['producer_opcode']} → "
+                    f"{edge['consumer_pc']:#x} {edge['consumer_opcode']} ({edge['edge_kind']}, "
+                    f"{edge['latency_kind']}, {edge['latency_source']}, {edge['cycles']:g} cyc{edge_ties}). "
+                    f"Path: {witness['fixed_cycles']:g} fixed (including {witness['issue_spacing_cycles']:g} issue spacing), "
+                    f"{witness['variable_proxy_cycles']:g} proxy cycles, "
+                    f"{witness['unmodeled_cycles']:g} unmodeled cycles, {tie}."
+                )
         else:
             pass
     else:

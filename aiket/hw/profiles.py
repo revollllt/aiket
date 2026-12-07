@@ -121,6 +121,62 @@ class TmaOpRecord:
         )
 
 
+DependencyEdgeKind = Literal['issue_order', 'reg_ready', 'scoreboard_wait', 'wgmma_pipe', 'wgmma_wait_group']
+LatencyKind = Literal['modeled_fixed', 'variable_proxy', 'wgmma_service', 'wgmma_completion_proxy',
+                      'issue_spacing', 'unmodeled']
+
+
+@dataclass(frozen=True)
+class CriticalEdge:
+    producer_pc: int
+    producer_opcode: str
+    consumer_pc: int
+    consumer_opcode: str
+    edge_kind: DependencyEdgeKind
+    latency_kind: LatencyKind
+    latency_source: str
+    cycles: float
+    tied_alternatives: int = 0
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, object]) -> CriticalEdge:
+        return cls(cast(int, raw['producer_pc']), str(raw['producer_opcode']),
+                   cast(int, raw['consumer_pc']), str(raw['consumer_opcode']),
+                   cast(DependencyEdgeKind, raw['edge_kind']), cast(LatencyKind, raw['latency_kind']),
+                   str(raw['latency_source']), cast(float, raw['cycles']), cast(int, raw.get('tied_alternatives', 0)))
+
+
+@dataclass(frozen=True)
+class DependencyWitness:
+    endpoint_pc: int
+    endpoint_opcode: str
+    total_cycles: float
+    fixed_cycles: float
+    issue_spacing_cycles: float
+    variable_proxy_cycles: float
+    unmodeled_cycles: float
+    dominant_material_kind: LatencyKind
+    ambiguous_ties: bool
+    path_edge_count: int
+    limiting_edges: tuple[CriticalEdge, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {**vars(self), 'limiting_edges': [edge.to_dict() for edge in self.limiting_edges]}
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, object]) -> DependencyWitness:
+        edges = cast(list[Mapping[str, object]], raw['limiting_edges'])
+        return cls(cast(int, raw['endpoint_pc']), str(raw['endpoint_opcode']), cast(float, raw['total_cycles']),
+                   cast(float, raw['fixed_cycles']), cast(float, raw['issue_spacing_cycles']),
+                   cast(float, raw['variable_proxy_cycles']),
+                   cast(float, raw['unmodeled_cycles']), cast(LatencyKind, raw['dominant_material_kind']),
+                   bool(raw['ambiguous_ties']), cast(int, raw['path_edge_count']),
+                   tuple(CriticalEdge.from_dict(edge) for edge in edges))
+
+
 @dataclass(frozen=True)
 class SpanWorkProfile:
     """Normalized static hardware work profile extracted for one traced span."""
@@ -148,6 +204,7 @@ class SpanWorkProfile:
     tma_ops: tuple[TmaOpRecord, ...] = ()
     mbarrier_phase: Literal['mbarrier_check', 'sync_wait:mbarrier', 'sync_wait:cluster'] | None = None
     untracked_receiver_budget: bool = False
+    dependency_witness: DependencyWitness | None = None
 
     def __post_init__(self) -> None:
         if self.confidence not in VALID_CONFIDENCES:
@@ -222,6 +279,7 @@ class SpanWorkProfile:
             'mbarrier_phase': self.mbarrier_phase,
             'untracked_receiver_budget': self.untracked_receiver_budget,
             'notes': list(self.notes),
+            **({'dependency_witness': self.dependency_witness.to_dict()} if self.dependency_witness else {}),
         }
 
     @classmethod
@@ -248,6 +306,7 @@ class SpanWorkProfile:
         raw_ops = cast(Mapping[str, int], raw.get('opcode_summary', {}))
         raw_unmodeled = cast(Mapping[str, int], raw.get('unmodeled_opcodes', {}))
         raw_lat_basis = cast(Mapping[str, int | float], raw.get('latency_basis', {}))
+        witness = cast(Mapping[str, object] | None, raw.get('dependency_witness'))
         raw_notes = cast(list[object], raw.get('notes', []))
         return cls(
             name=str(raw['name']),
@@ -270,6 +329,7 @@ class SpanWorkProfile:
             mbarrier_phase=cast(Literal['mbarrier_check', 'sync_wait:mbarrier', 'sync_wait:cluster'] | None, raw.get('mbarrier_phase')),
             tma_ops=ops, untracked_receiver_budget=bool(raw.get('untracked_receiver_budget')),
             notes=tuple(str(n) for n in raw_notes),
+            dependency_witness=DependencyWitness.from_dict(witness) if witness is not None else None,
         )
 
 

@@ -4,13 +4,15 @@ from __future__ import annotations
 from collections import Counter, defaultdict, deque
 from collections.abc import Mapping, Sequence, Set
 from dataclasses import replace
+from typing import NamedTuple
 
 from ...flow import control_flow
 from ...isa import Instruction
 from ..machine import MachineSpec
-from ..profiles import CollectiveCompletion, ProfileConfidence, SpanWorkProfile
+from ..profiles import (CollectiveCompletion, CriticalEdge, DependencyEdgeKind, DependencyWitness,
+                        LatencyKind, ProfileConfidence, SpanWorkProfile)
 from .cfg import span_tma_path_facts
-from .pc import CompiledKernel, PcOp
+from .pc import CompiledKernel, InstructionEffect, PcOp
 from .sm90 import profile_kernel
 from .sm90_tma import TmaKernelAnalysis
 
@@ -85,6 +87,86 @@ def profile_sm90_span(
     return profile_compiled_span(name, kernel, start_pc, end_pc)
 
 
+class Ready(NamedTuple):
+    cycle: float
+    producer: int
+    kind: LatencyKind
+    source: str
+
+
+TIE_TOLERANCE = 1e-6
+
+
+def latest_ready(previous: tuple[Ready, ...], arrivals: tuple[Ready, ...]) -> tuple[Ready, ...]:
+    """Preserve the numeric max and all producers indistinguishable at that boundary."""
+    if not previous:
+        return arrivals
+    if not arrivals:
+        return previous
+    choices = previous + arrivals
+    latest = max(r.cycle for r in choices)
+    return tuple(dict.fromkeys(r for r in choices if latest - r.cycle <= TIE_TOLERANCE))
+
+
+def producer_latency_kind(effect: InstructionEffect) -> LatencyKind:
+    if effect.unmodeled_opcode is not None:
+        return 'unmodeled'
+    if effect.async_kind == 'wgmma':
+        return 'wgmma_completion_proxy'
+    if effect.unit in ('vec.fma', 'vec.alu', 'scalar.udp'):
+        return 'modeled_fixed'
+    if effect.unit is not None or effect.unbilled_data:
+        return 'variable_proxy'
+    return 'issue_spacing'
+
+
+class Predecessor(NamedTuple):
+    readiness: Ready
+    edge_kind: DependencyEdgeKind
+    alternatives: int
+
+
+def dependency_witness(rows: Sequence[Instruction], issues: Sequence[float],
+                       predecessors: Sequence[Predecessor]) -> DependencyWitness:
+    index = len(rows) - 1
+    endpoint = rows[index]
+    variable = unmodeled = 0.0
+    fixed = 1.0  # Final issue slot, regardless of any outstanding result latency.
+    issue_spacing = 1.0
+    material: list[CriticalEdge] = []
+    shares: Counter[LatencyKind] = Counter()
+    ambiguous = False
+    count = 0
+    while index > 0:
+        ready, edge_kind, ties = predecessors[index]
+        producer = rows[ready.producer]
+        consumer = rows[index]
+        cycles = issues[index] - issues[ready.producer]
+        if ready.kind in ('variable_proxy', 'wgmma_completion_proxy'):
+            variable += cycles
+        elif ready.kind == 'unmodeled':
+            unmodeled += cycles
+        else:
+            fixed += cycles
+            issue_spacing += cycles if edge_kind == 'issue_order' else 0.0
+        ambiguous |= ties > 0
+        count += 1
+        index = ready.producer
+        if cycles <= 1.0:
+            continue
+        shares[ready.kind] += cycles
+        material.append(CriticalEdge(producer.pc, producer.opcode, consumer.pc, consumer.opcode,
+                                     edge_kind, ready.kind, ready.source, cycles, ties))
+    material.sort(key=lambda e: (-e.cycles, e.producer_pc, e.consumer_pc))
+    total = round(issues[-1] + 1.0, 2)
+    # Round cumulative boundaries so fractional calibration costs conserve the serialized total.
+    fixed_end = round(fixed, 2)
+    proxy_end = round(fixed + variable, 2) if unmodeled else total
+    dominant = max(shares, key=shares.__getitem__) if shares else 'issue_spacing'
+    return DependencyWitness(endpoint.pc, endpoint.opcode, total, fixed_end, issue_spacing, round(proxy_end - fixed_end, 2),
+                             round(total - proxy_end, 2), dominant, ambiguous, count, tuple(material[:3]))
+
+
 def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_pc: int) -> SpanWorkProfile:
     spec = kernel.spec
     lat_sig = spec.latency_signature()
@@ -125,15 +207,17 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
     opex_stall_sum = 0
 
     # Forward dependency DAG over scalar registers, scoreboards (0..5), and pipelined WGMMA groups.
-    reg_ready: dict[str, float] = {}
-    sb_ready: dict[int, float] = {}
-    wgmma_open_done = 0.0
+    reg_ready: dict[str, tuple[Ready, ...]] = {}
+    sb_ready: dict[int, tuple[Ready, ...]] = {}
+    wgmma_open_done: tuple[Ready, ...] = ()
     wgmma_open_regs: set[str] = set()
-    wgmma_committed: deque[tuple[float, frozenset[str]]] = deque()
-    wgmma_pipe_next_issue = 0.0
+    wgmma_committed: deque[tuple[tuple[Ready, ...], frozenset[str]]] = deque()
+    wgmma_pipe_next_issue: Ready | None = None
+    issues: list[float] = []
+    predecessors: list[Predecessor] = []
     current_issue = -1.0
 
-    for row in span_rows:
+    for index, row in enumerate(span_rows):
         op = kernel.by_pc[row.pc]
         control = op.control
         opex_stall_sum += control.stall
@@ -182,41 +266,31 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
 
         # Advance critical-path issue cycle. Same-shape WGMMA accumulations are hardware-pipelined
         # across the accumulator tuple; scalar consumers wait via WARPGROUP.DEPBAR.LE.
-        earliest = current_issue + 1.0
+        candidates: list[tuple[Ready, DependencyEdgeKind]] = [
+            (Ready(current_issue + 1.0, index - 1, 'issue_spacing', 'issue_spacing'), 'issue_order')
+        ]
         is_wgmma_op = effect.async_kind == 'wgmma'
-        if not is_wgmma_op:
-            for reg in row.reads:
-                if reg not in ZERO_REGISTERS and reg in reg_ready:
-                    earliest = max(earliest, reg_ready[reg])
-                else:
-                    continue
-        else:
-            # WGMMA still respects descriptor/scalar reads produced prior to launch, excluding its own accumulator.
-            earliest = max(earliest, wgmma_pipe_next_issue)
-            for reg in row.reads - row.writes:
-                if reg not in ZERO_REGISTERS and reg in reg_ready:
-                    earliest = max(earliest, reg_ready[reg])
-                else:
-                    continue
-
-        if control.wait_mask:
-            for slot in range(6):
-                if (control.wait_mask & (1 << slot)) and slot in sb_ready:
-                    earliest = max(earliest, sb_ready[slot])
-                else:
-                    continue
+        reads = row.reads - row.writes if is_wgmma_op else row.reads
+        candidates.extend((ready, 'reg_ready') for reg in reads - ZERO_REGISTERS for ready in reg_ready.get(reg, ()))
+        if is_wgmma_op and wgmma_pipe_next_issue is not None:
+            candidates.append((wgmma_pipe_next_issue, 'wgmma_pipe'))
         else:
             pass
+        for slot in range(6):
+            if control.wait_mask & (1 << slot):
+                candidates.extend((ready, 'scoreboard_wait') for ready in sb_ready.get(slot, ()))
+            else:
+                continue
 
         action = op.sync_actions[0] if op.sync_actions else None
         if action is not None and action.kind == 'wait_group':
             keep_groups = action.keep_groups
             while row.predicate is None and keep_groups is not None and len(wgmma_committed) > keep_groups:
                 done_grp, grp_regs = wgmma_committed.popleft()
-                earliest = max(earliest, done_grp)
+                candidates.extend((ready, 'wgmma_wait_group') for ready in done_grp)
                 for reg in grp_regs:
-                    reg_ready[reg] = max(reg_ready.get(reg, 0.0), done_grp)
-            if keep_groups == 0 and wgmma_open_done == 0.0 and row.predicate is None:
+                    reg_ready[reg] = latest_ready(reg_ready.get(reg, ()), done_grp)
+            if keep_groups == 0 and not any(r.cycle > 0 for r in wgmma_open_done) and row.predicate is None:
                 pending_async_wgmma = False
                 has_wgmma_drain = True
             else:
@@ -227,22 +301,32 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
         else:
             pass
 
-        current_issue = earliest
-        done_t = current_issue + effect.raw_latency
+        current_issue = max(ready.cycle for ready, _ in candidates)
+        tied = [(ready, kind) for ready, kind in candidates if current_issue - ready.cycle <= TIE_TOLERANCE]
+        # At a common issue time, the earlier producer gives the longer edge.
+        # For the same producer prefer an explicit wait over an inferred RAW.
+        primary, edge_kind = min(tied, key=lambda pair: (
+            pair[1] == 'issue_order', pair[0].producer, pair[1] != 'scoreboard_wait', pair[1], pair[0].source
+        ))
+        predecessors.append(Predecessor(primary, edge_kind, len({r.producer for r, _ in tied}) - 1))
+        issues.append(current_issue)
+        done = Ready(current_issue + effect.raw_latency, index, producer_latency_kind(effect), effect.latency_source)
         if is_wgmma_op:
             pending_async_wgmma = True
             # Next pipelined WGMMA can issue after the collective service interval (or 1 cycle if unmodeled).
-            pipe_step = (
-                spec.service_cycles('tensor_core', effect.work, collective_subcores=effect.collective_size)
-                if effect.unit == 'tensor_core' and effect.work > 0.0
-                else 1.0
-            )
-            wgmma_pipe_next_issue = current_issue + pipe_step
-            wgmma_open_done = max(wgmma_open_done, done_t)
+            if effect.unit == 'tensor_core' and effect.work > 0.0:
+                tc = spec.units['tensor_core']
+                width = effect.collective_size if tc.scope == 'subcore' else 1
+                lat_sig['rate:tensor_core_effective'] = round(tc.rate_per_cycle * width, 3)
+                pipe_step = spec.service_cycles('tensor_core', effect.work, collective_subcores=effect.collective_size)
+                wgmma_pipe_next_issue = Ready(current_issue + pipe_step, index, 'wgmma_service', 'unit:tensor_core:service')
+            else:
+                wgmma_pipe_next_issue = Ready(current_issue + 1.0, index, 'unmodeled', 'unmodeled')
+            wgmma_open_done = latest_ready(wgmma_open_done, (done,))
             wgmma_open_regs.update(r for r in row.writes if r not in ZERO_REGISTERS)
             if row.predicate is None and action is not None and action.kind == 'commit':
                 wgmma_committed.append((wgmma_open_done, frozenset(wgmma_open_regs)))
-                wgmma_open_done = 0.0
+                wgmma_open_done = ()
                 wgmma_open_regs.clear()
             else:
                 pass
@@ -251,24 +335,26 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
                 pending_tma = True
             elif effect.async_kind == 'mem':
                 pending_async_mem = True
-            elif action is not None and action.kind == 'commit' and row.predicate is None and wgmma_open_done > 0.0:
+            elif action is not None and action.kind == 'commit' and row.predicate is None and any(r.cycle > 0 for r in wgmma_open_done):
                 wgmma_committed.append((wgmma_open_done, frozenset(wgmma_open_regs)))
-                wgmma_open_done = 0.0
+                wgmma_open_done = ()
                 wgmma_open_regs.clear()
             else:
                 pass
             for reg in row.writes:
                 if reg not in ZERO_REGISTERS:
-                    reg_ready[reg] = max(reg_ready.get(reg, 0.0), done_t)
+                    reg_ready[reg] = latest_ready(reg_ready.get(reg, ()), (done,))
                 else:
                     continue
 
         if control.write_barrier < 6:
-            sb_ready[control.write_barrier] = max(sb_ready.get(control.write_barrier, 0.0), done_t)
+            sb_ready[control.write_barrier] = latest_ready(sb_ready.get(control.write_barrier, ()), (done,))
         else:
             pass
         if control.read_barrier < 6:
-            sb_ready[control.read_barrier] = max(sb_ready.get(control.read_barrier, 0.0), current_issue + 4.0)
+            # The existing read-hold estimate models source capture, independently of result latency.
+            capture = Ready(current_issue + 4.0, index, 'variable_proxy', 'scoreboard:read_hold')
+            sb_ready[control.read_barrier] = latest_ready(sb_ready.get(control.read_barrier, ()), (capture,))
         else:
             pass
 
@@ -353,7 +439,7 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
     collective_completion: dict[str, CollectiveCompletion] = {}
     if has_wgmma_drain and not pending_async_wgmma and not has_internal_cf:
         collective_completion['tensor_core'] = 'drained'
-    elif wgmma_committed and wgmma_open_done == 0.0:
+    elif wgmma_committed and not any(r.cycle > 0 for r in wgmma_open_done):
         collective_completion['tensor_core'] = 'committed'
     else:
         pass
@@ -369,6 +455,7 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
         collective_size=collective_size,
         memory_bytes=dict(memory_bytes),
         critical_path_cycles=current_issue + 1.0,
+        dependency_witness=dependency_witness(span_rows, issues, predecessors),
         opex_stall_sum=opex_stall_sum,
         sync_opcodes=dict(sync_opcodes),
         opcode_summary=dict(opcode_summary),

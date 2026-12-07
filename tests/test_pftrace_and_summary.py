@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import replace
 from contextlib import redirect_stdout
 import gzip
 from io import StringIO
@@ -18,10 +19,10 @@ from unittest.mock import patch
 from aiket import load_trace, summarize_standalone_buffer
 from aiket.calibration import AnchorCalibrator, ClockAnchor
 from aiket.decode import StandaloneScan, collect_trace, decode_standalone_buffer
-from aiket.hw import DeviceMemorySummary, SpanWorkProfile, TmaOpRecord
+from aiket.hw import CriticalEdge, DependencyWitness, DeviceMemorySummary, SpanWorkProfile, TmaOpRecord
 from aiket.pftrace import write_merged_pftrace, write_pftrace_from_buffer, write_pftrace_from_dir
 from aiket.profile import _collect_and_write_outputs, run_standalone_profile
-from aiket.show import format_trace_summary
+from aiket.show import format_hardware_summary, format_trace_summary
 
 GRID = (2, 1, 1)
 BLOCK = (64, 1, 1)
@@ -116,6 +117,28 @@ def cli(*args: str | Path) -> str:
 
 
 class BinaryTraceTests(unittest.TestCase):
+    def test_phase_witness_appends_one_modeled_dependency(self) -> None:
+        phase: dict[str, object] = {'confidence': 'exact_bb', 'diagnosis': 'mixed_or_dynamic_residual'}
+        summary = {'phases': {'read': phase}}
+        legacy = format_hardware_summary(summary)
+        edge = CriticalEdge(16, 'LDS', 32, 'FFMA', 'reg_ready', 'variable_proxy', 'tier:smem', 23)
+        witness = DependencyWitness(32, 'FFMA', 24, 1, 1, 23, 0, 'variable_proxy', False, 1, (edge,))
+        phase['dependency_witness'] = witness.to_dict()
+        rendered = format_hardware_summary(summary)
+        self.assertEqual(rendered[:-1], legacy)
+        for text in ('Largest modeled edge: 0x10 LDS → 0x20 FFMA', 'variable_proxy, tier:smem',
+                     '1 fixed (including 1 issue spacing)', '23 proxy cycles', 'no distinct-producer tie on selected path'):
+            self.assertIn(text, rendered[-1])
+
+        # The chain can tie earlier even though the displayed edge has no alternatives.
+        tied = replace(witness, ambiguous_ties=True, path_edge_count=2)
+        phase['dependency_witness'] = tied.to_dict()
+        line = format_hardware_summary(summary)[-1]
+        self.assertIn(', tie on selected path.', line)
+        self.assertNotIn('edge ties:', line)
+        phase['dependency_witness'] = replace(tied, limiting_edges=(replace(edge, tied_alternatives=2),)).to_dict()
+        self.assertIn('edge ties: 2', format_hardware_summary(summary)[-1])
+
     def test_quantized_warp_headers_use_kernel_body_clock(self) -> None:
         report = dict(kernel='clock', capacity_per_warp=1, warp_slab_bytes=40,
                       warp_header_bytes=32, warp_record_bytes=8, sites=[])
