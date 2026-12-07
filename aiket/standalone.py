@@ -277,13 +277,14 @@ def _build_init_words(
     bdim_x, bdim_y, bdim_z, gdim_x, gdim_y = spec.c0_dim_offsets
     # SM120 LDCU requires >=6 cycles before a consumer wait_mask observes its
     # write_barrier; pad LDCU stalls on SM120 so INIT never races past LDCU.
-    ldcu_pair_stall = spec.dim_load_stall
-    ldcu_ptr_stall = spec.pointer_load_stall
+    load_barrier = sb_s2r if spec.use_ldcu else 7
+    dim_control = Control(stall=spec.dim_load_stall, yield_flag=False, write_barrier=load_barrier)
+    first_dim_control = replace(dim_control, stall=1) if spec.use_ldcu else dim_control
     stg_wait_stall = spec.stg_wait_stall
     words = [
         # global_tid = (((((ctaid.z * gridDim.y + ctaid.y) * gridDim.x + ctaid.x)
         #                 * blockDim.z + tid.z) * blockDim.y + tid.y) * blockDim.x + tid.x)
-        encode_uldc_u32(ur_tmp, gdim_y, Control(stall=1, yield_flag=False, write_barrier=sb_s2r), arch=arch),
+        encode_uldc_u32(ur_tmp, gdim_y, first_dim_control, arch=arch),
         encode_s2r(r_acc, SR_CTAID_Z, Control(stall=1, yield_flag=False, write_barrier=sb_s2r)),
         encode_s2r(r_tmp, SR_CTAID_Y, Control(stall=4, yield_flag=False, write_barrier=sb_s2r)),
         encode_imad_ru(r_acc, r_acc, ur_tmp, r_tmp, Control(stall=5, yield_flag=False, wait_mask=w_s2r), arch=arch),
@@ -291,16 +292,26 @@ def _build_init_words(
     block_yz = () if init_1d_cta else ((bdim_z, SR_TID_Z), (bdim_y, SR_TID_Y))
     for dimension, coordinate in ((gdim_x, SR_CTAID_X), *block_yz, (bdim_x, SR_TID_X)):
         words.extend([
-            encode_uldc_u32(ur_tmp, dimension, Control(stall=ldcu_pair_stall, yield_flag=False, write_barrier=sb_s2r), arch=arch),
+            encode_uldc_u32(ur_tmp, dimension, dim_control, arch=arch),
             encode_s2r(r_tmp, coordinate, Control(stall=4, yield_flag=False, write_barrier=sb_s2r)),
             encode_imad_ru(r_acc, r_acc, ur_tmp, r_tmp, Control(stall=5, yield_flag=False, wait_mask=w_s2r), arch=arch),
         ])
+    words.append(encode_shf_r_u32_hi(r_acc, r_acc, 5, Control(stall=6, yield_flag=False)))
+    pointer_load = encode_uldc_u64(ur_cursor_pair, c0_param_offset,
+                                   Control(stall=spec.pointer_load_stall, yield_flag=False, write_barrier=load_barrier),
+                                   arch=arch)
+    if spec.use_ldcu:
+        words.extend([encode_r2ur(ur_tmp, r_acc, Control(stall=1, yield_flag=False, write_barrier=sb_s2r), arch=arch),
+                      pointer_load])
+        base_wait = w_s2r
+    else:
+        # SM90 ULDC uses two-cycle spacing. R2UR needs 13 cycles with yield to
+        # prevent the slab multiply from reading the previous warp-index register value.
+        words.extend([pointer_load, encode_r2ur(ur_tmp, r_acc, Control(stall=13, yield_flag=True), arch=arch)])
+        base_wait = 0
     words.extend([
-        encode_shf_r_u32_hi(r_acc, r_acc, 5, Control(stall=6, yield_flag=False)),
-        encode_r2ur(ur_tmp, r_acc, Control(stall=1, yield_flag=False, write_barrier=sb_s2r), arch=arch),
-        # Temporarily load trace_buf base into ur_cursor_pair, then compute ur_base & ur_cursor.
-        encode_uldc_u64(ur_cursor_pair, c0_param_offset, Control(stall=ldcu_ptr_stall, yield_flag=False, write_barrier=sb_s2r), arch=arch),
-        encode_uimad_wide_u32_imm(ur_base_pair, ur_tmp, slab_bytes, ur_cursor_pair, Control(stall=6, yield_flag=False, wait_mask=w_s2r), arch=arch),
+        encode_uimad_wide_u32_imm(ur_base_pair, ur_tmp, slab_bytes, ur_cursor_pair,
+                                  Control(stall=6, yield_flag=False, wait_mask=base_wait), arch=arch),
         encode_uiadd3_64_imm(ur_cursor_pair, ur_base_pair, WARP_HEADER_BYTES, Control(stall=1, yield_flag=False), arch=arch),
         encode_elect(p_init, Control(stall=2, yield_flag=False), arch=arch),
         encode_cs2r_globaltimer64(r_gt_pair, Control(stall=13, yield_flag=True)),

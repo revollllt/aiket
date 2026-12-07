@@ -646,14 +646,14 @@ class StandaloneTests(unittest.TestCase):
                                                         *([] if one_dim else [SR_TID_Z, SR_TID_Y]), SR_TID_X, SR_VIRTUALSMID])
                         for index in loads:
                             producer = Control.from_word(init[index])
+                            if arch == 90:
+                                self.assertEqual(producer, Control(stall=2, yield_flag=False, write_barrier=7))
+                                continue
                             self.assertLess(producer.write_barrier, 6)
                             wait = next(j for j in range(index + 1, count)
                                         if Control.from_word(init[j]).wait_mask & (1 << producer.write_barrier))
                             self.assertEqual(init[wait] & 0xFFFF, 0x78A5 if index == loads[-1] else 0x7C24)
-                            if arch == 120:
-                                self.assertGreaterEqual(sum(Control.from_word(w).stall for w in init[index:wait]), 6)
-                            else:
-                                pass
+                            self.assertGreaterEqual(sum(Control.from_word(w).stall for w in init[index:wait]), 6)
                         clk, smid = (6, 7) if two_pairs else (2, 4)
                         stores = [word for word in init if word & 0xFFF == 0x986]
                         hold = Control(stall=1, yield_flag=False, read_barrier=2)
@@ -848,6 +848,33 @@ class StandaloneTests(unittest.TestCase):
                             pass
                         self.assertEqual(words[start + count], nop)
                         start += count + 1
+
+    def test_sm90_init_schedules_uniform_slab_address_dependencies(self) -> None:
+        from aiket.standalone import _build_init_words
+
+        load = Control(stall=2, yield_flag=False, write_barrier=7)
+        coordinate = Control(stall=4, yield_flag=False, write_barrier=0)
+        multiply = Control(stall=5, yield_flag=False, wait_mask=1)
+        for init_1d_cta in (False, True):
+            with self.subTest(init_1d_cta=init_1d_cta):
+                words = _build_init_words(0x160, 544, 2, 0, 62, 4, 6, 7, 0, init_1d_cta=init_1d_cta, arch=90)
+                expected = [
+                    encode_uldc_u32(62, 0x10, load),
+                    encode_s2r(6, SR_CTAID_Z, Control(stall=1, yield_flag=False, write_barrier=0)),
+                    encode_s2r(7, SR_CTAID_Y, coordinate),
+                    encode_imad_ru(6, 6, 62, 7, multiply),
+                ]
+                block_yz = () if init_1d_cta else ((0x08, SR_TID_Z), (0x04, SR_TID_Y))
+                for offset, sr in ((0x0C, SR_CTAID_X), *block_yz, (0x00, SR_TID_X)):
+                    expected.extend([encode_uldc_u32(62, offset, load), encode_s2r(7, sr, coordinate),
+                                     encode_imad_ru(6, 6, 62, 7, multiply)])
+                expected.extend([
+                    encode_shf_r_u32_hi(6, 6, 5, Control(stall=6, yield_flag=False)),
+                    encode_uldc_u64(0, 0x160, load),
+                    encode_r2ur(62, 6, Control(stall=13, yield_flag=True, write_barrier=7)),
+                    encode_uimad_wide_u32_imm(2, 62, 544, 0, Control(stall=6, yield_flag=False, wait_mask=0)),
+                ])
+                self.assertEqual(words[:len(expected)], expected)
 
     def test_sm120_encoders_and_init_offsets(self) -> None:
         """Verify SM120 Blackwell ISA deltas: LDCU, ELECT, URZ=0xFF, UR>62, and c[0x0] dim offsets."""

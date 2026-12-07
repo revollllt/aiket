@@ -20,7 +20,7 @@ class ArchSpec:
 SM90 = ArchSpec(
     arch=90, c0_dim_offsets=(0x00, 0x04, 0x08, 0x0C, 0x10),
     max_encodable_ur=62, urz_encoding=63, use_ldcu=False, elect_uses_sm120_encoding=False,
-    dim_load_stall=1, pointer_load_stall=1, stg_wait_stall=4,
+    dim_load_stall=2, pointer_load_stall=2, stg_wait_stall=4,
     nvdisasm_ugpr_life_cap=None, max_scratch_ur=62,
 )
 SM120 = ArchSpec(
