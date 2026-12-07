@@ -102,7 +102,7 @@ def fnv1a_64(data: bytes, seed: int = 14695981039346656037) -> int:
 def make_cache_key(cubin: bytes, kernel_name: str, splice_cfg: dict) -> str:
     cubin_digest = hashlib.sha256(cubin).hexdigest()
     cfg_text = json.dumps(splice_cfg, indent=2, sort_keys=True) + "\n"
-    config_bytes = ("cfg-memory-read-holds-v1\n" + kernel_name + "\n" + cfg_text).encode()
+    config_bytes = ("sm90-service-work-v2\n" + kernel_name + "\n" + cfg_text).encode()
     h2 = fnv1a_64(config_bytes, seed=0x9E3779B97F4A7C15)
     return f"{cubin_digest}-{h2:016x}"
 
@@ -129,10 +129,10 @@ print(f"capacity edited : {k3} (hit={k1 == k3})")
 预期输出：
 
 ```text
-base key        : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-22a231ec23e8a013
-reordered keys  : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-22a231ec23e8a013 (hit=True)
-source edited   : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-284401616c87a80f (hit=False)
-capacity edited : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-7521c9d31b741573 (hit=False)
+base key        : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-afe27814887a745d
+reordered keys  : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-afe27814887a745d (hit=True)
+source edited   : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-9ef130750f403411 (hit=False)
+capacity edited : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-0b2109dd811c2bb1 (hit=False)
 ```
 
 仔细看三组对比：字典键顺序打乱后因为 `sort_keys=True` 仍然命中同一缓存键；而只要显式记录在 `input_digests` 里的源码摘要或配置容量改动，16 位十六进制后缀随之变化，前面的 cubin SHA-256 保持不变。

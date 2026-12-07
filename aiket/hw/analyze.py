@@ -256,6 +256,7 @@ class GpuReplay:
         representative_sm: int | None = None,
         cta_filtered: bool = False,
         partial_observation_reasons: Sequence[str] = (),
+        launch_window: tuple[int, int] | None = None,
         memory_window: tuple[int, int] | None = None,
         sm_concurrent_ctas: Mapping[int, int] | None = None,
         trace_arch: int | None = None,
@@ -265,6 +266,8 @@ class GpuReplay:
         transition_profiles: Mapping[str, TransitionProfile] | None = None,
         skipped_warps: Mapping[str, int] | None = None,
     ) -> None:
+        if not math.isfinite(clock_mhz) or clock_mhz <= 0:
+            raise ValueError(f'clock_mhz must be finite and positive, got {clock_mhz!r}')
         if trace_arch is not None and trace_arch != spec.arch:
             raise ValueError(
                 f'Capture architecture sm_{trace_arch} does not match machine spec {spec.name!r} (sm_{spec.arch})'
@@ -272,6 +275,13 @@ class GpuReplay:
         self.spec: MachineSpec = spec
         self.gpu: GpuModel = spec.gpu_model()
         self.clock_mhz = clock_mhz
+        self.launch_window = launch_window
+        observation_reasons = set(partial_observation_reasons)
+        observation_reasons.update(reason for reason, count in (skipped_warps or {}).items() if count)
+        if cta_filtered:
+            observation_reasons.add('cta_filtered')
+        else:
+            pass
         self.span_count = len(spans)
         self.cluster, _ = resolve_cluster(grid, cluster)
         self.cluster_source = cluster_source if self.cluster else 'unknown'
@@ -282,6 +292,10 @@ class GpuReplay:
         spans_by_sm: dict[int, list[MeasuredSpan]] = defaultdict(list)
         for span in spans:
             spans_by_sm[span.core_id].append(span)
+            if span.ring_wrapped:
+                observation_reasons.add('ring_wrapped')
+            else:
+                continue
         self.gap_attribution: GapAttribution = GapAttribution.prepare(
             spans_by_sm, profiles, profiles_by_site, transitions if self.has_transition_profiles else (),
             transition_profiles or {}, skipped_warps if self.has_transition_profiles else None,
@@ -319,12 +333,43 @@ class GpuReplay:
             for sm, rows in spans_by_sm.items()
         })
 
+        if self.gap_attribution.coverage['unattributed_visits']:
+            observation_reasons.add('unattributed_transition')
+        else:
+            pass
+        for replay in self.by_sm.values():
+            if replay.status != 'ok':
+                observation_reasons.add(replay.status)
+            else:
+                pass
+            if replay.unprofiled_spans:
+                observation_reasons.add('unprofiled_span')
+            else:
+                pass
+            if replay.partial_collectives:
+                observation_reasons.add('partial_collective')
+            else:
+                continue
+        self.pressure_observation_reasons = sorted(observation_reasons)
+
     def hardware_summary(self) -> dict[str, object]:
         """Reduce the existing SM plans and assemble the public hardware_analysis payload."""
         representative: dict[str, object] | None = None
         per_sm_avg: dict[str, list[float]] = defaultdict(list)
         per_sm_max: dict[str, list[float]] = defaultdict(list)
         total_work: dict[str, float] = defaultdict(float)
+        launch_work: dict[str, float] = defaultdict(float)
+        device_cycles = None
+        if self.pressure_observation_reasons:
+            pressure_status = 'partial_observation'
+        elif self.launch_window is None:
+            pressure_status = 'missing_launch_window'
+        elif self.launch_window[1] <= self.launch_window[0]:
+            pressure_status = 'invalid_launch_window'
+        else:
+            pressure_status = 'ok'
+            duration_ns = self.launch_window[1] - self.launch_window[0]
+            device_cycles = duration_ns * (self.clock_mhz / 1000.0) * self.spec.core_count
         for sm, replay in self.by_sm.items():
             summary = replay.summary()
             if sm == self.representative_sm:
@@ -340,12 +385,17 @@ class GpuReplay:
                     per_sm_max[name].append(peak)
                 else:
                     pass
+                launch_work[name] += replay.unit_work[name]
                 if self.has_transition_profiles:
                     total_work[name] += cast(float, unit['total_work'])
                 else:
                     continue
         pressure = {
             name: {
+                'launch_elapsed_pressure': (
+                    self.spec.service_cycles(name, launch_work[name], collective_subcores=self.spec.subcore_count)
+                    / device_cycles if device_cycles is not None else None
+                ),
                 'p50_sm_avg_pressure': round(statistics.median(per_sm_avg[name]), 4),
                 'max_sm_avg_pressure': round(max(per_sm_avg[name]), 4),
                 'max_subcore_pressure': round(max(per_sm_max[name]), 4) if name in per_sm_max else None,
@@ -366,6 +416,8 @@ class GpuReplay:
             'wg_phase_skew': self.wg_phase_skew,
             'representative_sm': representative,
             'device_unit_pressure': pressure,
+            'launch_elapsed_pressure_status': pressure_status,
+            'launch_elapsed_pressure_reasons': self.pressure_observation_reasons,
             'device_memory': self.device_memory,
             'phases': self.phases,
         }
@@ -405,6 +457,7 @@ def analyze_hardware_trace(
     representative_sm: int | None = None,
     cta_filtered: bool = False,
     partial_observation_reasons: Sequence[str] = (),
+    launch_window: tuple[int, int] | None = None,
     memory_window: tuple[int, int] | None = None,
     sm_concurrent_ctas: Mapping[int, int] | None = None,
     trace_arch: int | None = None,
@@ -419,7 +472,7 @@ def analyze_hardware_trace(
         spans, profiles, spec=spec, clock_mhz=clock_mhz, grid=grid, cluster=cluster, cluster_source=cluster_source,
         cta_windows=cta_windows, warps_per_cta=warps_per_cta, read_summary=read_summary, group_size=group_size,
         representative_sm=representative_sm, cta_filtered=cta_filtered, partial_observation_reasons=partial_observation_reasons,
-        memory_window=memory_window, sm_concurrent_ctas=sm_concurrent_ctas, trace_arch=trace_arch,
+        launch_window=launch_window, memory_window=memory_window, sm_concurrent_ctas=sm_concurrent_ctas, trace_arch=trace_arch,
         profiles_by_site=profiles_by_site, block_is_1d=block_is_1d, transitions=transitions,
         transition_profiles=transition_profiles, skipped_warps=skipped_warps,
     ).hardware_summary()

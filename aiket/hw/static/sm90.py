@@ -15,7 +15,6 @@ from .sm90_tma import TMA_FAMILIES, TmaKernelAnalysis
 HGMMA_BF16_RE = re.compile(r'^HGMMA\.64x([0-9]+)x16\b')
 HGMMA_TF32_RE = re.compile(r'^HGMMA\.64x([0-9]+)x8\b')
 QGMMA_SHAPE_RE = re.compile(r'^QGMMA\.64x([0-9]+)x32\b')
-HMMA_SHAPE_RE = re.compile(r'^HMMA\.168(8|16)\b')
 QMMA_SHAPE_RE = re.compile(r'^QMMA\.16832\b')
 DEPBAR_WAIT_RE = re.compile(r'WARPGROUP\.DEPBAR\.LE\s+gsb0,\s*(0x[0-9a-fA-F]+|[0-9]+)')
 
@@ -87,15 +86,6 @@ def mma_effect(instruction: Instruction, spec: MachineSpec) -> InstructionEffect
             lat = spec.units['tensor_core'].latency_cycles
             return InstructionEffect('tensor_core', bf16_equiv_flops, lat, 4, (), False, 'wgmma', f'QGMMA.64x{n_dim}x32',
                                      latency_source='unit:tensor_core')
-    elif family == 'HMMA':
-        match = HMMA_SHAPE_RE.match(opcode)
-        if match is None:
-            return InstructionEffect(None, 0.0, 1.0, 1, (), False, None, None, unmodeled_opcode=opcode,
-                                     latency_source='unmodeled')
-        else:
-            k_dim = int(match.group(1))
-            flops = float(2 * 16 * 8 * k_dim)
-            return InstructionEffect('tensor_core', flops, 24.0, 1, (), False, None, f'HMMA.168{k_dim}')
     else:  # QMMA
         if QMMA_SHAPE_RE.match(opcode) is None:
             return InstructionEffect(None, 0.0, 1.0, 1, (), False, None, None, unmodeled_opcode=opcode,
@@ -113,14 +103,23 @@ def decode_mma(row: Instruction, spec: MachineSpec) -> DecodedEffect:
         return effect, ()
 
 
-def decode_hfma2(row: Instruction, spec: MachineSpec) -> DecodedEffect:
-    if row.opcode.split('.')[1:2] == ['MMA']:
-        # H100 observes tensor issue; the BF16-equivalent work of this form is unknown.
+def decode_packed_fma(row: Instruction, spec: MachineSpec) -> DecodedEffect:
+    family, *modifiers = row.opcode.split('.')
+    if 'MMA' in modifiers:
+        # Other MMA modifiers have no measured service weight.
         return InstructionEffect(None, 0.0, spec.units['vec.fma'].latency_cycles, 1, (), False, None,
                                  row.opcode, unbilled_data=True, latency_source='unit:vec.fma'), ()
     else:
-        return InstructionEffect('vec.fma', 1.0, spec.units['vec.fma'].latency_cycles, 1, (), False, None, 'HFMA2',
+        # Preserve the previous single issue for unqualified spellings.
+        work = 2.0 if all(token in {'BF16_V2', 'FTZ', 'RELU', 'SAT', 'F32'} for token in modifiers) else 1.0
+        return InstructionEffect('vec.fma', work, spec.units['vec.fma'].latency_cycles, 1, (), False, None, family,
                                  latency_source='unit:vec.fma'), ()
+
+
+def decode_imad(row: Instruction, spec: MachineSpec) -> DecodedEffect:
+    work = 2.0 if 'WIDE' in row.opcode.split('.')[1:] else 1.0
+    return InstructionEffect('vec.fma', work, spec.units['vec.alu'].latency_cycles, 1, (), False, None, 'IMAD',
+                             latency_source='unit:vec.alu'), ()
 
 
 def decode_mufu(row: Instruction, spec: MachineSpec) -> DecodedEffect:
@@ -180,13 +179,17 @@ def decode_barrier(row: Instruction, spec: MachineSpec) -> DecodedEffect:
         actions = () if 'TRYWAIT' in tokens else (SyncAction('wait', None),)
     else:
         actions = ()
-    return InstructionEffect(None, 0.0, 1.0, 1, (), True, None, family), actions
+    if opcode in ('MEMBAR.ALL.CTA', 'MEMBAR.SC.CTA', 'FENCE.VIEW.ASYNC.S'):
+        return InstructionEffect('lsu', 1.0, 1.0, 1, (), True, None, family), actions
+    else:
+        return InstructionEffect(None, 0.0, 1.0, 1, (), True, None, family), actions
 
 
 def sm90_work_model() -> ArchWorkModel:
     families: dict[str, Rule] = {
-        'HFMA2': decode_hfma2, 'MUFU': decode_mufu, 'WARPGROUP': decode_warpgroup,
-        **dict.fromkeys(('HGMMA', 'QGMMA', 'HMMA', 'QMMA'), decode_mma),
+        **dict.fromkeys(('HFMA2', 'HADD2', 'HMUL2'), decode_packed_fma),
+        'IMAD': decode_imad, 'MUFU': decode_mufu, 'WARPGROUP': decode_warpgroup,
+        **dict.fromkeys(('HGMMA', 'QGMMA', 'QMMA'), decode_mma),
         **dict.fromkeys(('BAR', 'SYNCS', 'MEMBAR', 'FENCE', 'DEPBAR'), decode_barrier),
     }
 
@@ -201,8 +204,9 @@ def sm90_work_model() -> ArchWorkModel:
                                                  is_sync=sync, async_kind=async_kind, unbilled_data=unbilled,
                                                  sync_actions=actions, transfer_decoder=transfers)
 
-    bind('FFMA FADD FMUL HADD2 HMUL2', 'vec.fma', 'vec.fma')
-    bind('IMAD VIADD IDP', 'vec.fma', 'vec.alu')
+    # vec.fma work counts combined heavy/lite warp-instruction equivalents.
+    bind('FFMA FADD FMUL', 'vec.fma', 'vec.fma')
+    bind('VIADD IDP', 'vec.fma', 'vec.alu')
     # H100 verified F2FP packing and I2FP conversion on ALU. Latencies remain proxies.
     bind('F2FP I2FP', 'vec.alu', 'vec.fma')
     bind('FMNMX FSEL FSETP HSETP2 IADD IADD3 LEA LOP3 SHF PRMT SEL ISETP PLOP3 MOV RPCMOV VOTE REDUX '
@@ -222,11 +226,19 @@ def sm90_work_model() -> ArchWorkModel:
     bind(' '.join(sorted(TMA_FAMILIES)), 'tma', 'tma', async_kind='mem')
     bind('UCGABAR_ARV', None, 1.0, sync=True, actions=(SyncAction('arrive', 'cluster'),))
     bind('UCGABAR_WAIT', None, 1.0, sync=True, actions=(SyncAction('wait', 'cluster'),))
-    bind('LDGDEPBAR', None, 1.0, sync=True, actions=(SyncAction('commit', 'warp'),))
+    bind('LDGDEPBAR', 'lsu', 1.0, sync=True, actions=(SyncAction('commit', 'warp'),))
     bind('BSYNC WARPSYNC', None, 1.0, sync=True, actions=(SyncAction('wait', 'warp'),))
     bind('ACQBULK', None, 1.0, sync=True)
     exact = {'MEMBAR.ALL.CLUSTER': InstructionRule(None, 0.0, 1.0, 'MEMBAR.ALL.CLUSTER', is_sync=True,
                                                    sync_actions=(SyncAction('fence', 'cluster'),))}
+    # Reference BF16-equivalent service work measured on H100, independent of SKU calibration.
+    for shape, work in (('HMMA.16816', 6144.0), ('HMMA.1688', 4096.0)):
+        for dtype in ('F32.BF16', 'F32', 'F16'):
+            exact[f'{shape}.{dtype}'] = InstructionRule('tensor_core', work, 24.0, shape)
+    exact['HMMA.1688.F32.TF32'] = InstructionRule('tensor_core', 6144.0, 24.0, 'HMMA.1688')
+    exact['IMMA.16832.S8.S8'] = InstructionRule('tensor_core', 6144.0, 24.0, 'IMMA.16832')
+    for opcode in ('HFMA2.MMA', 'HFMA2.MMA.BF16_V2'):
+        exact[opcode] = InstructionRule('tensor_core', 2048.0, 'vec.fma', opcode)
     return ArchWorkModel(exact, families)
 
 
@@ -261,7 +273,11 @@ def compile_sm90(kernel: str, instructions: Sequence[Instruction], spec: Machine
     by_pc: dict[int, PcOp] = {}
     for row in instructions:
         effect, actions = SM90_WORK_MODEL.decode(row, spec)
-        by_pc[row.pc] = PcOp(row, Control.from_word(row.word), effect, actions, tma_analysis.ops.get(row.pc))
+        # H100 probe4: this disabled instruction still issues once to LSU, with no architectural effect.
+        disabled_lsu = (row.predicate == '!PT' and row.opcode == 'LDS'
+                        and re.fullmatch(r'@!PT\s+LDS\s+RZ,\s*\[RZ\]', row.text.strip(' ;')) is not None)
+        by_pc[row.pc] = PcOp(row, Control.from_word(row.word), effect, actions, tma_analysis.ops.get(row.pc),
+                             disabled_issue_unit='lsu' if disabled_lsu else None)
     summary = tma_analysis.read_summary
     return CompiledKernel(
         kernel=kernel, spec=spec, by_pc=by_pc, successors={pc: frozenset(edges) for pc, edges in cfg.items()},

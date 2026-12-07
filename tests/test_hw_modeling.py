@@ -1198,6 +1198,53 @@ class TransitionProfilingTests(unittest.TestCase):
                 empty = StandaloneScan(raw, dict(report, transition_profiles={}), (1, 1, 1), (32, 1, 1))
                 self.assertEqual(collect_trace(empty, include_hw=True), old)
 
+    def test_transition_cursor_snaps_both_ends_without_moving_user_range(self) -> None:
+        slab, report = self.capture([])
+        report['span_profiles'] = {'A': profile_sm90_span('A', [make_inst(0, 'FFMA')], 0, 16).to_dict()}
+        raw = bytearray(2 * len(slab))
+        # Same-SM headers yield a shared fit. The second warp's first and last
+        # event interpolate 21 ns before entry and 22 ns after exit, respectively.
+        struct.pack_into('<QIIQII', raw, 0, 992, 1080, 0, 2048, 3000, 32)
+        struct.pack_into('<QIIQII', raw, len(slab), 1024, 1040, 0, 2048, 3080, 48)
+        struct.pack_into('<IIII', raw, len(slab) + 32, (1100 << 6) | 1, 0, (3040 << 6) | 2, 0)
+        scan = StandaloneScan(raw, report, (2, 1, 1), (32, 1, 1))
+        _, warp = scan.warps(include_transitions=True, include_events=True)
+        self.assertIsNone(warp.transition_skip)
+        self.assertEqual((warp.entry, warp.exit), (1024, 2048))
+        self.assertEqual([event.timestamp for event in warp.events], [1003, 2070])
+        self.assertEqual(warp.ranges, [Interval('A', 1003, 2070, 1940, 0, 1, 2)])
+        self.assertEqual([(gap.key, gap.start_ns, gap.end_ns, gap.cycles) for gap in warp.transitions],
+                         [('entry:1', 1024, 1024, 60), ('2:exit', 2048, 2048, 40)])
+        hardware = cast(dict[str, object], collect_trace(scan, include_hw=True)['hardware_analysis'])
+        self.assertEqual(hardware['launch_elapsed_pressure_status'], 'ok')
+
+    def test_transition_exit_tick_requires_forward_clocks_and_interpolation(self) -> None:
+        # Hold the SM fit fixed while varying the same warp's boundary evidence.
+        wrap = 1 << 32
+        entry_clock, event_clock = wrap - 1016, wrap - 16
+        for exit_clock, end_ns, sync, skip in (
+            (24, 2016, False, None),  # CLOCKLO wraps during the 40-cycle exit gap.
+            (event_clock - 1, 2016, False, 'missing_or_inverted_exit'),
+            ((entry_clock + wrap // 2) % wrap, 2016, False, 'missing_or_inverted_exit'),
+            (24, 2015, False, 'missing_or_inverted_exit'),  # 33 ns overshoot.
+            (24, 2016, True, 'missing_or_inverted_exit'),  # Raw sync timestamp.
+        ):
+            with self.subTest(exit_clock=exit_clock, end_ns=end_ns, sync=sync):
+                slab, report = self.capture([])
+                raw = bytearray(slab)
+                struct.pack_into('<QIIQII', raw, 0, 1024, entry_clock, 0, end_ns, exit_clock, 48 if sync else 40)
+                site_id = 6 if sync else 5
+                struct.pack_into('<IIII', raw, 32, ((event_clock << 6) & 0xffffffff) | site_id,
+                                 2048 if sync else 0, event_clock if sync else 0, 0)
+                scan = StandaloneScan(raw, report, (1, 1, 1), (32, 1, 1))
+                scan.calibrators[0] = AnchorCalibrator([ClockAnchor(entry_clock, 1048)],
+                                                       fallback_ns_per_cycle=1.0)
+                warp, = scan.warps(include_transitions=True)
+                self.assertEqual(warp.transition_skip, skip)
+                gaps = [(gap.start_ns, gap.end_ns, gap.cycles) for gap in warp.transitions]
+                expected = [(1024, 2016, 1000), (2016, 2016, 40)] if skip is None else [(1024, 2048, 1000)]
+                self.assertEqual(gaps, expected)
+
     def test_deferred_collectives_and_launch_read_basis(self) -> None:
         arrive = 'SYNCS.ARRIVE.TRANS64'
         insts = [make_inst(0, 'UMOV', 'UMOV UR6, 32768', writes=frozenset({'UR6'})),
@@ -1327,14 +1374,14 @@ class TransitionProfilingTests(unittest.TestCase):
 class Sm90WorkMapperTests(unittest.TestCase):
     def test_sm90_pipe_attribution(self) -> None:
         cases: tuple[tuple[str | None, tuple[str, ...]], ...] = (
-            ('vec.fma', ('HFMA2', 'VIADD', 'IMAD', 'IMAD.U32', 'IMAD.X', 'IMAD.SHL.U32', 'IMAD.IADD',
-                         'IMAD.MOV.U32', 'IMAD.WIDE.U32', 'IDP.4A.U8.U8', 'IDP.4A.S8.S8')),
+            ('vec.fma', ('VIADD', 'IMAD', 'IMAD.U32', 'IMAD.X', 'IMAD.SHL.U32', 'IMAD.IADD',
+                         'IMAD.MOV.U32', 'IDP.4A.U8.U8', 'IDP.4A.S8.S8')),
             ('vec.alu', ('VIADDMNMX', 'MOV', 'CS2R', 'CS2R.32', 'F2FP.BF16.F32.PACK_AB', 'F2FP.F16.F32.PACK_AB',
                          'I2FP.F32.U32', 'I2FP.F32.S32', 'LEA.HI.X')),
             ('sfu', ('MUFU.EX2', 'F2I.TRUNC.NTZ', 'POPC')),
             ('lsu', ('SHFL.BFLY', 'SHFL.IDX', 'SHFL.UP', 'SHFL.DOWN', 'S2R')),
             ('scalar.udp', ('UIADD3',)),
-            (None, ('HFMA2.MMA', 'LDC', 'LDCU', 'UMOV', 'R2UR', 'ULDC', 'DADD', 'BRA', 'EXIT')),
+            (None, ('LDC', 'LDCU', 'UMOV', 'R2UR', 'ULDC', 'DADD', 'BRA', 'EXIT')),
         )
         for unit, opcodes in cases:
             for opcode in opcodes:
@@ -1343,7 +1390,7 @@ class Sm90WorkMapperTests(unittest.TestCase):
                     self.assertEqual(effect.unit, unit)
                     self.assertEqual(effect.work, 1.0 if unit is not None else 0.0)
                     self.assertIsNone(effect.unmodeled_opcode)
-                    if opcode in ('HFMA2.MMA', 'MUFU.EX2'):
+                    if opcode == 'MUFU.EX2':
                         self.assertEqual(effect.summary_key, opcode)
                     elif opcode == 'UMOV':
                         self.assertEqual(effect.summary_key, 'UMOV')
@@ -1353,6 +1400,75 @@ class Sm90WorkMapperTests(unittest.TestCase):
                         self.assertIsNone(effect.summary_key)
                     else:
                         self.assertEqual(effect.summary_key, opcode.partition('.')[0])
+
+    def test_h100_service_weights_in_spans_and_gaps(self) -> None:
+        units = dict(DEFAULT_SM90_SPEC.units)
+        units.update({k: replace(units[k], latency_cycles=v) for k, v in (('vec.alu', 7.0), ('vec.fma', 5.0))})
+        units['tensor_core'] = replace(units['tensor_core'], rate_per_cycle=512.0)
+        spec = replace(DEFAULT_SM90_SPEC, units=units)
+        cases = (
+            ('tensor_core', 6144., 24., 'constant', ('HMMA.16816.F32.BF16', 'HMMA.16816.F32', 'HMMA.16816.F16',
+                                                    'HMMA.1688.F32.TF32', 'IMMA.16832.S8.S8')),
+            ('tensor_core', 4096., 24., 'constant', ('HMMA.1688.F32.BF16', 'HMMA.1688.F32', 'HMMA.1688.F16')),
+            ('tensor_core', 2048., 5., 'unit:vec.fma', ('HFMA2.MMA', 'HFMA2.MMA.BF16_V2')),
+            ('vec.fma', 2., 7., 'unit:vec.alu', ('IMAD.WIDE', 'IMAD.WIDE.U32', 'IMAD.X.WIDE')),
+            ('vec.fma', 1., 7., 'unit:vec.alu', ('IMAD', 'IMAD.IADD', 'IMAD.WIDEX', 'IDP', 'VIADD')),
+            ('vec.fma', 2., 5., 'unit:vec.fma', ('HFMA2', 'HFMA2.BF16_V2', 'HFMA2.FTZ', 'HFMA2.RELU.SAT',
+                                                 'HADD2', 'HADD2.BF16_V2', 'HMUL2', 'HMUL2.RELU', 'HMUL2.SAT')),
+            ('vec.fma', 1., 5., 'unit:vec.fma', ('FFMA', 'FADD', 'FMUL', 'HFMA2.MMAX')),
+            ('lsu', 1., 1., 'constant', ('LDGDEPBAR', 'MEMBAR.ALL.CTA', 'MEMBAR.SC.CTA', 'FENCE.VIEW.ASYNC.S')),
+        )
+        actions = {'LDGDEPBAR': SyncAction('commit', 'warp'), 'MEMBAR.ALL.CTA': SyncAction('fence', 'cta'),
+                   'MEMBAR.SC.CTA': SyncAction('fence', 'cta'), 'FENCE.VIEW.ASYNC.S': SyncAction('fence', None)}
+        for unit, work, latency, source, opcodes in cases:
+            for opcode in opcodes:
+                with self.subTest(opcode=opcode):
+                    rows = [make_inst(0, opcode), make_inst(16, 'EXIT', flow='exit')]
+                    kernel = compile_sm90('work', rows, spec)
+                    op = kernel.by_pc[0]
+                    self.assertEqual((op.effect.unit, op.effect.work, op.effect.raw_latency, op.effect.latency_source),
+                                     (unit, work, latency, source))
+                    self.assertEqual((op.effect.collective_size, op.effect.async_kind, op.effect.memory_transfers,
+                                      op.effect.unbilled_data, op.effect.is_sync), (1, None, (), False, opcode in actions))
+                    self.assertEqual(op.sync_actions, (actions[opcode],) if opcode in actions else ())
+                    span = profile_sm90_span('work', rows, 0, 16, compiled=kernel)
+                    gap = profile_site_transitions(rows, [], compiled=kernel)['entry:exit']
+                    self.assertEqual((span.unit_work, gap.unit_work), ({unit: work}, {unit: work}))
+                    self.assertEqual((span.collective_work, gap.collective_pcs, span.memory_bytes, gap.memory_bytes),
+                                     ({}, (), {}, {}))
+                    self.assertEqual(list(span.opcode_summary.values()), [1])
+
+    def test_unverified_tensor_and_non_lsu_sync_forms(self) -> None:
+        for opcode in ('HMMA.1688.UNKNOWN', 'IMMA', 'IMMA.16832.S32.S8.S8'):
+            with self.subTest(opcode=opcode):
+                effect = classify_sm90_instruction(make_inst(0, opcode), DEFAULT_SM90_SPEC)
+                self.assertEqual((effect.unit, effect.work, effect.unmodeled_opcode), (None, 0., opcode))
+        for opcode in ('MEMBAR.ALL.CLUSTER', 'FENCE.OTHER', 'BAR.SYNC', 'DEPBAR.LE',
+                       'SYNCS.PHASECHK.TRANS64', 'LDC', 'WARPGROUP.ARRIVE'):
+            with self.subTest(opcode=opcode):
+                effect = classify_sm90_instruction(make_inst(0, opcode), DEFAULT_SM90_SPEC)
+                self.assertEqual((effect.unit, effect.work), (None, 0.))
+
+    def test_disabled_lds_issue_only_span_and_mandatory_gap(self) -> None:
+        for opcode, operands, guard, counted in (
+            ('LDS', 'RZ, [RZ]', '!PT', True), ('LDS', 'RZ, [RZ]', '!UPT', False),
+            ('LDS.64', 'RZ, [RZ]', '!PT', False), ('LDS', 'R0, [RZ]', '!PT', False),
+            ('LDS', 'RZ, [R1]', '!PT', False),
+        ):
+            row = make_inst(0, opcode, f'@{guard} {opcode} {operands}', predicate=guard, stall=6, wait_mask=63)
+            rows = [row, make_inst(16, 'EXIT', flow='exit')]
+            kernel = compile_sm90('issue', rows)
+            with self.subTest(opcode=opcode, operands=operands, guard=guard):
+                effect = kernel.by_pc[0].effect
+                self.assertEqual((effect.unit, effect.raw_latency, effect.memory_transfers, kernel.by_pc[0].sync_actions),
+                                 (None, 0.0, (), ()))
+                span = profile_sm90_span('issue', rows, 0, 16, compiled=kernel)
+                gap = profile_site_transitions(rows, [], compiled=kernel)['entry:exit']
+                expected = {'lsu': 1.0} if counted else {}
+                self.assertEqual((span.unit_work, gap.unit_work, gap.predicated_unit_work), (expected, expected, {}))
+                self.assertEqual((span.critical_path_cycles, span.dependency_witness, span.opex_stall_sum,
+                                  span.sync_opcodes, span.memory_bytes, gap.memory_bytes), (0, None, 0, {}, {}, {}))
+                self.assertEqual((span.instruction_count, span.confidence), (int(counted), 'exact_bb' if counted else 'empty'))
 
     def test_nonmemory_pipe_work_preserves_data_dependencies(self) -> None:
         units = dict(DEFAULT_SM90_SPEC.units)
@@ -1374,7 +1490,7 @@ class Sm90WorkMapperTests(unittest.TestCase):
                 self.assertEqual(profile.confidence, 'exact_bb')
 
     def test_predicated_unbilled_data_control_and_unknown(self) -> None:
-        for opcode in ('LDC', 'HFMA2.MMA', 'DADD', 'F2F'):
+        for opcode in ('LDC', 'HFMA2.MMA.RN', 'DADD', 'F2F'):
             with self.subTest(opcode=opcode):
                 profile = profile_sm90_span('data', [make_inst(0, opcode, predicate='P0')], 0, 16)
                 self.assertEqual(profile.predicated_instructions, 1)
@@ -1579,10 +1695,10 @@ class Sm90WorkMapperTests(unittest.TestCase):
                         make_inst(48, 'DEPBAR.LE', 'DEPBAR.LE SB0, 0x0'), make_inst(64, 'NOP')]
                 self.assertEqual(profile_sm90_span('copy', rows, 0, 64).confidence, confidence)
 
-    def test_disabled_memory_has_zero_work_and_query_is_unbilled(self) -> None:
+    def test_disabled_lds_issue_keeps_zero_transfer_and_query_is_unbilled(self) -> None:
         rows = [make_inst(0, 'LDS', '@!PT LDS RZ, [RZ]', predicate='!PT'), make_inst(16, 'NOP')]
         profile = profile_sm90_span('dead load', rows, 0, 32)
-        self.assertEqual((profile.unit_work, profile.memory_bytes, profile.predicated_instructions), ({}, {}, 0))
+        self.assertEqual((profile.unit_work, profile.memory_bytes, profile.predicated_instructions), ({'lsu': 1.0}, {}, 0))
         query = classify_sm90_instruction(make_inst(0, 'QSPC.E.S'), DEFAULT_SM90_SPEC)
         self.assertIsNone(query.unit)
         self.assertTrue(query.unbilled_data)
@@ -1730,6 +1846,72 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
                 opcode_summary={'FFMA': 32, 'MUFU.RCP': 2}, latency_basis=lat_sig,
             ),
         }
+
+    def test_gpu_replay_rejects_invalid_clock_before_tensor_fifo(self) -> None:
+        profile = profile_sm90_span('mma', [make_inst(0, 'HMMA.16816.F32')], 0, 16)
+        span = MeasuredSpan(0, (0, 0, 0), 0, 'mma', 1000, 1100, 100, 0)
+        for clock_mhz in (0.0, -1000.0, float('nan'), float('inf')):
+            with self.subTest(clock_mhz=clock_mhz):
+                with self.assertRaisesRegex(ValueError, 'clock_mhz must be finite and positive'):
+                    GpuReplay([span], {'mma': profile}, clock_mhz=clock_mhz)
+
+    def test_launch_elapsed_pressure_uses_all_device_capacity(self) -> None:
+        spec = replace(DEFAULT_SM90_SPEC, core_count=2)
+        visit = MeasuredSpan(0, (0, 0, 0), 0, 'work', 1000, 1100, 100, 0)
+        profile = replace(profile_sm90_span('work', [make_inst(0, 'FFMA')], 0, 16),
+                          unit_work={'vec.fma': 400., 'tma': 12.3456})
+        for window, filtered, reasons, status in (
+            ((1000, 1100), False, (), 'ok'), ((1000, 1100), True, (), 'partial_observation'),
+            (None, False, (), 'missing_launch_window'), ((1100, 1100), False, (), 'invalid_launch_window'),
+            ((1100, 1000), False, (), 'invalid_launch_window'),
+            ((1000, 1100), False, ('overflow',), 'partial_observation'),
+        ):
+            with self.subTest(window=window, filtered=filtered, reasons=reasons):
+                hw = analyze_hardware_trace([visit], {'work': profile}, clock_mhz=1000, spec=spec, launch_window=window,
+                                            memory_window=(1000, 1100), cta_filtered=filtered, partial_observation_reasons=reasons)
+                units = cast(dict[str, dict[str, float | None]], hw['device_unit_pressure'])
+                self.assertEqual(units['vec.fma']['p50_sm_avg_pressure'], 1.0)
+                self.assertEqual(hw['launch_elapsed_pressure_status'], status)
+                self.assertEqual(hw['launch_elapsed_pressure_reasons'], ['cta_filtered'] if filtered else list(reasons))
+                self.assertEqual(units['vec.fma']['launch_elapsed_pressure'], .5 if status == 'ok' else None)
+                self.assertEqual(units['tma']['launch_elapsed_pressure'], 12.3456 / 200 if status == 'ok' else None)
+
+    def test_launch_elapsed_includes_gaps_and_counts_each_warpgroup_once(self) -> None:
+        rows = [make_inst(0, 'FFMA'), make_inst(16, 'HGMMA.64x128x16.F32.BF16'), make_inst(32, 'EXIT', flow='exit')]
+        profile = profile_sm90_span('gemm', rows, 16, 32)
+        sites = [{'site_id': 1, 'original_pc': 16}]
+        gaps = profile_site_transitions(rows, sites)
+        spans = [MeasuredSpan(0, (0, 0, 0), w, 'gemm', 20, 30, 10, 0) for w in range(4)]
+        visits = [MeasuredTransition(0, (0, 0, 0), w, 'entry:1', 10, 20, 10) for w in range(4)]
+        spec = replace(DEFAULT_SM90_SPEC, core_count=2)
+        hw = analyze_hardware_trace(spans, {'gemm': profile}, spec=spec, clock_mhz=1000, launch_window=(10, 30),
+                                    transition_profiles=gaps, transitions=visits)
+        units = cast(dict[str, dict[str, float]], hw['device_unit_pressure'])
+        self.assertEqual(units['vec.fma']['launch_elapsed_pressure'], 4 / (20 * 2 * 4))
+        self.assertEqual(units['tensor_core']['launch_elapsed_pressure'], 262144 / (20 * 2 * 4 * 1024))
+
+    def test_decode_launch_window_uses_unfiltered_headers_only(self) -> None:
+        profile = profile_sm90_span('work', [make_inst(0, 'FFMA')], 0, 16)
+        report = {'kernel': 'work', 'warp_header_bytes': 32, 'warp_record_bytes': 8,
+                  'capacity_per_warp': 4, 'warp_slab_bytes': 64,
+                  'sites': [{'site_id': 1, 'name': 'work', 'phase': 'start'},
+                            {'site_id': 2, 'name': 'work', 'phase': 'end'}],
+                  'span_profiles': {'work': profile.to_dict()}}
+        raw = bytearray(128)
+        struct.pack_into('<QIIQII', raw, 0, 2000, 2000, 0, 2500, 2500, 48)
+        struct.pack_into('<QIIQII', raw, 64, 1500, 1500, 1, 3500, 3500, 32)
+        # Deliberately place an event outside the header envelope to distinguish the time bases.
+        struct.pack_into('<IIII', raw, 32, (2100 << 6) | 1, 0, (3800 << 6) | 2, 0)
+        spec = replace(DEFAULT_SM90_SPEC, core_count=2)
+        scan = StandaloneScan(bytes(raw), report, (2, 1, 1), (32, 1, 1), sm_clock_mhz=1000)
+        hw = cast(dict[str, object], collect_trace(scan, include_hw=True, machine_spec=spec)['hardware_analysis'])
+        units = cast(dict[str, dict[str, float]], hw['device_unit_pressure'])
+        self.assertEqual(units['vec.fma']['launch_elapsed_pressure'], 1 / (2000 * (scan.mhz / 1000) * 2 * 4))
+        raw[64:96] = bytes(32)
+        incomplete = StandaloneScan(bytes(raw), report, (2, 1, 1), (32, 1, 1))
+        partial = cast(dict[str, object], collect_trace(incomplete, include_hw=True, machine_spec=spec)['hardware_analysis'])
+        self.assertIn('missing_warp_lifetimes', cast(list[str], partial['launch_elapsed_pressure_reasons']))
+        self.assertIsNone(cast(dict[str, dict[str, object]], partial['device_unit_pressure'])['vec.fma']['launch_elapsed_pressure'])
 
     def test_gpu_replay_shares_launch_attribution_and_plans(self) -> None:
         spec = DEFAULT_SM90_SPEC
@@ -2065,6 +2247,8 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
         self.assertIn('cta_filtered', cast(DeviceMemorySummary, hardware['device_memory'])['partial_observation_reasons'])
         filtered = collect_trace(scan, sm_filter={5}, warp_filter={0}, include_hw=True)
         filtered_hw = cast(dict[str, object], filtered['hardware_analysis'])
+        self.assertEqual(filtered_hw['launch_elapsed_pressure_reasons'], ['partial_collective', 'sm_filtered', 'warp_filtered'])
+        self.assertIsNone(cast(dict[str, dict[str, object]], filtered_hw['device_unit_pressure'])['sfu']['launch_elapsed_pressure'])
         self.assertEqual(cast(DeviceMemorySummary, filtered_hw['device_memory'])['partial_observation_reasons'],
                          ['sm_filtered', 'warp_filtered'])
         self.assertEqual(rep['max_concurrent_ctas'], 2)

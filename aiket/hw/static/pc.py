@@ -45,6 +45,7 @@ class PcOp:
     effect: InstructionEffect
     sync_actions: tuple[SyncAction, ...]
     tma: TmaOpRecord | None
+    disabled_issue_unit: str | None = None
 
 
 TransferDecoder = Callable[[str], tuple[tuple[str, int], ...]]

@@ -181,7 +181,9 @@ def profile_site_transitions(
         for pc in mandatory:
             op = kernel.by_pc[pc]
             row, effect = op.instruction, op.effect
-            if effect.collective_size > 1:
+            if op.disabled_issue_unit is not None:
+                unit_work[op.disabled_issue_unit] += 1.0
+            elif effect.collective_size > 1:
                 collectives.append(pc)
             elif effect.unit is not None and effect.work > 0:
                 billed = unit_work if row.predicate is None else predicated

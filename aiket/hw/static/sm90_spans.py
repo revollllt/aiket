@@ -177,24 +177,36 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
             latency_basis=lat_sig,
         )
     else:
-        span_rows = [row for row in kernel.instructions
-                     if start_pc <= row.pc < end_pc and row.predicate not in DISABLED_GUARDS]
+        span_rows: list[Instruction] = []
+    unit_work: dict[str, float] = defaultdict(float)
+    opcode_summary: Counter[str] = Counter()
+    disabled_issues = 0
+    for op in kernel.by_pc.values():
+        row = op.instruction
+        if not start_pc <= row.pc < end_pc:
+            continue
+        if op.disabled_issue_unit is not None:
+            unit_work[op.disabled_issue_unit] += 1.0
+            opcode_summary[row.opcode] += 1
+            disabled_issues += 1
+        elif row.predicate not in DISABLED_GUARDS:
+            span_rows.append(row)
+        else:
+            continue
     if not span_rows:
         return SpanWorkProfile(
-            name=name, start_pc=start_pc, end_pc=end_pc, confidence='empty',
-            instruction_count=0, unit_work={}, collective_work={}, collective_size=1,
+            name=name, start_pc=start_pc, end_pc=end_pc, confidence='exact_bb' if disabled_issues else 'empty',
+            instruction_count=disabled_issues, unit_work=dict(unit_work), collective_work={}, collective_size=1,
             memory_bytes={}, critical_path_cycles=0.0, opex_stall_sum=0,
-            sync_opcodes={}, opcode_summary={}, notes=('no enabled instructions inside PC range',),
-            latency_basis=lat_sig,
+            sync_opcodes={}, opcode_summary=dict(opcode_summary),
+            notes=() if disabled_issues else ('no enabled instructions inside PC range',), latency_basis=lat_sig,
         )
     else:
         pass
 
-    unit_work: dict[str, float] = defaultdict(float)
     collective_work: dict[str, float] = defaultdict(float)
     memory_bytes: dict[str, int] = defaultdict(int)
     sync_opcodes: Counter[str] = Counter()
-    opcode_summary: Counter[str] = Counter()
     unmodeled_opcodes: Counter[str] = Counter()
     collective_size = 1
     pending_async_wgmma = False
@@ -459,7 +471,7 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
         start_pc=start_pc,
         end_pc=end_pc,
         confidence=confidence,
-        instruction_count=len(span_rows),
+        instruction_count=len(span_rows) + disabled_issues,
         unit_work=dict(unit_work),
         collective_work=dict(collective_work),
         collective_size=collective_size,

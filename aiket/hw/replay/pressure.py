@@ -169,6 +169,10 @@ class SmReplay:
             policy: ServicePolicy = FifoServicePolicy() if unit.execution_model == 'queued_fifo' else SpanDemandPolicy()
             self.plans[name] = policy.plan(requests[name], spec, self.start_ns, clock_mhz)
 
+        # Retain unrounded demand for both SM and device capacity accounting.
+        self.unit_work = {name: sum((request.work for request in plan.requests), 0.0)
+                          for name, plan in self.plans.items()}
+
     def summary(self) -> dict[str, object]:
         """Report demand, placement evidence, and FIFO diagnostics over the measured window."""
         if not self.timed:
@@ -202,10 +206,9 @@ class SmReplay:
             units_out: dict[str, dict[str, object]] = {}
         for unit_name, plan in self.plans.items():
             unit = spec.units[unit_name]
-            total_w = 0.0
+            total_w = self.unit_work[unit_name]
             subcore_work = [0.0] * spec.subcore_count
             for request in plan.requests:
-                total_w += request.work
                 if request.partition_mode == 'all_subcores':
                     share = request.work / spec.subcore_count
                     for idx in range(spec.subcore_count):

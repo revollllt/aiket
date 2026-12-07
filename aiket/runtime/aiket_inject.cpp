@@ -321,7 +321,7 @@ uint64_t fnv1a_64(const uint8_t* data, size_t len, uint64_t seed = 1469598103934
 
 std::string make_cache_key(const std::string& digest, const std::string& kernel_name) {
     // Python includes SHA-256 digests of explicit file inputs in the serialized config.
-    std::string cfg = "cfg-memory-read-holds-v1\n" + kernel_name + "\n" + g_splice_config_text;
+    std::string cfg = "sm90-service-work-v2\n" + kernel_name + "\n" + g_splice_config_text;
     uint64_t h2 = fnv1a_64(reinterpret_cast<const uint8_t*>(cfg.data()), cfg.size(),
                            0x9e3779b97f4a7c15ULL);
     std::ostringstream oss;

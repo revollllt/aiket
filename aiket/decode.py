@@ -15,7 +15,10 @@ import statistics
 import struct
 from typing import NamedTuple, TypeVar, cast
 
-from .calibration import AnchorCalibrator, ClockAnchor, DEFAULT_SM_CLOCK_MHZ, MIN_NS_PER_CYCLE, MAX_NS_PER_CYCLE
+from .calibration import (
+    AnchorCalibrator, ClockAnchor, DEFAULT_SM_CLOCK_MHZ, GLOBALTIMER_TICK_NS, HALF32,
+    MAX_NS_PER_CYCLE, MIN_NS_PER_CYCLE, s32_delta,
+)
 from .hw.analyze import CtaWindow, Dimensions, analyze_hardware_trace, resolve_cluster
 from .hw.replay.diagnostics import (
     VisitDynamics, WarpLifetime, summarize_clock_coverage, summarize_launch_tail, summarize_visit_dynamics,
@@ -268,7 +271,8 @@ class StandaloneScan:
             else:
                 cta = (cta_index % gx, cta_index // gx % gy, cta_index // (gx * gy))
             cal = self.calibrators[sm]
-            previous = cal.unwrap_sample(clock)
+            entry_cycle = cal.unwrap_sample(clock)
+            previous = entry_cycle
             named: dict[str, deque[tuple[int, int, int, int, int]]] = defaultdict(deque)
             stack: list[tuple[str, int, int, int, int, int]] = []
             events: list[Event] = []
@@ -281,6 +285,9 @@ class StandaloneScan:
             candidates: list[MeasuredTransition] = []
             active_depth = 0
             prev_site, prev_ns, prev_cycle = 'entry', entry, previous
+            # Allow a timer tick of uncertainty when proving the headers are less than half a CLOCKLO wrap apart.
+            exit_cycle = entry_cycle + s32_delta(clock, exit_clock)
+            bounded_header = exit_ns >= entry and exit_ns - entry + GLOBALTIMER_TICK_NS < HALF32 * MIN_NS_PER_CYCLE
             slot = self.entry_hw_warp_ids[index]
             skip = None
             for word, raw_payload, sync_clock, sync_hi in self.records(index, spans):
@@ -295,14 +302,24 @@ class StandaloneScan:
                     previous += (sync_clock - previous) & 0xffffffff
                     ns = (sync_hi << 32) | raw_payload
                 if collect_gaps:
-                    if ns < prev_ns:
+                    # Keep the calibrated event intact. Only transition endpoints share the raw
+                    # header's tick when both clocks put the event inside this warp's lifetime.
+                    if (sync_clock is None and bounded_header
+                            and (entry - GLOBALTIMER_TICK_NS <= ns < entry
+                                 or exit_ns < ns <= exit_ns + GLOBALTIMER_TICK_NS)
+                            and entry_cycle < previous < exit_cycle
+                            and previous - prev_cycle < (MASK26 + 1) // 2):
+                        transition_ns = entry if ns < entry else exit_ns
+                    else:
+                        transition_ns = ns
+                    if transition_ns < prev_ns:
                         skip = 'inverted_event'
                     elif active_depth == 0:
-                        candidates.append(MeasuredTransition(sm, cta, local, f'{prev_site}:{site_id}', prev_ns, ns,
+                        candidates.append(MeasuredTransition(sm, cta, local, f'{prev_site}:{site_id}', prev_ns, transition_ns,
                                                              previous - prev_cycle, slot))
                     else:
                         pass
-                    prev_site, prev_ns, prev_cycle = str(site_id), ns, previous
+                    prev_site, prev_ns, prev_cycle = str(site_id), transition_ns, previous
                 else:
                     pass
                 if sync_clock is not None:
@@ -580,6 +597,11 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
         (MIN_NS_PER_CYCLE, MAX_NS_PER_CYCLE),
     )
     if collect_hw:
+        # Header lifetimes cover every warp, including those without a recorded range.
+        launch_window = None if missing_headers else (
+            min(entry for entry, _, _, _, _, _ in scan.headers),
+            max(end for _, _, _, end, _, _ in scan.headers),
+        )
         median_sm = windows[n // 2][2] if n else None
         result['hardware_analysis'] = analyze_hardware_trace(
             hw_spans,
@@ -589,8 +611,7 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
             read_summary=scan.read_summary, cta_windows=cta_windows, warps_per_cta=scan.warps_per_cta,
             representative_sm=median_sm,
             cta_filtered=cta_filter is not None,
-            partial_observation_reasons=memory_observation_reasons(cta_filter, sm_filter, warp_filter,
-                                                                   wrapped, overflow, unmatched, bool(missing_headers)),
+            partial_observation_reasons=reasons, launch_window=launch_window,
             memory_window=(earliest, latest) if earliest is not None and latest is not None else None,
             sm_concurrent_ctas=scan.sm_max_concurrent_ctas(),
             trace_arch=scan.arch,
