@@ -2,7 +2,7 @@
 
 > 语言：**中文** | [English](11-opex-scoreboard-and-wgmma-hazards.md) | [目录首页](README.zh.md)
 >
-> **本章目标**：彻底理解在异步发射的现代 GPU 上「逻辑死寄存器」为何仍可能是危险雷区，逐位解剖 SM90 / SM120 的 21-bit OPEX 调度控制字，掌握 AIKET 的四大硬件冒险模型——Scoreboard 6 组记分牌屏障（`SB0..SB5`）、异步 WGMMA `open`/`committed` 飞行窗口、极隐蔽的 `tensor_fence_uses()` 栅栏保护、以及无屏障异步加载与 `EXIT` 前未设读屏障的内存指令，最终看懂 `standalone.py` 的六路 `unavailable` 物理禁用并集。
+> **本章目标**：彻底理解在异步发射的现代 GPU 上「逻辑死寄存器」为何仍可能是危险雷区，逐位解剖 SM90 / SM120 的 21-bit OPEX 调度控制字，掌握 AIKET 的四大硬件冒险模型——Scoreboard 6 组记分牌屏障（`SB0..SB5`）、异步 WGMMA `open`/`committed` 飞行窗口、极隐蔽的 `tensor_fence_uses()` 栅栏保护、以及无屏障异步加载与未设读屏障的内存指令，最终看懂 `standalone.py` 的七路 `unavailable` 物理禁用并集。
 >
 > **对应源码**：[aiket/isa/sm90.py](../../aiket/isa/sm90.py)、[aiket/flow.py](../../aiket/flow.py)、[aiket/hazards.py](../../aiket/hazards.py)、[aiket/standalone.py](../../aiket/standalone.py)
 
@@ -118,19 +118,19 @@ AIKET 的解法干净利落——`tensor_fence_uses()` 跑一个**反向不动�
 
 ## 11.5 冒险模型 3：没有挂记分牌的「隐形异步指令」
 
-除了显式挂了 `SB0..SB5` 或 `gsb0` 的指令，在真实 `nvcc` 产出的 SM90 / SM120 二进制里还存在两类**根本没挂屏障（`barrier == 7`）但仍在异步执行的指令**，[aiket/standalone.py](../../aiket/standalone.py#L486-L570) 为它们专门补了两道防护：
+除了显式挂了 `SB0..SB5` 或 `gsb0` 的指令，在真实 `nvcc` 产出的 SM90 / SM120 二进制里还存在两类**根本没挂屏障（`barrier == 7`）但仍在异步执行的指令**，[aiket/standalone.py](../../aiket/standalone.py#L512) 为它们专门补了两道防护：
 
 1. **无写屏障的异步加载（`_unbarriered_async_writes`）**：
    编译器有时在内核序言里发出一条死加载，例如 `LDC R1, c[0x0][0x37c]`，因为后面没人读 `R1`，`ptxas` 懒得给它挂写屏障（`write_barrier = 7`）。结果逻辑活性说 `R1` 是死的、scoreboard 也说 `R1` 没锁——但真卡上如果常量缓存未命中，几百周期后回来的数据依然会异步砸进 `R1`！
    因此 `_unbarriered_async_writes()` 前向追踪所有 `UNBARRIERED_ASYNC_LOAD_FAMILIES`（`LDC`/`LDCU`/`ULDC`/`LD`/`LDG`/`LDS`/`LDL`/`LDSM`/`ATOM*`）且 `write_barrier >= 6` 的写目的寄存器，**一直保持禁用，直到遇到一条无谓词的原指令读过该寄存器**（证明其值已就绪）。
-2. **`EXIT` 前无读屏障的内存指令（`_unbarriered_pre_exit_reads`）**：
-   内核最后几条 `STG`/`STS`/`ATOM` 紧贴着 `EXIT` 时，`nvcc` 经常不给它们挂 `read_barrier`（置 `7`），因为硬件执行 `EXIT` 时会排空在途内存操作。但 AIKET 需要在 `EXIT` 前插一段 Exit Anchor 探针！如果探针借用了那条 `STG` 的地址或数据寄存器，就可能在 LSU 取走源操作数之前把它们覆写掉。为此，`_unbarriered_pre_exit_reads()` 实现为一个保守的**最多 16 条指令的线性向后回扫**：遇到屏障族（`BAR`/`BSYNC`/`MEMBAR`/`FENCE`/`WARPGROUP`/`SYNCS` 等）或控制流标签（`branch`/`exit`/`call`/`ret`/`call_rel`/`ret_rel`）即停止，将回扫窗口内所有未设 `read_barrier`（`>= 6`）的内存指令源寄存器加入 `EXIT` 站点的保护集合。注意这属于面向 `EXIT` 锚点的保守局部回扫，并不依赖全局基本块切分或通用硬件退休模型。
+2. **无读屏障的内存操作数（`_unbarriered_async_reads`）**：
+   H100 上，`STS` 可能在后续 `BAR.SYNC.DEFER_BLOCKING` 之后才读取地址或数据。拼接器沿原始控制流传播待捕获的寄存器，在分支汇合处和循环回边取并集。只有已确认的无谓词完整覆写才能解除该寄存器的读保护；异步覆写的目的寄存器仍受写保护。记录、同步以及退出探针均使用插入点原指令执行前的保护集合。
 
 ---
 
-## 11.6 汇总：Standalone 拼接器的六路 `unavailable` 物理禁用并集
+## 11.6 汇总：Standalone 拼接器的七路 `unavailable` 物理禁用并集
 
-现在打开 [aiket/standalone.py](../../aiket/standalone.py#L973-L980)，这 8 行代码就是整个 Part 3 前四章所有静态分析的大会师：
+现在打开 [aiket/standalone.py](../../aiket/standalone.py#L1024)，分配器在此汇总前四章的分析结果：
 
 ```python
 unavailable = (
@@ -139,11 +139,12 @@ unavailable = (
     | tensors[cand_pc].committed                                     # 3. 本章：已提交未等完的 WGMMA 操作数
     | future[cand_pc]                                                # 4. 本章：WARPGROUP.ARRIVE 后的未来 MMA 保护
     | unbarriered_writes[cand_pc]                                    # 5. 本章：无写屏障的异步加载目的寄存器
-    | {reg for _, reg in holds[cand_pc].reads | holds[cand_pc].writes}  # 6. 本章：SB0..SB5 挂锁的读写寄存器
+    | unbarriered_reads[cand_pc]                                        # 6. 无读屏障的内存源操作数
+    | {reg for _, reg in holds[cand_pc].reads | holds[cand_pc].writes}  # 7. 本章：SB0..SB5 挂锁的读写寄存器
 )
 ```
 
-只有**不在上述六路并集之中**、且落在下一章将要讲的「动态寄存器配额有效前缀」以内的 GPR，才真正具备「**物理可用**」资格！
+只有**不在上述七路并集之中**、且落在下一章将要讲的「动态寄存器配额有效前缀」以内的 GPR，才真正具备「**物理可用**」资格！
 
 ---
 

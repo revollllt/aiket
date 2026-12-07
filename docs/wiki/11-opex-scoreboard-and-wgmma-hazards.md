@@ -2,7 +2,7 @@
 
 > Language: **English** | [中文](11-opex-scoreboard-and-wgmma-hazards.zh.md) | [Handbook Home](README.md)
 >
-> **Chapter Goal**: Understand why a "logically dead" register can still be a live minefield on an asynchronously issued GPU; decode the 21-bit SM90 / SM120 OPEX scheduling control word bit by bit; master AIKET's four hardware hazard models—6-slot Scoreboard barriers (`SB0..SB5`), asynchronous WGMMA `open`/`committed` in-flight windows, the subtle `tensor_fence_uses()` fence guard, and unbarriered async loads plus pre-`EXIT` unbarriered memory reads; and see how all six terms combine into `standalone.py`'s physical `unavailable` union.
+> **Chapter Goal**: Understand why a "logically dead" register can still be a live minefield on an asynchronously issued GPU; decode the 21-bit SM90 / SM120 OPEX scheduling control word bit by bit; master AIKET's four hardware hazard models—6-slot Scoreboard barriers (`SB0..SB5`), asynchronous WGMMA `open`/`committed` in-flight windows, the subtle `tensor_fence_uses()` fence guard, and unbarriered async loads plus unbarriered memory reads; and see how all seven terms combine into `standalone.py`'s physical `unavailable` union.
 >
 > **Source**: [aiket/isa/sm90.py](../../aiket/isa/sm90.py), [aiket/flow.py](../../aiket/flow.py), [aiket/hazards.py](../../aiket/hazards.py), [aiket/standalone.py](../../aiket/standalone.py)
 
@@ -118,19 +118,19 @@ AIKET's solution is crisp—`tensor_fence_uses()` runs a **backward fixed point*
 
 ## 11.5 Hazard Model 3: "Invisible" Asynchronous Instructions With No Scoreboard
 
-Beyond instructions explicitly tagged with `SB0..SB5` or `gsb0`, real `nvcc`-compiled SM90 and SM120 binaries contain two classes of **asynchronous instructions carrying no barrier at all (`barrier == 7`)**. [aiket/standalone.py](../../aiket/standalone.py#L486-L570) adds two dedicated guards for them:
+Beyond instructions explicitly tagged with `SB0..SB5` or `gsb0`, real `nvcc`-compiled SM90 and SM120 binaries contain two classes of **asynchronous instructions carrying no barrier at all (`barrier == 7`)**. [aiket/standalone.py](../../aiket/standalone.py#L512) adds two dedicated guards for them:
 
 1. **Unbarriered asynchronous loads (`_unbarriered_async_writes`)**:
    The compiler occasionally emits a dead load in the prologue—for example `LDC R1, c[0x0][0x37c]`—and because nothing reads `R1`, `ptxas` omits `write_barrier` (`7`). Logical liveness says `R1` is dead and the scoreboard shows no lock, yet on silicon a constant-cache miss can still write into `R1` hundreds of cycles later!
    `_unbarriered_async_writes()` therefore tracks forward all destinations written by `UNBARRIERED_ASYNC_LOAD_FAMILIES` (`LDC`/`LDCU`/`ULDC`/`LD`/`LDG`/`LDS`/`LDL`/`LDSM`/`ATOM*`) with `write_barrier >= 6`, **keeping each destination blocked until an unpredicated original instruction reads it** (proving its value has landed).
-2. **Pre-`EXIT` memory instructions without a read barrier (`_unbarriered_pre_exit_reads`)**:
-   When final `STG`/`STS`/`ATOM` stores sit right before `EXIT`, `nvcc` frequently leaves `read_barrier = 7`, relying on `EXIT` itself to drain in-flight memory operations. Because AIKET inserts an Exit Anchor probe *before* `EXIT`, borrowing the address or data register of that `STG` could overwrite it before the LSU captures the operands. `_unbarriered_pre_exit_reads()` performs a conservative **linear backward scan of up to 16 instructions**, stopping at barrier families (`BAR`/`BSYNC`/`MEMBAR`/`FENCE`/`WARPGROUP`/`SYNCS`, etc.) or control-flow boundaries (`branch`/`exit`/`call`/`ret`/`call_rel`/`ret_rel`), and adds the source registers of every unbarriered (`read_barrier >= 6`) memory op in that window to the `EXIT` site's unavailable set. Note that this is a conservative local scan tailored to `EXIT` anchors rather than a global basic-block partition or general hardware retirement model.
+2. **Memory operands without a read barrier (`_unbarriered_async_reads`)**:
+   On H100, an `STS` can capture its address or data after a subsequent `BAR.SYNC.DEFER_BLOCKING`. The splicer propagates pending sources through the original CFG, taking the union at joins and backedges. A qualified unguarded full overwrite can retire a register on the outgoing path; a delayed replacement must still have destination protection. Record, sync and exit probes use the incoming holds at their insertion PC.
 
 ---
 
-## 11.6 Putting It Together: The Six-Way Physical `unavailable` Union
+## 11.6 Putting It Together: The Seven-Way Physical `unavailable` Union
 
-Open [aiket/standalone.py](../../aiket/standalone.py#L973-L980)—these eight lines unify all four static-analysis chapters of Part 3:
+Open [aiket/standalone.py](../../aiket/standalone.py#L1024)—the allocation combines evidence from all four static-analysis chapters of Part 3:
 
 ```python
 unavailable = (
@@ -139,11 +139,12 @@ unavailable = (
     | tensors[cand_pc].committed                                        # 3. Ch. 11: committed in-flight WGMMA operands
     | future[cand_pc]                                                   # 4. Ch. 11: post-WARPGROUP.ARRIVE MMA fence guard
     | unbarriered_writes[cand_pc]                                       # 5. Ch. 11: unbarriered async load destinations
-    | {reg for _, reg in holds[cand_pc].reads | holds[cand_pc].writes}  # 6. Ch. 11: SB0..SB5 read/write holds
+    | unbarriered_reads[cand_pc]                                        # 6. Slotless memory source holds
+    | {reg for _, reg in holds[cand_pc].reads | holds[cand_pc].writes}  # 7. Ch. 11: SB0..SB5 read/write holds
 )
 ```
 
-Only a GPR that is **absent from all six sets** *and* lies within the warp's active dynamic register budget (Chapter 12) qualifies as truly **physically available**.
+Only a GPR that is **absent from all seven sets** *and* lies within the warp's active dynamic register budget (Chapter 12) qualifies as truly **physically available**.
 
 ---
 

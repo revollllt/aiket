@@ -8,6 +8,8 @@ from typing import cast
 from unittest.mock import patch
 
 from aiket.decode import decode_standalone_buffer
+from aiket.flow import control_flow
+from aiket.operands import decode_register_instruction
 from aiket.elf import Cubin, NvAttribute, Section, encode_attributes
 from aiket.hw.static import ArchWorkModel, TmaKernelAnalysis
 from aiket.isa.sm90 import Control, branch_target, encode_nop, relocate_branch
@@ -39,14 +41,14 @@ from aiket.isa.emit import (
     encode_uldc_u64,
 )
 from aiket.standalone import (
-    C0_DIM_OFFSETS, SITE_ID_BITS, WARP_HEADER_BYTES, WARP_RECORD_BYTES, StandaloneSite, splice_standalone_sm_clock,
+    _unbarriered_async_reads, C0_DIM_OFFSETS, SITE_ID_BITS, WARP_HEADER_BYTES, WARP_RECORD_BYTES, StandaloneSite, splice_standalone_sm_clock,
 )
 
 
 class StandaloneTests(unittest.TestCase):
     def splice_kernel(
         self, arch: int, body: list[tuple[str, int]], sites: list[StandaloneSite], *,
-        attributes: tuple[NvAttribute, ...] = (), register_count: int = 10, overflow_mode: str = 'stop',
+        attributes: tuple[NvAttribute, ...] = (), register_count: int = 10, overflow_mode: str = 'stop', window_shift: int = 0,
     ) -> tuple[list[int], dict[str, object]]:
         """Splice a small ELF with real parameter metadata and reparse its emitted text."""
         names = b'\0.strtab\0.symtab\0.text.k\0.nv.info.k\0.nv.constant0.k\0.nv.info\0k\0'
@@ -77,11 +79,14 @@ class StandaloneTests(unittest.TestCase):
         listing = '.text.k:\n' + '\n'.join(f'/*{16 * i:04x}*/ {asm} ;' for i, (asm, _) in enumerate(body))
         original = Cubin.parse(image.to_bytes(), 'k')
         candidate, report = splice_standalone_sm_clock(original, listing, sites,
-                                                       window_shift=0, overflow_mode=overflow_mode)
+                                                       window_shift=window_shift, overflow_mode=overflow_mode)
         self.assertEqual(report['original_cubin_sha256'], hashlib.sha256(original.original).hexdigest())
         emitted = Cubin.parse(candidate, 'k')
         self.assertEqual(emitted.register_count, register_count)
-        self.assertEqual(report['window_shifted_sites'], 0)
+        if window_shift == 0:
+            self.assertEqual(report['window_shifted_sites'], 0)
+        else:
+            pass
         return [int.from_bytes(emitted.text[i:i + 16], 'little') for i in range(0, len(emitted.text), 16)], report
 
     def test_splice_compiles_original_pcs_once_for_all_profiles(self) -> None:
@@ -367,20 +372,114 @@ class StandaloneTests(unittest.TestCase):
         # Bumping static regcount 19 -> 21 opens R16:R17 safely below usable cap 19.
         self.assertEqual(_pick_free_gprs(unavailable, _usable_gpr_cap(21), 2, need_even_pair=True), [16, 17])
 
-    def test_unbarriered_pre_exit_store_reads_protected(self) -> None:
-        """Unbarriered STG immediately before EXIT must keep its address/value GPRs out of exit scratch."""
-        from aiket.isa.sm90 import Instruction
-        from aiket.standalone import _unbarriered_pre_exit_reads
-
-        no_rb_word = Control(stall=1, yield_flag=False, read_barrier=7).apply(0)
-        with_rb_word = Control(stall=1, yield_flag=False, read_barrier=2).apply(0)
-        rows = [
-            Instruction(0x100, with_rb_word, 'STG.E [R4.64], R5', frozenset({'R4', 'R5'}), frozenset(), None, None, 'fallthrough', 'STG.E'),
-            Instruction(0x110, no_rb_word, 'STG.E desc[UR6][R2.64], R7', frozenset({'R2', 'R3', 'R7', 'UR6'}), frozenset(), None, None, 'fallthrough', 'STG.E'),
-            Instruction(0x120, no_rb_word, 'EXIT', frozenset(), frozenset(), None, None, 'exit', 'EXIT'),
+    def test_slotless_memory_read_transfers(self) -> None:
+        ctrl = Control(stall=1)
+        listing = [
+            ('@P0 STS.128 [R3], R40', ctrl),
+            ('@!PT STS [R1], R2', ctrl),
+            ('STG.E desc[UR6][R2.64], R7', Control(read_barrier=2)),
+            ('BAR.SYNC.DEFER_BLOCKING 0x0', ctrl),
+            ('@P1 MOV R3, RZ', ctrl),
+            ('MOV R3, RZ, 0x1', ctrl),  # Masked move is not a full definition.
+            ('MUFU.EX2 R3, R4', ctrl),  # Slotless variable-latency result.
+            ('FMNMX.FTZ R3, R24, -50000, !PT', Control(wait_mask=2)),
+            ('LDGSTS.E.BYPASS.128 [R47], desc[UR14][R32.64], P1', Control(read_barrier=6)),
+            ('ATOMS.CAST.SPIN R40, [RZ], RZ, R40', ctrl),
+            ('EXIT', ctrl),
         ]
-        protected = _unbarriered_pre_exit_reads(rows, 2)
-        self.assertEqual(protected, {'R2', 'R3', 'R7', 'UR6'})
+        rows = [decode_register_instruction(16 * i, control.apply(0), text)
+                for i, (text, control) in enumerate(listing)]
+        pending = _unbarriered_async_reads(rows, control_flow(rows))
+        store_regs = {'P0', 'R3', 'R40', 'R41', 'R42', 'R43'}
+        self.assertFalse(pending[0])
+        for i in range(1, 8):
+            self.assertEqual(pending[16 * i], store_regs)
+        self.assertEqual(pending[128], store_regs - {'R3'})
+        copy_and_store = (store_regs - {'R3'}) | {'R47', 'UR14', 'UR15', 'R32', 'R33', 'P1'}
+        self.assertEqual(pending[144], copy_and_store)
+        self.assertEqual(pending[160], copy_and_store)  # Atomic reads its own destination again.
+
+    def test_slotless_matrix_load_and_store_sources(self) -> None:
+        ctrl = Control(stall=1)
+        listing = ('STSM.16.M88.4 [R1], R4', 'LDSM.16.M88.4 R16, [R2]', 'EXIT')
+        rows = [decode_register_instruction(16 * i, ctrl.apply(0), text) for i, text in enumerate(listing)]
+        pending = _unbarriered_async_reads(rows, control_flow(rows))
+        self.assertEqual(pending[32], {'R1', 'R2', 'R4', 'R5', 'R6', 'R7'})
+
+    def test_slotless_read_join_and_entry_backedge(self) -> None:
+        ctrl = Control(stall=1)
+        body = [('STS [RZ], R0', ctrl.apply(0)),
+                ('@P0 BRA 0x30', encode_bra(0, False, 16, 48, ctrl)),
+                ('MOV R0, RZ', ctrl.apply(0)), ('NOP', encode_nop(ctrl)),
+                ('MOV R0, RZ', ctrl.apply(0)), ('@P1 BRA 0x0', encode_bra(1, False, 80, 0, ctrl)),
+                ('EXIT', encode_exit(7, False, ctrl))]
+        rows = [decode_register_instruction(i * 16, word, text) for i, (text, word) in enumerate(body)]
+        pending = _unbarriered_async_reads(rows, control_flow(rows))
+        self.assertEqual(pending[48], {'R0'})
+        self.assertFalse(pending[80])
+        self.assertFalse(pending[0])
+        # Move the store to the backedge. At PC 0 R0 is logically dead (MOV overwrites it).
+        body[0], body[4] = body[4], body[0]
+        _, report = self.splice_kernel(90, body, [StandaloneSite(0, 'record')])
+        self.assertEqual(cast(list[dict[str, object]], report['sites'])[0]['scratch_gpr'], 1)
+
+    def test_late_store_operands_excluded_from_record_sync_and_exit(self) -> None:
+        ctrl = Control(stall=1)
+        body = [('@P0 STS.128 [R0], R4', ctrl.apply(0)), ('BAR.SYNC.DEFER_BLOCKING 0x0', ctrl.apply(0)),
+                *[('NOP', encode_nop(ctrl)) for _ in range(18)], ('EXIT', encode_exit(7, False, ctrl))]
+        for phase in ('mark', 'sync'):
+            with self.subTest(phase=phase):
+                _, report = self.splice_kernel(90, body, [StandaloneSite(304, phase, phase=phase)],
+                                              register_count=16)
+                site = cast(list[dict[str, object]], report['sites'])[0]
+                self.assertEqual(site['scratch_gpr'], 1)
+                self.assertEqual(site['guard_predicate'], 1)
+                anchor = cast(list[dict[str, object]], report['exits'])[0]
+                self.assertEqual((anchor['gt_pair'], anchor['clk_gpr'], anchor['guard_predicate']), ([2, 3], 1, 1))
+
+    def test_shift_uses_read_holds_at_candidate_pc(self) -> None:
+        ctrl = Control(stall=1)
+        # Six allocatable GPRs. After the store only R4:R5 are available;
+        # two full writes release R0:R1 for the four-register sync probe.
+        body = [(f'MOV R{r}, RZ', ctrl.apply(0)) for r in range(4)]
+        body.extend([('STS.128 [RZ], R0', ctrl.apply(0)), ('BAR.SYNC.DEFER_BLOCKING 0x0', ctrl.apply(0)),
+                     ('MOV R0, RZ', ctrl.apply(0)), ('MOV R1, RZ', ctrl.apply(0)), ('EXIT', encode_exit(7, False, ctrl))])
+        site = StandaloneSite(96, 'sync', phase='sync')
+        with self.assertRaisesRegex(ValueError, 'Need 4 free GPRs'):
+            self.splice_kernel(90, body, [site], register_count=8)
+        _, report = self.splice_kernel(90, body, [site], register_count=8, window_shift=2)
+        shifted = cast(list[dict[str, object]], report['sites'])[0]
+        self.assertEqual((shifted['original_pc'], shifted['window_shift_insns']), (128, 2))
+
+    def test_async_overwrite_stays_unavailable_until_ready(self) -> None:
+        ctrl = Control(stall=1)
+        for wb in (1, 7):
+            with self.subTest(wb=wb):
+                body = [('STS [RZ], R0', ctrl.apply(0)), ('LDS R0, [RZ]', Control(write_barrier=wb).apply(0)),
+                        ('NOP', encode_nop(ctrl)), ('IADD3 R3, R0, RZ, RZ', Control(wait_mask=2).apply(0)),
+                        ('EXIT', encode_exit(7, False, ctrl))]
+                sites = [StandaloneSite(32, 'pending'), StandaloneSite(64, 'retired')]
+                _, report = self.splice_kernel(90, body, sites)
+                self.assertEqual([s['scratch_gpr'] for s in cast(list[dict[str, object]], report['sites'])], [1, 0])
+
+    def test_predicate_save_excludes_slotless_holds(self) -> None:
+        ctrl = Control(stall=1)
+        body = [(f'ELECT P{p}, URZ, PT', encode_elect(p, ctrl)) for p in range(7)]
+        body.extend([('@P6 STS [RZ], R0', ctrl.apply(0)),
+                     ('ATOMG.E.ADD.STRONG.GPU P5, RZ, desc[UR8][R6.64], R0', ctrl.apply(0))])
+        pc = len(body) * 16
+        body += [(f'@P{p} EXIT', encode_exit(p, False, ctrl)) for p in range(7)]
+        body.append(('EXIT', encode_exit(7, False, ctrl)))
+        for phase in ('mark', 'sync'):
+            site = StandaloneSite(pc, phase, phase=phase)
+            _, report = self.splice_kernel(90, body, [site], register_count=20)
+            record = cast(list[dict[str, object]], report['sites'])[0]
+            self.assertEqual(record['preserved_predicate'], 4)
+            self.assertNotEqual(record['predicate_save_gpr'], 0)
+            for held in (5, 6):
+                site = StandaloneSite(pc, phase, phase=phase, preserve_predicate=held)
+                with self.subTest(phase=phase, held=held), self.assertRaisesRegex(ValueError, f'P{held} has pending hold'):
+                    self.splice_kernel(90, body, [site], register_count=20)
 
     def test_break_decode_and_brx_relocation_round_trip(self) -> None:
         """Verify SM90 BREAK fallthrough decode and plain BRX base relocation."""
@@ -723,7 +822,7 @@ class StandaloneTests(unittest.TestCase):
 
     def test_shared_exit_targets_and_controls(self) -> None:
         ctrl = Control(stall=4, yield_flag=False)
-        guards = [(0, False, ctrl), (3, True, Control(stall=7, yield_flag=False, wait_mask=4)),
+        guards = [(4, False, ctrl), (3, True, Control(stall=7, yield_flag=False, wait_mask=4)),
                   (2, True, Control(stall=9, yield_flag=True)), (1, False, ctrl), (1, True, ctrl)]
         for arch in (90, 120):
             for mode in ('stop', 'ring'):
@@ -734,7 +833,7 @@ class StandaloneTests(unittest.TestCase):
                     pending = [(f'S2R R{8 + slot}, SR_TID.X', encode_s2r(8 + slot, SR_TID_X,
                                 Control(stall=6, yield_flag=False, write_barrier=slot))) for slot in range(6)]
                     body = [('BSSY B0, 0x20', bssy), *exits[:2],
-                            ('STG.E [RZ.U32+UR8], R0', encode_stg_ur(0, 8, 0, 7, 32, ctrl, arch=arch)),
+                            ('@P0 STG.E [RZ.U32+UR8], R0', encode_stg_ur(0, 8, 0, 0, 32, ctrl, arch=arch)),
                             exits[2], pending[0], exits[3], *pending[1:], exits[4], ('EXIT', encode_exit(7, False, ctrl))]
                     words, report = self.splice_kernel(arch, body, [StandaloneSite(0, 'entry')],
                                                        register_count=18, overflow_mode=mode)
@@ -746,11 +845,14 @@ class StandaloneTests(unittest.TestCase):
                         self.assertEqual(word, encode_bra(p, negated, pc, target, control))
                     # Exits 0..3 share one common stub (gt_pair=R2:R3 avoiding R0, sb=1 avoiding slot 0);
                     # exit 4 has all 6 scoreboard slots occupied and keeps its own reclaim-wait stub.
+                    for anchor in cast(list[dict[str, object]], report['exits']):
+                        self.assertNotEqual(anchor['guard_predicate'], 0)
+                        self.assertNotEqual(anchor['clk_gpr'], 0)
                     self.assertEqual(len(set(targets[:4])), 1)
                     self.assertNotEqual(targets[0], targets[4])
                     stub_size = 6 if mode == 'stop' else 9
                     self.assertEqual([targets[0], targets[4]], list(range(targets[0], 16 * len(words), 16 * stub_size)))
-                    self.assertEqual([(words[t // 16 + 1] >> 16) & 255 for t in targets], [2, 2, 2, 2, 0])
+                    self.assertEqual([(words[t // 16 + 1] >> 16) & 255 for t in targets], [2, 2, 2, 2, 2])
                     self.assertEqual([Control.from_word(words[t // 16 + 3]).read_barrier for t in targets], [1, 1, 1, 1, 0])
                     self.assertEqual([Control.from_word(words[t // 16]).wait_mask for t in targets], [0, 0, 0, 0, 1])
                     self.assertEqual(words[targets[0] // 16 - 1] & 0xFFFF, 0x794D)
@@ -772,6 +874,7 @@ class StandaloneTests(unittest.TestCase):
                     ('STG.E [RZ.U32+UR8], R0', encode_stg_ur(0, 8, 0, 7, 32, ctrl, arch=arch)),
                     ('STG.E [RZ.U32+UR8], R2', encode_stg_ur(2, 8, 0, 7, 32, ctrl, arch=arch)),
                     ('@P0 EXIT', encode_exit(0, False, ctrl)),
+                    ('MOV R0, RZ', ctrl.apply(0)), ('MOV R2, RZ', ctrl.apply(0)),
                     ('STG.E [RZ.U32+UR8], R4', encode_stg_ur(4, 8, 0, 7, 32, ctrl, arch=arch)),
                     ('@P1 EXIT', encode_exit(1, False, ctrl)),
                     ('EXIT', encode_exit(7, False, ctrl)),

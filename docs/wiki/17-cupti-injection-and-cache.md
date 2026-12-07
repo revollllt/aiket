@@ -102,7 +102,7 @@ def fnv1a_64(data: bytes, seed: int = 14695981039346656037) -> int:
 def make_cache_key(cubin: bytes, kernel_name: str, splice_cfg: dict) -> str:
     cubin_digest = hashlib.sha256(cubin).hexdigest()
     cfg_text = json.dumps(splice_cfg, indent=2, sort_keys=True) + "\n"
-    config_bytes = ("kernel-identity-v1-bank-check\n" + kernel_name + "\n" + cfg_text).encode()
+    config_bytes = ("cfg-memory-read-holds-v1\n" + kernel_name + "\n" + cfg_text).encode()
     h2 = fnv1a_64(config_bytes, seed=0x9E3779B97F4A7C15)
     return f"{cubin_digest}-{h2:016x}"
 
@@ -129,10 +129,10 @@ print(f"capacity edited : {k3} (hit={k1 == k3})")
 Expected output:
 
 ```text
-base key        : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-cb69d320c8f7f109
-reordered keys  : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-cb69d320c8f7f109 (hit=True)
-source edited   : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-b1150338800e186d (hit=False)
-capacity edited : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-49b207bd3fc5a14d (hit=False)
+base key        : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-22a231ec23e8a013
+reordered keys  : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-22a231ec23e8a013 (hit=True)
+source edited   : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-284401616c87a80f (hit=False)
+capacity edited : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-7521c9d31b741573 (hit=False)
 ```
 
 Look at all three comparisons: shuffling dictionary keys still hits the exact same cache key thanks to `sort_keys=True`; modifying either a source file digest tracked in `input_digests` or the configured capacity immediately changes the 16-hex suffix while the cubin SHA-256 stays the same.

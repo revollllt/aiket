@@ -510,7 +510,7 @@ def _build_sync_anchor_words(
 
 
 UNBARRIERED_MEM_FAMILIES = frozenset({
-    'ST', 'STG', 'STS', 'STL', 'STAS', 'LDGSTS', 'LD', 'LDG', 'LDS', 'LDL',
+    'ST', 'STG', 'STS', 'STL', 'STAS', 'STSM', 'LDGSTS', 'LD', 'LDG', 'LDS', 'LDL', 'LDSM',
     'ATOM', 'ATOMG', 'ATOMS', 'RED', 'REDG', 'REDS',
     'UTMASTG', 'UTMALDG', 'UTMAREDG', 'UBLKCP', 'UBLKRED',
 })
@@ -521,80 +521,97 @@ UNBARRIERED_ASYNC_LOAD_FAMILIES = frozenset({
 })
 
 
-def _unbarriered_async_writes(
-    rows: Sequence[Instruction],
-    successors: Mapping[int, set[int]],
+def propagate_register_holds(
+    entry: int, successors: Mapping[int, set[int]],
+    transfers: Mapping[int, tuple[frozenset[str], frozenset[str]]],
 ) -> dict[int, frozenset[str]]:
-    """Collect registers with in-flight variable-latency loads lacking a write barrier.
-
-    Compilers emit dead prologue loads such as `LDC R1, c[0x0][0x37c]` with
-    `write_barrier=7` when the destination is never read. Logical liveness marks
-    that register dead and scoreboard analysis sees no barrier, yet a constant-
-    or memory-cache miss can still write the register asynchronously later and
-    clobber a probe scratch GPR. Keep such destinations unavailable until an
-    unguarded original read proves completion.
-    """
-    by_pc = {row.pc: row for row in rows}
-    pending: dict[int, frozenset[str]] = {row.pc: frozenset() for row in rows}
-    queue = deque([rows[0].pc])
-    queued = {rows[0].pc}
-    visited: set[int] = set()
+    """Return may-held registers on entry to each original instruction."""
+    pending: dict[int, frozenset[str]] = {pc: frozenset() for pc in successors}
+    reached = {entry}
+    queue = deque([entry])
+    queued = {entry}
     while queue:
         pc = queue.popleft()
         queued.remove(pc)
-        row = by_pc[pc]
-        outgoing = pending[pc]
-        if row.predicate is None:
-            outgoing = outgoing - row.reads
-        else:
-            pass
-        family = row.opcode.split('.')[0]
-        ctrl = Control.from_word(row.word)
-        if family in UNBARRIERED_ASYNC_LOAD_FAMILIES and ctrl.write_barrier >= 6:
-            outgoing = outgoing | row.writes
-        else:
-            pass
-        visited.add(pc)
+        kill, gen = transfers[pc]
+        outgoing = (pending[pc] - kill) | gen
         for target in successors[pc]:
-            merged = pending[target] | outgoing
-            if target not in visited or merged != pending[target]:
-                pending[target] = merged
-                if target not in queued:
-                    queue.append(target)
-                    queued.add(target)
-                else:
-                    pass
-            else:
-                pass
+            if target in reached and outgoing <= pending[target]:
+                continue
+            reached.add(target)
+            pending[target] |= outgoing
+            if target in queued:
+                continue
+            queue.append(target)
+            queued.add(target)
     return pending
 
 
-def _unbarriered_pre_exit_reads(rows: Sequence[Instruction], exit_index: int, max_scan: int = 16) -> set[str]:
-    """Collect source registers of unbarriered memory ops immediately preceding EXIT.
+def _unbarriered_async_writes(
+    rows: Sequence[Instruction], successors: Mapping[int, set[int]],
+) -> dict[int, frozenset[str]]:
+    """Keep slotless load destinations unavailable until an unguarded original read."""
+    transfers = {}
+    for row in rows:
+        family = row.opcode.partition('.')[0]
+        slotless = family in UNBARRIERED_ASYNC_LOAD_FAMILIES and Control.from_word(row.word).write_barrier >= 6
+        transfers[row.pc] = (row.reads if row.predicate is None else frozenset(),
+                             row.writes if slotless and row.predicate not in DISABLED_GUARDS else frozenset())
+    return propagate_register_holds(rows[0].pc, successors, transfers)
 
-    nvcc frequently omits a read-barrier scoreboard on a final STG/STS/ATOM
-    immediately before EXIT because hardware EXIT drains pending memory ops.
-    An inserted exit-anchor probe before EXIT must not overwrite those source
-    registers before the unbarriered memory instruction captures them.
-    """
-    protected: set[str] = set()
-    stop_flows = {'branch', 'exit', 'call', 'ret', 'call_rel', 'ret_rel'}
-    low = max(0, exit_index - max_scan)
-    for idx in range(exit_index - 1, low - 1, -1):
-        prev = rows[idx]
-        if prev.predicate in DISABLED_GUARDS:
+
+def _unbarriered_async_reads(
+    rows: Sequence[Instruction], successors: Mapping[int, set[int]],
+) -> dict[int, frozenset[str]]:
+    """Protect late-captured memory operands, including through branches and CTA barriers."""
+    fixed_writers = {
+        'MOV', 'UMOV', 'SEL', 'USEL', 'FSEL', 'PRMT', 'UPRMT', 'IADD', 'IADD3', 'UIADD3',
+        'IMAD', 'UIMAD', 'LEA', 'ULEA', 'SHF', 'USHF', 'LOP3', 'ULOP3', 'FFMA', 'FADD',
+        'FMUL', 'FMNMX', 'ISETP', 'FSETP', 'UISETP', 'UFSETP', 'PLOP3', 'UPLOP3',
+    }
+    transfers = {}
+    for row in rows:
+        kill: frozenset[str] = frozenset()
+        gen: frozenset[str] = frozenset()
+        if row.predicate in DISABLED_GUARDS:
+            transfers[row.pc] = kill, gen
             continue
-        if prev.flow in stop_flows:
-            break
-        family = prev.opcode.split('.')[0]
-        if family in {'BAR', 'BSYNC', 'MEMBAR', 'FENCE', 'ERRBAR'}:
-            break
-        ctrl = Control.from_word(prev.word)
-        if family in UNBARRIERED_MEM_FAMILIES and ctrl.read_barrier == 7:
-            protected.update(prev.reads)
+        family = row.opcode.partition('.')[0]
+        ctrl = Control.from_word(row.word)
+        if family in UNBARRIERED_MEM_FAMILIES and ctrl.read_barrier >= 6:
+            gen = row.reads - {'RZ', 'URZ', 'PT', 'UPT'}
         else:
             pass
-    return protected
+        # Retire explicit whole destinations only. The native SM120 life reader
+        # can mark a high UR source as both read and written. A masked MOV or a
+        # subregister destination also isn't evidence of a full overwrite.
+        # For delayed writes, the slot, slotless-load or tensor pass continues
+        # to protect the destination. Keep unqualified slotless writers held.
+        ordered = (family in fixed_writers or ctrl.write_barrier < 6
+                   or family in UNBARRIERED_ASYNC_LOAD_FAMILIES or family in {'HGMMA', 'QGMMA'})
+        if row.predicate is not None or not row.writes or not ordered:
+            transfers[row.pc] = kill, gen
+            continue
+        operands = row.text.partition(row.opcode)[2].strip(' ;').split(',')
+        if (family in {'MOV', 'UMOV'}
+                and (row.opcode not in {'MOV', 'UMOV', 'MOV.64', 'UMOV.64'} or len(operands) != 2)):
+            transfers[row.pc] = kill, gen
+            continue
+        destinations: set[str] = set()
+        for operand in operands:
+            register = operand.strip()
+            if register in {'PT', 'UPT'}:
+                continue
+            if register not in row.writes or not re.fullmatch(r'U?[RP][0-9]+', register):
+                break
+            destinations.add(register)
+            if register.startswith(('R', 'UR')):
+                break
+            else:
+                continue
+        kill = frozenset(destinations)
+        transfers[row.pc] = kill, gen
+    return propagate_register_holds(rows[0].pc, successors, transfers)
 
 
 def _guard_fields_from_predicate(predicate: str | None) -> tuple[int, bool]:
@@ -983,6 +1000,7 @@ def splice_standalone_sm_clock(
     # 2. Build per-site SM-clock RECORD probes in original order (with optional
     #    observation-preserving ±window_shift fallback on saturated PCs).
     unbarriered_writes = _unbarriered_async_writes(rows, successors)
+    unbarriered_reads = _unbarriered_async_reads(rows, successors)
     branch_targets = _non_fallthrough_targets(by_pc, successors)
     site_reports: list[dict[str, object]] = []
     window_shifted_sites = 0
@@ -1005,14 +1023,10 @@ def splice_standalone_sm_clock(
         for cand_pc in candidates:
             try:
                 cap = _usable_gpr_cap(budgets.guaranteed_caps[cand_pc])
-                unavailable = (
-                    set(live[cand_pc])
-                    | tensors[cand_pc].open
-                    | tensors[cand_pc].committed
-                    | future[cand_pc]
-                    | unbarriered_writes[cand_pc]
-                    | {reg for _, reg in holds[cand_pc].reads | holds[cand_pc].writes}
-                )
+                held = (unbarriered_reads[cand_pc] | unbarriered_writes[cand_pc]
+                        | {reg for _, reg in holds[cand_pc].reads | holds[cand_pc].writes})
+                unavailable = (set(live[cand_pc]) | tensors[cand_pc].open | tensors[cand_pc].committed
+                               | future[cand_pc] | held)
                 if payload_name is not None:
                     if any(reg == payload_name for _, reg in holds[cand_pc].writes):
                         raise ValueError(f'Payload {payload_name} at {cand_pc:#x} has an unretired scoreboard write')
@@ -1029,15 +1043,14 @@ def splice_standalone_sm_clock(
                     p_guard = free_preds[0]
                     r_save_pred: int | None = None
                 else:
-                    held_preds = {reg for _, reg in holds[cand_pc].reads | holds[cand_pc].writes if reg.startswith('P')}
                     if site.preserve_predicate is not None:
-                        if f'P{site.preserve_predicate}' in held_preds:
+                        if f'P{site.preserve_predicate}' in held:
                             raise ValueError(
                                 f'Requested preserve_predicate P{site.preserve_predicate} has pending hold at {cand_pc:#x}'
                             )
                         p_guard = site.preserve_predicate
                     else:
-                        eligible_preds = [p for p in range(7) if f'P{p}' not in held_preds]
+                        eligible_preds = [p for p in range(7) if f'P{p}' not in held]
                         if not eligible_preds:
                             raise ValueError(f'All 7 predicates have pending variable-latency holds at {cand_pc:#x}')
                         p_guard = eligible_preds[-1]
@@ -1148,7 +1161,7 @@ def splice_standalone_sm_clock(
     replaced_exit_words: dict[int, int] = {}
     conditional_exit_stub_index: dict[int, int] = {}
     cold_groups: list[tuple[int, set[str], set[int], bool, list[tuple[int, str]]]] = []
-    for exit_idx, row in enumerate(rows):
+    for row in rows:
         if row.flow != 'exit' or row.predicate in DISABLED_GUARDS or row.pc not in budgets.guaranteed_caps:
             continue
         pc = row.pc
@@ -1157,13 +1170,12 @@ def splice_standalone_sm_clock(
         occupied_slots = {slot for slot, _ in holds[pc].reads | holds[pc].writes}
         sb_slot, reclaimed = _pick_free_scoreboard(occupied_slots)
         reclaim_wait = (1 << sb_slot) if reclaimed else 0
-        pre_exit_reads = _unbarriered_pre_exit_reads(rows, exit_idx)
         unavailable = (
             tensors[pc].open
             | tensors[pc].committed
             | unbarriered_writes[pc]
             | {reg for _, reg in holds[pc].reads | holds[pc].writes}
-            | pre_exit_reads
+            | unbarriered_reads[pc]
         )
         if row.predicate is None:
             gprs = _pick_free_gprs(unavailable, cap, 3, need_even_pair=True)
