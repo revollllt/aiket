@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import re
 
 from .isa import Control, Instruction, UnsupportedStaticDecodeError
+from .isa.sm90 import COPY_OPCODES, DISABLED_GUARDS
 from .flow import ScoreboardHolds, control_flow, scoreboard_holds
 
 
@@ -51,7 +52,9 @@ def pending_tensor_holds(instructions: Sequence[Instruction]) -> dict[int, Tenso
         instruction = by_pc[pc]
         state = pending[pc]
         open_operands, committed = state.open, state.committed
-        if instruction.opcode.split('.')[0] in {'HGMMA', 'QGMMA'}:
+        if instruction.predicate in DISABLED_GUARDS:
+            pass
+        elif instruction.opcode.split('.')[0] in {'HGMMA', 'QGMMA'}:
             operands = instruction.reads | instruction.writes
             if re.search(r', gsb0(?:,|$)', instruction.text):
                 committed |= open_operands | operands
@@ -100,7 +103,9 @@ def tensor_fence_uses(instructions: Sequence[Instruction]) -> dict[int, frozense
         changed = False
         for instruction in reversed(instructions):
             incoming = frozenset().union(*(future[pc] for pc in successors[instruction.pc]))
-            if instruction.opcode == 'WARPGROUP.ARRIVE' and instruction.predicate is None:
+            if instruction.predicate in DISABLED_GUARDS:
+                pass
+            elif instruction.opcode == 'WARPGROUP.ARRIVE' and instruction.predicate is None:
                 incoming = frozenset()
             elif instruction.opcode.split('.')[0] in {'HGMMA', 'QGMMA'}:
                 incoming |= frozenset(register for register in instruction.reads | instruction.writes
@@ -130,7 +135,7 @@ def pending_register_holds(instructions: Sequence[Instruction]) -> dict[int, Sco
         'HMMA', 'QMMA', 'DADD', 'DMUL', 'DFMA', 'DSETP', 'HSETP2', 'FLO', 'UFLO', 'POPC', 'UPOPC',
         'BREV', 'UBREV', 'BFE', 'BFI', 'BPT', 'SGXT', 'USGXT', 'UP2UR', 'UR2P', 'VOTE',
         'IADD', 'IADD3', 'UIADD3', 'IDP', 'IMAD', 'UIMAD', 'LEA', 'ULEA', 'LOP3', 'ULOP3',
-        'R2UR', 'ELECT', 'SHFL', 'REDUX', 'REDUXU', 'MATCH', 'UGETNEXTWORKID',
+        'QSPC', 'R2UR', 'ELECT', 'SHFL', 'REDUX', 'REDUXU', 'MATCH', 'UGETNEXTWORKID',
         'LD', 'LDC', 'LDCU', 'ULDC', 'LDG', 'LDL', 'LDS', 'LDSM', 'ST', 'STG', 'STL',
         'STS', 'STSM', 'ATOM', 'ATOMG', 'ATOMS', 'RED', 'REDG',
         'ISETP', 'UISETP', 'FSETP', 'UFSETP', 'PLOP3', 'UPLOP3', 'VOTEU', 'BRA', 'BREAK', 'BRX',
@@ -140,10 +145,7 @@ def pending_register_holds(instructions: Sequence[Instruction]) -> dict[int, Sco
     asynchronous = {
         'LD.E.STRONG.SM', 'LD.E.STRONG.GPU', 'LD.E',
         'LDGDEPBAR',
-        'LDGSTS.E.BYPASS.LTC128B.128', 'LDGSTS.E.BYPASS.LTC256B.128', 'LDGSTS.E.BYPASS.LTC64B.128',
-        'LDGSTS.E.BYPASS.LTC128B.128.ZFILL', 'LDGSTS.E.BYPASS.LTC256B.128.ZFILL', 'LDGSTS.E.BYPASS.LTC64B.128.ZFILL',
-        'LDGSTS.E.LTC128B.128', 'LDGSTS.E.LTC256B.128',
-        'LDGSTS.E.LTC128B.128.ZFILL', 'LDGSTS.E.LTC256B.128.ZFILL',
+        *COPY_OPCODES,
         'WARPGROUP.ARRIVE', 'WARPGROUP.DEPBAR.LE', 'FENCE.VIEW.ASYNC.S',
         'MEMBAR.ALL.CTA', 'MEMBAR.ALL.CLUSTER', 'MEMBAR.ALL.GPU', 'MEMBAR.ALL.SYS',
         'SYNCS.PHASECHK.TRANS64', 'SYNCS.PHASECHK.TRANS64.TRYWAIT', 'SYNCS.CCTL.IV',
@@ -163,6 +165,8 @@ def pending_register_holds(instructions: Sequence[Instruction]) -> dict[int, Sco
         'CALL.REL.NOINC', 'RET.REL.NODEC',
     }
     for instruction in instructions:
+        if instruction.predicate in DISABLED_GUARDS:
+            continue
         opcode = instruction.opcode.split('.')[0]
         # Tensor shapes and operand tuples are validated by the register decoder.
         # Their asynchronous lifetimes belong to the separate tensor projection.

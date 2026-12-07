@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence, Set
 
 from dataclasses import dataclass
 
+from .isa.sm90 import DISABLED_GUARDS
 from .isa import Control, Instruction, PredicateInstruction
 
 
@@ -22,7 +23,9 @@ def control_flow(instructions: Sequence[Instruction | PredicateInstruction]) -> 
         next_pc = instruction.pc + 16
         fallthrough = {next_pc} if next_pc in by_pc else set()
         opcode = instruction.opcode.split('.')[0]
-        if opcode == 'BSYNC':
+        if instruction.predicate in DISABLED_GUARDS:
+            targets = fallthrough
+        elif opcode == 'BSYNC':
             targets = fallthrough
         elif instruction.flow == 'branch':
             if instruction.indirect_targets:
@@ -99,7 +102,9 @@ def control_flow(instructions: Sequence[Instruction | PredicateInstruction]) -> 
         queued.remove(pc)
         instruction = by_pc[pc]
         outgoing = bindings[pc]
-        if instruction.opcode.split('.')[0] == 'BSSY':
+        if instruction.predicate in DISABLED_GUARDS:
+            pass
+        elif instruction.opcode.split('.')[0] == 'BSSY':
             if instruction.barrier is None or instruction.target is None:
                 raise ValueError('BSSY requires an explicit barrier and direct target')
             retained = outgoing if instruction.predicate is not None else frozenset(
@@ -124,6 +129,8 @@ def control_flow(instructions: Sequence[Instruction | PredicateInstruction]) -> 
             else:
                 pass
     for instruction in instructions:
+        if instruction.predicate in DISABLED_GUARDS:
+            continue
         if instruction.opcode.split('.')[0] == 'BSYNC' and (not any(
                 barrier == instruction.barrier for barrier, target in bindings[instruction.pc])
                 or (instruction.barrier, -1) in bindings[instruction.pc]):
@@ -248,7 +255,8 @@ def reaching_scoreboard_producers(rows: Sequence[Instruction], successors: dict[
         control = Control.from_word(row.word)
         released = control.wait_mask if row.predicate is None else 0
         outgoing = frozenset((slot, producer) for slot, producer in incoming[pc] if not released & (1 << slot))
-        outgoing |= {(slot, pc) for slot in (control.read_barrier, control.write_barrier) if slot < 6}
+        outgoing |= {(slot, pc) for slot in (control.read_barrier, control.write_barrier)
+                     if slot < 6 and row.predicate not in DISABLED_GUARDS}
         visited.add(pc)
         for target in successors[pc]:
             merged = incoming[target] | outgoing

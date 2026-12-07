@@ -6,6 +6,7 @@ from collections.abc import Collection, Iterator, Mapping, Sequence, Set
 from typing import TypeVar, cast
 
 from ...isa import Instruction
+from ...isa.sm90 import DISABLED_GUARDS
 
 
 GraphNode = TypeVar('GraphNode', bound=int | str)
@@ -117,7 +118,7 @@ def transition_region_facts(
     boundaries = {'exit'}
     for row in instructions:
         first: int | str = row.pc
-        if row.flow == 'exit':
+        if row.flow == 'exit' and row.predicate not in DISABLED_GUARDS:
             first = f'exit@{row.pc}'
             graph[first] = ('exit', row.pc) if row.predicate is not None else ('exit',)
         else:

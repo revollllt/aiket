@@ -94,6 +94,32 @@ class StandaloneTests(unittest.TestCase):
         self.assertIn('1:2', cast(dict[str, object], report['span_profiles_by_site']))
         self.assertIn('2:exit', cast(dict[str, object], report['transition_profiles']))
 
+    def test_disabled_branch_relocated_and_disabled_exit_has_no_anchor(self) -> None:
+        ctrl = Control(stall=1, yield_flag=False)
+        body = [('@!PT BRA 0x20', encode_bra(7, True, 0, 32, ctrl)),
+                ('@!PT EXIT', encode_exit(7, True, ctrl)), ('@PT EXIT', encode_exit(7, False, ctrl))]
+        words, report = self.splice_kernel(90, body, [StandaloneSite(16, 'mark')])
+        exits = cast(list[dict[str, object]], report['exits'])
+        self.assertEqual([entry['original_pc'] for entry in exits], [32])
+        self.assertEqual(report['cold_exit_stub_count'], 0)
+        branch_pc = 16 * cast(int, report['init_instruction_count'])
+        target = branch_target(words[branch_pc//16], branch_pc)
+        dead_exit_pc = words.index(body[1][1]) * 16
+        self.assertEqual(target, dead_exit_pc + 16)
+
+    def test_constant_true_branch_skips_unreachable_exit_anchor(self) -> None:
+        ctrl = Control(stall=1, yield_flag=False)
+        dead_exit = encode_exit(7, False, Control(stall=3, yield_flag=False))
+        body = [('@PT BRA 0x20', encode_bra(7, False, 0, 32, ctrl)),
+                ('EXIT', dead_exit), ('EXIT', encode_exit(7, False, ctrl))]
+        words, report = self.splice_kernel(90, body, [StandaloneSite(32, 'mark')])
+        exits = cast(list[dict[str, object]], report['exits'])
+        self.assertEqual([entry['original_pc'] for entry in exits], [32])
+        self.assertEqual(report['cold_exit_stub_count'], 0)
+        branch_index = cast(int, report['init_instruction_count'])
+        self.assertEqual(words[branch_index + 1], dead_exit)
+        self.assertEqual(branch_target(words[branch_index], branch_index * 16), (branch_index + 2) * 16)
+
     def test_splice_reports_static_cluster_geometry(self) -> None:
         body = [('EXIT', encode_exit(7, False, Control(stall=1, yield_flag=False)))]
         attrs = (NvAttribute(4, 0x3d, struct.pack('<III', 2, 3, 1)), NvAttribute(1, 0x3e, 0))
@@ -429,6 +455,9 @@ class StandaloneTests(unittest.TestCase):
 
         p_call = decode_predicate_instruction(0x3900, k08_call, 'CALL.REL.NOINC `(slowpath) ;')
         p_ret = decode_predicate_instruction(0x174F0, k08_ret, 'RET.REL.NODEC R10 `(base) ;')
+        from aiket.operands import decode_register_instruction
+        self.assertEqual(decode_register_instruction(0x174F0, k08_ret, p_ret.text).reads, {'R10', 'R11'})
+        self.assertEqual(decode_register_instruction(0x3900, k08_call, p_call.text).reads, set())
         self.assertEqual((p_call.flow, p_call.target), ('call_rel', 0x171A0))
         self.assertEqual((p_ret.flow, p_ret.target), ('ret_rel', None))
 
@@ -440,7 +469,7 @@ class StandaloneTests(unittest.TestCase):
             Instruction(0x10, call_30, 'CALL.REL.NOINC `(sub)', frozenset(), frozenset(), None, 0x30, 'call_rel', 'CALL.REL.NOINC'),
             Instruction(0x20, 0, 'EXIT', frozenset(), frozenset(), None, None, 'exit', 'EXIT'),
             Instruction(0x30, 0, 'MOV R10, R14', frozenset({'R14'}), frozenset({'R10'}), None, None, 'fallthrough', 'MOV'),
-            Instruction(0x40, ret_40, 'RET.REL.NODEC R10 `(k)', frozenset({'R10'}), frozenset(), None, None, 'ret_rel', 'RET.REL.NODEC'),
+            Instruction(0x40, ret_40, 'RET.REL.NODEC R10 `(k)', frozenset({'R10', 'R11'}), frozenset(), None, None, 'ret_rel', 'RET.REL.NODEC'),
         ]
         succ = control_flow(rows)
         self.assertEqual(succ[0x10], {0x30})

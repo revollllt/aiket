@@ -16,6 +16,7 @@ from typing import TypedDict, cast
 
 from .elf import Cubin, discover_single_kernel
 from .isa import arch_spec, branch_target
+from .isa.sm90 import breaks_copy_sequence, copy_wait_groups
 from .lineinfo import SourceRow, line_info_listing, parse_source_rows
 from .sites import infer_phase_and_name
 
@@ -627,7 +628,7 @@ class RangeAudit(TypedDict):
 def audit_site_ranges(plan: dict[str, object], rows: Sequence[SourceRow]) -> None:
     """Pair sites in declaration order and audit the original SASS in [start_pc, end_pc)."""
     async_families = {'HGMMA', 'QGMMA', 'UTMALDG', 'UTMASTG', 'UTMAREDG', 'UBLKCP', 'UBLKRED', 'LDGSTS'}
-    sync_families = {'BAR', 'BSYNC', 'WARPSYNC', 'SYNCS', 'DEPBAR', 'LDGDEPBAR', 'MEMBAR', 'FENCE',
+    sync_families = {'BAR', 'BSYNC', 'WARPSYNC', 'SYNCS', 'DEPBAR', 'MEMBAR', 'FENCE',
                      'UCGABAR_WAIT', 'ACQBULK'}
     named_starts: defaultdict[str, deque[int]] = defaultdict(deque)
     push_stack: list[tuple[str, int]] = []
@@ -652,12 +653,32 @@ def audit_site_ranges(plan: dict[str, object], rows: Sequence[SourceRow]) -> Non
         else:
             continue
 
-        opcodes = Counter(row.opcode for row in rows if start_pc <= row.pc < pc)
+        opcodes: Counter[str] = Counter()
+        open_copies = committed_copies = copies_crossed_control_flow = False
+        for row in rows:
+            if not start_pc <= row.pc < pc or row.predicate in ('@!PT', '@!UPT'):
+                continue
+            opcodes[row.opcode] += 1
+            if row.opcode.partition('.')[0] == 'LDGSTS':
+                open_copies = True
+            elif breaks_copy_sequence(row.opcode):
+                copies_crossed_control_flow |= open_copies or committed_copies
+            elif row.predicate not in (None, '@PT', '@UPT'):
+                continue
+            elif row.opcode == 'LDGDEPBAR':
+                committed_copies |= open_copies
+                open_copies = False
+            elif row.opcode == 'DEPBAR.LE' and copy_wait_groups(row.operands) == 0:
+                committed_copies = False
+            else:
+                continue
         counts: Counter[str] = Counter()
         has_wait = False
         for opcode, count in opcodes.items():
             family, _, modifiers = opcode.partition('.')
-            if family in sync_families or (family == 'WARPGROUP' and modifiers.partition('.')[0] == 'DEPBAR'):
+            if family == 'LDGDEPBAR':
+                counts[family] += count
+            elif family in sync_families or (family == 'WARPGROUP' and modifiers.partition('.')[0] == 'DEPBAR'):
                 has_wait = True
                 counts[opcode if family == 'WARPGROUP' else family] += count
             elif family == 'MUFU':
@@ -667,7 +688,10 @@ def audit_site_ranges(plan: dict[str, object], rows: Sequence[SourceRow]) -> Non
             else:
                 continue
         warnings: list[str] = []
-        if async_families.intersection(counts) and not has_wait:
+        if open_copies or committed_copies or copies_crossed_control_flow:
+            warnings.append('Static range contains async copies without a proven group drain. '
+                            'Timing may capture only issue latency, before the copies complete.')
+        elif (async_families - {'LDGSTS'}).intersection(counts) and not has_wait:
             warnings.append('Static range contains async issue instructions with no synchronization or wait. '
                             'Timing may capture only issue latency, before the operations complete.')
         else:

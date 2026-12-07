@@ -1548,6 +1548,46 @@ class Sm90WorkMapperTests(unittest.TestCase):
         self.assertTrue(witness.ambiguous_ties)
         self.assertEqual((edge.producer_pc, edge.edge_kind, edge.tied_alternatives), (0, 'scoreboard_wait', 1))
 
+    def test_async_copy_group_completion_is_scoped_and_ordered(self) -> None:
+        copy = 'LDGSTS.E.BYPASS.128 [R0], desc[UR2][R4.64]'
+        commit = 'LDGDEPBAR'
+        drain = 'DEPBAR.LE SB0, 0x0'
+        mma = 'HGMMA.64x128x16.F32.BF16 R0, gdesc[UR4], gdesc[UR6], R0'
+        tensor_drain = 'WARPGROUP.DEPBAR.LE gsb0, 0x0'
+        for instructions, pending in (
+            ([copy, commit], True), ([copy, commit, 'DEPBAR.LE SB0, 0x2'], True),
+            ([copy, commit, drain], False), ([copy, commit, copy, drain], True),
+            ([copy, commit, '@P0 ' + drain], True), ([copy, '@P0 ' + commit, drain], True),
+            ([copy, commit, 'DEPBAR.LE SB1, 0x0'], True), ([copy, commit, 'BAR.SYNC 0'], True),
+            ([copy, commit, tensor_drain], True), ([mma, commit, tensor_drain], True),
+            ([mma + ', gsb0', copy, commit, drain], True),
+            ([mma + ', gsb0', copy, commit, drain, tensor_drain], False),
+        ):
+            with self.subTest(instructions=instructions):
+                rows = [make_inst(16*i, text.removeprefix('@P0 ').split()[0], text,
+                                  predicate='P0' if text.startswith('@P0 ') else None)
+                        for i, text in enumerate(instructions)]
+                profile = profile_sm90_span('groups', rows, 0, 16*len(rows))
+                self.assertEqual(profile.confidence == 'async_unbounded', pending)
+
+    def test_copy_drain_confidence_with_bypass(self) -> None:
+        for guard, confidence in (('P0', 'async_unbounded'), ('!PT', 'exact_bb')):
+            with self.subTest(guard=guard):
+                rows = [make_inst(0, 'LDGSTS.E.BYPASS.128', 'LDGSTS.E.BYPASS.128 [R0], desc[UR2][R4.64]'),
+                        make_inst(16, 'LDGDEPBAR'),
+                        replace(make_inst(32, 'BRA', f'@{guard} BRA 0x40', predicate=guard, flow='branch'), target=64),
+                        make_inst(48, 'DEPBAR.LE', 'DEPBAR.LE SB0, 0x0'), make_inst(64, 'NOP')]
+                self.assertEqual(profile_sm90_span('copy', rows, 0, 64).confidence, confidence)
+
+    def test_disabled_memory_has_zero_work_and_query_is_unbilled(self) -> None:
+        rows = [make_inst(0, 'LDS', '@!PT LDS RZ, [RZ]', predicate='!PT'), make_inst(16, 'NOP')]
+        profile = profile_sm90_span('dead load', rows, 0, 32)
+        self.assertEqual((profile.unit_work, profile.memory_bytes, profile.predicated_instructions), ({}, {}, 0))
+        query = classify_sm90_instruction(make_inst(0, 'QSPC.E.S'), DEFAULT_SM90_SPEC)
+        self.assertIsNone(query.unit)
+        self.assertTrue(query.unbilled_data)
+        self.assertEqual(query.memory_transfers, ())
+
     def test_pipelined_wgmma_accumulators_and_commit_sentinel(self) -> None:
         # Four back-to-back HGMMAs reusing R0..R3 must pipeline at 64 cyc spacing, NOT serialize at 4*128 cyc!
         acc = frozenset({'R0', 'R1', 'R2', 'R3'})

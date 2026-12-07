@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import Literal
 
 from ...isa import Control, Instruction
+from ...isa.sm90 import DISABLED_GUARDS
 from ..machine import MachineSpec, SyncScope
 from ..profiles import TmaOpRecord, TmaReadSummary
 
@@ -91,6 +92,8 @@ class ArchWorkModel:
         object.__setattr__(self, 'families', MappingProxyType(dict(self.families)))
 
     def decode(self, row: Instruction, spec: MachineSpec) -> DecodedEffect:
+        if row.predicate in DISABLED_GUARDS:
+            return InstructionEffect(None, 0.0, 0.0, 1, (), False, None, None), ()
         rule = self.exact.get(row.opcode)
         if rule is None:
             rule = self.families.get(row.opcode.partition('.')[0])

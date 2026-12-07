@@ -9,6 +9,7 @@ from typing import NamedTuple
 
 from ...flow import control_flow
 from ...isa import Instruction
+from ...isa.sm90 import DISABLED_GUARDS
 from ..profiles import TmaByteSource, TmaDirection, TmaGuard, TmaKind, TmaOpRecord, TmaReadSummary
 
 
@@ -53,7 +54,7 @@ def propagate_tma_facts(
         guards = {reg: fact for reg, fact in incoming.guards.items() if reg not in row.writes}
         constants = {reg: (value, condition) for reg, (value, condition) in incoming.constants.items()
                      if reg not in row.writes and (condition is None or condition.lstrip('!') not in row.writes)}
-        if copy and ops[0] not in ('RZ', 'URZ'):
+        if copy and guard not in DISABLED_GUARDS and ops[0] not in ('RZ', 'URZ'):
             value, writer_guard = incoming.constants.get(ops[-1], (None, None))
             if ops[-1] in ('RZ', 'URZ'):
                 value = 0
@@ -154,7 +155,7 @@ class TmaKernelAnalysis:
         summary = TmaReadSummary(budget_pcs=[], unicast=False, multicast_masks=[], unresolved_multicast=False,
                                  cluster_opcodes=any(row.opcode.startswith(('UCGABAR', 'CGAERRBAR'))
                                                      or 'CLUSTER' in row.opcode or 'MULTICAST' in row.opcode
-                                                     for row in instructions))
+                                                     for row in instructions if row.predicate not in DISABLED_GUARDS))
         for pc, count in overrides.items():
             if type(count) is not int or count < 0:
                 raise ValueError(f'Expected a nonnegative TMA byte override at {pc:#x}')
@@ -174,6 +175,8 @@ class TmaKernelAnalysis:
         empty_facts = TmaFacts({}, {})
         ops: dict[int, TmaOpRecord] = {}
         for row in instructions:
+            if row.predicate in DISABLED_GUARDS:
+                continue
             facts = facts_by_pc.get(row.pc, empty_facts)
             opcode = row.opcode
             family = opcode.partition('.')[0]

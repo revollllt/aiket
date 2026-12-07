@@ -7,8 +7,10 @@ from dataclasses import replace
 import re
 
 from .elf import Cubin
-
 from .isa import Instruction, UnsupportedStaticDecodeError, arch_spec, decode_predicate_instruction, operand_registers
+from .isa.sm90 import (COPY_OPCODES, DISABLED_GUARDS, GLOBAL_ADD_ATOMICS, GLOBAL_ADD_REDUCTIONS,
+                       GPR, VALUE_GPR, split_instruction_guard)
+
 
 def decode_register_instruction(pc: int, word: int, text: str) -> Instruction:
     projection = decode_predicate_instruction(pc, word, text)
@@ -23,7 +25,8 @@ def decode_register_instruction(pc: int, word: int, text: str) -> Instruction:
               'SHF', 'USHF', 'IADD', 'VIADD', 'VIADDMNMX', 'VIMNMX', 'UVIMNMX', 'FFMA', 'HFMA2', 'HADD2', 'HMUL2',
               'FMUL', 'UFMUL', 'FADD', 'FMNMX', 'F2FP', 'F2I', 'UF2I', 'I2F', 'UI2F', 'I2FP', 'UI2FP', 'IABS', 'MUFU', 'P2R'}
     arithmetic = {'IADD3', 'UIADD3', 'IMAD', 'UIMAD', 'LEA', 'ULEA', 'LOP3', 'ULOP3', 'R2UR'}
-    if mnemonic in {'MOV.64', 'UMOV.64', 'IADD.64'}:
+    wide_conversion = re.fullmatch(r'(?:I2F\.[US]64(?:\.RP)?|F2I\.[US]64(?:\.TRUNC)?)', mnemonic)
+    if wide_conversion or mnemonic in {'MOV.64', 'UMOV.64', 'IADD.64'}:
         pass
     elif opcode in scalar and opcode not in {'SHF', 'USHF'} and set(mnemonic.split('.')) & {'64', '128', 'F64', 'S64', 'U64'}:
         raise UnsupportedStaticDecodeError(f'Unqualified wide scalar form: {mnemonic}')
@@ -33,11 +36,41 @@ def decode_register_instruction(pc: int, word: int, text: str) -> Instruction:
         raise ValueError(f'Unqualified uniform wide-add form: {mnemonic}')
     else:
         pass
-    if opcode in {'LDL', 'STL'} and mnemonic not in {'LDL', 'LDL.LU', 'LDL.64', 'STL', 'STL.64'}:
-        raise ValueError(f'Unqualified local-memory form: {mnemonic}')
+    if (opcode in {'LDL', 'STL'} and mnemonic != 'LDL.LU'
+            and mnemonic.partition('.')[2] not in ('', '64', 'S8', 'U8', 'S16', 'U16')):
+        raise UnsupportedStaticDecodeError(f'Unqualified local-memory form: {mnemonic}')
     else:
         pass
-    if opcode in scalar | arithmetic | {'ELECT', 'SHFL'}:
+    if wide_conversion:
+        if len(operands) != 2 or not re.fullmatch(GPR, operands[0]) or not re.fullmatch(VALUE_GPR, operands[1]):
+            raise UnsupportedStaticDecodeError(f'Unqualified wide conversion: {projection.text}')
+        writes.update(operand_registers(operands[0], 2 if opcode == 'F2I' else 1))
+        source_start = 1
+        widths[1] = 2 if opcode == 'I2F' else 1
+    elif mnemonic in GLOBAL_ADD_ATOMICS or mnemonic == 'QSPC.E.S':
+        writes.update(operand_registers(operands[1]))
+        source_start = 2
+        widths[2] = 2 if mnemonic == 'QSPC.E.S' else 1
+    elif mnemonic in COPY_OPCODES or mnemonic in GLOBAL_ADD_REDUCTIONS:
+        pass  # All explicit registers are inputs, including both address components.
+    elif mnemonic == 'ATOMS.CAST.SPIN':
+        writes.update(operand_registers(operands[0]))
+        source_start = 1
+    elif opcode == 'HMMA':
+        if (len(operands) != 4 or not re.fullmatch(GPR, operands[0])
+                or not all(re.fullmatch(VALUE_GPR, op) for op in operands[1:])):
+            raise UnsupportedStaticDecodeError(f'Unqualified HMMA fragment layout: {projection.text}')
+        writes.update(operand_registers(operands[0], 4))
+        source_start = 1
+        widths = {1: 4, 2: 2, 3: 4}
+    elif mnemonic == 'RET.REL.NODEC':
+        if not re.fullmatch(r'R\d+\s+`\([^()]+\)', operand_text):
+            raise UnsupportedStaticDecodeError(f'Unqualified return address: {projection.text}')
+        reads.update(operand_registers(operand_text.split()[0], 2))
+        source_start = len(operands)
+    elif mnemonic == 'CALL.REL.NOINC':
+        source_start = len(operands)  # The direct target is a relocation, not a register.
+    elif opcode in scalar | arithmetic | {'ELECT', 'SHFL', 'SGXT', 'USGXT'}:
         destination = 1 if re.fullmatch(r'(?:UP|P)(?:[0-6]|T)', operands[0]) else 0
         width = 2 if '.WIDE' in mnemonic or mnemonic in {'UIADD3.64', 'MOV.64', 'UMOV.64', 'IADD.64'} else 1
         writes.update(operand_registers(operands[destination], width))
@@ -50,7 +83,7 @@ def decode_register_instruction(pc: int, word: int, text: str) -> Instruction:
             widths.update({index: 2 for index in range(source_start, len(operands))})
         else:
             pass
-    elif opcode in {'LDC', 'LDCU', 'ULDC', 'LDG', 'LDL', 'LDS', 'LDSM', 'CS2R', 'CS2UR'} or mnemonic == 'LD.E.STRONG.SM':
+    elif opcode in {'LDC', 'LDCU', 'ULDC', 'LDG', 'LDL', 'LDS', 'LDSM', 'CS2R', 'CS2UR'} or mnemonic in {'LD.E', 'LD.E.STRONG.SM'}:
         if opcode == 'LDSM':
             ldsm_widths = {
                 'LDSM.16.M88': 1, 'LDSM.16.MT88': 1,
@@ -157,7 +190,7 @@ def decode_register_instruction(pc: int, word: int, text: str) -> Instruction:
             source_start = 2
         else:
             source_start = 1
-    elif opcode in {'BRA', 'BSSY', 'BSYNC', 'EXIT', 'WARPSYNC', 'PREEXIT', 'NOP', 'YIELD',
+    elif opcode in {'BREAK', 'LDGDEPBAR', 'ERRBAR', 'CGAERRBAR', 'BRA', 'BSSY', 'BSYNC', 'EXIT', 'WARPSYNC', 'PREEXIT', 'NOP', 'YIELD',
                     'ENDCOLLECTIVE', 'BAR', 'MEMBAR', 'FENCE', 'WARPGROUP', 'DEPBAR',
                     'NANOSLEEP', 'UTMACMDFLUSH', 'R2P', 'PMTRIG'}:
         pass
@@ -168,6 +201,11 @@ def decode_register_instruction(pc: int, word: int, text: str) -> Instruction:
     for index in range(source_start, len(operands)):
         reads.update(register for register in operand_registers(operands[index], widths.get(index, 1))
                      if register.startswith(('R', 'UR')))
+    if projection.predicate in DISABLED_GUARDS:
+        reads.clear()
+        writes.clear()
+    else:
+        pass
     return Instruction(pc, word, projection.text, frozenset(reads), frozenset(writes),
                        projection.predicate, projection.target, projection.flow, mnemonic, projection.barrier)
 
@@ -229,7 +267,7 @@ def parse_life_listing(image: Cubin, listing: str) -> list[Instruction]:
         'ISETP', 'LD', 'LDC', 'LDCU', 'LDG', 'LDGDEPBAR', 'LDGSTS', 'LDL', 'LDS',
         'LDSM', 'LEA', 'LOP3', 'MATCH', 'MEMBAR', 'MOV', 'MOVM', 'MUFU',
         'NANOSLEEP', 'NOP', 'P2R', 'PLOP3', 'PMTRIG', 'POPC', 'PREEXIT', 'PRMT', 'QGMMA', 'QMMA',
-        'R2P', 'R2UR', 'RED', 'REDG', 'REDUX', 'REDUXU', 'RPCMOV', 'S2R', 'S2UR', 'SEL', 'SGXT',
+        'QSPC', 'R2P', 'R2UR', 'RED', 'REDG', 'REDUX', 'REDUXU', 'RPCMOV', 'S2R', 'S2UR', 'SEL', 'SGXT',
         'SHF', 'SHFL', 'ST', 'STAS', 'STG', 'STL', 'STS', 'STSM', 'SYNCS', 'UBLKCP',
         'UBLKPF', 'UBLKRED', 'UBREV', 'UCGABAR_ARV', 'UCGABAR_WAIT', 'UF2I', 'UFLO', 'UFMUL',
         'UFSEL', 'UFSETP', 'UGETNEXTWORKID', 'UI2F', 'UI2FP',
@@ -284,13 +322,14 @@ def parse_life_listing(image: Cubin, listing: str) -> list[Instruction]:
             writes.update(untracked_high_urs)
         else:
             pass
-        if not explicit <= reads | writes:
+        predicate, body = split_instruction_guard(assembly)
+        if predicate in DISABLED_GUARDS:
+            reads.clear()
+            writes.clear()
+        elif not explicit <= reads | writes:
             raise ValueError(f'Native life table omits an explicit operand at {pc:#x}')
         else:
             pass
-        guard = re.match(r'@(!?(?:(?:UP|P)[0-6]|UPT|PT))\s+', assembly)
-        predicate = guard[1] if guard is not None else None
-        body = assembly[guard.end():] if guard is not None else assembly
         opcode = body.split()[0]
         word = int.from_bytes(image.text[pc:pc + 16], 'little')
         family = opcode.split('.')[0]

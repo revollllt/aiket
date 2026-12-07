@@ -1,0 +1,45 @@
+"""Constant execution guards in static and NVIDIA life-table listings."""
+import unittest
+from unittest.mock import Mock
+
+from aiket.elf import Cubin
+from aiket.flow import control_flow
+from aiket.hazards import pending_register_holds, pending_tensor_holds
+from aiket.isa import Control, decode_predicate_instruction
+from aiket.operands import decode_register_instruction, parse_life_listing
+
+
+class ConstantGuardTests(unittest.TestCase):
+    def test_static_and_native_guard_agreement(self) -> None:
+        image = Mock(spec=Cubin, arch=90, text=bytes(16), kernel='kernel')
+        image.indirect_targets.return_value = {}
+        for guard in ('PT', 'UPT', '!PT', '!UPT'):
+            with self.subTest(guard=guard):
+                text = f'@{guard} MOV R0, UR0'
+                listing = ('\n.section .text.kernel,\n// | GPR | UGPR |\n// | # 0| # 0|\n'
+                           f'/*0000*/ {text}; // |   ^|   v|\n')
+                row = decode_register_instruction(0, 0, text)
+                native, = parse_life_listing(image, listing)
+                self.assertEqual(row, native)
+                disabled = guard.startswith('!')
+                self.assertEqual(row.predicate, guard if disabled else None)
+                self.assertEqual(row.text, text)
+                self.assertEqual(row.reads, set() if disabled else {'UR0'})
+                self.assertEqual(row.writes, set() if disabled else {'R0'})
+
+    def test_disabled_control_has_only_fallthrough(self) -> None:
+        for asm, word in [('BRA 0x20', 0x7947), ('WARPSYNC.COLLECTIVE 0x20', 0x7348),
+                          ('CALL.REL.NOINC `(sub)', 0x0000391000247944), ('BSYNC B0', 0), ('EXIT', 0)]:
+            with self.subTest(asm=asm):
+                row = decode_predicate_instruction(0, word, '@!PT ' + asm)
+                nxt = decode_predicate_instruction(16, 0, 'EXIT')
+                self.assertEqual(control_flow([row, nxt])[0], {16})
+
+    def test_disabled_wait_preserves_ordinary_and_tensor_operands(self) -> None:
+        load = decode_register_instruction(0, Control(write_barrier=2).apply(0), 'LDS R4, [R2]')
+        dead = decode_register_instruction(16, Control(wait_mask=4).apply(0), '@!UPT LDS RZ, [RZ]')
+        end = decode_register_instruction(32, 0, 'EXIT')
+        self.assertIn((2, 'R4'), pending_register_holds([load, dead, end])[32].writes)
+        mma = decode_register_instruction(0, Control().apply(0), 'HGMMA.64x128x16.F32.BF16 R0, gdesc[UR4], R0, gsb0')
+        wait = decode_register_instruction(16, 0, '@!PT WARPGROUP.DEPBAR.LE gsb0, 0x0')
+        self.assertIn('R0', pending_tensor_holds([mma, wait, end])[32].committed)

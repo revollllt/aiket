@@ -64,7 +64,7 @@ class LinesAndTraceTests(unittest.TestCase):
     def test_range_audit_async_issue_and_wait_families(self) -> None:
         plan: dict[str, object] = {'sites': [
             {'name': 'work', 'phase': 'start', 'original_pc': 0},
-            {'name': 'work', 'phase': 'end', 'original_pc': 32},
+            {'name': 'work', 'phase': 'end', 'original_pc': 48},
         ]}
         for issue in ('HGMMA', 'QGMMA', 'UTMALDG.5D', 'UTMASTG.2D', 'UTMAREDG.4D.ADD',
                       'UBLKCP.G.S', 'UBLKRED.G.S.ADD.F32.RN', 'LDGSTS.E'):
@@ -80,9 +80,37 @@ class LinesAndTraceTests(unittest.TestCase):
                 audit, = cast(list[RangeAudit], plan['range_audits'])
                 key = wait if wait == 'WARPGROUP.DEPBAR.LE' else wait.partition('.')[0]
                 self.assertEqual(audit['opcode_counts'], {'LDGSTS': 1, key: 1})
-                self.assertEqual((audit['warnings'], plan['warning_count']), ([], 0))
+                self.assertEqual((len(audit['warnings']), plan['warning_count']), (1, 1))
+        for keep, warnings in ((2, 1), (0, 0)):
+            rows = [SourceRow(0, 'LDGSTS.E.BYPASS.128', None, '', ()), SourceRow(16, 'LDGDEPBAR', None, '', ()),
+                    SourceRow(32, 'DEPBAR.LE', None, f'SB0, {keep}', ())]
+            audit_site_ranges(plan, rows)
+            self.assertEqual(plan['warning_count'], warnings)
+        commit = SourceRow(0, 'LDGDEPBAR', None, '', ())
+        new_copy = SourceRow(16, 'LDGSTS.E.BYPASS.128', None, '', ())
+        drain = SourceRow(32, 'DEPBAR.LE', None, 'SB0, 0x0', ())
+        audit_site_ranges(plan, [commit, new_copy, drain])
+        self.assertEqual(plan['warning_count'], 1)
+        for issue in ('HGMMA', 'UTMALDG.4D'):
+            audit_site_ranges(plan, [SourceRow(0, issue, None, '', ()), SourceRow(16, 'BAR.SYNC', None, '', ())])
+            self.assertEqual(plan['warning_count'], 0)
         audit_site_ranges(plan, [SourceRow(0, 'QMMA', None, '', ()), SourceRow(16, 'HMMA', None, '', ())])
         self.assertEqual(plan['warning_count'], 0)
+
+    def test_copy_drain_audit_with_bypass(self) -> None:
+        plan: dict[str, object] = {'sites': [
+            {'name': 'copy', 'phase': 'start', 'original_pc': 0},
+            {'name': 'copy', 'phase': 'end', 'original_pc': 64},
+        ]}
+        for guard, warnings in (('@P0', 1), ('@!PT', 0)):
+            with self.subTest(guard=guard):
+                rows = [SourceRow(0, 'LDGSTS.E.BYPASS.128', None, '', ()),
+                        SourceRow(16, 'LDGDEPBAR', None, '', ()),
+                        SourceRow(32, 'BRA', guard, '0x40', ()),
+                        SourceRow(48, 'DEPBAR.LE', None, 'SB0, 0x0', ()),
+                        SourceRow(64, 'NOP', None, '', ())]
+                audit_site_ranges(plan, rows)
+                self.assertEqual(plan['warning_count'], warnings)
 
     def test_range_audit_pairing_order_and_non_increasing_pcs(self) -> None:
         markers = [('work', 'start', 64), ('outer', 'push', 0), ('work', 'start', 16), ('inner', 'push', 32),
@@ -512,7 +540,8 @@ __global__ void k(float* x) {
                 for w in [nop, nop, nop, nop, nop, bra_inner, nop, bra_outer, nop]
             )
             plan = resolve_line_sites_from_listing(listing, 'nested', text_bytes, ranges=ranges, points=points)
-            sites = {f'{s["name"]}:{s["phase"]}': s for s in plan['sites']}  # type: ignore[index]
+            resolved = cast(list[dict[str, object]], plan['sites'])
+            sites = {f'{s["name"]}:{s["phase"]}': s for s in resolved}
             # outer_tag inside inner loop resolves to outer loop UR4 (not inner loop UR5)!
             self.assertEqual((sites['outer_tag:start']['payload_ur'], sites['outer_tag:start']['payload_addend']), (4, 0))
             self.assertEqual((sites['outer_tag:end']['payload_ur'], sites['outer_tag:end']['payload_addend']), (4, 0))
@@ -571,7 +600,8 @@ __global__ void k(float* x) {
             bra_back = encode_bra(0, True, 0x40, 0x10, Control(stall=1, yield_flag=False))
             text_bytes = b''.join(w.to_bytes(16, 'little') for w in [nop, nop, nop, nop, bra_back, nop])
             plan = resolve_line_sites_from_listing(listing, 'sm120_loop', text_bytes, ranges=ranges, points=points)
-            sites = {f'{s["name"]}:{s["phase"]}': s for s in plan['sites']}  # type: ignore[index]
+            resolved = cast(list[dict[str, object]], plan['sites'])
+            sites = {f'{s["name"]}:{s["phase"]}': s for s in resolved}
             # Start is before UIADD3@0x20 -> UR4+0; end is after UIADD3@0x20 -> UR4-1.
             self.assertEqual((sites['qk_gemm:start']['payload_ur'], sites['qk_gemm:start']['payload_addend']), (4, 0))
             self.assertEqual((sites['qk_gemm:end']['payload_ur'], sites['qk_gemm:end']['payload_addend']), (4, -1))
@@ -617,3 +647,5 @@ wgmma_kernel:
 
 if __name__ == '__main__':
     unittest.main()
+else:
+    pass

@@ -8,6 +8,7 @@ from typing import NamedTuple
 
 from ...flow import control_flow
 from ...isa import Instruction
+from ...isa.sm90 import DISABLED_GUARDS, breaks_copy_sequence
 from ..machine import MachineSpec
 from ..profiles import (CollectiveCompletion, CriticalEdge, DependencyEdgeKind, DependencyWitness,
                         LatencyKind, ProfileConfidence, SpanWorkProfile)
@@ -16,11 +17,6 @@ from .pc import CompiledKernel, InstructionEffect, PcOp
 from .sm90 import profile_kernel
 from .sm90_tma import TmaKernelAnalysis
 
-# These families clear the ordinary asynchronous-memory estimate. TMA is tracked independently.
-MEM_WAIT_FAMILIES = frozenset({
-    'BAR', 'BSYNC', 'WARPSYNC', 'SYNCS', 'DEPBAR', 'LDGDEPBAR',
-    'MEMBAR', 'FENCE', 'UCGABAR_WAIT', 'ACQBULK',
-})
 ZERO_REGISTERS = frozenset({'RZ', 'URZ', 'PT', 'UPT'})
 
 
@@ -52,7 +48,9 @@ def is_cold_mbarrier_retry(
             visited.add(pc)
         row = by_pc[pc].instruction
         family = row.opcode.partition('.')[0]
-        if row.opcode.startswith('SYNCS.PHASECHK.') or family == 'NANOSLEEP':
+        if row.predicate in DISABLED_GUARDS:
+            pass
+        elif row.opcode.startswith('SYNCS.PHASECHK.') or family == 'NANOSLEEP':
             has_wait_op = True
         elif family not in allowed_cold:
             return False
@@ -179,13 +177,14 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
             latency_basis=lat_sig,
         )
     else:
-        span_rows = [row for row in kernel.instructions if start_pc <= row.pc < end_pc]
+        span_rows = [row for row in kernel.instructions
+                     if start_pc <= row.pc < end_pc and row.predicate not in DISABLED_GUARDS]
     if not span_rows:
         return SpanWorkProfile(
             name=name, start_pc=start_pc, end_pc=end_pc, confidence='empty',
             instruction_count=0, unit_work={}, collective_work={}, collective_size=1,
             memory_bytes={}, critical_path_cycles=0.0, opex_stall_sum=0,
-            sync_opcodes={}, opcode_summary={}, notes=('no instructions inside PC range',),
+            sync_opcodes={}, opcode_summary={}, notes=('no enabled instructions inside PC range',),
             latency_basis=lat_sig,
         )
     else:
@@ -200,7 +199,7 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
     collective_size = 1
     pending_async_wgmma = False
     has_wgmma_drain = False
-    pending_async_mem = False
+    open_copies = committed_copies = copies_crossed_control_flow = False
     pending_tma = False
     has_internal_cf = False
     predicated_compute_or_mem = 0
@@ -223,6 +222,7 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
         opex_stall_sum += control.stall
         effect = op.effect
         family = row.opcode.split('.')[0]
+        copies_crossed_control_flow |= (open_copies or committed_copies) and breaks_copy_sequence(row.opcode)
 
         if row.flow in ('branch', 'call_rel', 'ret_rel', 'exit'):
             has_internal_cf = True
@@ -283,7 +283,9 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
                 continue
 
         action = op.sync_actions[0] if op.sync_actions else None
-        if action is not None and action.kind == 'wait_group':
+        commits_wgmma = (action is not None and action.scope == 'warpgroup'
+                         and action.kind == 'commit' and row.predicate is None)
+        if action is not None and action.kind == 'wait_group' and action.scope == 'warpgroup':
             keep_groups = action.keep_groups
             while row.predicate is None and keep_groups is not None and len(wgmma_committed) > keep_groups:
                 done_grp, grp_regs = wgmma_committed.popleft()
@@ -295,9 +297,14 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
                 has_wgmma_drain = True
             else:
                 pass
-        elif (family in MEM_WAIT_FAMILIES and row.predicate is None
-              and row.opcode not in ('MEMBAR.ALL.CLUSTER', 'UCGABAR_WAIT')):
-            pending_async_mem = False
+        elif action is not None and action.scope == 'warp' and row.predicate is None:
+            if action.kind == 'commit':
+                committed_copies |= open_copies
+                open_copies = False
+            elif action.kind == 'wait_group' and action.keep_groups == 0:
+                committed_copies = False
+            else:
+                pass
         else:
             pass
 
@@ -324,7 +331,7 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
                 wgmma_pipe_next_issue = Ready(current_issue + 1.0, index, 'unmodeled', 'unmodeled')
             wgmma_open_done = latest_ready(wgmma_open_done, (done,))
             wgmma_open_regs.update(r for r in row.writes if r not in ZERO_REGISTERS)
-            if row.predicate is None and action is not None and action.kind == 'commit':
+            if commits_wgmma:
                 wgmma_committed.append((wgmma_open_done, frozenset(wgmma_open_regs)))
                 wgmma_open_done = ()
                 wgmma_open_regs.clear()
@@ -334,8 +341,8 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
             if effect.unit == 'tma':
                 pending_tma = True
             elif effect.async_kind == 'mem':
-                pending_async_mem = True
-            elif action is not None and action.kind == 'commit' and row.predicate is None and any(r.cycle > 0 for r in wgmma_open_done):
+                open_copies = True
+            elif commits_wgmma and any(r.cycle > 0 for r in wgmma_open_done):
                 wgmma_committed.append((wgmma_open_done, frozenset(wgmma_open_regs)))
                 wgmma_open_done = ()
                 wgmma_open_regs.clear()
@@ -419,7 +426,10 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
     if unmodeled_opcodes:
         confidence = 'unmodeled_op'
         notes.append(f'unmodeled opcode(s): {", ".join(sorted(unmodeled_opcodes))}')
-    elif pending_async_wgmma or pending_async_mem or pending_tma:
+    elif copies_crossed_control_flow:
+        confidence = 'async_unbounded'
+        notes.append('outstanding async copies cross control flow; a straight-line drain cannot be established')
+    elif pending_async_wgmma or open_copies or committed_copies or pending_tma:
         confidence = 'async_unbounded'
         notes.append('trailing async issue instruction lacks a subsequent completion wait inside [start_pc, end_pc)')
     elif has_internal_cf:

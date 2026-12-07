@@ -22,8 +22,9 @@ from dataclasses import dataclass, replace
 import re
 from typing import TypedDict
 
-from .isa import Instruction, PredicateInstruction
 from .flow import control_flow
+from .isa import Instruction, PredicateInstruction
+from .isa.sm90 import DISABLED_GUARDS, split_instruction_guard
 
 
 @dataclass(frozen=True)
@@ -141,7 +142,7 @@ def register_budgets(instructions: Sequence[Instruction | PredicateInstruction],
     copies: dict[int, tuple[str, str]] = {}
     for instruction in instructions:
         assembly = re.sub(r'/\*.*?\*/', '', instruction.text).strip().rstrip(';').strip()
-        assembly = re.sub(r'^@!?(?:UP|P)[0-6]\s+', '', assembly)
+        _, assembly = split_instruction_guard(assembly)
         mnemonic, _, operand_text = assembly.partition(' ')
         operands = [operand.strip() for operand in operand_text.split(',')]
         if mnemonic == 'USETMAXREG.TRY_ALLOC.CTAPOOL':
@@ -182,7 +183,9 @@ def register_budgets(instructions: Sequence[Instruction | PredicateInstruction],
         known = dict(facts)
         guard = instruction.predicate
         guard_value = known.get(guard.lstrip('!')) if guard is not None else True
-        if guard is not None and guard.startswith('!') and guard_value is not None:
+        if guard in DISABLED_GUARDS:
+            guard_value = False
+        elif guard is not None and guard.startswith('!') and guard_value is not None:
             guard_value = not guard_value
         else:
             pass

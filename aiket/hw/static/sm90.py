@@ -6,6 +6,7 @@ import re
 
 from ...flow import control_flow
 from ...isa import Control, Instruction
+from ...isa.sm90 import copy_wait_groups
 from ..machine import DEFAULT_SM90_SPEC, MachineSpec, SyncScope
 from .pc import (ArchWorkModel, AsyncKind, CompiledKernel, DecodedEffect, InstructionEffect, InstructionRule,
                  PcOp, Rule, SyncAction, TransferDecoder)
@@ -159,10 +160,14 @@ def decode_warpgroup(row: Instruction, spec: MachineSpec) -> DecodedEffect:
 
 
 def decode_barrier(row: Instruction, spec: MachineSpec) -> DecodedEffect:
-    family, _, modifiers = row.opcode.partition('.')
+    opcode = row.opcode
+    family, _, modifiers = opcode.partition('.')
     tokens = modifiers.split('.')
     scope: SyncScope | None
-    if family in ('MEMBAR', 'FENCE'):
+    if family == 'DEPBAR':
+        keep = copy_wait_groups(row.text.partition(opcode)[2]) if opcode == 'DEPBAR.LE' else None
+        actions = (SyncAction('wait_group', 'warp', keep),) if keep is not None else (SyncAction('wait', 'warp'),)
+    elif family in ('MEMBAR', 'FENCE'):
         scopes: dict[str, SyncScope] = {'CTA': 'cta', 'SM': 'sm', 'CLUSTER': 'cluster', 'GPU': 'device'}
         scope = next((scopes[token] for token in tokens if token in scopes), None)
         actions = (SyncAction('fence', scope),)
@@ -182,7 +187,7 @@ def sm90_work_model() -> ArchWorkModel:
     families: dict[str, Rule] = {
         'HFMA2': decode_hfma2, 'MUFU': decode_mufu, 'WARPGROUP': decode_warpgroup,
         **dict.fromkeys(('HGMMA', 'QGMMA', 'HMMA', 'QMMA'), decode_mma),
-        **dict.fromkeys(('BAR', 'SYNCS', 'MEMBAR', 'FENCE'), decode_barrier),
+        **dict.fromkeys(('BAR', 'SYNCS', 'MEMBAR', 'FENCE', 'DEPBAR'), decode_barrier),
     }
 
     def bind(names: str, unit: str | None, latency: str | float, *, summarize: bool = True,
@@ -210,14 +215,15 @@ def sm90_work_model() -> ArchWorkModel:
     bind('UIADD3 UIMAD ULEA ULOP3 USHF UPRMT USEL UISETP UPLOP3 UFSEL UFSETP UFMUL UFLO UPOPC UBREV '
          'USGXT UVIMNMX', 'scalar.udp', 'scalar.udp', summarize=False)
     bind('UMOV', None, 'scalar.udp', unbilled=True)
-    bind('LDC LDCU R2UR DADD DMUL DFMA DSETP F2F I2F UF2I F2IP UI2F UI2FP ULDC S2UR CS2UR ELECT VOTEU '
+    bind('QSPC LDC LDCU R2UR DADD DMUL DFMA DSETP F2F I2F UF2I F2IP UI2F UI2FP ULDC S2UR CS2UR ELECT VOTEU '
          'REDUXU UP2UR UR2P UGETNEXTWORKID', None, 'vec.alu', unbilled=True)
     bind('BRA BREAK BRX BSSY CALL RET EXIT PREEXIT NOP YIELD PMTRIG ENDCOLLECTIVE NANOSLEEP BPT USETMAXREG '
          'CCTL UTMACCTL UTMACMDFLUSH UTMAPF ARRIVES ERRBAR CGAERRBAR', None, 1.0)
     bind(' '.join(sorted(TMA_FAMILIES)), 'tma', 'tma', async_kind='mem')
     bind('UCGABAR_ARV', None, 1.0, sync=True, actions=(SyncAction('arrive', 'cluster'),))
     bind('UCGABAR_WAIT', None, 1.0, sync=True, actions=(SyncAction('wait', 'cluster'),))
-    bind('BSYNC WARPSYNC DEPBAR LDGDEPBAR', None, 1.0, sync=True, actions=(SyncAction('wait', 'warp'),))
+    bind('LDGDEPBAR', None, 1.0, sync=True, actions=(SyncAction('commit', 'warp'),))
+    bind('BSYNC WARPSYNC', None, 1.0, sync=True, actions=(SyncAction('wait', 'warp'),))
     bind('ACQBULK', None, 1.0, sync=True)
     exact = {'MEMBAR.ALL.CLUSTER': InstructionRule(None, 0.0, 1.0, 'MEMBAR.ALL.CLUSTER', is_sync=True,
                                                    sync_actions=(SyncAction('fence', 'cluster'),))}

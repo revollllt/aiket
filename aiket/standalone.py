@@ -42,6 +42,7 @@ from .isa import (
     relocate_mov_imm32,
     relocate_ret_rel,
 )
+from .isa.sm90 import DISABLED_GUARDS
 from .isa.emit import (
     SR_CTAID_X,
     SR_CTAID_Y,
@@ -508,7 +509,7 @@ def _build_sync_anchor_words(
 
 
 UNBARRIERED_MEM_FAMILIES = frozenset({
-    'ST', 'STG', 'STS', 'STL', 'STAS', 'LD', 'LDG', 'LDS', 'LDL',
+    'ST', 'STG', 'STS', 'STL', 'STAS', 'LDGSTS', 'LD', 'LDG', 'LDS', 'LDL',
     'ATOM', 'ATOMG', 'ATOMS', 'RED', 'REDG', 'REDS',
     'UTMASTG', 'UTMALDG', 'UTMAREDG', 'UBLKCP', 'UBLKRED',
 })
@@ -580,6 +581,8 @@ def _unbarriered_pre_exit_reads(rows: Sequence[Instruction], exit_index: int, ma
     low = max(0, exit_index - max_scan)
     for idx in range(exit_index - 1, low - 1, -1):
         prev = rows[idx]
+        if prev.predicate in DISABLED_GUARDS:
+            continue
         if prev.flow in stop_flows:
             break
         family = prev.opcode.split('.')[0]
@@ -713,8 +716,8 @@ def _plan_call_rel_returns(
     Returns a map `{mov_pc: old_return_pc}` and fails closed if any call site
     lacks an unambiguous same-block return-PC MOV materializer.
     """
-    call_rows = [row for row in rows if row.flow == 'call_rel']
-    ret_rows = [row for row in rows if row.flow == 'ret_rel']
+    call_rows = [row for row in rows if row.flow == 'call_rel' and row.predicate not in DISABLED_GUARDS]
+    ret_rows = [row for row in rows if row.flow == 'ret_rel' and row.predicate not in DISABLED_GUARDS]
     if not call_rows and not ret_rows:
         return {}
     elif ret_rows and not call_rows:
@@ -1145,7 +1148,7 @@ def splice_standalone_sm_clock(
     conditional_exit_stub_index: dict[int, int] = {}
     cold_groups: list[tuple[int, set[str], set[int], bool, list[tuple[int, str]]]] = []
     for exit_idx, row in enumerate(rows):
-        if row.flow != 'exit':
+        if row.flow != 'exit' or row.predicate in DISABLED_GUARDS or row.pc not in budgets.guaranteed_caps:
             continue
         pc = row.pc
         all_exit_pcs.append(pc)

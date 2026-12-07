@@ -1,0 +1,55 @@
+"""SM90 scalar, fragment and memory operand effects in original PC space."""
+import unittest
+
+from aiket.isa import UnsupportedStaticDecodeError
+from aiket.operands import decode_register_instruction
+
+
+class RegisterEffectsTests(unittest.TestCase):
+    def test_qualified_register_layouts(self) -> None:
+        for text, reads, writes in (
+            ('SGXT.U32 R0, R1, 0x8', 'R1', 'R0'),
+            ('USGXT.U32 UR0, UR1, 0x8', 'UR1', 'UR0'),
+            ('I2F.U64.RP R31, R24', 'R24 R25', 'R31'),
+            ('I2F.S64 R31, R24', 'R24 R25', 'R31'),
+            ('F2I.U64.TRUNC R32, R32', 'R32', 'R32 R33'),
+            ('F2I.S64 R2, R4', 'R4', 'R2 R3'),
+            ('HADD2.BF16_V2 R159, R24, R168.reuse', 'R24 R168', 'R159'),
+            ('HADD2.BF16_V2 R173, R2, -136, -136', 'R2', 'R173'),
+            ('LDGSTS.E.BYPASS.128 [R17+0x4200], desc[UR18][R4.64]', 'R17 UR18 UR19 R4 R5', ''),
+            ('LDGSTS.E.BYPASS.128 [R47], desc[UR14][R32.64], P0', 'R47 UR14 UR15 R32 R33 P0', ''),
+            ('LDGSTS.E.BYPASS.128.ZFILL [R6], desc[UR0][R2.64], PT', 'R6 UR0 UR1 R2 R3', ''),
+            ('LD.E R24, desc[UR18][R156.64]', 'UR18 UR19 R156 R157', 'R24'),
+            ('@P2 ATOM.E.ADD.BF16x2.RN.STRONG.GPU P1, R0, desc[UR18][R156.64], R161',
+             'P2 UR18 UR19 R156 R157 R161', 'P1 R0'),
+            ('ATOMG.E.ADD.STRONG.GPU PT, RZ, desc[UR18][R2.64], R157', 'UR18 UR19 R2 R3 R157', ''),
+            ('QSPC.E.S P1, RZ, [R156]', 'R156 R157', 'P1'),
+            ('QSPC.E.S P1, RZ, [R156+0x4]', 'R156 R157', 'P1'),
+            ('QSPC.E.S P1, RZ, [R156-0xc]', 'R156 R157', 'P1'),
+            ('QSPC.E.S PT, R1, [R2]', 'R2 R3', 'R1'),
+            ('ATOMS.CAST.SPIN R159, [R24], R158, R159', 'R24 R158 R159', 'R159'),
+            ('REDG.E.ADD.S32.STRONG.GPU desc[UR18][R2.64], R157', 'UR18 UR19 R2 R3 R157', ''),
+            ('BREAK B1', '', ''), ('MEMBAR.ALL.GPU', '', ''), ('ERRBAR', '', ''),
+            ('CGAERRBAR', '', ''), ('LDGDEPBAR', '', ''),
+        ):
+            with self.subTest(text=text):
+                row = decode_register_instruction(0, 0, text)
+                self.assertEqual((row.reads, row.writes), (set(reads.split()), set(writes.split())))
+
+        for suffix in ('', '.BF16', '.F16'):
+            row = decode_register_instruction(0, 0, f'HMMA.16816.F32{suffix} R0, R8.reuse, R16, R0')
+            self.assertEqual(row.writes, {'R0', 'R1', 'R2', 'R3'})
+            self.assertEqual(row.reads, row.writes | {'R8', 'R9', 'R10', 'R11', 'R16', 'R17'})
+        for size in ('U8', 'S8', 'U16', 'S16'):
+            ld = decode_register_instruction(0, 0, f'LDL.{size} R5, [R1+0x4]')
+            st = decode_register_instruction(0, 0, f'STL.{size} [R1+0x4], R5')
+            self.assertEqual((ld.reads, ld.writes), ({'R1'}, {'R5'}))
+            self.assertEqual((st.reads, st.writes), ({'R1', 'R5'}, set()))
+
+    def test_unqualified_widths_and_layouts(self) -> None:
+        for text in ('I2F.F64.U64 R0, R2', 'F2I.U64.F64 R0, R2', 'LD.E.64 R0, desc[UR2][R4.64]',
+                     'STL.128 [R1], R4', 'HMMA.1688.F32 R0, R8, R16, R0',
+                     'ATOM.E.ADD.64 P1, R0, desc[UR18][R4.64], R8',
+                     'QSPC.E.S P1, R0, [UR2]', 'HADD2.BF16_V2 R0, R1, R2, 4'):
+            with self.subTest(text=text), self.assertRaises(UnsupportedStaticDecodeError):
+                decode_register_instruction(0, 0, text)

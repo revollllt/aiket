@@ -250,6 +250,42 @@ def operand_registers(operand: str, width: int = 1) -> set[str]:
     return registers
 
 
+LEADING_GUARD = re.compile(r'@(!?(?:UP|P)(?:[0-6]|T))\s+')
+DISABLED_GUARDS = frozenset({'!PT', '!UPT'})
+
+# Only these verified SM90 layouts have qualified register effects.
+GPR = r'R(?:\d+|Z)'
+VALUE_GPR = GPR + r'(?:\.reuse)?'
+SMEM_ADDRESS = r'\[R(?:\d+|Z)(?:[+-]0x[0-9a-fA-F]+)?\]'
+GLOBAL_ADDRESS = r'desc\[UR\d+\]\[R\d+\.64(?:[+-]0x[0-9a-fA-F]+)?\]'
+PRED = r'P(?:[0-6]|T)'
+GLOBAL_ADD_ATOMICS = frozenset({'ATOM.E.ADD.BF16x2.RN.STRONG.GPU', 'ATOMG.E.ADD.STRONG.GPU'})
+GLOBAL_ADD_REDUCTIONS = frozenset({'REDG.E.ADD.S32.STRONG.GPU', 'REDG.E.ADD.STRONG.GPU'})
+COPY_OPCODES = frozenset(f'LDGSTS.E{bypass}{cache}.128{zfill}'
+                         for bypass in ('', '.BYPASS') for cache in ('', '.LTC64B', '.LTC128B', '.LTC256B')
+                         for zfill in ('', '.ZFILL'))
+
+
+def split_instruction_guard(assembly: str) -> tuple[str | None, str]:
+    match = LEADING_GUARD.match(assembly)
+    if match is None:
+        return None, assembly
+    guard = match[1]
+    return None if guard in ('PT', 'UPT') else guard, assembly[match.end():]
+
+
+def copy_wait_groups(operands: str) -> int | None:
+    match = re.fullmatch(r'SB0,\s*(0x[0-9a-fA-F]+|[0-9]+)', operands.strip(' ;'))
+    return int(match[1], 0) if match else None
+
+
+def breaks_copy_sequence(opcode: str) -> bool:
+    """An outstanding copy crossing control flow has no straight-line drain proof."""
+    return opcode == 'WARPSYNC.COLLECTIVE' or opcode.partition('.')[0] in {
+        'BRA', 'BRX', 'BRXU', 'JMP', 'JMX', 'JMXU', 'CAL', 'CALL', 'RET', 'EXIT', 'BREAK', 'BSSY', 'BSYNC',
+    }
+
+
 def decode_predicate_instruction(pc: int, word: int, text: str) -> PredicateInstruction:
     """Decode supported SM90 predicate effects without claiming GPR/async liveness.
 
@@ -258,13 +294,11 @@ def decode_predicate_instruction(pc: int, word: int, text: str) -> PredicateInst
     Unknown instructions/control forms fail instead of acquiring empty effects.
     """
     assembly = re.sub(r'/\*.*?\*/|\(\*.*?\*\)', '', text).strip().rstrip(';').strip()
-    guard = re.match(r'@(!?(?:UP|P)[0-6])\s+', assembly)
-    predicate = guard.group(1) if guard else None
-    body = assembly[guard.end():] if guard else assembly
+    predicate, body = split_instruction_guard(assembly)
     mnemonic, _, operand_text = body.partition(' ')
     opcode = mnemonic.split('.')[0]
     operands = [operand.strip() for operand in operand_text.split(',') if operand.strip()]
-    reads = {predicate.lstrip('!')} if predicate else set()
+    reads = {predicate.lstrip('!')} if predicate and predicate not in DISABLED_GUARDS else set()
     writes: set[str] = set()
     target: int | None = None
     barrier: int | None = None
@@ -350,10 +384,11 @@ def decode_predicate_instruction(pc: int, word: int, text: str) -> PredicateInst
         elif opcode == 'BRA':
             flow = 'branch'
             if word & 0xFFF == 0x547:
-                if (predicate is not None or mnemonic != 'BRA.U' or len(operands) != 2
+                if ((predicate is not None and predicate not in DISABLED_GUARDS)
+                        or mnemonic != 'BRA.U' or len(operands) != 2
                         or not re.fullmatch(r'!?UP[0-6]', operands[0])):
                     raise UnsupportedStaticDecodeError(f'Unsupported explicit-UP branch at {pc:#x}: {assembly}')
-                predicate = operands[0]
+                predicate = predicate or operands[0]
             else:
                 pass
         elif opcode == 'EXIT':
@@ -365,8 +400,34 @@ def decode_predicate_instruction(pc: int, word: int, text: str) -> PredicateInst
     elif mnemonic in {'UCGABAR_ARV', 'UCGABAR_WAIT', 'CCTL.IVALL'}:
         # These exact no-operand forms retain their original ordering. They
         # neither name register results nor imply a scoreboard/tensor release.
-        if operands or predicate is not None:
+        if operands or (predicate is not None and predicate not in DISABLED_GUARDS):
             raise UnsupportedStaticDecodeError(f'Unqualified cluster/cache form at {pc:#x}: {assembly}')
+    elif mnemonic in GLOBAL_ADD_ATOMICS or mnemonic == 'QSPC.E.S':
+        address = GLOBAL_ADDRESS if mnemonic in GLOBAL_ADD_ATOMICS else r'\[R\d+(?:[+-]0x[0-9a-fA-F]+)?\]'
+        layout = (PRED, GPR, address, VALUE_GPR) if mnemonic in GLOBAL_ADD_ATOMICS else (PRED, GPR, address)
+        if len(operands) != len(layout) or not all(re.fullmatch(pattern, op) for pattern, op in zip(layout, operands)):
+            raise UnsupportedStaticDecodeError(f'Unqualified predicate/data result at {pc:#x}: {assembly}')
+        writes.update(re.findall(predicate_pattern, operands[0]))
+        source_start = 2
+    elif mnemonic in COPY_OPCODES:
+        if (len(operands) not in (2, 3) or not re.fullmatch(SMEM_ADDRESS, operands[0])
+                or not re.fullmatch(GLOBAL_ADDRESS, operands[1])
+                or (len(operands) == 3 and not re.fullmatch(PRED, operands[2]))):
+            raise UnsupportedStaticDecodeError(f'Unqualified async copy at {pc:#x}: {assembly}')
+    elif mnemonic in GLOBAL_ADD_REDUCTIONS or mnemonic in {'LD.E', 'ATOMS.CAST.SPIN'}:
+        if mnemonic == 'LD.E':
+            layout = (GPR, GLOBAL_ADDRESS)
+        elif mnemonic == 'ATOMS.CAST.SPIN':
+            layout = (GPR, SMEM_ADDRESS, VALUE_GPR, VALUE_GPR)
+        else:
+            layout = (GLOBAL_ADDRESS, VALUE_GPR)
+        if len(operands) != len(layout) or not all(re.fullmatch(pattern, op) for pattern, op in zip(layout, operands)):
+            raise UnsupportedStaticDecodeError(f'Unqualified memory operands at {pc:#x}: {assembly}')
+    elif mnemonic in {'LDGDEPBAR', 'MEMBAR.ALL.GPU', 'ERRBAR', 'CGAERRBAR'}:
+        if operands:
+            raise UnsupportedStaticDecodeError(f'Unexpected barrier operands at {pc:#x}: {assembly}')
+        else:
+            pass
     elif mnemonic == 'STAS.128':
         if (len(operands) != 2 or not re.fullmatch(r'\[R\d+\.64\]', operands[0])
                 or not re.fullmatch(r'R\d+', operands[1])):
@@ -379,9 +440,12 @@ def decode_predicate_instruction(pc: int, word: int, text: str) -> PredicateInst
         # Native packed register forms use one 32-bit GPR per operand. Half
         # selectors replicate a lane within that GPR, not a neighboring GPR.
         register_source = r'-?R(?:\d+|Z)(?:\.reuse)?(?:\.H0_H0|\.H1_H1)?'
-        if (mnemonic not in {'HADD2.F32', 'HMUL2.BF16_V2'} or len(operands) != 3
-                or not re.fullmatch(r'R(?:\d+|Z)', operands[0])
-                or any(not re.fullmatch(register_source, source) for source in operands[1:])):
+        packed_literals = (len(operands) == 4 and re.fullmatch(register_source, operands[1])
+                           and all(re.fullmatch(r'-?(?:0x[0-9a-fA-F]+|[0-9]+(?:\.[0-9]+)?)', part)
+                                   for part in operands[2:]))
+        registers = len(operands) == 3 and all(re.fullmatch(register_source, op) for op in operands[1:])
+        if (mnemonic not in {'HADD2.F32', 'HMUL2.BF16_V2', 'HADD2.BF16_V2'} or not (registers or packed_literals)
+                or not re.fullmatch(GPR, operands[0])):
             raise UnsupportedStaticDecodeError(f'Unqualified packed arithmetic form at {pc:#x}: {assembly}')
     elif opcode in {
         'S2R', 'S2UR', 'CS2R', 'CS2UR', 'MOV', 'UMOV', 'SEL', 'USEL', 'FSEL', 'UFSEL', 'PRMT', 'UPRMT',
@@ -390,6 +454,7 @@ def decode_predicate_instruction(pc: int, word: int, text: str) -> PredicateInst
         'LDG', 'LDL', 'ST', 'STG', 'STL', 'STS', 'STSM', 'HGMMA', 'QGMMA', 'NOP', 'YIELD', 'ENDCOLLECTIVE', 'PMTRIG',
         'UTMACCTL', 'UTMACMDFLUSH', 'UTMALDG', 'UTMAPF', 'UTMASTG', 'UBLKCP', 'ACQBULK',
     } or mnemonic in {
+        'HMMA.16816.F32', 'HMMA.16816.F32.BF16', 'HMMA.16816.F32.F16', 'SGXT.U32', 'USGXT.U32',
         'R2UR', 'BAR.ARV', 'BAR.SYNC.DEFER_BLOCKING', 'MEMBAR.ALL.CTA', 'FENCE.VIEW.ASYNC.S',
         'DEPBAR.LE', 'WARPGROUP.ARRIVE', 'WARPGROUP.DEPBAR.LE', 'NANOSLEEP.SYNCS', 'LD.E.STRONG.SM',
         'SYNCS.ARRIVE.TRANS64', 'SYNCS.ARRIVE.TRANS64.A1T0', 'SYNCS.ARRIVE.TRANS64.ART0', 'SYNCS.EXCH.64',
@@ -403,6 +468,11 @@ def decode_predicate_instruction(pc: int, word: int, text: str) -> PredicateInst
     else:
         raise UnsupportedStaticDecodeError(f'Unsupported predicate/control semantics at {pc:#x}: {mnemonic}')
     reads.update(re.findall(predicate_pattern, ','.join(operands[source_start:])))
+    if predicate in DISABLED_GUARDS:
+        reads.clear()
+        writes.clear()
+    else:
+        pass
     return PredicateInstruction(pc, word, assembly, frozenset(reads), frozenset(writes),
                                 predicate, target, flow, mnemonic, barrier)
 
