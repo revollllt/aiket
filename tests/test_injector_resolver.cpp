@@ -1,7 +1,19 @@
-// Host-only resolver regression. Link with unused injector callbacks stripped.
+// Host-only resolver and injector initialization regression.
 #include "../aiket/runtime/aiket_inject.cpp"
 #include <cassert>
 #include <thread>
+
+unsigned subscriptions = 0;
+CUptiResult CUPTIAPI cuptiSubscribe(CUpti_SubscriberHandle*, CUpti_CallbackFunc, void*) {
+    ++subscriptions;
+    return CUPTI_SUCCESS;
+}
+CUptiResult CUPTIAPI cuptiEnableCallback(uint32_t, CUpti_SubscriberHandle, CUpti_CallbackDomain, CUpti_CallbackId) {
+    return CUPTI_SUCCESS;
+}
+CUptiResult CUPTIAPI cuptiUnsubscribe(CUpti_SubscriberHandle) {
+    std::abort();
+}
 
 const char* current_function_name = "same_symbol";
 CUresult CUDAAPI cuFuncGetName(const char** name, CUfunction) {
@@ -171,7 +183,8 @@ void test_lazy_materialization(const char* path) {
 #endif
 
 int main(int argc, char** argv) {
-    assert(argc == 3);
+    assert(argc == 5);
+    const bool substr_mode = std::strcmp(argv[4], "substr") == 0;
     auto ctx = reinterpret_cast<CUcontext>(1);
     auto func = reinterpret_cast<CUfunction>(2);
     auto module_b = reinterpret_cast<CUmodule>(3);
@@ -215,11 +228,15 @@ int main(int argc, char** argv) {
     // Exercise the same metadata reader used on both cache hits and freshly spliced images.
     const std::string digest(64, 'a');
     auto& patched = g_patched_images["module-a"];
-    auto write_report = [&](const std::string& json_value) {
+    auto write_report = [&](const std::string& json_value, const char* slab = "96") {
         std::ofstream out(argv[1]);
-        out << R"({"fixture":{"kernel":"sibling"},"kernel":"same_symbol","warp_slab_bytes":96,"appended_param_ordinal":0,"original_kernel_sha256":)"
-            << json_value << "}";
+        out << R"({"fixture":{"kernel":"sibling"},"kernel":"same_symbol","warp_slab_bytes":)" << slab
+            << R"(,"appended_param_ordinal":0,"original_kernel_sha256":)" << json_value << "}";
     };
+    for (const char* slab : {"24", "33", "2147483648", "18446744073709551616", "96.5"}) {
+        write_report("null", slab);
+        assert(!load_spliced_metadata_locked(argv[1], g_target_kernel, patched));
+    }
     write_report("null");
     assert(!load_spliced_metadata_locked(argv[1], "sibling", patched));
     assert(load_spliced_metadata_locked(argv[1], g_target_kernel, patched));
@@ -241,4 +258,51 @@ int main(int argc, char** argv) {
 #if CUDA_VERSION >= 12000
     test_lazy_materialization(argv[2]);
 #endif
+
+    assert(setenv("AIKET_TARGET_KERNEL", "kernel", 1) == 0);
+    assert(setenv("AIKET_PATCHED_CUBIN", argv[3], 1) == 0);
+    assert(unsetenv("AIKET_AUTO_SPLICE") == 0);
+    assert(unsetenv("AIKET_SLAB_BYTES") == 0);
+    assert(InitializeInjection() == 0);
+    for (const char* slab : {"", "-544", "+544", " 544", "544 ", "544junk", "24", "33", "2147483648",
+                             "18446744073709551616"}) {
+        assert(setenv("AIKET_SLAB_BYTES", slab, 1) == 0);
+        assert(InitializeInjection() == 0);
+    }
+    assert(setenv("AIKET_SLAB_BYTES", "544", 1) == 0);
+    assert(InitializeInjection() == 0);
+    assert(setenv("AIKET_SLAB_BYTES", "552", 1) == 0);
+    assert(setenv("AIKET_PATCHED_CUBIN", argv[2], 1) == 0);
+    assert(InitializeInjection() == 0);
+    assert(setenv("AIKET_PATCHED_CUBIN", argv[3], 1) == 0);
+    assert(setenv("AIKET_TARGET_KERNEL", "unknown_kernel", 1) == 0);
+    assert(InitializeInjection() == 0);
+    assert(subscriptions == 0 && !g_patched_images.count(""));
+    assert(setenv("AIKET_TARGET_KERNEL", "kernel", 1) == 0);
+    if (substr_mode) {
+        assert(setenv("AIKET_KERNEL_MATCH_SUBSTR", "1", 1) == 0);
+    } else {
+        assert(unsetenv("AIKET_KERNEL_MATCH_SUBSTR") == 0);
+    }
+    assert(setenv("AIKET_SLAB_BYTES", "544", 1) == 0);
+    assert(InitializeInjection() == 0);
+    assert(setenv("AIKET_SLAB_BYTES", "552", 1) == 0);
+    assert(InitializeInjection() == 1);
+    assert(subscriptions == 1 && g_patched_images.at("").slab_bytes == 552);
+    assert(!g_patched_images.at("").bytes.empty());
+    // Exact-kernel stride validation accepts patched kernel and rejects untouched sibling or stale cache stride.
+    assert(image_stride_matches(g_patched_images.at(""), "kernel"));
+    assert(!image_stride_matches(g_patched_images.at(""), "kernel_variant"));
+    PatchedImage stale_cache = g_patched_images.at("");
+    stale_cache.slab_bytes = 544;
+    assert(!image_stride_matches(stale_cache, "kernel"));
+    // Launching untouched sibling first in substring mode must not lock out the patched kernel.
+    g_locked_kernel.clear();
+    g_locked_module_sha256.clear();
+    g_locked_kernel_sha256.clear();
+    g_identities.clear();
+    assert(!is_target_function(ctx, func, "kernel_variant", name, source));
+    assert(g_locked_kernel.empty());
+    assert(is_target_function(ctx, func, "kernel", name, source));
+    assert(g_locked_kernel == "kernel");
 }

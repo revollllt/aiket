@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from aiket.__main__ import main
 from aiket.profile import run_standalone_profile
+from test_injector_sha256 import spliced_fixture
 
 
 class CliTests(unittest.TestCase):
@@ -20,7 +21,9 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             meta = root / 'patched.json'
-            report = {'kernel': 'same_symbol', 'warp_slab_bytes': 96, 'appended_param_ordinal': 1}
+            patched, splice_report = spliced_fixture()
+            (root / 'patched.cubin').write_bytes(patched)
+            report = {key: splice_report[key] for key in ('kernel', 'warp_slab_bytes', 'appended_param_ordinal')}
             source, kernel, pin = 'AB' * 32, 'CD' * 32, 'ef' * 32
             for fields, pinned, expected_kernel, expected_source in (
                 ({}, None, None, None),

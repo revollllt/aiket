@@ -173,6 +173,7 @@ class StandaloneScan:
             self.headers = raw_headers
             self.entry_hw_warp_ids = [None] * self.num_warps
         self.sync_count = 0
+        self.truncated_sync_warps: set[int] = set()
         for i, (entry, clock, sm, exit_ns, exit_clock, head) in enumerate(self.headers):
             if entry:
                 anchors[sm].append(ClockAnchor(clock, entry))
@@ -240,6 +241,7 @@ class StandaloneScan:
                 elif word & SITE_ID_MASK in self.sync_ids:
                     offset = base + (slot + 1) * RECORD.size
                     if offset + RECORD.size > (index + 1) * self.slab:
+                        self.truncated_sync_warps.add(index)
                         return
                     clock, high = RECORD.unpack_from(view, offset)
                     yield word, payload, clock, high
@@ -362,7 +364,18 @@ class StandaloneScan:
                 else:
                     unmatched += site.phase in ('end', 'pop')
             unmatched += len(stack) + sum(map(len, named.values()))
-            overflow = self.mode == 'stop' and used >= self.capacity
+            if self.mode == 'stop':
+                limit_bytes = HEADER.size + self.capacity * RECORD.size
+                # A retained sync can occupy one slot beyond the logical capacity.
+                sink_offset = HEADER.size + max(self.capacity, used) * RECORD.size
+                if index in self.truncated_sync_warps:
+                    overflow = True
+                elif self.slab > limit_bytes and sink_offset + 4 <= self.slab:
+                    overflow = used >= self.capacity and struct.unpack_from('<I', self.raw, index * self.slab + sink_offset)[0] != 0
+                else:
+                    overflow = used >= self.capacity
+            else:
+                overflow = False
             if collect_gaps:
                 if wrapped or unmatched or overflow or skip:
                     skip = 'wrapped' if wrapped else 'overflow' if overflow else 'unmatched' if unmatched else skip

@@ -136,21 +136,23 @@ def _select_unused_ur_pairs(
         return ur_base_pair, ur_cursor_pair, entry_dead_singles[0]
 
 
-def _select_ring_temps(used_registers: set[str], reserved_urs: set[int], *,
-                       max_scratch_ur: int = arch_spec(90).max_scratch_ur) -> tuple[int, int]:
-    """Select one untouched temporary UR and one untouched UP0..UP6 for ring wrap."""
+def select_bounds_temps(
+    used_registers: set[str], reserved_urs: set[int], overflow_mode: str, *,
+    max_scratch_ur: int = arch_spec(90).max_scratch_ur,
+) -> tuple[int, int]:
+    """Select an untouched temporary UR and UP0..UP6 for the slab bounds check."""
     ur_tmp = next(
         (idx for idx in range(max_scratch_ur, -1, -1) if idx not in reserved_urs and f'UR{idx}' not in used_registers),
         None,
     )
     if ur_tmp is None:
-        raise ValueError('Ring-buffer mode requires one untouched UR in U (try --overflow-mode stop)')
+        raise ValueError(f'{overflow_mode} mode requires one untouched UR outside the slab base and cursor pairs')
     up_tmp = next(
         (idx for idx in range(6, -1, -1) if f'UP{idx}' not in used_registers),
         None,
     )
     if up_tmp is None:
-        raise ValueError('Ring-buffer mode requires one untouched UP0..UP6 in U (try --overflow-mode stop)')
+        raise ValueError(f'{overflow_mode} mode requires one untouched UP0..UP6')
     return ur_tmp, up_tmp
 
 
@@ -398,13 +400,13 @@ def _build_record_words(
     r_save_pred: int | None = None,
     reclaim_entry_wait: int = 0,
     ring_wrap: tuple[int, int, int, int] | None = None,
+    stop_clamp: tuple[int, int, int, int] | None = None,
     arch: int = 90,
 ) -> list[int]:
     """Build one SM-clock probe with a paired, scalar, or implicit-zero payload.
 
-    Wait on `sb_slot` is placed on `UIADD3.64 ur_cursor` (or `MOV r_clk, URpayload`)
-    so STG source capture of r_clk, r_payload, p_guard, and ur_cursor retires
-    cleanly within the probe without mutating any downstream original instruction.
+    Retire STG source reads within the probe. In stop mode the bounds comparison
+    waits unconditionally and the cursor increment is predicated on its result.
     """
     words: list[int] = []
     if r_save_pred is not None:
@@ -415,8 +417,14 @@ def _build_record_words(
     words.extend([
         encode_elect(p_guard, Control(stall=2, yield_flag=False, wait_mask=first_wait), arch=arch),
         encode_cs2r_clock32(r_clk, Control(stall=6, yield_flag=False)),
-        encode_lea_imm(r_clk, r_clk, site_id_1based, SITE_ID_BITS, Control(stall=6, yield_flag=False)),
+        encode_lea_imm(r_clk, r_clk, site_id_1based, SITE_ID_BITS,
+                       Control(stall=1 if stop_clamp is not None else 6, yield_flag=False)),
     ])
+    if stop_clamp is not None:
+        ur_base_pair, ur_tmp, up_tmp, limit_bytes = stop_clamp
+        words.append(encode_uiadd3_sub_ur(ur_tmp, ur_cursor_pair, ur_base_pair, Control(stall=5, yield_flag=False), arch=arch))
+    else:
+        pass
     stg_wait_stall = arch_spec(arch).stg_wait_stall
     store_control = Control(stall=1, yield_flag=False, read_barrier=sb_slot)
     wait_store_control = Control(stall=stg_wait_stall, yield_flag=False, read_barrier=sb_slot)
@@ -439,15 +447,21 @@ def _build_record_words(
             words.append(encode_stg_ur(r_payload, ur_cursor_pair, 4, p_guard, 32, wait_store_control, arch=arch))
         else:
             pass
-    words.append(
-        encode_uiadd3_64_imm(ur_cursor_pair, ur_cursor_pair, WARP_RECORD_BYTES,
-                             Control(stall=6 if ring_wrap is not None else 2, yield_flag=False, wait_mask=1 << sb_slot), arch=arch)
-    )
-    if ring_wrap is not None:
+    if stop_clamp is not None:
+        words.extend([
+            encode_uisetp_ge_u32_imm(up_tmp, ur_tmp, limit_bytes,
+                                    Control(stall=13, yield_flag=True, wait_mask=1 << sb_slot), arch=arch),
+            encode_uiadd3_64_imm(ur_cursor_pair, ur_cursor_pair, WARP_RECORD_BYTES,
+                                 Control(stall=6, yield_flag=False), up_guard=up_tmp, negated=True, arch=arch),
+        ])
+    elif ring_wrap is not None:
+        words.append(encode_uiadd3_64_imm(ur_cursor_pair, ur_cursor_pair, WARP_RECORD_BYTES,
+                                         Control(stall=6, yield_flag=False, wait_mask=1 << sb_slot), arch=arch))
         ur_base_pair, ur_ring_tmp, up_ring_tmp, ring_limit_bytes = ring_wrap
         words.extend(_build_ring_wrap_words(ur_base_pair, ur_cursor_pair, ur_ring_tmp, up_ring_tmp, ring_limit_bytes, arch=arch))
     else:
-        pass
+        words.append(encode_uiadd3_64_imm(ur_cursor_pair, ur_cursor_pair, WARP_RECORD_BYTES,
+                                         Control(stall=2, yield_flag=False, wait_mask=1 << sb_slot), arch=arch))
     if r_save_pred is not None:
         words.append(encode_isetp_restore_pred(p_guard, r_save_pred, Control(stall=13, yield_flag=True)))
     else:
@@ -467,6 +481,7 @@ def _build_sync_anchor_words(
     r_save_pred: int | None = None,
     reclaim_entry_wait: int = 0,
     ring_wrap: tuple[int, int, int, int] | None = None,
+    stop_clamp: tuple[int, int, int, int] | None = None,
     arch: int = 90,
 ) -> list[int]:
     """Build a 2-slot (16-byte) inline (globaltimer64, sm_clock32) sync anchor probe.
@@ -476,7 +491,8 @@ def _build_sync_anchor_words(
       +0x04: globaltimer_lo (32-bit)
       +0x08: sm_clock32     (exact 32-bit SM cycle counter)
       +0x0C: globaltimer_hi (32-bit)
-    Advances ur_cursor by 16 bytes (2 record slots) after retiring STG source reads.
+    Advances ur_cursor by 16 bytes (2 record slots) after retiring STG source
+    reads, with stop mode holding the cursor once it reaches the sink.
     """
     stg_wait_stall = arch_spec(arch).stg_wait_stall
     words: list[int] = []
@@ -489,19 +505,35 @@ def _build_sync_anchor_words(
         encode_elect(p_guard, Control(stall=2, yield_flag=False, wait_mask=first_wait), arch=arch),
         encode_cs2r_globaltimer64(r_gt_pair, Control(stall=13, yield_flag=True)),
         encode_cs2r_clock32(r_clk, Control(stall=6, yield_flag=False)),
-        encode_lea_imm(r_tag, r_clk, site_id_1based, SITE_ID_BITS, Control(stall=6, yield_flag=False)),
+        encode_lea_imm(r_tag, r_clk, site_id_1based, SITE_ID_BITS,
+                       Control(stall=1 if stop_clamp is not None else 6, yield_flag=False)),
+    ])
+    if stop_clamp is not None:
+        ur_base_pair, ur_tmp, up_tmp, limit_bytes = stop_clamp
+        words.append(encode_uiadd3_sub_ur(ur_tmp, ur_cursor_pair, ur_base_pair, Control(stall=5, yield_flag=False), arch=arch))
+    else:
+        pass
+    words.extend([
         encode_stg_ur(r_tag, ur_cursor_pair, 0x00, p_guard, 32, Control(stall=1, yield_flag=False, read_barrier=sb_slot), arch=arch),
         encode_stg_ur(r_gt_pair, ur_cursor_pair, 0x04, p_guard, 32, Control(stall=1, yield_flag=False, read_barrier=sb_slot), arch=arch),
         encode_stg_ur(r_clk, ur_cursor_pair, 0x08, p_guard, 32, Control(stall=1, yield_flag=False, read_barrier=sb_slot), arch=arch),
         encode_stg_ur(r_gt_pair + 1, ur_cursor_pair, 0x0C, p_guard, 32, Control(stall=stg_wait_stall, yield_flag=False, read_barrier=sb_slot), arch=arch),
-        encode_uiadd3_64_imm(ur_cursor_pair, ur_cursor_pair, WARP_SYNC_RECORD_BYTES,
-                             Control(stall=6 if ring_wrap is not None else 2, yield_flag=False, wait_mask=1 << sb_slot), arch=arch),
     ])
-    if ring_wrap is not None:
+    if stop_clamp is not None:
+        words.extend([
+            encode_uisetp_ge_u32_imm(up_tmp, ur_tmp, limit_bytes,
+                                    Control(stall=13, yield_flag=True, wait_mask=1 << sb_slot), arch=arch),
+            encode_uiadd3_64_imm(ur_cursor_pair, ur_cursor_pair, WARP_SYNC_RECORD_BYTES,
+                                 Control(stall=6, yield_flag=False), up_guard=up_tmp, negated=True, arch=arch),
+        ])
+    elif ring_wrap is not None:
+        words.append(encode_uiadd3_64_imm(ur_cursor_pair, ur_cursor_pair, WARP_SYNC_RECORD_BYTES,
+                                         Control(stall=6, yield_flag=False, wait_mask=1 << sb_slot), arch=arch))
         ur_base_pair, ur_ring_tmp, up_ring_tmp, ring_limit_bytes = ring_wrap
         words.extend(_build_ring_wrap_words(ur_base_pair, ur_cursor_pair, ur_ring_tmp, up_ring_tmp, ring_limit_bytes, arch=arch))
     else:
-        pass
+        words.append(encode_uiadd3_64_imm(ur_cursor_pair, ur_cursor_pair, WARP_SYNC_RECORD_BYTES,
+                                         Control(stall=2, yield_flag=False, wait_mask=1 << sb_slot), arch=arch))
     if r_save_pred is not None:
         words.append(encode_isetp_restore_pred(p_guard, r_save_pred, Control(stall=13, yield_flag=True)))
     else:
@@ -862,6 +894,17 @@ def splice_standalone_sm_clock(
         raise ValueError('extra_registers must be a nonnegative integer')
     if overflow_mode not in {'stop', 'ring'}:
         raise ValueError(f'overflow_mode must be "stop" or "ring"; got {overflow_mode!r}')
+    limit_bytes = WARP_HEADER_BYTES + capacity * WARP_RECORD_BYTES
+    has_sync = any(site.phase == 'sync' for site in sites)
+    if overflow_mode == 'ring':
+        # Leave room for a retained sync's continuation past the logical capacity.
+        slab_bytes = limit_bytes + (WARP_RECORD_BYTES if has_sync else 0)
+    else:
+        # A retained sync can straddle the boundary, followed by a two-slot dropped sync.
+        slab_bytes = limit_bytes + (3 * WARP_RECORD_BYTES if has_sync else WARP_RECORD_BYTES)
+    if slab_bytes >= (1 << 31):
+        raise ValueError(f'{overflow_mode} mode warp slab size must be less than 2^31 bytes; got {slab_bytes}')
+
     if role_facts is not None and not native_effects:
         raise ValueError('role_facts requires native_effects=True')
     else:
@@ -945,28 +988,26 @@ def splice_standalone_sm_clock(
     container = Cubin.parse(original.original, original.kernel)
     brx_plans = _plan_brx_jump_tables(container, rows, successors)
     param_ordinal, c0_param_offset = container.append_u64_parameter()
-    ring_limit_bytes = WARP_HEADER_BYTES + capacity * WARP_RECORD_BYTES
-    has_sync = any(site.phase == 'sync' for site in sites)
     # The entire slab starts zeroed. Only these plans leave every record's
     # payload word zero across all visits and replays.
     elide_zero_payload = overflow_mode == 'stop' and not has_sync and all(
         site.payload_register is None and site.payload_ur is None for site in sites
     )
+    ur_tmp, up_tmp = select_bounds_temps(
+        used_registers,
+        {ur_base_pair, ur_base_pair + 1, ur_cursor_pair, ur_cursor_pair + 1},
+        overflow_mode,
+        max_scratch_ur=spec.max_scratch_ur,
+    )
+    bounds = (ur_base_pair, ur_tmp, up_tmp, limit_bytes)
     if overflow_mode == 'ring':
-        ur_ring_tmp, up_ring_tmp = _select_ring_temps(
-            used_registers,
-            {ur_base_pair, ur_base_pair + 1, ur_cursor_pair, ur_cursor_pair + 1},
-            max_scratch_ur=spec.max_scratch_ur,
-        )
-        # Allocate 1 guard record slot when 2-slot inline sync anchors are present
-        # so a sync starting at slot (capacity - 1) never writes past slab_bytes.
-        slab_bytes = ring_limit_bytes + (WARP_RECORD_BYTES if has_sync else 0)
-        ring_wrap: tuple[int, int, int, int] | None = (ur_base_pair, ur_ring_tmp, up_ring_tmp, ring_limit_bytes)
-        ring_head: tuple[int, int] | None = (ur_cursor_pair, ur_ring_tmp)
+        ring_wrap = bounds
+        ring_head = (ur_cursor_pair, ur_tmp)
+        stop_clamp = None
     else:
-        slab_bytes = ring_limit_bytes
         ring_wrap = None
         ring_head = None
+        stop_clamp = bounds
 
     # 1. Build INIT probe at entry PC 0. At hardware kernel entry (prior to any
     #    backedge targeting PC 0), no GPR or predicate carries live state yet.
@@ -1076,6 +1117,7 @@ def splice_standalone_sm_clock(
                         r_save_pred=r_save_pred,
                         reclaim_entry_wait=reclaim_wait,
                         ring_wrap=ring_wrap,
+                        stop_clamp=stop_clamp,
                         arch=arch,
                     )
                 else:
@@ -1111,6 +1153,7 @@ def splice_standalone_sm_clock(
                         r_save_pred=r_save_pred,
                         reclaim_entry_wait=reclaim_wait,
                         ring_wrap=ring_wrap,
+                        stop_clamp=stop_clamp,
                         arch=arch,
                     )
                 break
@@ -1423,3 +1466,27 @@ def splice_standalone_sm_clock(
     else:
         pass
     return output_bytes, report
+
+
+def init_slab_bytes(cubin: Cubin) -> int | None:
+    """Read the slab stride from the INIT multiply and cursor setup."""
+    if cubin.arch not in SUPPORTED_ARCHS:
+        return None
+    operand_mask = 0x000001FFFFFFFFFF
+    urz = arch_spec(cubin.arch).urz_encoding
+    text = cubin.text
+    for slot in (13, 19):
+        offset = 16 * slot
+        if len(text) < offset + 32:
+            continue
+        mad_lo, mad_hi, add_lo, add_hi = struct.unpack_from('<QQQQ', text, offset)
+        ur_base = (mad_lo >> 16) & 0xFF
+        ur_cursor = mad_hi & 0xFF
+        if ((mad_lo & 0xFFFF) != 0x78A5 or (mad_hi & operand_mask & ~0xFF) != 0x0F8E0000
+                or (add_lo & 0xFFFF) != 0x7897 or ((add_lo >> 16) & 0xFF) != ur_cursor
+                or ((add_lo >> 24) & 0xFF) != ur_base or (add_lo >> 32) != WARP_HEADER_BYTES
+                or (add_hi & operand_mask) != (0x0FFFE000 | urz)):
+            continue
+        slab = mad_lo >> 32
+        return slab if WARP_HEADER_BYTES <= slab < (1 << 31) and slab % WARP_RECORD_BYTES == 0 else None
+    return None

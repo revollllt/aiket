@@ -22,9 +22,8 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -121,10 +120,11 @@ std::string g_locked_module_sha256;
 
 struct PatchedImage {
     std::vector<uint8_t> bytes;
-    size_t slab_bytes = 544;
+    size_t slab_bytes = 0;
     std::optional<size_t> param_count, param_offset;
     std::string cache_base;
     std::string verified_kernel_digest;
+    std::unordered_set<std::string> validated_kernels;
 };
 std::unordered_map<std::string, PatchedImage> g_patched_images;
 
@@ -169,7 +169,6 @@ std::string g_meta_out;
 std::string g_trace_dir;
 std::unordered_map<CUcontext, ContextState> g_contexts;
 CUpti_SubscriberHandle g_subscriber = nullptr;
-std::atomic<bool> g_initialized{false};
 bool g_debug = false;
 
 thread_local bool g_in_internal_call = false;
@@ -321,7 +320,7 @@ uint64_t fnv1a_64(const uint8_t* data, size_t len, uint64_t seed = 1469598103934
 
 std::string make_cache_key(const std::string& digest, const std::string& kernel_name) {
     // Python includes SHA-256 digests of explicit file inputs in the serialized config.
-    std::string cfg = "sm90-guarded-recheck-v7\n" + kernel_name + "\n" + g_splice_config_text;
+    std::string cfg = "sm90-stop-clamp-v8\n" + kernel_name + "\n" + g_splice_config_text;
     uint64_t h2 = fnv1a_64(reinterpret_cast<const uint8_t*>(cfg.data()), cfg.size(),
                            0x9e3779b97f4a7c15ULL);
     std::ostringstream oss;
@@ -350,18 +349,44 @@ size_t report_field(const std::string& text, const char* key) {
     return std::string::npos;
 }
 
+bool validate_patched_stride(const aiket::CubinView& elf, const std::string& kernel, size_t configured_slab) {
+    const auto encoded_slab = elf.init_slab_bytes(kernel);
+    if (!encoded_slab) {
+        std::fprintf(stderr, "[aiket_inject] missing or invalid INIT slab stride for %s\n", kernel.c_str());
+        return false;
+    }
+    if (*encoded_slab != configured_slab) {
+        std::fprintf(stderr, "[aiket_inject] INIT slab stride mismatch for %s: cubin encodes %zu bytes, configured %zu\n",
+                     kernel.c_str(), *encoded_slab, configured_slab);
+        return false;
+    }
+    return true;
+}
+
+bool image_stride_matches(const PatchedImage& image, const std::string& kernel) {
+    try {
+        const aiket::CubinView elf({reinterpret_cast<const char*>(image.bytes.data()), image.bytes.size()});
+        return validate_patched_stride(elf, kernel, image.slab_bytes);
+    } catch (const std::out_of_range&) {
+        std::fprintf(stderr, "[aiket_inject] malformed patched cubin for %s\n", kernel.c_str());
+        return false;
+    }
+}
+
+bool parse_strict_size_t(const char* text, size_t& out) {
+    if (text == nullptr) return false;
+    const char* end = text + std::strlen(text);
+    const auto parsed = std::from_chars(text, end, out);
+    return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
 bool extract_json_uint64(const std::string& text, const char* key, size_t& out) {
     size_t pos = report_field(text, key);
-    if (pos >= text.size() || !std::isdigit(static_cast<unsigned char>(text[pos]))) {
-        return false;
-    }
-    char* endptr = nullptr;
-    unsigned long long val = std::strtoull(text.c_str() + pos, &endptr, 10);
-    if (endptr == text.c_str() + pos) {
-        return false;
-    }
-    out = static_cast<size_t>(val);
-    return true;
+    if (pos >= text.size()) return false;
+    const auto parsed = std::from_chars(text.data() + pos, text.data() + text.size(), out);
+    if (parsed.ec != std::errc{}) return false;
+    const size_t delimiter = text.find_first_not_of(" \t\r\n", parsed.ptr - text.data());
+    return delimiter < text.size() && (text[delimiter] == ',' || text[delimiter] == '}');
 }
 
 bool run_runtime_splice_helper(const std::string& orig_cubin_path,
@@ -428,7 +453,7 @@ bool load_spliced_metadata_locked(const std::string& meta_path, const std::strin
     }
     size_t slab = 0;
     size_t ordinal = 0;
-    if (!extract_json_uint64(text, "warp_slab_bytes", slab) ||
+    if (!extract_json_uint64(text, "warp_slab_bytes", slab) || !aiket::valid_slab_bytes(slab) ||
         !extract_json_uint64(text, "appended_param_ordinal", ordinal)) {
         std::fprintf(stderr, "[aiket_inject] invalid spliced metadata JSON: %s\n", meta_path.c_str());
         return false;
@@ -459,7 +484,9 @@ bool ensure_auto_spliced_cubin_locked(const std::string& exact_kernel_name, cons
     std::string cached_cubin = g_cache_dir + "/" + key + ".cubin";
     std::string cached_meta = g_cache_dir + "/" + key + ".json";
     PatchedImage image;
-    bool cache_hit = read_file_bytes(cached_cubin, image.bytes) && load_spliced_metadata_locked(cached_meta, exact_kernel_name, image);
+    bool cache_hit = read_file_bytes(cached_cubin, image.bytes) &&
+                     load_spliced_metadata_locked(cached_meta, exact_kernel_name, image) &&
+                     image_stride_matches(image, exact_kernel_name);
     if (!cache_hit) {
         image.bytes.clear();
         std::string pid_tag = std::to_string(static_cast<long>(getpid()));
@@ -482,7 +509,9 @@ bool ensure_auto_spliced_cubin_locked(const std::string& exact_kernel_name, cons
             std::fprintf(stderr, "[aiket_inject] failed to commit cached spliced cubin\n");
             return false;
         }
-        if (!read_file_bytes(cached_cubin, image.bytes) || !load_spliced_metadata_locked(cached_meta, exact_kernel_name, image)) {
+        if (!read_file_bytes(cached_cubin, image.bytes) ||
+            !load_spliced_metadata_locked(cached_meta, exact_kernel_name, image) ||
+            !image_stride_matches(image, exact_kernel_name)) {
             std::fprintf(stderr, "[aiket_inject] failed to load newly spliced cubin/meta\n");
             return false;
         }
@@ -590,6 +619,13 @@ bool is_target_function(CUcontext ctx, CUfunction func, const char* symbol_name,
     if (!g_locked_kernel.empty() && exact_name != g_locked_kernel) {
         return false;
     }
+    if (!g_auto_splice) {
+        const auto direct = g_patched_images.find("");
+        if (direct != g_patched_images.end() && !direct->second.validated_kernels.empty() &&
+            !direct->second.validated_kernels.count(exact_name)) {
+            return false;
+        }
+    }
     if (!track_identity) {
         g_locked_kernel = exact_name;
         return true;
@@ -694,6 +730,7 @@ ContextState* ensure_patched_context(CUcontext ctx, CUfunction orig_func,
     const auto& image = g_patched_images.at(source_digest);
     auto& loaded = state.functions[source_digest];
     if (!loaded.function) {
+        if (!image_stride_matches(image, exact_kernel_name)) return nullptr;
         if (cuModuleLoadData(&loaded.module, image.bytes.data()) != CUDA_SUCCESS) {
             std::fprintf(stderr, "[aiket_inject] cuModuleLoadData failed for %s\n", exact_kernel_name.c_str());
             return nullptr;
@@ -1476,15 +1513,22 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
 }  // namespace
 
 extern "C" int InitializeInjection(void) {
-    bool expected = false;
-    if (!g_initialized.compare_exchange_strong(expected, true)) {
-        return 1;
+    static std::mutex initialization_mutex;
+    static bool initialized = false;
+    std::lock_guard<std::mutex> lock(initialization_mutex);
+    if (initialized) return 1;
+    const char* auto_splice = std::getenv("AIKET_AUTO_SPLICE");
+    const bool auto_splice_enabled = auto_splice != nullptr && std::strcmp(auto_splice, "1") == 0;
+    size_t slab_bytes = 0;
+    if (!auto_splice_enabled &&
+        (!parse_strict_size_t(std::getenv("AIKET_SLAB_BYTES"), slab_bytes) || !aiket::valid_slab_bytes(slab_bytes))) {
+        std::fprintf(stderr, "[aiket_inject] direct mode requires AIKET_SLAB_BYTES as a decimal multiple of 8 "
+                             "from 32 to 2147483640\n");
+        return 0;
     }
     const char* kernel = std::getenv("AIKET_TARGET_KERNEL");
     const char* match_substr = std::getenv("AIKET_KERNEL_MATCH_SUBSTR");
-    const char* auto_splice = std::getenv("AIKET_AUTO_SPLICE");
     const char* cubin = std::getenv("AIKET_PATCHED_CUBIN");
-    const char* slab = std::getenv("AIKET_SLAB_BYTES");
     const char* orig_n_env = std::getenv("AIKET_ORIG_PARAM_COUNT");
     const char* param_off_env = std::getenv("AIKET_APPENDED_PARAM_OFFSET");
     const char* trace_out = std::getenv("AIKET_TRACE_OUT");
@@ -1498,7 +1542,7 @@ extern "C" int InitializeInjection(void) {
     const char* dbg = std::getenv("AIKET_INJECT_DEBUG");
 
     g_debug = (dbg != nullptr && std::strcmp(dbg, "1") == 0);
-    g_auto_splice = (auto_splice != nullptr && std::strcmp(auto_splice, "1") == 0);
+    g_auto_splice = auto_splice_enabled;
 
     if (g_debug) {
         std::fprintf(stderr, "[aiket_inject] InitializeInjection kernel=%s auto_splice=%d cubin=%s\n",
@@ -1541,10 +1585,8 @@ extern "C" int InitializeInjection(void) {
             std::fprintf(stderr, "[aiket_inject] AIKET_PATCHED_CUBIN is required when AIKET_AUTO_SPLICE is not enabled\n");
             return 0;
         }
-        auto& image = g_patched_images[""];
-        if (slab != nullptr) {
-            image.slab_bytes = static_cast<size_t>(std::strtoull(slab, nullptr, 10));
-        }
+        PatchedImage image;
+        image.slab_bytes = slab_bytes;
         if (orig_n_env != nullptr) {
             image.param_count = static_cast<size_t>(std::strtoull(orig_n_env, nullptr, 10));
         }
@@ -1555,6 +1597,35 @@ extern "C" int InitializeInjection(void) {
             std::fprintf(stderr, "[aiket_inject] failed to read patched cubin: %s\n", cubin);
             return 0;
         }
+        try {
+            const aiket::CubinView elf({reinterpret_cast<const char*>(image.bytes.data()), image.bytes.size()});
+            const auto kernels = elf.target_symbols(g_target_kernel, g_match_substr);
+            if (kernels.empty()) {
+                std::fprintf(stderr, "[aiket_inject] patched cubin %s has no target matching %s\n", cubin, kernel);
+                return 0;
+            }
+            if (g_match_substr) {
+                for (const auto& name : kernels) {
+                    const auto encoded = elf.init_slab_bytes(name);
+                    if (encoded && *encoded == image.slab_bytes) {
+                        image.validated_kernels.insert(name);
+                    }
+                }
+                if (image.validated_kernels.empty()) {
+                    std::fprintf(stderr,
+                                 "[aiket_inject] patched cubin %s has no target matching %s with INIT stride %zu\n",
+                                 cubin, kernel, image.slab_bytes);
+                    return 0;
+                }
+            } else {
+                if (!validate_patched_stride(elf, g_target_kernel, image.slab_bytes)) return 0;
+                image.validated_kernels.insert(g_target_kernel);
+            }
+        } catch (const std::out_of_range&) {
+            std::fprintf(stderr, "[aiket_inject] malformed patched cubin %s\n", cubin);
+            return 0;
+        }
+        g_patched_images.insert_or_assign("", std::move(image));
     }
 
     CUptiResult st = cuptiSubscribe(&g_subscriber, cupti_callback, nullptr);
@@ -1612,5 +1683,6 @@ extern "C" int InitializeInjection(void) {
     for (CUpti_CallbackId id : cbids) {
         cuptiEnableCallback(1, g_subscriber, CUPTI_CB_DOMAIN_DRIVER_API, id);
     }
+    initialized = true;
     return 1;
 }

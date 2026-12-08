@@ -1,4 +1,5 @@
 """Check the injector's portable cubin digest against the Python splice report hash."""
+from dataclasses import replace
 import hashlib
 import os
 from pathlib import Path
@@ -10,9 +11,13 @@ import tempfile
 import unittest
 
 from aiket.elf import Cubin, NvAttribute, Section, encode_attributes, kernel_identity_sha256, kernel_identity_stream
+from aiket.isa import Control
+from aiket.isa.emit import encode_exit
+from aiket.standalone import StandaloneSite, splice_standalone_sm_clock
 
 
-def identity_fixture(bank_symbol: int, sibling: str, mutation: str = '') -> bytes:
+def identity_fixture(bank_symbol: int, sibling: str, mutation: str = '', *, arch: int = 90,
+                     cta_dims: tuple[int, int, int] | None = None) -> bytes:
     """Two entry points share a module-global section; symbol ordinals vary between builds."""
     section_names = ['', '.strtab', '.symtab', '.text.kernel', '.nv.info.kernel', '.nv.constant0.kernel',
                      '.nv.shared.kernel', '.nv.info', '.text.' + sibling, '.nv.global',
@@ -37,10 +42,12 @@ def identity_fixture(bank_symbol: int, sibling: str, mutation: str = '') -> byte
     symbol.pack_into(symbols, entry * 24, elf_names.rindex(b'kernel\0'), 0x12, 0, 3, 0, 16)
     symbol.pack_into(symbols, bank_symbol * 24, 0, 3, 0, 5, 0, 8)
     symbol.pack_into(symbols, 24, elf_names.rindex(sibling.encode()), 0x12, 0, 8, 0, 16)
+    cta_attributes = [] if cta_dims is None else [NvAttribute(4, 0x10, struct.pack('<III', *cta_dims))]
     local = encode_attributes([
         NvAttribute(4, 0x17, struct.pack('<IHHI', 0, 0, int(mutation == 'kparam'), 8)),
         NvAttribute(4, 0x0a, struct.pack('<IHH', 1 if mutation == 'bad_bank' else bank_symbol, 0, 8)),
         NvAttribute(3, 0x19, 8), NvAttribute(4, 0x3d, struct.pack('<III', 1 + (mutation == 'cluster'), 1, 1)),
+        *cta_attributes,
     ])
     local += b'\x04\x0f\x00\x00' if mutation == 'externs' else b'\x04' if mutation == 'bad_attrs' else b''
     resources = encode_attributes([
@@ -66,8 +73,20 @@ def identity_fixture(bank_symbol: int, sibling: str, mutation: str = '') -> byte
     else:
         pass
     header = struct.pack('<16sHHIQQQIHHHHHH', b'\x7fELF\x02\x01\x01\x33\x07', 2, 190, 1, 0, 0, 0,
-                         0x5a0d5a, 64, 0, 0, 64, len(sections), 1)
-    return Cubin(header, 'kernel', sections, 3, 4, 5, 2, entry, 90, 31, 0, 8, 1024, changed=True).to_bytes()
+                         0x5a0d00 | arch, 64, 0, 0, 64, len(sections), 1)
+    return Cubin(header, 'kernel', sections, 3, 4, 5, 2, entry, arch, 31, 0, 8, 1024, changed=True).to_bytes()
+
+
+def spliced_fixture(arch: int = 90, cta_dims: tuple[int, int, int] | None = None, *,
+                    capacity: int = 64, overflow_mode: str = 'stop') -> tuple[bytes, dict[str, object]]:
+    """Use the production splicer to emit an INIT prologue for a synthetic kernel."""
+    cubin = Cubin.parse(identity_fixture(0x47, 'kernel_variant', arch=arch, cta_dims=cta_dims), 'kernel')
+    exit_word = encode_exit(7, False, Control()).to_bytes(16, 'little')
+    cubin.sections[cubin.text_index] = replace(cubin.sections[cubin.text_index], data=exit_word)
+    cubin.changed = True
+    original = Cubin.parse(cubin.to_bytes(), 'kernel')
+    return splice_standalone_sm_clock(original, '.text.kernel:\n/*0000*/ EXIT ;', [StandaloneSite(0, 'mark')],
+                                      capacity=capacity, overflow_mode=overflow_mode)
 
 
 class InjectorDigestTests(unittest.TestCase):
@@ -89,7 +108,17 @@ class InjectorDigestTests(unittest.TestCase):
                             '-o', str(binary)], check=True)
             cubin = Path(directory) / 'lazy.cubin'
             cubin.write_bytes(identity_fixture(0x47, 'sibling'))
-            subprocess.run([str(binary), str(Path(directory) / 'patched.json'), str(cubin)], check=True)
+            for arch, cta_dims in ((90, (32, 1, 1)), (120, None)):
+                for match_mode in ('exact', 'substr'):
+                    with self.subTest(arch=arch, cta_dims=cta_dims, match_mode=match_mode):
+                        patched, report = spliced_fixture(arch, cta_dims)
+                        self.assertEqual(report['warp_slab_bytes'], 552)
+                        splice_path = Path(directory) / 'patched.cubin'
+                        splice_path.write_bytes(patched)
+                        subprocess.run(
+                            [str(binary), str(Path(directory) / 'patched.json'), str(cubin), str(splice_path), match_mode],
+                            check=True,
+                        )
 
     def test_digest_matches_hashlib_at_block_and_padding_boundaries(self) -> None:
         compiler = shutil.which('c++')

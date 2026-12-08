@@ -23,6 +23,7 @@ from aiket.hw import CriticalEdge, DependencyWitness, DeviceMemorySummary, SpanW
 from aiket.pftrace import write_merged_pftrace, write_pftrace_from_buffer, write_pftrace_from_dir
 from aiket.profile import _collect_and_write_outputs, run_standalone_profile
 from aiket.show import format_hardware_summary, format_trace_summary
+from test_injector_sha256 import spliced_fixture
 
 GRID = (2, 1, 1)
 BLOCK = (64, 1, 1)
@@ -364,6 +365,90 @@ class BinaryTraceTests(unittest.TestCase):
         self.assertEqual(summary['phase_stats']['loop']['p50_ns'], 40)
         self.assertEqual(summary['ring_wrapped_warps'], 1)
 
+    def test_stop_sink_detects_dropped_events_and_preserves_neighbor(self) -> None:
+        capacity = 4
+        limit_bytes = 32 + 8 * capacity
+        block = (32, 1, 1)
+        epoch = (1 << 32) + 1000
+        neighbor_header = (epoch + 500, 1000, 8, epoch + 700, 1200, 0)
+        for layout, straddle, dropped, expected_overflow in (
+            ('bounded', False, False, 0), ('bounded', False, True, 1),
+            ('bounded', True, False, 0), ('bounded', True, True, 1),
+            ('legacy', False, False, 1),
+        ):
+            with self.subTest(layout=layout, straddle=straddle, dropped=dropped):
+                padding = (24 if straddle else 8) if layout == 'bounded' else 0
+                slab = limit_bytes + padding
+                sites = [dict(site_id=1, name='point', phase='mark', payload_register=5)]
+                if straddle:
+                    sites.append(dict(site_id=2, name='anchor', phase='sync'))
+                else:
+                    pass
+                report = dict(kernel='stop', capacity_per_warp=capacity, warp_slab_bytes=slab, warp_header_bytes=32,
+                              warp_record_bytes=8, overflow_mode='stop', sites=sites)
+                raw = bytearray(2 * slab)
+                struct.pack_into('<QIIQII', raw, 0, epoch, 100, 7, epoch + 260, 200, 0)
+                struct.pack_into('<QIIQII', raw, slab, *neighbor_header)
+                retained_marks = capacity - int(straddle)
+                for slot in range(retained_marks):
+                    struct.pack_into('<II', raw, 32 + 8 * slot, ((110 + 10 * slot) << 6) | 1, slot + 10)
+                if straddle:
+                    sync_ts = epoch + 80
+                    struct.pack_into('<IIII', raw, limit_bytes - 8, (140 << 6) | 2,
+                                     sync_ts & 0xFFFFFFFF, 140, sync_ts >> 32)
+                else:
+                    pass
+                if dropped and straddle:
+                    # A dropped sync fills the last two slots after the retained continuation.
+                    struct.pack_into('<IIII', raw, limit_bytes + 8, (150 << 6) | 2, 1120, 150, 1)
+                elif dropped:
+                    # An unknown site ID in the sink must never be decoded as an event.
+                    struct.pack_into('<I', raw, limit_bytes, (150 << 6) | 63)
+                else:
+                    pass
+                scan = StandaloneScan(raw, report, GRID, block)
+                self.assertEqual(scan.headers[1], neighbor_header)
+                full = decode_standalone_buffer(raw, report, grid=GRID, block=block)
+                summary = summarize_standalone_buffer(raw, report, grid=GRID, block=block)
+                self.assertEqual(full['overflow_warps'], expected_overflow)
+                self.assertEqual(summary['overflow_warps'], expected_overflow)
+                self.assertEqual(full['active_warps'], 2)
+                self.assertEqual(full['total_events'], retained_marks)
+                self.assertEqual([event['payload'] for event in full['events']], list(range(10, 10 + retained_marks)))
+                self.assertEqual(full['inline_sync_anchors'], int(straddle))
+                if straddle:
+                    self.assertEqual(struct.unpack_from('<II', raw, limit_bytes), (140, sync_ts >> 32))
+                    self.assertEqual([event['ts_ns'] for event in full['events']], [epoch + 20, epoch + 40, epoch + 60])
+                else:
+                    pass
+                if dropped:
+                    with tempfile.TemporaryDirectory() as directory:
+                        output = Path(directory) / 'stop.pftrace'
+                        counts = write_pftrace_from_buffer(raw, report, output, grid=GRID, block=block)
+                        self.assertEqual(len(messages(fields(output.read_bytes()), 1)), counts['packets'])
+                else:
+                    pass
+
+    def test_legacy_stop_final_sync_without_continuation_overflows(self) -> None:
+        capacity = 2
+        slab = 32 + 8 * capacity
+        block = (32, 1, 1)
+        raw = bytearray(2 * slab)
+        struct.pack_into('<QIIQII', raw, 0, 1000, 100, 7, 1200, 300, 0)
+        struct.pack_into('<IIII', raw, 32, (120 << 6) | 1, 0, (140 << 6) | 2, 1040)
+        # The second warp starts exactly where the missing continuation would be.
+        struct.pack_into('<QIIQII', raw, slab, 2000, 1000, 8, 2200, 1200, 0)
+        report = dict(kernel='legacy', capacity_per_warp=capacity, warp_slab_bytes=slab,
+                      warp_header_bytes=32, warp_record_bytes=8, overflow_mode='stop',
+                      sites=[dict(site_id=1, phase='mark'), dict(site_id=2, phase='sync')])
+        for decode in (decode_standalone_buffer, summarize_standalone_buffer):
+            with self.subTest(decode=decode.__name__):
+                result = decode(raw, report, grid=GRID, block=block)
+                self.assertEqual(result['overflow_warps'], 1)
+                self.assertEqual(result['inline_sync_anchors'], 0)
+                self.assertEqual(result['active_warps'], 2)
+                self.assertEqual(result['total_events'], 1)
+
     def test_filtered_legacy_hardware_summary_and_counter_samples(self) -> None:
         epoch = 2**56
         raw = bytearray(128)
@@ -559,11 +644,15 @@ class BinaryTraceTests(unittest.TestCase):
             root = Path(directory)
             out = root / 'output'
             raw, report, launch = capture_bytes('ring')
-            report['appended_param_ordinal'] = 2
+            patched, splice_report = spliced_fixture(capacity=cast(int, report['capacity_per_warp']), overflow_mode='ring')
+            (root / 'patched.cubin').write_bytes(patched)
+            report['kernel'] = splice_report['kernel']
+            report['appended_param_ordinal'] = splice_report['appended_param_ordinal']
             external_meta = root / 'external.json'
             external_meta.write_text(json.dumps(report))
 
             def capture_command(command: list[str], *, env: dict[str, str], check: bool) -> None:
+                self.assertEqual(env['AIKET_SLAB_BYTES'], str(report['warp_slab_bytes']))
                 ranks = Path(env['AIKET_TRACE_DIR'])
                 (ranks / 'trace_only.bin').write_bytes(raw)
                 (ranks / 'launch_only.json').write_text(json.dumps(launch))
@@ -578,6 +667,22 @@ class BinaryTraceTests(unittest.TestCase):
             self.assertEqual(list((out / 'ranks').iterdir()), [])
             self.assertEqual({p.name for p in out.iterdir() if p.is_file()},
                              {'trace.bin', 'launch.json', 'patched.json', 'summary.json'})
+
+    def test_profile_rejects_stale_slab_stride_before_launch(self) -> None:
+        for arch, cta_dims in ((90, (32, 1, 1)), (120, None)):
+            with self.subTest(arch=arch, cta_dims=cta_dims), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                cubin, meta = root / 'patched.cubin', root / 'patched.json'
+                patched, report = spliced_fixture(arch, cta_dims)
+                cubin.write_bytes(patched)
+                self.assertEqual(report['warp_slab_bytes'], 552)
+                meta.write_text(json.dumps({**report, 'warp_slab_bytes': 544}))
+                with (patch('aiket.profile.build_injector_library') as build,
+                      patch('aiket.profile.subprocess.run') as launch,
+                      self.assertRaisesRegex(ValueError, 'INIT slab stride mismatch.*552.*544')):
+                    run_standalone_profile(cubin, meta, ['demo'], out_dir=root / 'output')
+                build.assert_not_called()
+                launch.assert_not_called()
 
     def test_compact_profile_outputs_single_and_multi(self) -> None:
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(StringIO()):

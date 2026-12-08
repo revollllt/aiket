@@ -40,6 +40,10 @@ struct ElfSection {
     uint32_t type, link, info;
 };
 
+inline bool valid_slab_bytes(size_t slab) {
+    return slab >= 32 && slab % 8 == 0 && slab < (1ULL << 31);
+}
+
 class CubinView {
     Bytes image;
     std::vector<ElfSection> sections;
@@ -75,6 +79,37 @@ public:
             }
         }
         return names;
+    }
+
+    std::optional<size_t> init_slab_bytes(const std::string& kernel) const {
+        const unsigned abi = static_cast<uint8_t>(image[8]);
+        if (abi != 7 && abi != 8) return std::nullopt;
+        const uint64_t arch = little(image, abi == 7 ? 48 : 49, 1);
+        if (arch != 90 && arch != 120) return std::nullopt;
+        const uint64_t urz = arch == 90 ? 0x3F : 0xFF;
+        const std::string text = ".text." + kernel;
+        constexpr uint64_t operand_mask = 0x000001FFFFFFFFFFULL;
+        for (const auto& section : sections) {
+            if (section.name != text) continue;
+            for (size_t slot : {13, 19}) {
+                const size_t offset = 16 * slot;
+                if (section.data.size() < offset + 32) continue;
+                const uint64_t mad_lo = little(section.data, offset, 8);
+                const uint64_t mad_hi = little(section.data, offset + 8, 8) & operand_mask;
+                const uint64_t add_lo = little(section.data, offset + 16, 8);
+                const uint64_t add_hi = little(section.data, offset + 24, 8) & operand_mask;
+                const uint64_t ur_base = (mad_lo >> 16) & 0xFF;
+                const uint64_t ur_cursor = mad_hi & 0xFF;
+                if ((mad_lo & 0xFFFF) != 0x78A5 || (mad_hi & ~0xFFULL) != 0x0F8E0000ULL ||
+                    (add_lo & 0xFFFF) != 0x7897 || ((add_lo >> 16) & 0xFF) != ur_cursor ||
+                    ((add_lo >> 24) & 0xFF) != ur_base || (add_lo >> 32) != 32 ||
+                    add_hi != (0x0FFFE000ULL | urz)) continue;
+                const size_t slab = static_cast<size_t>(mad_lo >> 32);
+                return valid_slab_bytes(slab) ? std::optional<size_t>{slab} : std::nullopt;
+            }
+            return std::nullopt;
+        }
+        return std::nullopt;
     }
 
     std::optional<std::string> kernel_identity_stream(const std::string& kernel) const try {

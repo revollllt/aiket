@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from typing import TypedDict
 
 from . import optimize_standalone
 from .decode import Capture, collect_trace, rank_captures, summarize_captures
+from .elf import Cubin
 from .pftrace import write_aligned_captures, write_pftrace_from_dir
 from .lines import (
     format_line_site_preview,
@@ -188,7 +190,21 @@ def run_standalone_profile(
     else:
         pass
     kernel = str(meta_obj['kernel'])
-    slab_bytes = int(meta_obj['warp_slab_bytes'])
+    slab_bytes = meta_obj['warp_slab_bytes']
+    if type(slab_bytes) is not int:
+        raise ValueError('warp_slab_bytes in the splice report must be an integer')
+    from .standalone import init_slab_bytes
+
+    try:
+        patched = Cubin.parse(cubin.read_bytes(), kernel)
+    except (ValueError, KeyError, IndexError, StopIteration, struct.error) as exc:
+        raise ValueError(f'Cannot read the INIT slab stride for {kernel!r} in {cubin}: {exc}') from exc
+    encoded_slab = init_slab_bytes(patched)
+    if encoded_slab is None:
+        raise ValueError(f'Missing or invalid INIT slab stride for {kernel!r} in {cubin}')
+    if encoded_slab != slab_bytes:
+        raise ValueError(f'INIT slab stride mismatch for {kernel!r}: cubin encodes {encoded_slab} bytes, '
+                         f'report declares {slab_bytes}')
     orig_param_count = int(meta_obj['appended_param_ordinal'])
     lib_path = build_injector_library(cache_dir=cache_dir)
 

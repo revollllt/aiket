@@ -36,7 +36,9 @@ from aiket.isa.emit import (
     encode_shf_r_u32_hi,
     encode_stg_ur,
     encode_uiadd3_64_imm,
+    encode_uiadd3_sub_ur,
     encode_uimad_wide_u32_imm,
+    encode_uisetp_ge_u32_imm,
     encode_uldc_u32,
     encode_uldc_u64,
 )
@@ -49,7 +51,7 @@ class StandaloneTests(unittest.TestCase):
     def splice_kernel(
         self, arch: int, body: list[tuple[str, int]], sites: list[StandaloneSite], *,
         attributes: tuple[NvAttribute, ...] = (), register_count: int = 10, overflow_mode: str = 'stop', window_shift: int = 0,
-        native_listing: str | None = None,
+        native_listing: str | None = None, capacity: int = 64,
     ) -> tuple[list[int], dict[str, object]]:
         """Splice a small ELF with real parameter metadata and reparse its emitted text."""
         names = b'\0.strtab\0.symtab\0.text.k\0.nv.info.k\0.nv.constant0.k\0.nv.info\0k\0'
@@ -82,6 +84,7 @@ class StandaloneTests(unittest.TestCase):
         candidate, report = splice_standalone_sm_clock(
             original, listing if native_listing is None else native_listing, sites,
             window_shift=window_shift, overflow_mode=overflow_mode, native_effects=native_listing is not None,
+            capacity=capacity,
         )
         self.assertEqual(report['original_cubin_sha256'], hashlib.sha256(original.original).hexdigest())
         emitted = Cubin.parse(candidate, 'k')
@@ -365,12 +368,7 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(ranges[1]['duration_sm_cycles'], 1000)
         self.assertAlmostEqual(ranges[1]['duration_ns'], 1000, delta=2)
 
-    def test_sync_probe_builder_and_negated_bra_encoding(self) -> None:
-        from aiket.standalone import _build_sync_anchor_words
-        words_plain = _build_sync_anchor_words(5, 0, 10, 12, 13, 2, 0)
-        self.assertEqual(len(words_plain), 9)
-        words_pred = _build_sync_anchor_words(5, 0, 10, 12, 13, 2, 0, r_save_pred=14)
-        self.assertEqual(len(words_pred), 11)
+    def test_negated_bra_encoding(self) -> None:
         bra_neg = encode_bra(0, True, 0x100, 0x200, Control(stall=5, yield_flag=False))
         # Negated P0 sets guard nibble (bits 12..15) to 0x8.
         self.assertEqual((bra_neg >> 12) & 0xF, 0x8)
@@ -904,8 +902,9 @@ class StandaloneTests(unittest.TestCase):
 
     def test_record_store_selection_under_register_pressure(self) -> None:
         control = Control(stall=6, yield_flag=False)
+        limit_bytes = WARP_HEADER_BYTES + 64 * WARP_RECORD_BYTES
         for arch in (90, 120):
-            uniform = 68 if arch == 120 else 10
+            uniform = 68 if arch == 120 else 62
             # GPR, UR, pending writes, all predicates live, expected tag GPR, paired store
             for gpr, ur, held, preserve, clk, paired in [
                 (5, None, (), False, 4, True), (5, None, (), True, 4, True),
@@ -932,7 +931,7 @@ class StandaloneTests(unittest.TestCase):
                     self.assertEqual(report['coalesced_record_sites'], int(paired))
                     self.assertEqual(report['elided_zero_payload_sites'], 0)
                     self.assertEqual((site_report['original_pc'], site_report['scratch_gpr']), (pc, clk))
-                    count = 6 + int(ur is not None) - int(paired) + 2 * int(preserve)
+                    count = 8 + int(ur is not None) - int(paired) + 2 * int(preserve)
                     self.assertEqual(site_report['probe_instruction_count'], count)
                     start = init_count + pc // 16
                     probe = words[start:start + count]
@@ -952,18 +951,25 @@ class StandaloneTests(unittest.TestCase):
                         probe = probe[1:-1]
                     else:
                         self.assertIsNone(site_report['predicate_save_gpr'])
-                    self.assertEqual(probe[:3], [encode_elect(guard, Control(stall=2, yield_flag=False), arch=arch),
-                                                 encode_cs2r_clock32(clk, control), encode_lea_imm(clk, clk, 1, SITE_ID_BITS, control)])
-                    self.assertEqual(probe[-1], encode_uiadd3_64_imm(0, 0, WARP_RECORD_BYTES,
-                                                                    Control(stall=2, yield_flag=False, wait_mask=1 << slot), arch=arch))
+                    ur_tmp = 61 if ur == 62 else 62
+                    self.assertEqual(probe[:4], [
+                        encode_elect(guard, Control(stall=2, yield_flag=False), arch=arch),
+                        encode_cs2r_clock32(clk, control),
+                        encode_lea_imm(clk, clk, 1, SITE_ID_BITS, Control(stall=1, yield_flag=False)),
+                        encode_uiadd3_sub_ur(ur_tmp, 0, 2, Control(stall=5, yield_flag=False), arch=arch),
+                    ])
+                    self.assertEqual(probe[-2:], [
+                        encode_uisetp_ge_u32_imm(6, ur_tmp, limit_bytes, Control(wait_mask=1 << slot), arch=arch),
+                        encode_uiadd3_64_imm(0, 0, WARP_RECORD_BYTES, control, up_guard=6, negated=True, arch=arch),
+                    ])
                     if paired:
                         moves = [] if ur is None else [encode_mov_r_ur(clk + 1, ur, control, arch=arch)]
-                        self.assertEqual(probe[3:-1], [*moves, encode_stg_ur(clk, 0, 0, guard, 64, wait_hold, arch=arch)])
+                        self.assertEqual(probe[4:-2], [*moves, encode_stg_ur(clk, 0, 0, guard, 64, wait_hold, arch=arch)])
                     else:
                         moves = [] if ur is None else [encode_mov_r_ur(clk, ur,
                             Control(stall=6, yield_flag=False, wait_mask=1 << slot), arch=arch)]
                         first_hold = wait_hold if ur is not None else hold
-                        self.assertEqual(probe[3:-1], [encode_stg_ur(clk, 0, 0, guard, 32, first_hold, arch=arch), *moves,
+                        self.assertEqual(probe[4:-2], [encode_stg_ur(clk, 0, 0, guard, 32, first_hold, arch=arch), *moves,
                                                       encode_stg_ur(clk if gpr is None else gpr, 0, 4, guard, 32, wait_hold, arch=arch)])
 
     def test_unretired_odd_payload_rejected_at_exact_pc(self) -> None:
@@ -996,7 +1002,7 @@ class StandaloneTests(unittest.TestCase):
                         count = site['probe_instruction_count']
                         probe = words[start:start + count]
                         if site['site_id'] == 1 or elide:
-                            self.assertEqual(count, 6 - int(elide) + 3 * int(mode == 'ring'))
+                            self.assertEqual(count, 9 if mode == 'ring' else 8 - int(elide))
                             stores = [word for word in probe if word & 0xFFF == 0x986]
                             hold = Control(stall=1, yield_flag=False, read_barrier=0)
                             wait_hold = Control(stall=4, yield_flag=False, read_barrier=0)
@@ -1006,13 +1012,103 @@ class StandaloneTests(unittest.TestCase):
                             else:
                                 pass
                             self.assertEqual(stores, expected)
-                            advance = probe[-4] if mode == 'ring' else probe[-1]
-                            self.assertEqual(Control.from_word(advance).wait_mask, 1)
-                            self.assertEqual((advance >> 32) & 0xFFFFFFFF, WARP_RECORD_BYTES)
+                            if mode == 'stop':
+                                clk = site['scratch_gpr']
+                                limit_bytes = WARP_HEADER_BYTES + 64 * WARP_RECORD_BYTES
+                                self.assertEqual(probe, [
+                                    encode_elect(0, Control(stall=2, yield_flag=False), arch=arch),
+                                    encode_cs2r_clock32(clk, Control(stall=6, yield_flag=False)),
+                                    encode_lea_imm(clk, clk, site['site_id'], SITE_ID_BITS, Control(stall=1, yield_flag=False)),
+                                    encode_uiadd3_sub_ur(62, 0, 2, Control(stall=5, yield_flag=False), arch=arch),
+                                    *expected,
+                                    encode_uisetp_ge_u32_imm(6, 62, limit_bytes, Control(wait_mask=1), arch=arch),
+                                    encode_uiadd3_64_imm(0, 0, WARP_RECORD_BYTES, Control(stall=6, yield_flag=False),
+                                                         up_guard=6, negated=True, arch=arch),
+                                ])
+                            else:
+                                self.assertEqual(Control.from_word(probe[-4]).wait_mask, 1)
+                                self.assertEqual((probe[-4] >> 32) & 0xFFFFFFFF, WARP_RECORD_BYTES)
                         else:
                             pass
                         self.assertEqual(words[start + count], nop)
                         start += count + 1
+
+    def test_stop_sync_schedule_with_optional_predicate_save(self) -> None:
+        from aiket.standalone import _build_sync_anchor_words
+
+        limit_bytes = WARP_HEADER_BYTES + 4 * WARP_RECORD_BYTES
+        short = Control(stall=1, yield_flag=False, read_barrier=1)
+        for arch in (90, 120):
+            for saved in (None, 14):
+                with self.subTest(arch=arch, saved=saved):
+                    probe = _build_sync_anchor_words(5, 0, 10, 12, 13, 2, 1, r_save_pred=saved,
+                                                     reclaim_entry_wait=2, stop_clamp=(2, 62, 6, limit_bytes), arch=arch)
+                    self.assertEqual(len(probe), 11 if saved is None else 13)
+                    prefix = [] if saved is None else [encode_sel_save_pred(saved, 2, Control(stall=2, yield_flag=False, wait_mask=2))]
+                    suffix = [] if saved is None else [encode_isetp_restore_pred(2, saved, Control())]
+                    self.assertEqual(probe, [
+                        *prefix,
+                        encode_elect(2, Control(stall=2, yield_flag=False, wait_mask=2 if saved is None else 0), arch=arch),
+                        encode_cs2r_globaltimer64(10, Control()),
+                        encode_cs2r_clock32(12, Control(stall=6, yield_flag=False)),
+                        encode_lea_imm(13, 12, 5, SITE_ID_BITS, Control(stall=1, yield_flag=False)),
+                        encode_uiadd3_sub_ur(62, 0, 2, Control(stall=5, yield_flag=False), arch=arch),
+                        encode_stg_ur(13, 0, 0, 2, 32, short, arch=arch),
+                        encode_stg_ur(10, 0, 4, 2, 32, short, arch=arch),
+                        encode_stg_ur(12, 0, 8, 2, 32, short, arch=arch),
+                        encode_stg_ur(11, 0, 12, 2, 32, Control(stall=4, yield_flag=False, read_barrier=1), arch=arch),
+                        encode_uisetp_ge_u32_imm(6, 62, limit_bytes, Control(wait_mask=2), arch=arch),
+                        encode_uiadd3_64_imm(0, 0, 2 * WARP_RECORD_BYTES, Control(stall=6, yield_flag=False),
+                                             up_guard=6, negated=True, arch=arch),
+                        *suffix,
+                    ])
+
+    def test_slab_stride_and_signed_immediate_limit(self) -> None:
+        body = [('EXIT', encode_exit(7, False, Control()))]
+        for arch in (90, 120):
+            for mode, phase, padding in (('stop', 'mark', 8), ('stop', 'sync', 24),
+                                         ('ring', 'mark', 0), ('ring', 'sync', 8)):
+                with self.subTest(arch=arch, mode=mode, phase=phase):
+                    site = StandaloneSite(0, phase, phase=phase)
+                    capacity = 4
+                    limit_bytes = WARP_HEADER_BYTES + capacity * WARP_RECORD_BYTES
+                    words, report = self.splice_kernel(arch, body, [site], capacity=capacity, overflow_mode=mode)
+                    self.assertEqual(report['warp_slab_bytes'], limit_bytes + padding)
+                    init_count = cast(int, report['init_instruction_count'])
+                    stride_word, = (word for word in words[:init_count] if word & 0xFFFF == 0x78A5)
+                    self.assertEqual((stride_word >> 32) & 0xFFFFFFFF, limit_bytes + padding)
+                    if mode == 'stop' and phase == 'sync':
+                        probe = cast(list[dict[str, object]], report['sites'])[0]
+                        self.assertEqual(probe['probe_instruction_count'], 11)
+                        self.assertEqual(words[init_count + 9:init_count + 11], [
+                            encode_uisetp_ge_u32_imm(6, 62, limit_bytes, Control(wait_mask=1), arch=arch),
+                            encode_uiadd3_64_imm(0, 0, 2 * WARP_RECORD_BYTES, Control(stall=6, yield_flag=False),
+                                                 up_guard=6, negated=True, arch=arch),
+                        ])
+                    else:
+                        pass
+                    first_invalid = ((1 << 31) - WARP_HEADER_BYTES - padding) // WARP_RECORD_BYTES
+                    _, largest = self.splice_kernel(arch, body, [site], capacity=first_invalid - 1, overflow_mode=mode)
+                    self.assertEqual(largest['warp_slab_bytes'], (1 << 31) - WARP_RECORD_BYTES)
+                    for invalid in (first_invalid, first_invalid + 1):
+                        with self.assertRaisesRegex(ValueError, rf'{mode} mode warp slab size must be less than 2\^31'):
+                            self.splice_kernel(arch, body, [site], capacity=invalid, overflow_mode=mode)
+
+    def test_bounds_temps_require_untouched_ur_and_up(self) -> None:
+        control = Control()
+        exit_row = ('EXIT', encode_exit(7, False, control))
+        for mode in ('stop', 'ring'):
+            with self.subTest(mode=mode, exhausted='UR'):
+                # Only UR0..UR3 are eligible for the two pairs, and the site uses UR62.
+                body = [(f'ULDC UR{reg}, c[0x0][0x10]', encode_uldc_u32(reg, 0x10, control)) for reg in range(4, 62)]
+                site = StandaloneSite(16 * len(body), 'record', payload_ur=62)
+                with self.assertRaisesRegex(ValueError, f'^{mode} mode requires one untouched UR outside the slab base and cursor pairs$'):
+                    self.splice_kernel(90, [*body, exit_row], [site], overflow_mode=mode)
+            with self.subTest(mode=mode, exhausted='UP'):
+                body = [(f'UISETP.GE.U32.AND UP{pred}, UPT, UR8, 0x20, UPT',
+                         encode_uisetp_ge_u32_imm(pred, 8, 32, control)) for pred in range(7)]
+                with self.assertRaisesRegex(ValueError, rf'^{mode} mode requires one untouched UP0\.\.UP6$'):
+                    self.splice_kernel(90, [*body, exit_row], [StandaloneSite(0, 'record')], overflow_mode=mode)
 
     def test_sm90_init_schedules_uniform_slab_address_dependencies(self) -> None:
         from aiket.standalone import _build_init_words
@@ -1113,8 +1209,8 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(proj.flow, 'branch')
         self.assertEqual(proj.predicate, '!UP0')
 
-    def test_sm120_stg_read_barrier_wait_stall(self) -> None:
-        """SM120 pads STG read_barrier before an immediate wait_mask consumer; SM90 keeps stall=1."""
+    def test_stg_read_barrier_wait_stall(self) -> None:
+        """Every recorder store has enough spacing before an unconditional wait."""
         from aiket.standalone import (
             _build_exit_anchor_words,
             _build_init_words,
@@ -1122,7 +1218,7 @@ class StandaloneTests(unittest.TestCase):
             _build_sync_anchor_words,
         )
 
-        def assert_stg_wait_spacing(words: list[int], min_cycles: int) -> None:
+        def assert_stg_wait_spacing(words: list[int]) -> None:
             for idx, word in enumerate(words):
                 ctrl = Control.from_word(word)
                 if ctrl.read_barrier >= 6:
@@ -1131,20 +1227,48 @@ class StandaloneTests(unittest.TestCase):
                 for consumer in words[idx + 1:]:
                     c_ctrl = Control.from_word(consumer)
                     if c_ctrl.wait_mask & (1 << ctrl.read_barrier):
-                        self.assertGreaterEqual(cycles, min_cycles)
+                        self.assertEqual((consumer >> 12) & 0xF, 7)
+                        self.assertGreaterEqual(cycles, 4)
                         break
                     else:
                         cycles += c_ctrl.stall
+                else:
+                    self.fail(f'Store at instruction {idx} has no wait on SB{ctrl.read_barrier}')
 
-        for arch, expected in ((120, 4), (90, 4)):
-            assert_stg_wait_spacing(_build_init_words(0x390 if arch == 120 else 0x160, 544, 2, 0, 62, 4, 6, 7, 0, arch=arch), expected)
-            assert_stg_wait_spacing(_build_record_words(1, 0, 4, 5, 0, 1, coalesced=True, arch=arch), expected)
-            assert_stg_wait_spacing(_build_record_words(1, 0, 4, 255, 0, 1, elide_zero_payload=True, arch=arch), expected)
-            assert_stg_wait_spacing(_build_record_words(1, 0, 4, 255, 0, 1, payload_ur=10, coalesced=False, arch=arch), expected)
-            assert_stg_wait_spacing(_build_record_words(1, 0, 4, 255, 0, 1, payload_ur=10, coalesced=True, arch=arch), expected)
-            assert_stg_wait_spacing(_build_sync_anchor_words(1, 0, 4, 6, 7, 0, 1, arch=arch), expected)
+        for arch in (90, 120):
+            assert_stg_wait_spacing(_build_init_words(0x390 if arch == 120 else 0x160, 544, 2, 0, 62, 4, 6, 7, 0, arch=arch))
+            bounds = (2, 62, 6, 544)
+            for mode in ('stop', 'ring'):
+                ring_wrap = bounds if mode == 'ring' else None
+                stop_clamp = bounds if mode == 'stop' else None
+                for saved in (None, 8):
+                    probes = [_build_sync_anchor_words(1, 0, 4, 6, 7, 0, 1, r_save_pred=saved,
+                                                       ring_wrap=ring_wrap, stop_clamp=stop_clamp, arch=arch)]
+                    for payload_gpr, payload_ur, coalesced, elided in (
+                        (255, None, False, mode == 'stop'), (5, None, True, False), (7, None, False, False),
+                        (255, 10, True, False), (255, 10, False, False),
+                    ):
+                        probes.append(_build_record_words(1, 0, 4, payload_gpr, 0, 1, payload_ur=payload_ur,
+                                                          coalesced=coalesced, elide_zero_payload=elided,
+                                                          r_save_pred=saved, reclaim_entry_wait=2, ring_wrap=ring_wrap,
+                                                          stop_clamp=stop_clamp, arch=arch))
+                        self.assertEqual(Control.from_word(probes[-1][0]), Control(stall=2, yield_flag=False, wait_mask=2))
+                        if saved is not None:
+                            self.assertEqual(Control.from_word(probes[-1][1]), Control(stall=2, yield_flag=False))
+                        else:
+                            pass
+                    for probe in probes:
+                        assert_stg_wait_spacing(probe)
+                        if mode == 'stop':
+                            compare, advance = probe[-3:-1] if saved is not None else probe[-2:]
+                            self.assertEqual(compare & 0xFFFF, 0x788C)
+                            self.assertEqual(Control.from_word(compare), Control(stall=13, yield_flag=True, wait_mask=2))
+                            self.assertEqual(advance & 0xFFFF, 0xE897)
+                            self.assertEqual(Control.from_word(advance), Control(stall=6, yield_flag=False))
+                        else:
+                            pass
             exit_words = _build_exit_anchor_words(2, 4, 6, 0, 1, arch=arch)
-            self.assertEqual(Control.from_word(exit_words[-1]).stall, expected)
+            assert_stg_wait_spacing([*exit_words, encode_exit(7, False, Control(wait_mask=2))])
 
     def test_unbarriered_dead_ldc_register_excluded_from_record_and_exit_scratch(self) -> None:
         """Dead prologue LDC with write_barrier=7 stays excluded from RECORD/EXIT scratch GPRs."""
