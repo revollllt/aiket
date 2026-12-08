@@ -1,7 +1,7 @@
 """Normalized span work, TMA evidence and measured hardware visits."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from functools import cached_property
 from typing import Literal, TypedDict, cast, get_args
@@ -177,6 +177,71 @@ class DependencyWitness:
                    tuple(CriticalEdge.from_dict(edge) for edge in edges))
 
 
+WorkBasis = Literal['path_accounted', 'unassessed', 'path_estimate']
+SpanPathBasis = Literal['corridor_once', 'lexical_unresolved']
+
+
+def combined_work_basis(left: WorkBasis, right: WorkBasis) -> WorkBasis:
+    if 'path_estimate' in (left, right):
+        return 'path_estimate'
+    if 'unassessed' in (left, right):
+        return 'unassessed'
+    return 'path_accounted'
+
+
+@dataclass(frozen=True)
+class SpanPathWork:
+    basis: SpanPathBasis
+    branch_count: int
+    optional_pc_count: int
+    pruned_unreachable_pc_count: int
+    cyclic: bool
+    has_out_of_line_path: bool
+    has_escaping_path: bool
+    revisitable_start: bool
+    optional_unit_work: Mapping[str, float]
+    optional_collective_work: Mapping[str, float]
+    mandatory_unit_work: Mapping[str, float] | None
+    mandatory_collective_work: Mapping[str, float] | None
+    out_of_line_units: tuple[str, ...] = ()
+
+    def work_basis(self, unit: str | None = None) -> WorkBasis:
+        optional = (self.optional_pc_count > 0 if unit is None else
+                    bool(self.optional_unit_work.get(unit) or self.optional_collective_work.get(unit)))
+        if (self.basis == 'lexical_unresolved' or optional or self.cyclic or self.has_out_of_line_path
+                or self.has_escaping_path or self.revisitable_start or unit in self.out_of_line_units):
+            return 'path_estimate'
+        return 'path_accounted'
+
+    def description(self) -> str:
+        flags = [label for flag, label in ((self.cyclic, 'cyclic'), (self.has_out_of_line_path, 'out-of-line'),
+                 (self.has_escaping_path, 'escaping'), (self.revisitable_start, 'revisitable start')) if flag]
+        if self.out_of_line_units:
+            flags.append(f'out-of-line units: {", ".join(self.out_of_line_units)}')
+        else:
+            pass
+        work = [f'{unit}={value:g}{suffix}' for mapping, suffix in
+                ((self.optional_unit_work, ''), (self.optional_collective_work, ' (collective)'))
+                for unit, value in sorted(mapping.items())]
+        return (f'{self.basis}, branches={self.branch_count}, optional PCs={self.optional_pc_count}, '
+                f'pruned PCs={self.pruned_unreachable_pc_count}, optional work: {", ".join(work) or "none"}'
+                + (f', {", ".join(flags)}' if flags else ''))
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, object]) -> SpanPathWork:
+        return cls(cast(SpanPathBasis, raw['basis']), cast(int, raw['branch_count']),
+                   cast(int, raw['optional_pc_count']), cast(int, raw['pruned_unreachable_pc_count']),
+                   bool(raw['cyclic']), bool(raw['has_out_of_line_path']), bool(raw['has_escaping_path']),
+                   bool(raw['revisitable_start']), cast(Mapping[str, float], raw['optional_unit_work']),
+                   cast(Mapping[str, float], raw['optional_collective_work']),
+                   cast(Mapping[str, float] | None, raw.get('mandatory_unit_work')),
+                   cast(Mapping[str, float] | None, raw.get('mandatory_collective_work')),
+                   tuple(cast(Sequence[str], raw.get('out_of_line_units', ()))))
+
+
 @dataclass(frozen=True)
 class SpanWorkProfile:
     """Normalized static hardware work profile extracted for one traced span."""
@@ -205,6 +270,7 @@ class SpanWorkProfile:
     mbarrier_phase: Literal['mbarrier_check', 'sync_wait:mbarrier', 'sync_wait:cluster'] | None = None
     untracked_receiver_budget: bool = False
     dependency_witness: DependencyWitness | None = None
+    path_work: SpanPathWork | None = None
 
     def __post_init__(self) -> None:
         if self.confidence not in VALID_CONFIDENCES:
@@ -279,6 +345,7 @@ class SpanWorkProfile:
             'mbarrier_phase': self.mbarrier_phase,
             'untracked_receiver_budget': self.untracked_receiver_budget,
             'notes': list(self.notes),
+            **({'path_work': self.path_work.to_dict()} if self.path_work else {}),
             **({'dependency_witness': self.dependency_witness.to_dict()} if self.dependency_witness else {}),
         }
 
@@ -306,6 +373,7 @@ class SpanWorkProfile:
         raw_ops = cast(Mapping[str, int], raw.get('opcode_summary', {}))
         raw_unmodeled = cast(Mapping[str, int], raw.get('unmodeled_opcodes', {}))
         raw_lat_basis = cast(Mapping[str, int | float], raw.get('latency_basis', {}))
+        path = cast(Mapping[str, object] | None, raw.get('path_work'))
         witness = cast(Mapping[str, object] | None, raw.get('dependency_witness'))
         raw_notes = cast(list[object], raw.get('notes', []))
         return cls(
@@ -329,6 +397,7 @@ class SpanWorkProfile:
             mbarrier_phase=cast(Literal['mbarrier_check', 'sync_wait:mbarrier', 'sync_wait:cluster'] | None, raw.get('mbarrier_phase')),
             tma_ops=ops, untracked_receiver_budget=bool(raw.get('untracked_receiver_budget')),
             notes=tuple(str(n) for n in raw_notes),
+            path_work=SpanPathWork.from_dict(path) if path is not None else None,
             dependency_witness=DependencyWitness.from_dict(witness) if witness is not None else None,
         )
 
@@ -345,6 +414,8 @@ class TransitionProfile:
     tma_ops: tuple[TmaOpRecord, ...]
     collective_pcs: tuple[int, ...]
     untracked_receiver_budget: bool = False
+    # Units with optional or revisitable PCs. None denotes an older report.
+    path_estimate_units: tuple[str, ...] | None = None
 
     @cached_property
     def observed_unit_work(self) -> Mapping[str, float]:
@@ -361,6 +432,7 @@ class TransitionProfile:
 
     def to_dict(self) -> dict[str, object]:
         return {
+            **({'path_estimate_units': list(self.path_estimate_units)} if self.path_estimate_units is not None else {}),
             'key': self.key, 'mandatory_instruction_count': self.mandatory_instruction_count,
             'optional_instruction_count': self.optional_instruction_count, 'has_cycle': self.has_cycle,
             'unit_work': dict(self.unit_work), 'predicated_unit_work': dict(self.predicated_unit_work),
@@ -377,6 +449,7 @@ class TransitionProfile:
             dict(cast(Mapping[str, int], raw['memory_bytes'])),
             tuple(TmaOpRecord.from_dict(op) for op in cast(list[Mapping[str, object]], raw['tma_ops'])),
             tuple(cast(list[int], raw['collective_pcs'])), bool(raw.get('untracked_receiver_budget')),
+            tuple(cast(list[str], raw['path_estimate_units'])) if 'path_estimate_units' in raw else None,
         )
 
 

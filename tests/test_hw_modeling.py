@@ -45,6 +45,8 @@ from aiket.hw.replay import FifoServicePolicy, QueuedJobResult, ServicePolicy, S
 from aiket.hw.replay.diagnostics import (VisitDynamics, WarpLifetime, summarize_clock_coverage,
                                         summarize_launch_tail, summarize_visit_dynamics)
 from aiket.hw.sm90_work import TmaKernelAnalysis, classify_sm90_instruction, direct_transition_regions
+from aiket.hw.static.cfg import analyze_span_cfg
+from aiket.hw.static.sm90_spans import phase_result_controls_branch
 from aiket.hw.static import PcOp, SyncAction, compile_sm90
 from aiket.isa import Control, Instruction
 from aiket.isa.emit import SR_VIRTID, encode_lea_rr, encode_lop3_and_imm, encode_s2r
@@ -953,7 +955,7 @@ class TmaAccountingTests(unittest.TestCase):
             ('backedge after end', {64: {16}}, (True, True)),
             ('start may re-enter', {32: {0, 48}}, (False, False)),
             ('end unreachable', {48: {80}, 80: {80}}, (False, False)),
-            ('unreachable operation', {0: {32}}, (False, True)),
+            ('unreachable operation', {0: {32}}, (True,)),
         ):
             with self.subTest(case=case):
                 analysis = TmaKernelAnalysis.build(rows, successors={**straight, **edges})
@@ -1103,7 +1105,7 @@ class TmaAccountingTests(unittest.TestCase):
         retry = replace(make_inst(16, 'BRA', flow='branch', predicate='!P1'), target=0)
         for rows, label in (([probe], 'mbarrier_check'), ([probe, retry], 'sync_wait:mbarrier'),
                             ([replace(probe, opcode='SYNCS.PHASECHK.TRANS64')], 'sync_wait:mbarrier')):
-            p = profile_sm90_span('probe', rows, 0, 32)
+            p = profile_sm90_span('probe', rows, 0, rows[-1].pc + 16)
             self.assertEqual(p.sync_opcodes, {rows[0].opcode: 1})
             phases = diagnose_phases([MeasuredSpan(0, (0, 0, 0), 0, 'probe', 0, 100, 100, 0)],
                                      {'probe': p}, DEFAULT_SM90_SPEC, 1000)
@@ -1115,6 +1117,252 @@ class TmaAccountingTests(unittest.TestCase):
 
 
 class TransitionProfilingTests(unittest.TestCase):
+    def test_completed_corridor_facts_and_unresolved_boundaries(self) -> None:
+        rows = [make_inst(pc, 'NOP') for pc in range(0, 112, 16)]
+        # 16 is dead. From 32 one arm leaves the lexical range and returns via
+        # 80, another escapes through 96. 48 can repeat back to the start.
+        cfg = {0: {32}, 16: {32}, 32: {48, 80, 96}, 48: {0, 64}, 64: {16}, 80: {64}, 96: set()}
+        facts = analyze_span_cfg(rows, cfg, 0, 64)
+        self.assertEqual(facts.corridor_pcs, {0, 32, 48, 80})
+        self.assertEqual(facts.mandatory_pcs, {0, 32})
+        self.assertEqual(facts.branch_count, 2)
+        self.assertTrue(facts.cyclic and facts.revisitable_start and facts.has_out_of_line_path and facts.has_escaping_path)
+        for graph, start, end in (({}, 0, 64), (cfg, 16, 16), ({**cfg, 80: set()}, 80, 96), (cfg, 8, 64)):
+            with self.subTest(start=start, end=end, empty=not graph):
+                self.assertFalse(analyze_span_cfg(rows, graph, start, end).resolved)
+        straight = analyze_span_cfg(rows[-1:], {96: set()}, 96, 112)
+        self.assertEqual(straight.mandatory_pcs, {96})
+        self.assertFalse(straight.cyclic or straight.has_escaping_path)
+
+    def test_corridor_service_estimate_and_phase_bounds(self) -> None:
+        rows = [make_inst(0, 'FFMA'), make_inst(16, 'BRA', predicate='P0', flow='branch'),
+                make_inst(32, 'IADD3'), make_inst(48, 'HGMMA.64x128x16.F32.BF16'),
+                make_inst(64, 'LDS', '@!PT LDS RZ, [RZ]', predicate='!PT'),
+                make_inst(80, 'EXIT', flow='exit')]
+        cfg = {0: {16}, 16: {32, 80}, 32: {48}, 48: {80}, 64: {80}, 80: set()}
+        kernel = compile_sm90('test', rows, successors=cfg)
+        profile = profile_sm90_span('body', rows, 0, 80, compiled=kernel)
+        path = profile.path_work
+        assert path is not None
+        self.assertEqual(profile.confidence, 'async_unbounded')
+        self.assertEqual((path.branch_count, path.optional_pc_count, path.pruned_unreachable_pc_count), (1, 2, 1))
+        self.assertEqual((path.mandatory_unit_work, path.optional_unit_work), ({'vec.fma': 1}, {'vec.alu': 1}))
+        self.assertEqual((path.optional_collective_work, path.mandatory_collective_work), ({'tensor_core': 262144}, {}))
+        self.assertNotIn('lsu', profile.unit_work)
+        self.assertEqual(SpanWorkProfile.from_dict(profile.to_dict()), profile)
+        visits = [MeasuredSpan(0, (0, 0, 0), w, 'body', 10, 30, 20, 0) for w in range(4)]
+        hw = analyze_hardware_trace(visits, {'body': profile}, clock_mhz=1000, launch_window=(10, 30))
+        units = cast(dict[str, dict[str, object]], hw['device_unit_pressure'])
+        self.assertEqual({u: stats['work_basis'] for u, stats in units.items()},
+                         {'vec.fma': 'path_accounted', 'vec.alu': 'path_estimate', 'tensor_core': 'path_estimate'})
+        self.assertEqual(hw['launch_elapsed_pressure_status'], 'ok')
+        phase = cast(dict[str, dict[str, object]], hw['phases'])['body']
+        self.assertEqual((phase['diagnosis'], phase['residual_cycles']), ('path_dependent_estimate', None))
+        self.assertNotIn('dependency_witness', phase)
+        bounds = cast(dict[str, object], phase['bounds_cycles'])
+        self.assertEqual((bounds['critical_path_status'], bounds['critical_path_lat']), ('withheld_path_dependent', None))
+        text = '\n'.join(format_hardware_summary(hw))
+        for label in ('One-pass work estimate', 'optional PCs=2', 'n/a', 'path_estimate', 'path_accounted'):
+            self.assertIn(label, text)
+
+        unresolved = profile_sm90_span('body', rows, 0, 80, compiled=compile_sm90('test', rows, successors={}))
+        assert unresolved.path_work is not None
+        self.assertEqual(unresolved.path_work.basis, 'lexical_unresolved')
+        self.assertIsNone(unresolved.path_work.mandatory_unit_work)
+        self.assertIsNone(unresolved.path_work.mandatory_collective_work)
+        self.assertEqual(unresolved.unit_work['lsu'], 1)
+        self.assertEqual(analyze.diagnose_phases(visits, {'body': unresolved}, DEFAULT_SM90_SPEC, 1000)
+                         ['body']['diagnosis'], 'unresolved_cfg_estimate')
+
+    def test_reordered_unique_path_reads_before_load(self) -> None:
+        reg = frozenset({'R1'})
+        rows = [replace(make_inst(0, 'BRA', flow='branch'), target=48),
+                make_inst(16, 'LDS', writes=reg), replace(make_inst(32, 'BRA', flow='branch'), target=80),
+                make_inst(48, 'FFMA', reads=reg), replace(make_inst(64, 'BRA', flow='branch'), target=16),
+                make_inst(80, 'EXIT', flow='exit')]
+        profile = profile_sm90_span('body', rows, 0, 80, compiled=compile_sm90('kernel', rows))
+        witness = profile.dependency_witness
+        assert witness is not None
+        self.assertEqual((witness.endpoint_pc, witness.limiting_edges, profile.critical_path_cycles), (32, (), 5))
+        span = MeasuredSpan(0, (0, 0, 0), 0, 'body', 10, 40, 30, 0)
+        phase = diagnose_phases([span], {'body': profile}, DEFAULT_SM90_SPEC, 1000)['body']
+        self.assertNotEqual(phase['diagnosis'], 'latency_or_ilp_bound')
+
+        # The same jumps put the committed MMA before its wait in execution order.
+        mma = 'HGMMA.64x128x16.F32.BF16'
+        rows[1] = make_inst(16, 'WARPGROUP.DEPBAR.LE', 'WARPGROUP.DEPBAR.LE gsb0, 0x0')
+        rows[3] = make_inst(48, mma, f'{mma} R0, R8, gdesc[UR6], R0, gsb0')
+        completed = profile_sm90_span('mma', rows, 0, 80, compiled=compile_sm90('kernel', rows))
+        assert completed.dependency_witness is not None
+        edge = completed.dependency_witness.limiting_edges[0]
+        self.assertEqual((edge.producer_pc, edge.consumer_pc, edge.edge_kind), (48, 16, 'wgmma_wait_group'))
+
+    def test_mbarrier_diagnosis_requires_mandatory_check(self) -> None:
+        check = make_inst(16, 'SYNCS.PHASECHK.TRANS64', writes=frozenset({'P1'}))
+        end = make_inst(32, 'EXIT', flow='exit')
+        bypass = [replace(make_inst(0, 'BRA', predicate='P0', flow='branch'), target=32), check, end]
+        retry = [replace(check, pc=0, opcode='SYNCS.PHASECHK.TRANS64.TRYWAIT'),
+                 replace(make_inst(16, 'BRA', predicate='!P1', flow='branch'), target=48), end,
+                 replace(check, pc=48), replace(make_inst(64, 'BRA', predicate='!P1', flow='branch'), target=48),
+                 replace(make_inst(80, 'BRA', flow='branch'), target=32)]
+        for rows, expected in ((bypass, 'path_dependent_estimate'), (retry, 'sync_wait:mbarrier')):
+            with self.subTest(expected=expected):
+                profile = profile_sm90_span('wait', rows, 0, 32, compiled=compile_sm90('kernel', rows))
+                visit = MeasuredSpan(0, (0, 0, 0), 0, 'wait', 0, 100, 100, 0)
+                phase = diagnose_phases([visit], {'wait': profile}, DEFAULT_SM90_SPEC, 1000)['wait']
+                self.assertEqual(phase['diagnosis'], expected)
+                self.assertIsNone(phase['residual_cycles'])
+
+    def test_failed_phase_check_edge_must_reach_a_recheck(self) -> None:
+        def branch(pc: int, target: int, predicate: str | None = None) -> Instruction:
+            return replace(make_inst(pc, 'BRA', predicate=predicate, flow='branch'), target=target)
+
+        check = make_inst(32, 'SYNCS.PHASECHK.TRANS64.TRYWAIT', writes=frozenset({'P1'}))
+        # Failure goes backwards in address order but exits immediately. Only P2 loops.
+        unrelated = [branch(0, 32), branch(16, 80), check, branch(48, 16, '!P1'),
+                     branch(64, 64, 'P2'), make_inst(80, 'EXIT', flow='exit')]
+        # Both cold arms join at NANOSLEEP before exiting, without a cycle.
+        hot = [replace(check, pc=0), branch(16, 48, '!P1'), make_inst(32, 'EXIT', flow='exit')]
+        diamond = [*hot, branch(48, 112, 'P2'), make_inst(64, 'NOP'), make_inst(80, 'NOP'),
+                   branch(96, 112), make_inst(112, 'NANOSLEEP'), branch(128, 32)]
+        # A real cold cycle still needs the phase result as its retry predicate.
+        wrong_predicate = [*hot, replace(check, pc=48), branch(64, 48, '!P2'), branch(80, 32)]
+        clobber = [*hot, replace(check, pc=48), make_inst(64, 'ISETP', writes=frozenset({'P1'})),
+                   branch(80, 48, '!P1'), branch(96, 32)]
+        for label, rows, end_pc in (('unrelated loop', unrelated, 80), ('cold diamond', diamond, 32),
+                                    ('wrong predicate', wrong_predicate, 32), ('overwritten result', clobber, 32)):
+            with self.subTest(label=label):
+                profile = profile_sm90_span('wait', rows, 0, end_pc, compiled=compile_sm90('kernel', rows))
+                visit = MeasuredSpan(0, (0, 0, 0), 0, 'wait', 0, 100, 100, 0)
+                phase = diagnose_phases([visit], {'wait': profile}, DEFAULT_SM90_SPEC, 1000)['wait']
+                self.assertIsNone(profile.mbarrier_phase)
+                self.assertEqual(phase['diagnosis'], 'path_dependent_estimate')
+
+        cold_to_hot = [*hot, make_inst(48, 'NANOSLEEP'), branch(64, 0)]
+        positive = profile_sm90_span('wait', cold_to_hot, 0, 32, compiled=compile_sm90('kernel', cold_to_hot))
+        self.assertEqual(positive.mbarrier_phase, 'sync_wait:mbarrier')
+
+    def test_fa3_predicated_cold_recheck_preserves_only_phase_results(self) -> None:
+        # FA3 tma_k_wait. Keep the failed-path recheck between the initial
+        # cold TRYWAIT and the retry branch, as in the CUDA 13.1 disassembly.
+        start, end, cold = 0xab10, 0xab40, 0xc4e0
+        result = frozenset({'P4'})
+        check = make_inst(start, 'SYNCS.PHASECHK.TRANS64.TRYWAIT', writes=result)
+        retry = replace(make_inst(start + 32, 'BRA', predicate='!P4', flow='branch'), target=cold)
+        hot = [check, make_inst(start + 16, 'ISETP.NE.AND', writes=frozenset({'P3'})),
+               retry, make_inst(end, 'EXIT', flow='exit')]
+        sleep = make_inst(cold + 16, 'NANOSLEEP.SYNCS', predicate='!P4', reads=result)
+        recheck = make_inst(cold + 32, 'SYNCS.PHASECHK.TRANS64', predicate='!P4', reads=result, writes=result)
+        overwrite = make_inst(0, 'ISETP.NE.AND', writes=result)
+        for label, updates, expected in (
+            ('FA3', [recheck], 'sync_wait:mbarrier'),
+            ('overwrite before recheck', [overwrite, recheck], 'path_dependent_estimate'),
+            ('overwrite after recheck', [recheck, overwrite], 'path_dependent_estimate'),
+        ):
+            with self.subTest(label=label):
+                stub = [replace(check, pc=cold), sleep,
+                        *(replace(inst, pc=cold + 32 + 16*i) for i, inst in enumerate(updates))]
+                branch = replace(retry, pc=stub[-1].pc + 16)
+                stub.extend([branch, replace(make_inst(branch.pc + 16, 'BRA', flow='branch'), target=end)])
+                rows = hot + stub
+                kernel = compile_sm90('kernel', rows)
+                # Test the predicate proof independently of the cold-stub opcode allowlist.
+                self.assertEqual(phase_result_controls_branch(stub[0], branch, cold, {row.pc for row in stub},
+                                                             kernel.by_pc, kernel.successors), label == 'FA3')
+                profile = profile_sm90_span('wait', rows, start, end, compiled=kernel)
+                visit = MeasuredSpan(0, (0, 0, 0), 0, 'wait', 10, 40, 30, 0)
+                phase = diagnose_phases([visit], {'wait': profile}, DEFAULT_SM90_SPEC, 1000)['wait']
+                self.assertEqual(phase['diagnosis'], expected)
+
+    def test_out_of_line_unit_qualifies_other_span_without_billing(self) -> None:
+        rows = [replace(make_inst(0, 'BRA', flow='branch', predicate='P0'), target=64),
+                make_inst(16, 'FFMA'), make_inst(32, 'MUFU.EX2'), make_inst(48, 'EXIT', flow='exit'),
+                make_inst(64, 'MUFU.EX2'), replace(make_inst(80, 'BRA', flow='branch'), target=16)]
+        kernel = compile_sm90('kernel', rows)
+        body = profile_sm90_span('body', rows, 0, 32, compiled=kernel)
+        post = profile_sm90_span('post', rows, 32, 48, compiled=kernel)
+        assert body.path_work is not None
+        self.assertEqual(body.path_work.out_of_line_units, ('sfu',))
+        self.assertIn('sfu', body.path_work.description())
+        self.assertNotIn('sfu', body.unit_work)
+        self.assertEqual(SpanWorkProfile.from_dict(json.loads(json.dumps(body.to_dict()))), body)
+        legacy = body.to_dict()
+        del cast(dict[str, object], legacy['path_work'])['out_of_line_units']
+        old_path = SpanWorkProfile.from_dict(legacy).path_work
+        assert old_path is not None
+        self.assertEqual(old_path.out_of_line_units, ())
+        visits = [MeasuredSpan(0, (0, 0, 0), 0, 'body', 10, 40, 30, 0),
+                  MeasuredSpan(0, (0, 0, 0), 0, 'post', 40, 50, 10, 0)]
+        hw = analyze_hardware_trace(visits, {'body': body, 'post': post}, clock_mhz=1000, launch_window=(10, 50))
+        sfu = cast(dict[str, dict[str, object]], hw['device_unit_pressure'])['sfu']
+        expected = DEFAULT_SM90_SPEC.service_cycles('sfu', 1, collective_subcores=DEFAULT_SM90_SPEC.subcore_count)
+        self.assertEqual((sfu['work_basis'], sfu['launch_elapsed_pressure']),
+                         ('path_estimate', expected / (40 * DEFAULT_SM90_SPEC.core_count)))
+
+    def test_mandatory_work_keeps_tma_guard_and_disabled_issue_rules(self) -> None:
+        opcode = 'UTMALDG.4D'
+        for guard, expected in ((None, 1), ('P3', 1), ('!P3', 0)):
+            rows = [make_inst(0, 'ELECT', 'ELECT P3, URZ, PT', writes=frozenset({'P3'})),
+                    make_inst(16, opcode, opcode, predicate=guard),
+                    make_inst(32, 'LDS', '@!PT LDS RZ, [RZ]', predicate='!PT')]
+            with self.subTest(guard=guard):
+                p = profile_sm90_span('load', rows, 16, 48)
+                assert p.path_work and p.path_work.mandatory_unit_work is not None
+                self.assertEqual(p.path_work.mandatory_unit_work.get('tma', 0), expected)
+                self.assertEqual(p.path_work.mandatory_unit_work['lsu'], 1)
+
+    def test_nested_excluded_span_does_not_qualify_outer_work(self) -> None:
+        rows = [make_inst(0, 'FFMA'), make_inst(16, 'IADD3')]
+        outer = profile_sm90_span('outer', rows, 0, 32)
+        inner = replace(profile_sm90_span('inner', rows, 16, 32), path_work=None)
+        spans = [MeasuredSpan(0, (0, 0, 0), 0, 'outer', 0, 100, 100, 0),
+                 MeasuredSpan(0, (0, 0, 0), 0, 'inner', 5, 90, 85, 0)]
+        hw = analyze_hardware_trace(spans, {'outer': outer, 'inner': inner}, clock_mhz=1000,
+                                    launch_window=(0, 100))
+        units = cast(dict[str, dict[str, object]], hw['device_unit_pressure'])
+        self.assertEqual(units['vec.alu']['work_basis'], 'path_accounted')
+
+    def test_mandatory_cyclic_tma_has_path_basis_without_observed_issue(self) -> None:
+        rows = [make_inst(0, 'UTMALDG.4D'), make_inst(16, 'BRA', predicate='P0', flow='branch'),
+                make_inst(32, 'EXIT', flow='exit')]
+        kernel = compile_sm90('copy', rows, successors={0: {16}, 16: {0, 32}, 32: set()})
+        profile = profile_sm90_span('copy', rows, 0, 32, compiled=kernel)
+        assert profile.path_work is not None
+        self.assertTrue(profile.path_work.cyclic)
+        self.assertEqual((profile.unit_work['tma'], profile.path_work.optional_unit_work), (1.0, {}))
+        self.assertFalse(profile.tma_ops[0].path_required)
+        self.assertEqual(profile.observed_unit_work['tma'], 0.0)
+        visit = MeasuredSpan(0, (0, 0, 0), 0, 'copy', 100, 120, 20, 0)
+        hw = analyze_hardware_trace([visit], {'copy': profile}, clock_mhz=1000, launch_window=(100, 120))
+        tma = cast(dict[str, dict[str, object]], hw['device_unit_pressure'])['tma']
+        self.assertEqual(hw['launch_elapsed_pressure_status'], 'ok')
+        self.assertEqual((tma['work_basis'], tma['launch_elapsed_pressure']), ('path_estimate', 0.0))
+
+    def test_gap_units_and_legacy_path_basis_precedence(self) -> None:
+        rows = [make_inst(0, 'FFMA'), make_inst(16, 'IADD3'), make_inst(32, 'MUFU.EX2'),
+                make_inst(48, 'EXIT', flow='exit')]
+        cfg = {0: {16, 32}, 16: {32}, 32: {32, 48}, 48: set()}
+        gaps = profile_site_transitions(rows, [], successors=cfg)
+        gap = gaps['entry:exit']
+        self.assertEqual(gap.path_estimate_units, ('sfu', 'vec.alu'))
+        self.assertEqual(TransitionProfile.from_dict(gap.to_dict()), gap)
+        fresh = profile_sm90_span('alu', [make_inst(0, 'IADD3', predicate='P1')], 0, 16)
+        assert fresh.path_work is not None
+        self.assertEqual(fresh.path_work.mandatory_unit_work, {})
+        self.assertEqual(fresh.path_work.work_basis(), 'path_accounted')
+        raw = fresh.to_dict()
+        del raw['path_work']
+        legacy = SpanWorkProfile.from_dict(raw)
+        visits = [MeasuredSpan(1, (1, 0, 0), 0, 'alu', 10, 20, 10, 0)]
+        transition = MeasuredTransition(0, (0, 0, 0), 0, 'entry:exit', 10, 50, 40)
+        for observed, expected in (([], 'unassessed'), ([transition], 'path_estimate')):
+            hw = analyze_hardware_trace(visits, {'alu': legacy}, transitions=observed, transition_profiles=gaps,
+                                        clock_mhz=1000, launch_window=(10, 50))
+            units = cast(dict[str, dict[str, object]], hw['device_unit_pressure'])
+            self.assertEqual(units['vec.alu']['work_basis'], expected)
+        self.assertEqual(units['vec.fma']['work_basis'], 'path_accounted')
+        self.assertEqual(units['sfu']['work_basis'], 'path_estimate')
+
     def test_cut_cfg_dominators_cycles_and_shared_boundaries(self) -> None:
         # Branch at 16 skips 32. The self-loop at 48 must execute at least once.
         rows = [make_inst(pc, 'IADD3') for pc in range(0, 96, 16)] + [make_inst(96, 'EXIT', flow='exit')]

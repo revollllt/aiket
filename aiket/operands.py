@@ -229,8 +229,8 @@ def parse_listing(image: Cubin, listing: str) -> list[Instruction]:
 def parse_life_listing(image: Cubin, listing: str) -> list[Instruction]:
     """Read complete NVIDIA four-bank accesses for the opt-in native path.
 
-    Logical accesses come from actual nvdisasm annotations; raw words retain
-    controls and control transfers. These are not RF-retirement certificates.
+    Logical accesses combine nvdisasm annotations with masked predicate-bank
+    operands. Raw words retain controls and control transfers.
     """
     section_marker = re.search(r'\n\s*\.section\s+\.text\.' + re.escape(image.kernel) + r',', listing)
     if section_marker is None:
@@ -323,16 +323,22 @@ def parse_life_listing(image: Cubin, listing: str) -> list[Instruction]:
         else:
             pass
         predicate, body = split_instruction_guard(assembly)
-        if predicate in DISABLED_GUARDS:
-            reads.clear()
-            writes.clear()
-        elif not explicit <= reads | writes:
-            raise ValueError(f'Native life table omits an explicit operand at {pc:#x}')
-        else:
-            pass
         opcode = body.split()[0]
         word = int.from_bytes(image.text[pc:pc + 16], 'little')
         family = opcode.split('.')[0]
+        # nvdisasm may leave PRED blank for PR masks. Uniform transfers also
+        # require a qualified mask decoder; unknown UPR forms fail closed.
+        if predicate in DISABLED_GUARDS:
+            reads.clear()
+            writes.clear()
+        elif family in {'P2R', 'R2P', 'UP2UR', 'UR2P'}:
+            effects = decode_predicate_instruction(pc, word, assembly)
+            reads.update(effects.reads)
+            writes.update(effects.writes)
+        else:
+            pass
+        if predicate not in DISABLED_GUARDS and not explicit <= reads | writes:
+            raise ValueError(f'Native life table omits an explicit operand at {pc:#x}')
         if (family in {'BRA', 'BREAK', 'BRX', 'BSSY', 'BSYNC', 'EXIT'}
                 or opcode in {'WARPSYNC.COLLECTIVE', 'CALL.REL.NOINC', 'RET.REL.NODEC'}):
             control = decode_predicate_instruction(pc, word, assembly)

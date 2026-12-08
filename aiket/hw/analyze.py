@@ -10,7 +10,7 @@ from typing import cast
 
 from .machine import DEFAULT_SM90_SPEC, GpuModel, MachineSpec
 from .profiles import (MeasuredSpan, MeasuredTransition, SpanWorkProfile, TmaReadSummary, TransitionProfile,
-                       select_profiled_read_basis)
+                       WorkBasis, combined_work_basis, select_profiled_read_basis)
 from .replay import (
     IMBALANCE_EXPAND_THRESHOLD, CollectiveSpan, CtaWindow, Dimensions, GapAttribution, QueuedJobResult,
     DeviceMemorySeries, DeviceMemorySummary, TmaTrafficRow, compute_device_memory_series, summarize_launch_tma_memory,
@@ -92,19 +92,24 @@ def _diagnose_one_phase(
     residual = max(0.0, float(measured_p50) - model_floor) if measured_p50 > 0 else 0.0
     notes = list(profile.notes)
 
+    path = profile.path_work
+    basis = path.work_basis() if path else 'unassessed'
+    path_dependent = basis == 'path_estimate'
     if profile.confidence in ('empty', 'unmodeled_op', 'ambiguous_duplicate_name'):
         diagnosis = f'incomplete_profile:{profile.confidence}'
     elif (
         measured_p50 > 0
         and max_tput > 0.0
         and measured_p50 < 0.90 * max_tput
-        and profile.confidence == 'exact_bb'
+        and profile.confidence == 'exact_bb' and not path_dependent
     ):
         diagnosis = f'below_physical_floor:{dom_unit}'
     elif measured_p50 <= 0:
         diagnosis = 'static_only_no_samples'
     elif profile.mbarrier_phase is not None:
         diagnosis = profile.mbarrier_phase
+    elif path_dependent:
+        diagnosis = 'unresolved_cfg_estimate' if path and path.basis == 'lexical_unresolved' else 'path_dependent_estimate'
     elif profile.confidence == 'async_unbounded' and max_tput > measured_p50:
         diagnosis = f'async_in_flight:{dom_unit}'
         notes.append('async service extends past end_pc; the span measures issue or a partial wait before full drain')
@@ -138,21 +143,27 @@ def _diagnose_one_phase(
         'measured_count': len(measured_list),
         'measured_p50_cycles': measured_p50,
         'bounds_cycles': {
+            'work_basis': basis,
             'unit_tput': {k: round(v, 2) for k, v in sorted(tput_cycles.items())},
             'memory_bw': {k: round(v, 2) for k, v in sorted(bw_cycles.items())},
             'memory_bw_regimes': bw_regimes,
             'memory_traffic_basis': 'static_requested_bytes',
-            'critical_path_lat': None if lat_stale else round(profile.critical_path_cycles, 2),
-            'critical_path_status': 'stale_machine_mismatch' if lat_stale else 'matched',
+            'critical_path_lat': None if lat_stale or path_dependent else round(profile.critical_path_cycles, 2),
+            'critical_path_status': ('withheld_path_dependent' if path_dependent else
+                                     'stale_machine_mismatch' if lat_stale else 'matched'),
             'opex_stall_sum': profile.opex_stall_sum,
         },
-        'residual_cycles': round(residual, 2),
+        'residual_cycles': None if path_dependent else round(residual, 2),
         'diagnosis': diagnosis,
         'sync_opcodes': dict(profile.sync_opcodes),
         'opcode_summary': dict(profile.opcode_summary),
         'notes': notes,
     }
-    if profile.dependency_witness is not None and not lat_stale:
+    if path is not None:
+        entry['path_work'] = path.to_dict()
+    else:
+        pass
+    if profile.dependency_witness is not None and not lat_stale and not path_dependent:
         entry['dependency_witness'] = profile.dependency_witness.to_dict()
     else:
         pass
@@ -359,6 +370,7 @@ class GpuReplay:
         per_sm_max: dict[str, list[float]] = defaultdict(list)
         total_work: dict[str, float] = defaultdict(float)
         launch_work: dict[str, float] = defaultdict(float)
+        work_basis: dict[str, WorkBasis] = {}
         device_cycles = None
         if self.pressure_observation_reasons:
             pressure_status = 'partial_observation'
@@ -371,6 +383,8 @@ class GpuReplay:
             duration_ns = self.launch_window[1] - self.launch_window[0]
             device_cycles = duration_ns * (self.clock_mhz / 1000.0) * self.spec.core_count
         for sm, replay in self.by_sm.items():
+            for name, basis in replay.work_basis.items():
+                work_basis[name] = combined_work_basis(work_basis.get(name, 'path_accounted'), basis)
             summary = replay.summary()
             if sm == self.representative_sm:
                 representative = summary
@@ -392,15 +406,16 @@ class GpuReplay:
                     continue
         pressure = {
             name: {
+                'work_basis': work_basis[name],
                 'launch_elapsed_pressure': (
                     self.spec.service_cycles(name, launch_work[name], collective_subcores=self.spec.subcore_count)
                     / device_cycles if device_cycles is not None else None
                 ),
-                'p50_sm_avg_pressure': round(statistics.median(per_sm_avg[name]), 4),
-                'max_sm_avg_pressure': round(max(per_sm_avg[name]), 4),
+                'p50_sm_avg_pressure': round(statistics.median(per_sm_avg[name]), 4) if name in per_sm_avg else None,
+                'max_sm_avg_pressure': round(max(per_sm_avg[name]), 4) if name in per_sm_avg else None,
                 'max_subcore_pressure': round(max(per_sm_max[name]), 4) if name in per_sm_max else None,
             }
-            for name in sorted(per_sm_avg)
+            for name in sorted(work_basis.keys() & self.spec.units.keys())
         }
         result: dict[str, object] = {
             'schema_version': 1,

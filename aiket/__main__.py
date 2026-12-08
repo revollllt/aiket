@@ -16,6 +16,7 @@ from .lineinfo import line_info_listing, parse_source_rows
 from .lines import (
     audit_site_ranges,
     format_line_site_preview,
+    format_span_path_preview,
     parse_point_spec,
     parse_range_spec,
     resolve_line_sites,
@@ -508,6 +509,11 @@ def _run_subcommand(argv: list[str]) -> None:
             f'slab={report["warp_slab_bytes"]}B)'
         )
         if options.dry_run:
+            preview = format_span_path_preview(report)
+            if preview:
+                print(preview)
+            else:
+                pass
             return
         cmd = list(options.target_cmd)
         if cmd and cmd[0] == '--':

@@ -173,7 +173,7 @@ def profile_site_transitions(
     tma_pcs = {pc for pc, op in kernel.by_pc.items() if op.tma is not None}
     profiles: dict[str, TransitionProfile] = {}
     regions = transition_region_facts(kernel.instructions, sites, kernel.successors, tma_pcs, kernel.budget_pcs)
-    for key, mandatory, optional, cyclic, repeated, untracked in regions:
+    for key, mandatory, optional, cyclic, repeated, untracked, uncertain_pcs in regions:
         unit_work: dict[str, float] = defaultdict(float)
         predicated: dict[str, float] = defaultdict(float)
         memory_bytes: Counter[str] = Counter()
@@ -199,5 +199,7 @@ def profile_site_transitions(
             key, len(mandatory), optional, cyclic, dict(unit_work), dict(predicated), dict(memory_bytes),
             tuple(replace(transfer, path_required=transfer.path_required and pc not in repeated) for pc in mandatory
                   if (transfer := kernel.by_pc[pc].tma) is not None), tuple(collectives), untracked,
+            tuple(sorted({unit for pc in uncertain_pcs
+                          if (unit := kernel.by_pc[pc].disabled_issue_unit or kernel.by_pc[pc].effect.unit) is not None})),
         )
     return profiles

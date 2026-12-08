@@ -6,18 +6,44 @@ from collections.abc import Mapping, Sequence, Set
 from dataclasses import replace
 from typing import NamedTuple
 
-from ...flow import control_flow
 from ...isa import Instruction
 from ...isa.sm90 import DISABLED_GUARDS, breaks_copy_sequence
 from ..machine import MachineSpec
 from ..profiles import (CollectiveCompletion, CriticalEdge, DependencyEdgeKind, DependencyWitness,
-                        LatencyKind, ProfileConfidence, SpanWorkProfile)
-from .cfg import span_tma_path_facts
+                        LatencyKind, ProfileConfidence, SpanPathWork, SpanWorkProfile)
+from .cfg import analyze_span_cfg, reaches_node, span_tma_path_facts
 from .pc import CompiledKernel, InstructionEffect, PcOp
 from .sm90 import profile_kernel
 from .sm90_tma import TmaKernelAnalysis
 
 ZERO_REGISTERS = frozenset({'RZ', 'URZ', 'PT', 'UPT'})
+
+
+def phase_result_controls_branch(
+    check: Instruction, branch: Instruction, entry_pc: int, region: Set[int],
+    by_pc: Mapping[int, PcOp], successors: Mapping[int, Set[int]],
+) -> bool:
+    """Prove that the failed-check predicate reaches the branch on every incoming path."""
+    if (check.predicate is not None or branch.flow != 'branch' or branch.target is None
+            or branch.predicate is None or not branch.predicate.startswith('!')):
+        return False
+    predicate = branch.predicate[1:]
+    if predicate not in check.writes or branch.target == branch.pc + 16:
+        return False
+    # Cutting the definition catches both bypass paths and later overwrites, including on backedges.
+    without_check = region - {check.pc}
+    other_sources: set[int] = set()
+    for pc in without_check:
+        row = by_pc[pc].instruction
+        if predicate not in row.writes:
+            continue
+        elif row.opcode.startswith('SYNCS.PHASECHK.') and row.predicate == branch.predicate:
+            # A failed-path recheck keeps success or refreshes the failure result.
+            # Keep this PC traversable so it cannot hide an earlier unrelated write.
+            continue
+        else:
+            other_sources.add(pc)
+    return not reaches_node(other_sources | {entry_pc}, branch.pc, successors, without_check)
 
 
 def is_cold_mbarrier_retry(
@@ -27,45 +53,41 @@ def is_cold_mbarrier_retry(
     by_pc: Mapping[int, PcOp],
     successors: Mapping[int, Set[int]],
 ) -> bool:
-    """Return True when an out-of-line branch target is a bounded PHASECHK/NANOSLEEP loop returning to end_pc."""
+    """Recognize a bounded cold region whose failed predicate leads back to its phase check."""
     if start_pc <= target_pc < end_pc or target_pc not in by_pc:
         return False
-    else:
-        visited: set[int] = set()
-    queue: deque[int] = deque([target_pc])
-    has_wait_op = False
-    has_backedge = False
-    reaches_end = False
+    visited: set[int] = set()
+    checks: list[Instruction] = []
+    branches: list[Instruction] = []
+    pending = [target_pc]
     allowed_cold = frozenset({'BRA', 'NOP', 'YIELD', 'NANOSLEEP', 'IMAD', 'MOV', 'IADD3', 'SHF'})
-    while queue:
-        if len(visited) >= 16:
-            return False
-        else:
-            pc = queue.popleft()
-        if pc in visited:
+    while pending:
+        pc = pending.pop()
+        if pc == end_pc or pc in visited:
             continue
+        elif len(visited) >= 16 or start_pc <= pc < end_pc or pc not in by_pc:
+            return False
         else:
             visited.add(pc)
         row = by_pc[pc].instruction
-        family = row.opcode.partition('.')[0]
         if row.predicate in DISABLED_GUARDS:
             pass
-        elif row.opcode.startswith('SYNCS.PHASECHK.') or family == 'NANOSLEEP':
-            has_wait_op = True
-        elif family not in allowed_cold:
+        elif row.opcode.startswith('SYNCS.PHASECHK.'):
+            checks.append(row)
+        elif row.opcode.partition('.')[0] not in allowed_cold:
             return False
+        elif row.flow == 'branch':
+            branches.append(row)
         else:
             pass
-        for nxt in successors.get(pc, ()):
-            if nxt == end_pc:
-                reaches_end = True
-            elif nxt in visited or nxt == target_pc:
-                has_backedge = True
-            elif start_pc <= nxt < end_pc or nxt not in by_pc:
-                return False
-            else:
-                queue.append(nxt)
-    return has_wait_op and has_backedge and reaches_end
+        pending.extend(successors[pc])
+    return any(
+        branch.target is not None
+        and phase_result_controls_branch(check, branch, target_pc, visited, by_pc, successors)
+        and reaches_node((branch.target,), check.pc, successors, visited)
+        and reaches_node(successors[branch.pc] - {branch.target}, end_pc, successors, (visited - {check.pc}) | {end_pc})
+        for branch in branches for check in checks
+    )
 
 
 def profile_sm90_span(
@@ -168,39 +190,79 @@ def dependency_witness(rows: Sequence[Instruction], issues: Sequence[float],
 def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_pc: int) -> SpanWorkProfile:
     spec = kernel.spec
     lat_sig = spec.latency_signature()
-    if end_pc <= start_pc:
-        return SpanWorkProfile(
-            name=name, start_pc=start_pc, end_pc=end_pc, confidence='empty',
-            instruction_count=0, unit_work={}, collective_work={}, collective_size=1,
-            memory_bytes={}, critical_path_cycles=0.0, opex_stall_sum=0,
-            sync_opcodes={}, opcode_summary={}, notes=('non-increasing or empty PC range',),
-            latency_basis=lat_sig,
-        )
-    else:
-        span_rows: list[Instruction] = []
+    facts = analyze_span_cfg(kernel.instructions, kernel.successors, start_pc, end_pc)
+    span_rows: list[Instruction] = []
     unit_work: dict[str, float] = defaultdict(float)
     opcode_summary: Counter[str] = Counter()
-    disabled_issues = 0
+    optional_unit: dict[str, float] = defaultdict(float)
+    optional_collective: dict[str, float] = defaultdict(float)
+    mandatory_unit: dict[str, float] = defaultdict(float)
+    mandatory_collective: dict[str, float] = defaultdict(float)
+    out_of_line_units: set[str] = set()
+    disabled_issues = optional_count = pruned = 0
+    tma_pcs = {pc for pc, op in kernel.by_pc.items() if start_pc <= pc < end_pc and op.tma is not None
+               and (not facts.resolved or pc in facts.corridor_pcs)}
+    other_budgets = set(kernel.budget_pcs) - tma_pcs if kernel.multicast_masks else set()
+    exactly_once, untracked = span_tma_path_facts(kernel.instructions, kernel.successors, start_pc, end_pc,
+                                                  tma_pcs, other_budgets, facts)
     for op in kernel.by_pc.values():
-        row = op.instruction
-        if not start_pc <= row.pc < end_pc:
+        row, effect = op.instruction, op.effect
+        unit = op.disabled_issue_unit or effect.unit
+        if row.predicate in DISABLED_GUARDS and not op.disabled_issue_unit:
             continue
-        if op.disabled_issue_unit is not None:
+        elif not start_pc <= row.pc < end_pc:
+            if row.pc in facts.corridor_pcs and unit is not None and (op.disabled_issue_unit or effect.work > 0):
+                out_of_line_units.add(unit)
+            else:
+                pass
+            continue
+        elif facts.resolved and row.pc not in facts.corridor_pcs:
+            pruned += 1
+            continue
+        elif op.disabled_issue_unit is not None:
             unit_work[op.disabled_issue_unit] += 1.0
             opcode_summary[row.opcode] += 1
             disabled_issues += 1
-        elif row.predicate not in DISABLED_GUARDS:
+        else:
             span_rows.append(row)
+        work = 1.0 if op.disabled_issue_unit else effect.work
+        if not facts.resolved:
+            continue
+        elif row.pc not in facts.mandatory_pcs:
+            optional_count += 1
+            counts = optional_collective if effect.collective_size > 1 else optional_unit
+        else:
+            guaranteed = row.predicate is None or op.disabled_issue_unit is not None
+            if unit == 'tma':
+                guaranteed = (op.tma is not None and op.tma.path_required and row.pc in exactly_once
+                              and op.tma.guard_status in ('unconditional', 'elected_single_lane'))
+            else:
+                pass
+            if not guaranteed:
+                continue
+            counts = mandatory_collective if effect.collective_size > 1 else mandatory_unit
+        if unit is not None and work:
+            counts[unit] += work
         else:
             continue
+    path = SpanPathWork('corridor_once' if facts.resolved else 'lexical_unresolved', facts.branch_count,
+                        optional_count, pruned, facts.cyclic, facts.has_out_of_line_path, facts.has_escaping_path,
+                        facts.revisitable_start, dict(optional_unit), dict(optional_collective),
+                        dict(mandatory_unit) if facts.resolved else None, dict(mandatory_collective) if facts.resolved else None,
+                        tuple(sorted(out_of_line_units)))
+    notes = [path.description()] if path.work_basis() == 'path_estimate' or pruned else []
     if not span_rows:
         return SpanWorkProfile(
             name=name, start_pc=start_pc, end_pc=end_pc, confidence='exact_bb' if disabled_issues else 'empty',
             instruction_count=disabled_issues, unit_work=dict(unit_work), collective_work={}, collective_size=1,
             memory_bytes={}, critical_path_cycles=0.0, opex_stall_sum=0,
             sync_opcodes={}, opcode_summary=dict(opcode_summary),
-            notes=() if disabled_issues else ('no enabled instructions inside PC range',), latency_basis=lat_sig,
+            notes=tuple(notes) + (() if disabled_issues else ('no enabled instructions inside PC range',)),
+            path_work=path, latency_basis=lat_sig,
         )
+    elif facts.execution_order:
+        span_rows = [kernel.by_pc[pc].instruction for pc in facts.execution_order
+                     if kernel.by_pc[pc].instruction.predicate not in DISABLED_GUARDS]
     else:
         pass
 
@@ -378,37 +440,28 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
             pass
 
     transfers = [transfer for row in span_rows if (transfer := kernel.by_pc[row.pc].tma) is not None]
-    tma_pcs = {transfer.pc for transfer in transfers}
-    # A cold path may declare receiver bytes outside the lexical range.
-    other_budgets = set(kernel.budget_pcs) - tma_pcs if kernel.multicast_masks else set()
-    exactly_once, untracked = span_tma_path_facts(kernel.instructions, kernel.successors, start_pc, end_pc,
-                                                  tma_pcs, other_budgets)
     tma_ops = tuple(replace(transfer, path_required=transfer.path_required and transfer.pc in exactly_once)
                     for transfer in transfers)
-    checks = [row for row in span_rows if row.opcode.startswith('SYNCS.PHASECHK.')]
+    checks = [row for row in span_rows if row.opcode.startswith('SYNCS.PHASECHK.')
+              and row.pc in facts.mandatory_pcs and row.predicate is None]
     mbarrier_phase = None
     if checks and all(row.opcode.startswith('SYNCS.PHASECHK.')
                       or row.opcode.partition('.')[0] in ('BRA', 'NOP', 'YIELD', 'NANOSLEEP', 'ISETP')
                       for row in span_rows):
         # A retry takes an in-span backedge OR jumps to a bounded out-of-line cold retry loop returning to end_pc.
-        succ_all = kernel.successors or control_flow(kernel.instructions)
         retry = False
         for row in span_rows:
             if row.flow != 'branch' or row.target is None or row.predicate is None or not row.predicate.startswith('!'):
                 continue
-            else:
-                pred_reg = row.predicate[1:]
-            matched_check = any(
-                check.pc < row.pc and pred_reg in check.writes
-                and not any(pred_reg in between.writes for between in checks if check.pc < between.pc < row.pc)
-                for check in checks
-            )
-            if not matched_check:
+            matched_checks = [check for check in checks if phase_result_controls_branch(
+                check, row, start_pc, facts.corridor_pcs, kernel.by_pc, kernel.successors)]
+            if not matched_checks:
                 continue
-            elif any(row.target <= check.pc < row.pc and pred_reg in check.writes for check in checks):
+            elif any(reaches_node((row.target,), check.pc, kernel.successors, facts.corridor_pcs)
+                     for check in matched_checks):
                 retry = True
                 break
-            elif is_cold_mbarrier_retry(row.target, start_pc, end_pc, kernel.by_pc, succ_all):
+            elif is_cold_mbarrier_retry(row.target, start_pc, end_pc, kernel.by_pc, kernel.successors):
                 retry = True
                 break
             else:
@@ -421,7 +474,8 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
             pass
     else:
         pass
-    if ('UCGABAR_WAIT' in sync_opcodes and any(row.opcode == 'UCGABAR_WAIT' and row.predicate is None for row in span_rows)
+    if (any(row.opcode == 'UCGABAR_WAIT' and row.predicate is None and row.pc in facts.mandatory_pcs
+            for row in span_rows)
             and all(row.opcode in ('UCGABAR_WAIT', 'UCGABAR_ARV', 'NOP', 'CGAERRBAR', 'MEMBAR.ALL.CLUSTER')
                     for row in span_rows)):
         mbarrier_phase = 'sync_wait:cluster'
@@ -433,7 +487,7 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
     else:
         pass
 
-    notes: list[str] = []
+
     confidence: ProfileConfidence
     if unmodeled_opcodes:
         confidence = 'unmodeled_op'
@@ -453,15 +507,19 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
     else:
         confidence = 'exact_bb'
 
+    if confidence == 'async_unbounded' and has_internal_cf:
+        notes.append('Async completion and internal control flow are assessed separately.')
+    else:
+        pass
     if any(op.logical_bytes is None or op.guard_status == 'predicated_unknown' or not op.path_required for op in tma_ops):
         notes.append('TMA table retains unknown byte counts and conditional execution separately')
     else:
         pass
 
     collective_completion: dict[str, CollectiveCompletion] = {}
-    if has_wgmma_drain and not pending_async_wgmma and not has_internal_cf:
+    if has_wgmma_drain and not pending_async_wgmma and not has_internal_cf and path.work_basis() == 'path_accounted':
         collective_completion['tensor_core'] = 'drained'
-    elif wgmma_committed and not any(r.cycle > 0 for r in wgmma_open_done):
+    elif wgmma_committed and not any(r.cycle > 0 for r in wgmma_open_done) and path.work_basis() == 'path_accounted':
         collective_completion['tensor_core'] = 'committed'
     else:
         pass
@@ -470,7 +528,7 @@ def profile_compiled_span(name: str, kernel: CompiledKernel, start_pc: int, end_
         name=name,
         start_pc=start_pc,
         end_pc=end_pc,
-        confidence=confidence,
+        confidence=confidence, path_work=path,
         instruction_count=len(span_rows) + disabled_issues,
         unit_work=dict(unit_work),
         collective_work=dict(collective_work),

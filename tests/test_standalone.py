@@ -49,6 +49,7 @@ class StandaloneTests(unittest.TestCase):
     def splice_kernel(
         self, arch: int, body: list[tuple[str, int]], sites: list[StandaloneSite], *,
         attributes: tuple[NvAttribute, ...] = (), register_count: int = 10, overflow_mode: str = 'stop', window_shift: int = 0,
+        native_listing: str | None = None,
     ) -> tuple[list[int], dict[str, object]]:
         """Splice a small ELF with real parameter metadata and reparse its emitted text."""
         names = b'\0.strtab\0.symtab\0.text.k\0.nv.info.k\0.nv.constant0.k\0.nv.info\0k\0'
@@ -78,8 +79,10 @@ class StandaloneTests(unittest.TestCase):
         image = Cubin(header, 'k', sections, 3, 4, 5, 2, 1, arch, register_count, param_base, 8, 0, changed=True)
         listing = '.text.k:\n' + '\n'.join(f'/*{16 * i:04x}*/ {asm} ;' for i, (asm, _) in enumerate(body))
         original = Cubin.parse(image.to_bytes(), 'k')
-        candidate, report = splice_standalone_sm_clock(original, listing, sites,
-                                                       window_shift=window_shift, overflow_mode=overflow_mode)
+        candidate, report = splice_standalone_sm_clock(
+            original, listing if native_listing is None else native_listing, sites,
+            window_shift=window_shift, overflow_mode=overflow_mode, native_effects=native_listing is not None,
+        )
         self.assertEqual(report['original_cubin_sha256'], hashlib.sha256(original.original).hexdigest())
         emitted = Cubin.parse(candidate, 'k')
         self.assertEqual(emitted.register_count, register_count)
@@ -101,6 +104,20 @@ class StandaloneTests(unittest.TestCase):
         self.assertIn('phase', cast(dict[str, object], report['span_profiles']))
         self.assertIn('1:2', cast(dict[str, object], report['span_profiles_by_site']))
         self.assertIn('2:exit', cast(dict[str, object], report['transition_profiles']))
+
+    def test_native_record_preserves_predicate_until_masked_bank_read(self) -> None:
+        ctrl = Control(stall=1)
+        body = [('ISETP.NE.AND P0, PT, R0, RZ, PT', encode_isetp_restore_pred(0, 0, ctrl)),
+                ('NOP', encode_nop(ctrl)), ('P2R R1, PR, RZ, 0x1', ctrl.apply(0)),
+                ('EXIT', encode_exit(7, False, ctrl))]
+        # Native table gives the ISETP definition but omits P2R's implicit P0 read.
+        listing = '\n.section .text.k,\n// | GPR | PRED |\n// | # 0 1| # 0|\n'
+        annotations = ('|   v  |   ^|', '|      |    |', '|     ^|    |', '|      |    |')
+        listing += '\n'.join(f'/*{16*i:04x}*/ {asm}; // {banks}'
+                             for i, ((asm, _), banks) in enumerate(zip(body, annotations, strict=True)))
+        _, report = self.splice_kernel(90, body, [StandaloneSite(16, 'mark')], native_listing=listing)
+        site, = cast(list[dict[str, object]], report['sites'])
+        self.assertEqual((site['guard_predicate'], site['preserved_predicate']), (1, None))
 
     def test_cross_module_digest_requires_covered_constant_banks(self) -> None:
         # Real SM90 LDC.64 R24, c[0x4][RZ] from the CUTLASS BlockForEach kernel.

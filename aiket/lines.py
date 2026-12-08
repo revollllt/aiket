@@ -15,6 +15,7 @@ import re
 from typing import TypedDict, cast
 
 from .elf import Cubin, discover_single_kernel
+from .hw.profiles import SpanPathWork
 from .isa import arch_spec, branch_target
 from .isa.sm90 import breaks_copy_sequence, copy_wait_groups
 from .lineinfo import SourceRow, line_info_listing, parse_source_rows
@@ -1214,4 +1215,18 @@ def format_line_site_preview(plan: Mapping[str, object]) -> str:
         lines.append(f"  {audit['name']} [{audit['start_pc']:#x}, {audit['end_pc']:#x}){status}  "
                      f"instructions={audit['instruction_count']}  {counts}".rstrip())
         lines.extend(f'    WARNING : {warning}' for warning in audit['warnings'])
+    return '\n'.join(lines)
+
+
+def format_span_path_preview(report: Mapping[str, object]) -> str:
+    """Describe effective spliced site pairs, including any placement shifts."""
+    profiles = cast(Mapping[str, Mapping[str, object]], report.get('span_profiles_by_site', {}))
+    lines: list[str] = []
+    for pair, profile in profiles.items():
+        raw = cast(Mapping[str, object] | None, profile.get('path_work'))
+        if raw is None:
+            continue
+        path = SpanPathWork.from_dict(raw)
+        warning = 'WARNING: one-pass estimate; ' if path.work_basis() == 'path_estimate' else ''
+        lines.append(f'{profile["name"]} [{pair}]: {warning}{path.description()}')
     return '\n'.join(lines)

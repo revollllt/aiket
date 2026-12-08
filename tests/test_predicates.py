@@ -5,7 +5,7 @@ from unittest.mock import Mock
 from aiket.elf import Cubin
 from aiket.flow import control_flow
 from aiket.hazards import pending_register_holds, pending_tensor_holds
-from aiket.isa import Control, decode_predicate_instruction
+from aiket.isa import Control, UnsupportedStaticDecodeError, decode_predicate_instruction
 from aiket.operands import decode_register_instruction, parse_life_listing
 
 
@@ -26,6 +26,30 @@ class ConstantGuardTests(unittest.TestCase):
                 self.assertEqual(row.text, text)
                 self.assertEqual(row.reads, set() if disabled else {'UR0'})
                 self.assertEqual(row.writes, set() if disabled else {'R0'})
+
+    def test_native_predicate_masks_with_blank_predicate_columns(self) -> None:
+        image = Mock(spec=Cubin, arch=90, text=bytes(16), kernel='kernel')
+        image.indirect_targets.return_value = {}
+        numbers = ' # ' + ' '.join(map(str, range(163)))
+        pred_columns = ' # 0 1 2 3 4 5 6'
+        header = f'\n.section .text.kernel,\n// | GPR | PRED |\n// |{numbers}|{pred_columns}|\n'
+        for asm, marker, reads, writes in (
+            ('P2R R162, PR, RZ, 0x1', '^', {'P0'}, {'R162'}),
+            ('R2P PR, R162, 0x41', 'v', {'R162'}, {'P0', 'P6'}),
+            ('@!PT P2R R162, PR, RZ, 0x1', '^', set(), set()),
+        ):
+            with self.subTest(asm=asm):
+                listing = header + f'/*0000*/ {asm}; // |{" " * (len(numbers) - 1)}{marker}|{" " * len(pred_columns)}|'
+                row, = parse_life_listing(image, listing)
+                self.assertEqual((row.reads, row.writes), (reads, writes))
+
+    def test_unqualified_uniform_bank_transfer_is_rejected(self) -> None:
+        image = Mock(spec=Cubin, arch=90, text=bytes(16), kernel='kernel')
+        image.indirect_targets.return_value = {}
+        header = '\n.section .text.kernel,\n// | UGPR | UPRED |\n// | # 0| # 0|\n'
+        for asm, marker in (('UP2UR UR0, UPR, URZ, 0x1', '^'), ('UR2P UPR, UR0, 0x1', 'v')):
+            with self.subTest(asm=asm), self.assertRaises(UnsupportedStaticDecodeError):
+                parse_life_listing(image, header + f'/*0000*/ {asm}; // |   {marker}|    |')
 
     def test_disabled_control_has_only_fallthrough(self) -> None:
         for asm, word in [('BRA 0x20', 0x7947), ('WARPSYNC.COLLECTIVE 0x20', 0x7348),

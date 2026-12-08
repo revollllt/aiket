@@ -311,4 +311,16 @@ def profile_kernel(instructions: Sequence[Instruction], spec: MachineSpec | None
         # Legacy span inputs can contain an unresolved branch outside the relevant TMA region.
         analysis = tma_analysis if tma_analysis is not None else TmaKernelAnalysis.build(
             instructions, tma_bytes_by_pc, tma_tile_bytes=tma_tile_bytes)
-        return compile_sm90('', instructions, machine, successors=analysis.successors, tma_analysis=analysis)
+        cfg = analysis.successors
+        if not cfg and instructions and tma_analysis is None:
+            # Standalone callers may supply just a straight-line slice or omit branch targets.
+            pcs = {row.pc for row in instructions}
+            if all(row.flow in ('fallthrough', 'exit') or
+                   (row.flow == 'branch' and (row.target in pcs or bool(row.indirect_targets))
+                    and pcs.issuperset(row.indirect_targets)) for row in instructions):
+                cfg = control_flow(instructions)
+            else:
+                pass
+        else:
+            pass
+        return compile_sm90('', instructions, machine, successors=cfg, tma_analysis=analysis)

@@ -12,6 +12,7 @@ from typing import cast
 from unittest import mock
 
 from aiket import optimize_standalone
+from aiket.hw.profiles import SpanPathWork
 from aiket.isa import UnsupportedStaticDecodeError
 from aiket.operands import decode_register_instruction
 from aiket.__main__ import _run_subcommand
@@ -148,6 +149,9 @@ class LinesAndTraceTests(unittest.TestCase):
             sites.write_text(json.dumps(plan))
             report = dict(original_slots=2, new_slots=4, original_register_count=4,
                           candidate_register_count=4, warp_slab_bytes=64)
+            path = SpanPathWork('corridor_once', 1, 1, 0, False, False, False, False,
+                                {'lsu': 1.0}, {}, {}, {})
+            report['span_profiles_by_site'] = {'1:2': {'name': 'copy', 'path_work': path.to_dict()}}
             command = ['trace', '--kernel', 'kernel', '--cubin', str(original), '--dry-run', '--out-dir', directory]
             with (mock.patch('aiket.__main__.optimize_standalone', return_value=report),
                   mock.patch('aiket.__main__.line_info_listing', return_value=listing) as disassemble,
@@ -165,8 +169,21 @@ class LinesAndTraceTests(unittest.TestCase):
                 _run_subcommand([*command, '--marked', str(marked)])
             sites_summary = sites_output.getvalue().split('Static SASS ranges', 1)[1].split('\nSpliced', 1)[0]
             marked_summary = marked_output.getvalue().split('Static SASS ranges', 1)[1].split('\nSpliced', 1)[0]
+            for preview in (sites_output, marked_output):
+                self.assertIn('copy [1:2]: WARNING: one-pass estimate', preview.getvalue())
+                self.assertIn('branches=1, optional PCs=1', preview.getvalue())
             self.assertEqual(sites_summary, marked_summary)
             self.assertEqual(json.loads((root / 'sites.json').read_text())['warning_count'], 1)
+            for option, argument, resolver in (
+                ('--range', 'copy=kernel.cu:2-3', 'resolve_line_sites'),
+                ('--source', 'kernel.cu', 'resolve_source_marker_sites'),
+            ):
+                with (self.subTest(option=option),
+                      mock.patch(f'aiket.__main__.{resolver}', return_value=plan),
+                      mock.patch('aiket.__main__.optimize_standalone', return_value=report),
+                      redirect_stdout(StringIO()) as output):
+                    _run_subcommand([*command, option, argument])
+                    self.assertIn('copy [1:2]: WARNING: one-pass estimate', output.getvalue())
 
     def test_parse_range_and_point_specs(self) -> None:
         r1 = parse_range_spec('softmax=tiled_softmax.cu:24-31')

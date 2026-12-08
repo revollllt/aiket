@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import math
 
 from ..machine import MachineSpec
-from ..profiles import MeasuredSpan, MeasuredTransition, SpanWorkProfile, TransitionProfile
+from ..profiles import MeasuredSpan, MeasuredTransition, SpanWorkProfile, TransitionProfile, WorkBasis, combined_work_basis
 from .attribution import GapAttribution, deduplicate_collective_spans, filter_exclusive_sm_spans, hardware_work_visits
 from .placement import max_concurrent_ctas_from_spans, resolve_subcore_mapping
 from .service import (
@@ -97,6 +97,7 @@ class SmReplay:
         self.unprofiled_spans = 0
         self.memory_intervals: list[tuple[int, int, int, Mapping[str, int]]] = []
         requests: dict[str, list[ServiceRequest]] = defaultdict(list)
+        self.work_basis: dict[str, WorkBasis] = {}
         pending_issues: dict[tuple[tuple[int, int, int], int, str], MeasuredSpan] = {}
         wait_ends: dict[tuple[MeasuredSpan, str], int] = {}
         visits = hardware_work_visits(self.exclusive_spans, profiles, profiles_by_site, core_id, gap_attribution)
@@ -127,13 +128,36 @@ class SmReplay:
                 pending_issues.pop((span.cta, span.warp_in_cta, 'tensor_core'), None)
             else:
                 pass
+            if isinstance(profile, TransitionProfile):
+                for unit_name in profile.path_estimate_units or ():
+                    self.work_basis[unit_name] = 'path_estimate'
+            elif profile.path_work is not None:
+                # Check static work before projecting visits: a mandatory PC inside
+                # a loop can have zero exactly-once TMA issues.
+                path = profile.path_work
+                affected_units = (profile.unit_work.keys() | profile.collective_work.keys()
+                                  | path.optional_unit_work.keys() | path.optional_collective_work.keys()
+                                  | set(path.out_of_line_units))
+                for unit_name in affected_units & spec.units.keys():
+                    if path.work_basis(unit_name) == 'path_estimate':
+                        self.work_basis[unit_name] = 'path_estimate'
+                    else:
+                        continue
+            else:
+                pass
             for unit_name, work in profile.observed_unit_work.items():
-                if unit_name not in spec.units:
+                if unit_name not in spec.units or work <= 0:
                     continue
                 elif spec.units[unit_name].scope == 'core':
                     mode: PartitionMode = 'core'
                 else:
                     mode = 'unmapped' if sc is None else 'one_subcore'
+                if isinstance(profile, TransitionProfile):
+                    basis: WorkBasis = ('unassessed' if profile.path_estimate_units is None and
+                                        (profile.optional_instruction_count or profile.has_cycle) else 'path_accounted')
+                else:
+                    basis = profile.path_work.work_basis(unit_name) if profile.path_work else 'unassessed'
+                self.work_basis[unit_name] = combined_work_basis(self.work_basis.get(unit_name, 'path_accounted'), basis)
                 requests[unit_name].append(ServiceRequest(
                     unit_name, work, mode, sc if mode == 'one_subcore' else None,
                     span.start_ns, span.end_ns, span.start_ns, None, visit_order,
@@ -150,9 +174,13 @@ class SmReplay:
                     continue
                 else:
                     unit = spec.units[unit_name]
+                basis = profile.path_work.work_basis(unit_name) if profile.path_work else 'unassessed'
+                self.work_basis[unit_name] = combined_work_basis(self.work_basis.get(unit_name, 'path_accounted'), basis)
                 completion = profile.collective_completion.get(unit_name)
                 bound: int | None
                 if unit.execution_model != 'queued_fifo' or len(collective.members) != profile.collective_size:
+                    bound = None
+                elif basis == 'path_estimate':
                     bound = None
                 elif profile.confidence in ('exact_bb', 'predicated') or completion == 'drained':
                     bound = collective.end_ns

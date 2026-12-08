@@ -9,6 +9,7 @@ from typing import cast
 
 from .decode import Capture, collect_trace, rank_captures, summarize_captures
 from .hw.analyze import DeviceMemorySummary, TransitionCoverage
+from .hw.profiles import SpanPathWork
 from .hw.spec import MachineSpec
 
 
@@ -497,6 +498,17 @@ def format_hardware_summary(hw: Mapping[str, object]) -> list[str]:
     else:
         pass
 
+    pressure_status = hw.get('launch_elapsed_pressure_status')
+    if pressure_status is not None:
+        reasons = ', '.join(cast(list[str], hw.get('launch_elapsed_pressure_reasons', [])))
+        lines.extend(('', f'Launch elapsed pressure ({pressure_status}{", " + reasons if reasons else ""})'))
+        for unit, pressure in cast(Mapping[str, Mapping[str, object]], hw['device_unit_pressure']).items():
+            value = cast(float | None, pressure['launch_elapsed_pressure'])
+            percent = 'n/a' if value is None else f'{value:.2%}'
+            lines.append(f'  {unit}: {percent} ({pressure.get("work_basis", "unassessed")})')
+    else:
+        pass
+
     diag_phases = hw.get('phases')
     if isinstance(diag_phases, Mapping) and diag_phases:
         profiled = [
@@ -516,12 +528,22 @@ def format_hardware_summary(hw: Mapping[str, object]) -> list[str]:
                 max_tput = max(unit_tputs.values(), default=0.0)
                 raw_lat = bounds.get('critical_path_lat')
                 lat_s = f'{float(cast(int | float, raw_lat)):7.1f}' if raw_lat is not None else '  stale'
+                if bounds.get('critical_path_status') == 'withheld_path_dependent':
+                    lat_s = 'n/a'
+                else:
+                    pass
                 p50_cyc = int(cast(int, pstats.get('measured_p50_cycles', 0)))
-                resid = float(cast(int | float, pstats.get('residual_cycles', 0.0)))
+                residual = cast(float | None, pstats.get('residual_cycles', 0.0))
+                resid = 'n/a' if residual is None else f'{residual:.1f}'
                 lines.append(
                     f'{pname:<{name_w}} {str(pstats.get("confidence", "")):<18} {p50_cyc:>7} '
-                    f'{max_tput:>7.1f} {lat_s:>7} {resid:>7.1f}  {pstats.get("diagnosis", "")}'
+                    f'{max_tput:>7.1f} {lat_s:>7} {resid:>7}  {pstats.get("diagnosis", "")}'
                 )
+                if bounds.get('work_basis') == 'path_estimate':
+                    path = SpanPathWork.from_dict(cast(Mapping[str, object], pstats['path_work']))
+                    lines.append(f'  One-pass work estimate: {path.description()}')
+                else:
+                    pass
                 witness = pstats.get('dependency_witness')
                 if not isinstance(witness, Mapping) or not witness['limiting_edges']:
                     continue
