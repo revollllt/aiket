@@ -291,9 +291,13 @@ class SpanWorkProfile:
             return {tier: count - conditional if tier == 'smem' else count
                     for tier, count in self.memory_bytes.items()}
 
+    @cached_property
+    def has_tid_single_lane_tma(self) -> bool:
+        return any(op.guard_status == 'tid_single_lane' for op in self.tma_ops)
+
     def observed_memory_bytes_for_warp(self, warp_in_cta: int, *, block_is_1d: bool = True) -> Mapping[str, int]:
         """Resolve per-warp memory bytes, supporting proven TID-mask single-lane TMA guards."""
-        if not any(op.guard_status == 'tid_single_lane' for op in self.tma_ops):
+        if not self.has_tid_single_lane_tma:
             return self.observed_memory_bytes
         else:
             excluded = 0
@@ -422,7 +426,13 @@ class TransitionProfile:
         return {unit: self.unit_work.get(unit, 0.0) + self.predicated_unit_work.get(unit, 0.0)
                 for unit in self.unit_work.keys() | self.predicated_unit_work.keys()}
 
+    @cached_property
+    def has_local_smem_tma(self) -> bool:
+        return any(op.projects_local_smem for op in self.tma_ops)
+
     def observed_memory_bytes_for_warp(self, warp_in_cta: int, *, block_is_1d: bool = True) -> Mapping[str, int]:
+        if not self.has_local_smem_tma:
+            return self.memory_bytes
         count = sum(op.observed_bytes_for_warp(warp_in_cta, block_is_1d=block_is_1d) or 0
                     for op in self.tma_ops if op.projects_local_smem)
         if not count:
@@ -465,7 +475,7 @@ class MeasuredTransition:
     entry_hw_warp_id: int | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MeasuredSpan:
     """Normalized real-hardware execution span on one physical core."""
 

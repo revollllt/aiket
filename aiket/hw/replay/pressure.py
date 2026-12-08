@@ -3,19 +3,103 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import cached_property
 import math
+from operator import attrgetter, itemgetter
+from types import MappingProxyType
 
 from ..machine import MachineSpec
 from ..profiles import MeasuredSpan, MeasuredTransition, SpanWorkProfile, TransitionProfile, WorkBasis, combined_work_basis
 from .attribution import GapAttribution, deduplicate_collective_spans, filter_exclusive_sm_spans, hardware_work_visits
-from .placement import max_concurrent_ctas_from_spans, resolve_subcore_mapping
+from .placement import peak_cta_concurrency
 from .service import (
-    FifoServicePolicy, PartitionMode, ServicePlan, ServicePolicy, ServiceRequest, SpanDemandPolicy,
+    FifoServicePolicy, PartitionMode, ServicePlan, ServiceRequest, SpanDemandPolicy,
     fifo_peak_queue_depths,
 )
 
 IMBALANCE_EXPAND_THRESHOLD = 1.15
+
+# start_ns, end_ns, work, partition (None: core/unmapped, -1: all), visit_order
+Demand = tuple[int, int, float, int | None, int]
+MemoryInterval = tuple[int, int, int, Mapping[str, int]]
+
+
+@dataclass(slots=True)
+class ProfileDispatch:
+    is_span: bool
+    collective_units: tuple[str, ...]
+    drained_units: tuple[str, ...]
+    has_transition_collective: bool
+    path_estimate_units: tuple[str, ...]
+    unit_entries: tuple[tuple[str, float, bool, bool, WorkBasis], ...]
+    static_memory: Mapping[str, int] | None
+    first_start: int
+    first_order: int
+    memory_by_warp: dict[int, Mapping[str, int]] = field(default_factory=dict)
+
+    @classmethod
+    def compile(
+        cls, profile: SpanWorkProfile | TransitionProfile, spec: MachineSpec, block_is_1d: bool,
+        first_start: int, first_order: int,
+    ) -> ProfileDispatch:
+        """Resolve static unit routing and warp-independent memory once for this profile."""
+        if isinstance(profile, SpanWorkProfile):
+            is_span = True
+            collective_units = tuple(profile.collective_work)
+            drained_units = tuple(unit for unit, completion in profile.collective_completion.items()
+                                  if completion == 'drained' and unit not in profile.collective_work)
+            has_transition_collective = False
+            path = profile.path_work
+            if path is None:
+                path_estimate_units = ()
+            else:
+                # Exactly-once projection may eliminate TMA work in a loop.
+                affected_units = (profile.unit_work.keys() | profile.collective_work.keys()
+                                  | path.optional_unit_work.keys() | path.optional_collective_work.keys()
+                                  | set(path.out_of_line_units))
+                path_estimate_units = tuple(unit for unit in affected_units & spec.units.keys()
+                                            if path.work_basis(unit) == 'path_estimate')
+            has_tma_projection = profile.has_tid_single_lane_tma
+            default_basis: WorkBasis = 'unassessed'
+        else:
+            is_span, collective_units, drained_units = False, (), ()
+            has_transition_collective = bool(profile.collective_pcs)
+            path = None
+            path_estimate_units = profile.path_estimate_units or ()
+            has_tma_projection = profile.has_local_smem_tma
+            default_basis = ('unassessed' if profile.path_estimate_units is None
+                             and (profile.optional_instruction_count or profile.has_cycle)
+                             else 'path_accounted')
+        warp_dependent = has_tma_projection and any(
+            op.projects_local_smem and op.path_required and op.guard_status == 'tid_single_lane'
+            and op.tid_mask_match is not None and op.tid_mask_match[0] & ~0x1f
+            and (block_is_1d or op.tid_mask_match[0] <= 0x1f)
+            for op in profile.tma_ops
+        )
+        static_memory = (None if warp_dependent else
+                         MappingProxyType(dict(profile.observed_memory_bytes_for_warp(0, block_is_1d=block_is_1d))))
+        entries: list[tuple[str, float, bool, bool, WorkBasis]] = []
+        for unit_name, work in profile.observed_unit_work.items():
+            if unit_name not in spec.units or work <= 0:
+                continue
+            else:
+                unit = spec.units[unit_name]
+            is_fifo = unit.execution_model == 'queued_fifo'
+            basis = path.work_basis(unit_name) if path is not None else default_basis
+            entries.append((unit_name, work, unit.scope == 'core', is_fifo, basis))
+        return cls(
+            is_span, collective_units, drained_units, has_transition_collective,
+            path_estimate_units, tuple(entries), static_memory, first_start, first_order,
+        )
+
+
+def chronological_demands(demands: list[Demand], visit_count: int) -> list[Demand]:
+    """Restore request order, with stable chronological visits before collective demand."""
+    end = len(demands)
+    while end and demands[end - 1][4] >= visit_count:
+        end -= 1
+    return sorted(demands[:end], key=itemgetter(0)) + demands[end:]
 
 
 @dataclass(frozen=True)
@@ -64,22 +148,51 @@ class SmReplay:
         self.cta_filtered = cta_filtered
         gap_visits = gap_attribution.by_sm.get(core_id, ()) if gap_attribution is not None else ()
         self.timed = (*spans, *gap_visits)
-        self.start_ns = min((s.start_ns for s in self.timed), default=0)
-        self.end_ns = max((s.end_ns for s in self.timed), default=0)
+        self.start_ns = self.timed[0].start_ns if self.timed else 0
+        self.end_ns = self.timed[0].end_ns if self.timed else 0
+        envelopes: dict[tuple[int, int, int], tuple[int, int]] = {}
+        warp_slots: dict[tuple[tuple[int, int, int], int], int | None] = {}
+        has_hw_slots = bool(self.timed)
+        for span in self.timed:
+            start, end, cta = span.start_ns, span.end_ns, span.cta
+            if start < self.start_ns:
+                self.start_ns = start
+            else:
+                pass
+            if end > self.end_ns:
+                self.end_ns = end
+            else:
+                pass
+            envelope = envelopes.get(cta)
+            if envelope is None:
+                envelopes[cta] = (start, end)
+            elif start < envelope[0] or end > envelope[1]:
+                envelopes[cta] = (min(start, envelope[0]), max(end, envelope[1]))
+            else:
+                pass
+            slot = span.entry_hw_warp_id
+            warp_slots[cta, span.warp_in_cta] = slot
+            has_hw_slots &= slot is not None
         self.window_ns = max(1, self.end_ns - self.start_ns) if self.timed else 0
         self.window_cycles = max(1.0, self.window_ns * clock_mhz / 1000.0) if self.timed else 0.0
-        concurrency = max_concurrent_ctas_from_spans(self.timed)
-        self.max_concurrent_ctas = max(concurrency, unfiltered_max_concurrent_ctas or 0)
-        self.mapping_mode, subcore_map = (
-            resolve_subcore_mapping(self.timed, spec, self.max_concurrent_ctas) if self.timed else ('empty', None)
-        )
-        unique_warps = {(s.cta, s.warp_in_cta) for s in self.timed}
-        self.active_warps = len(unique_warps)
-        self.active_ctas = len({cta for cta, _ in unique_warps})
+        self.max_concurrent_ctas = max(peak_cta_concurrency(envelopes), unfiltered_max_concurrent_ctas or 0)
+        self.active_warps = len(warp_slots)
+        self.active_ctas = len(envelopes)
+        subcore_map: dict[tuple[tuple[int, int, int], int], int] | None
+        if not self.timed:
+            self.mapping_mode, subcore_map = 'empty', None
+        elif has_hw_slots and spec.subcore_slot_rule == 'mod4':
+            self.mapping_mode = 'verified_hw_slot'
+            subcore_map = {key: slot % spec.subcore_count for key, slot in warp_slots.items() if slot is not None}
+        elif self.max_concurrent_ctas <= 1:
+            self.mapping_mode = 'assumed_mod4_single_cta'
+            subcore_map = {key: key[1] % spec.subcore_count for key in warp_slots}
+        else:
+            self.mapping_mode, subcore_map = 'unmapped_multi_cta', None
         if subcore_map is not None:
             subcore_warps = [0] * spec.subcore_count
-            for key in unique_warps:
-                subcore_warps[subcore_map[key]] += 1
+            for subcore in subcore_map.values():
+                subcore_warps[subcore] += 1
             self.subcore_warps: tuple[int, ...] | None = tuple(subcore_warps)
         else:
             self.subcore_warps = None
@@ -95,79 +208,99 @@ class SmReplay:
             self.exclusive_spans, profiles, profiles_by_site=profiles_by_site,
         )
         self.unprofiled_spans = 0
-        self.memory_intervals: list[tuple[int, int, int, Mapping[str, int]]] = []
+        self.memory_in_visit_order: list[MemoryInterval] = []
+        self.synchronous_demands: dict[str, list[Demand]] = defaultdict(list)
+        self.visit_count = len(self.exclusive_spans) + len(gap_visits)
         requests: dict[str, list[ServiceRequest]] = defaultdict(list)
         self.work_basis: dict[str, WorkBasis] = {}
-        pending_issues: dict[tuple[tuple[int, int, int], int, str], MeasuredSpan] = {}
-        wait_ends: dict[tuple[MeasuredSpan, str], int] = {}
+        dispatch_by_profile: dict[int, ProfileDispatch] = {}
+        wait_visits: list[tuple[MeasuredSpan | MeasuredTransition, ProfileDispatch]] = []
+        exact_limit = 1 << 53
+        max_exact_work: dict[str, int] = defaultdict(int)
         visits = hardware_work_visits(self.exclusive_spans, profiles, profiles_by_site, core_id, gap_attribution)
-        ordered_visits = sorted(enumerate(visits), key=lambda item: item[1][0].start_ns)
-        for visit_order, (span, profile) in ordered_visits:
+        for visit_order, (span, profile) in enumerate(visits):
             if profile is None:
                 self.unprofiled_spans += 1
                 continue
             else:
-                sc = subcore_map[span.cta, span.warp_in_cta] if subcore_map is not None else None
-            # Match in each warp's program order. A new issue supersedes the previous
-            # one even if other warps of the same WG have yet to reach its marker.
-            if isinstance(profile, SpanWorkProfile) and isinstance(span, MeasuredSpan):
-                for unit_name in profile.collective_work:
-                    pending_issues[span.cta, span.warp_in_cta, unit_name] = span
-                for unit_name, completion in profile.collective_completion.items():
-                    if completion != 'drained' or unit_name in profile.collective_work:
+                start, end = span.start_ns, span.end_ns
+            dispatch = dispatch_by_profile.get(id(profile))
+            if dispatch is None:
+                dispatch = dispatch_by_profile[id(profile)] = ProfileDispatch.compile(
+                    profile, spec, block_is_1d, start, visit_order,
+                )
+                for unit_name, work, _, is_fifo, _ in dispatch.unit_entries:
+                    if is_fifo:
                         continue
                     else:
-                        key = (span.cta, span.warp_in_cta, unit_name)
+                        bound = int(work) if work <= exact_limit and work % 1 == 0 else exact_limit + 1
+                        max_exact_work[unit_name] = max(max_exact_work[unit_name], bound)
+            elif start < dispatch.first_start:
+                dispatch.first_start, dispatch.first_order = start, visit_order
+            else:
+                pass
+            if dispatch.collective_units or dispatch.drained_units or dispatch.has_transition_collective:
+                wait_visits.append((span, dispatch))
+            else:
+                pass
+            sc = subcore_map[span.cta, span.warp_in_cta] if subcore_map is not None else None
+            for unit_name, work, is_core, is_fifo, _ in dispatch.unit_entries:
+                subcore = None if is_core else sc
+                if is_fifo:
+                    mode: PartitionMode = 'core' if is_core else 'unmapped' if subcore is None else 'one_subcore'
+                    requests[unit_name].append(ServiceRequest(
+                        unit_name, work, mode, subcore, start, end, start, None, visit_order,
+                    ))
+                else:
+                    self.synchronous_demands[unit_name].append((start, end, work, subcore, visit_order))
+            memory = dispatch.static_memory
+            if memory is None:
+                warp = span.warp_in_cta
+                memory = dispatch.memory_by_warp.get(warp)
+                if memory is None:
+                    memory = dispatch.memory_by_warp[warp] = MappingProxyType(dict(
+                        profile.observed_memory_bytes_for_warp(warp, block_is_1d=block_is_1d),
+                    ))
+                else:
+                    pass
+            else:
+                pass
+            if memory:
+                self.memory_in_visit_order.append((visit_order, start, end, memory))
+            else:
+                continue
+
+        # The basis reduction is order-independent. First visits retain the public key order.
+        for dispatch in sorted(dispatch_by_profile.values(), key=attrgetter('first_start', 'first_order')):
+            for unit_name in dispatch.path_estimate_units:
+                self.work_basis[unit_name] = 'path_estimate'
+            for unit_name, _, _, _, basis in dispatch.unit_entries:
+                self.work_basis[unit_name] = combined_work_basis(self.work_basis.get(unit_name, 'path_accounted'), basis)
+
+        pending_issues: dict[tuple[tuple[int, int, int], int, str], MeasuredSpan] = {}
+        wait_ends: dict[tuple[MeasuredSpan, str], int] = {}
+        wait_visits.sort(key=lambda visit: visit[0].start_ns)
+        for span, dispatch in wait_visits:
+            # A new issue supersedes the previous one before other WG members reach it.
+            if dispatch.is_span and isinstance(span, MeasuredSpan):
+                for unit_name in dispatch.collective_units:
+                    pending_issues[span.cta, span.warp_in_cta, unit_name] = span
+                for unit_name in dispatch.drained_units:
+                    key = (span.cta, span.warp_in_cta, unit_name)
                     issue = pending_issues.get(key)
                     if issue is None or issue.end_ns > span.start_ns:
                         continue
                     else:
                         wait_ends[issue, unit_name] = span.end_ns
                         del pending_issues[key]
-            elif isinstance(profile, TransitionProfile) and profile.collective_pcs:
+            elif dispatch.has_transition_collective:
                 pending_issues.pop((span.cta, span.warp_in_cta, 'tensor_core'), None)
             else:
                 pass
-            if isinstance(profile, TransitionProfile):
-                for unit_name in profile.path_estimate_units or ():
-                    self.work_basis[unit_name] = 'path_estimate'
-            elif profile.path_work is not None:
-                # Check static work before projecting visits: a mandatory PC inside
-                # a loop can have zero exactly-once TMA issues.
-                path = profile.path_work
-                affected_units = (profile.unit_work.keys() | profile.collective_work.keys()
-                                  | path.optional_unit_work.keys() | path.optional_collective_work.keys()
-                                  | set(path.out_of_line_units))
-                for unit_name in affected_units & spec.units.keys():
-                    if path.work_basis(unit_name) == 'path_estimate':
-                        self.work_basis[unit_name] = 'path_estimate'
-                    else:
-                        continue
-            else:
-                pass
-            for unit_name, work in profile.observed_unit_work.items():
-                if unit_name not in spec.units or work <= 0:
-                    continue
-                elif spec.units[unit_name].scope == 'core':
-                    mode: PartitionMode = 'core'
-                else:
-                    mode = 'unmapped' if sc is None else 'one_subcore'
-                if isinstance(profile, TransitionProfile):
-                    basis: WorkBasis = ('unassessed' if profile.path_estimate_units is None and
-                                        (profile.optional_instruction_count or profile.has_cycle) else 'path_accounted')
-                else:
-                    basis = profile.path_work.work_basis(unit_name) if profile.path_work else 'unassessed'
-                self.work_basis[unit_name] = combined_work_basis(self.work_basis.get(unit_name, 'path_accounted'), basis)
-                requests[unit_name].append(ServiceRequest(
-                    unit_name, work, mode, sc if mode == 'one_subcore' else None,
-                    span.start_ns, span.end_ns, span.start_ns, None, visit_order,
-                ))
-            memory = profile.observed_memory_bytes_for_warp(span.warp_in_cta, block_is_1d=block_is_1d)
-            if not memory:
-                continue
-            self.memory_intervals.append((visit_order, span.start_ns, span.end_ns, memory))
+        for unit_requests in requests.values():
+            unit_requests.sort(key=attrgetter('start_ns'))
 
-        for visit_order, collective in enumerate(self.collectives, start=len(ordered_visits)):
+        for visit_order, collective in enumerate(self.collectives, start=self.visit_count):
             profile = collective.profile
             for unit_name, work in profile.collective_work.items():
                 if unit_name not in spec.units:
@@ -188,18 +321,84 @@ class SmReplay:
                     bound = max(wait_ends[m, unit_name] for m in collective.members)
                 else:
                     bound = None
-                requests[unit_name].append(ServiceRequest(
-                    unit_name, work, 'all_subcores' if unit.scope == 'subcore' else 'core', None,
-                    collective.start_ns, collective.end_ns, collective.ready_ns, bound, visit_order,
-                ))
-        self.plans: dict[str, ServicePlan] = {}
-        for name, unit in spec.units.items():
-            policy: ServicePolicy = FifoServicePolicy() if unit.execution_model == 'queued_fifo' else SpanDemandPolicy()
-            self.plans[name] = policy.plan(requests[name], spec, self.start_ns, clock_mhz)
+                if unit.execution_model == 'queued_fifo':
+                    requests[unit_name].append(ServiceRequest(
+                        unit_name, work, 'all_subcores' if unit.scope == 'subcore' else 'core', None,
+                        collective.start_ns, collective.end_ns, collective.ready_ns, bound, visit_order,
+                    ))
+                else:
+                    partition = -1 if unit.scope == 'subcore' else None
+                    self.synchronous_demands[unit_name].append((collective.start_ns, collective.end_ns, work, partition, visit_order))
+                    share = work / spec.subcore_count if partition == -1 else work
+                    bound = (int(work) if 0 <= work <= exact_limit and work % 1 == 0 and share % 1 == 0
+                             else exact_limit + 1)
+                    max_exact_work[unit_name] = max(max_exact_work[unit_name], bound)
 
-        # Retain unrounded demand for both SM and device capacity accounting.
-        self.unit_work = {name: sum((request.work for request in plan.requests), 0.0)
-                          for name, plan in self.plans.items()}
+        self.fifo_plans: dict[str, ServicePlan] = {}
+        self.unit_work: dict[str, float] = {}
+        self.subcore_work: dict[str, list[float]] = {}
+        for name, unit in spec.units.items():
+            subcore_work = self.subcore_work[name] = [0.0] * spec.subcore_count
+            if unit.execution_model == 'queued_fifo':
+                plan = self.fifo_plans[name] = FifoServicePolicy().plan(requests[name], spec, self.start_ns, clock_mhz)
+                self.unit_work[name] = sum((request.work for request in plan.requests), 0.0)
+                for request in plan.requests:
+                    if request.partition_mode == 'all_subcores':
+                        share = request.work / spec.subcore_count
+                        for idx in range(spec.subcore_count):
+                            subcore_work[idx] += share
+                    elif request.subcore is not None:
+                        subcore_work[request.subcore] += request.work
+                    else:
+                        continue
+            else:
+                demands = self.synchronous_demands[name]
+                # Integral contributions whose sum fits in a float are exact in either order.
+                # Fractional or larger work retains the old chronological addition order.
+                if len(demands) * max_exact_work[name] > exact_limit:
+                    demands = chronological_demands(demands, self.visit_count)
+                else:
+                    pass
+                self.unit_work[name] = sum((demand[2] for demand in demands), 0.0)
+                if unit.scope == 'subcore':
+                    for _, _, work, subcore, _ in demands:
+                        if subcore == -1:
+                            share = work / spec.subcore_count
+                            for idx in range(spec.subcore_count):
+                                subcore_work[idx] += share
+                        elif subcore is not None:
+                            subcore_work[subcore] += work
+                        else:
+                            continue
+                else:
+                    continue
+
+    @cached_property
+    def plans(self) -> dict[str, ServicePlan]:
+        """Expose synchronous requests in original order only when requested."""
+        plans: dict[str, ServicePlan] = {}
+        for name, unit in self.spec.units.items():
+            if unit.execution_model == 'queued_fifo':
+                plans[name] = self.fifo_plans[name]
+            else:
+                requests: list[ServiceRequest] = []
+                for start, end, work, subcore, order in chronological_demands(self.synchronous_demands[name], self.visit_count):
+                    ready = self.collectives[order - self.visit_count].ready_ns if order >= self.visit_count else start
+                    if subcore == -1:
+                        mode: PartitionMode = 'all_subcores'
+                        subcore = None
+                    elif subcore is not None:
+                        mode = 'one_subcore'
+                    else:
+                        mode = 'core' if unit.scope == 'core' else 'unmapped'
+                    requests.append(ServiceRequest(name, work, mode, subcore, start, end, ready, None, order))
+                plans[name] = SpanDemandPolicy().plan(requests, self.spec, self.start_ns, self.clock_mhz)
+        return plans
+
+    @cached_property
+    def memory_intervals(self) -> list[MemoryInterval]:
+        """Return the chronological memory intervals used by the summary."""
+        return sorted(self.memory_in_visit_order, key=itemgetter(1))
 
     def summary(self) -> dict[str, object]:
         """Report demand, placement evidence, and FIFO diagnostics over the measured window."""
@@ -232,19 +431,9 @@ class SmReplay:
             return dict(result, units={}, memory_tiers={})
         else:
             units_out: dict[str, dict[str, object]] = {}
-        for unit_name, plan in self.plans.items():
-            unit = spec.units[unit_name]
+        for unit_name, unit in spec.units.items():
             total_w = self.unit_work[unit_name]
-            subcore_work = [0.0] * spec.subcore_count
-            for request in plan.requests:
-                if request.partition_mode == 'all_subcores':
-                    share = request.work / spec.subcore_count
-                    for idx in range(spec.subcore_count):
-                        subcore_work[idx] += share
-                elif request.subcore is not None:
-                    subcore_work[request.subcore] += request.work
-                else:
-                    continue
+            subcore_work = self.subcore_work[unit_name]
             if total_w <= 0.0:
                 continue
             if unit.scope == 'subcore':
@@ -286,7 +475,8 @@ class SmReplay:
                     'service_cycles': round(service_cyc, 2),
                     'pressure': round(service_cyc / window_cycles, 4),
                 }
-            queue_summary = plan.queue_summary(self.start_ns, self.window_ns)
+            plan = self.fifo_plans.get(unit_name)
+            queue_summary = plan.queue_summary(self.start_ns, self.window_ns) if plan is not None else None
             if queue_summary is not None:
                 entry_out['queue_summary'] = queue_summary
             else:
@@ -356,24 +546,6 @@ class SmReplay:
         sm_unit_acc: dict[str, list[float]] = {name: [0.0] * num_buckets for name in spec.units}
         mem_acc: dict[str, list[float]] = {name: [0.0] * num_buckets for name in spec.memory_tiers}
 
-        def distribute_range(start_ns: int, end_ns: int) -> list[tuple[int, float]]:
-            span_dur = end_ns - start_ns
-            if span_dur <= 0:
-                idx = min(num_buckets - 1, max(0, (start_ns - min_ts) // resolved_bucket))
-                return [(idx, 1.0)]
-            else:
-                b0 = min(num_buckets - 1, max(0, (start_ns - min_ts) // resolved_bucket))
-                b1 = min(num_buckets - 1, max(0, (end_ns - 1 - min_ts) // resolved_bucket))
-                out: list[tuple[int, float]] = []
-                for b in range(b0, b1 + 1):
-                    lo = max(start_ns, bucket_starts[b])
-                    hi = min(end_ns, min(max_ts, bucket_starts[b] + resolved_bucket))
-                    if hi > lo:
-                        out.append((b, (hi - lo) / float(span_dur)))
-                    else:
-                        continue
-                return out
-
         def accumulate_rel_interval(target: list[float], rel_start: float, rel_end: float) -> None:
             if rel_end <= 0.0 or rel_start >= float(total_ns) or rel_end <= rel_start:
                 return
@@ -390,29 +562,66 @@ class SmReplay:
                     else:
                         continue
 
-        for unit_name, plan in self.plans.items():
-            if spec.units[unit_name].execution_model == 'queued_fifo':
-                continue
-            for request in sorted(plan.requests, key=lambda r: r.visit_order):
-                for b, frac in distribute_range(request.start_ns, request.end_ns):
-                    work = request.work * frac
-                    sm_unit_acc[unit_name][b] += work
-                    if request.partition_mode == 'all_subcores':
-                        share = work / spec.subcore_count
-                        for partition in subcore_acc[unit_name]:
+        last_bucket = num_buckets - 1
+        bucket_ends = [min(max_ts, start + resolved_bucket) for start in bucket_starts]
+        for unit_name, demands in self.synchronous_demands.items():
+            acc = sm_unit_acc[unit_name]
+            partitions = subcore_acc.get(unit_name, [])
+            one_partition = tuple((partition,) for partition in partitions)
+            for start, end, work, subcore, _ in demands:
+                if subcore is None:
+                    targets: Sequence[list[float]] = ()
+                elif subcore == -1:
+                    targets = partitions
+                else:
+                    targets = one_partition[subcore]
+                b0 = (start - min_ts) // resolved_bucket
+                b1 = (end - 1 - min_ts) // resolved_bucket
+                if end <= start or b0 == b1 <= last_bucket:
+                    b = min(last_bucket, b0)
+                    work = float(work)
+                    acc[b] += work
+                    share = work / spec.subcore_count if subcore == -1 else work
+                    for partition in targets:
+                        partition[b] += share
+                else:
+                    span_dur = float(end - start)
+                    for b in range(min(last_bucket, b0), min(last_bucket, b1) + 1):
+                        lo, hi = max(start, bucket_starts[b]), min(end, bucket_ends[b])
+                        if hi <= lo:
+                            continue
+                        else:
+                            bucket_work = work * ((hi - lo) / span_dur)
+                        acc[b] += bucket_work
+                        share = bucket_work / spec.subcore_count if subcore == -1 else bucket_work
+                        for partition in targets:
                             partition[b] += share
-                    elif request.subcore is not None:
-                        subcore_acc[unit_name][request.subcore][b] += work
+
+        for _, start, end, memory in self.memory_in_visit_order:
+            b0 = (start - min_ts) // resolved_bucket
+            b1 = (end - 1 - min_ts) // resolved_bucket
+            if end <= start or b0 == b1 <= last_bucket:
+                b = min(last_bucket, b0)
+                for name, nbytes in memory.items():
+                    tier_acc = mem_acc.get(name)
+                    if tier_acc is not None:
+                        tier_acc[b] += nbytes
                     else:
                         continue
-        for _, start, end, memory in sorted(self.memory_intervals, key=lambda interval: interval[0]):
-            weights = distribute_range(start, end)
-            for name, nbytes in memory.items():
-                if name not in mem_acc:
-                    continue
-                else:
-                    for b, frac in weights:
-                        mem_acc[name][b] += nbytes * frac
+            else:
+                span_dur = float(end - start)
+                for b in range(min(last_bucket, b0), min(last_bucket, b1) + 1):
+                    lo, hi = max(start, bucket_starts[b]), min(end, bucket_ends[b])
+                    if hi <= lo:
+                        continue
+                    else:
+                        fraction = (hi - lo) / span_dur
+                    for name, nbytes in memory.items():
+                        tier_acc = mem_acc.get(name)
+                        if tier_acc is not None:
+                            tier_acc[b] += nbytes * fraction
+                        else:
+                            continue
 
         timestamps = tuple(bucket_starts)
         avg_pct: dict[str, tuple[int, ...]] = {}
@@ -424,7 +633,7 @@ class SmReplay:
         for unit_name in subcore_units:
             unit = spec.units[unit_name]
             if unit.execution_model == 'queued_fifo':
-                scheduled = self.plans[unit_name].scheduled
+                scheduled = self.fifo_plans[unit_name].scheduled
                 if not scheduled:
                     continue
                 active_ns = [[0.0] * num_buckets for _ in range(spec.subcore_count)]

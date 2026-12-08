@@ -33,6 +33,7 @@ from aiket.hw import (
     MemoryTier,
     SpanWorkProfile,
     analyze_hardware_trace,
+    compute_wg_phase_skew,
     load_machine_spec,
     profile_site_pairs,
     profile_site_ranges,
@@ -41,7 +42,7 @@ from aiket.hw import (
 )
 from aiket.hw.analyze import (CtaWindow, DeviceMemorySummary, resolve_cluster, summarize_clusters, compute_device_memory_series, compute_sm_pressure_series, deduplicate_collective_spans,
                               diagnose_phases, summarize_launch_tma_memory)
-from aiket.hw.replay import FifoServicePolicy, QueuedJobResult, ServicePolicy, ServiceRequest, SmReplay, SpanDemandPolicy
+from aiket.hw.replay import FifoServicePolicy, GapAttribution, QueuedJobResult, ServicePolicy, ServiceRequest, SmReplay, SpanDemandPolicy
 from aiket.hw.replay.diagnostics import (VisitDynamics, WarpLifetime, summarize_clock_coverage,
                                         summarize_launch_tail, summarize_visit_dynamics)
 from aiket.hw.sm90_work import TmaKernelAnalysis, classify_sm90_instruction, direct_transition_regions
@@ -2254,6 +2255,9 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
             self.assertEqual(replay.series(bucket_ns=100).subcore_avg_pct['tensor_core'], (100, 100, 0))
             self.assertEqual(replay.summary(), summary)
             self.assertEqual(fifo.call_count, sum(u.execution_model == 'queued_fifo' for u in spec.units.values()))
+            synchronous.assert_not_called()
+            plans = replay.plans
+            self.assertIs(replay.plans, plans)
             self.assertEqual(fifo.call_count + synchronous.call_count, len(spec.units))
         self.assertEqual(summary, summarize_sm_pressure(0, spans, profiles, spec, clock_mhz=1000.0))
         self.assertEqual(series, compute_sm_pressure_series(0, spans, profiles, spec, clock_mhz=1000.0, bucket_ns=50))
@@ -2275,6 +2279,106 @@ class Fa3SmspAnalyzerAndPftraceTests(unittest.TestCase):
         for instance in (replay, unmapped):
             self.assertEqual({(r.partition_mode, r.subcore) for r in instance.plans['tensor_core'].requests},
                              {('all_subcores', None)})
+
+    def test_replay_projects_gap_and_guarded_tma_demand_in_visit_order(self) -> None:
+        op = TmaOpRecord(4, 'load', 'UTMALDG.4D', 64, 'override', 'P0', 'tid_single_lane', 'read',
+                         tid_mask_match=(0x3f, 32))
+        load = SpanWorkProfile('load', 0, 16, 'exact_bb', 1, {'tma': 1.0, 'vec.alu': 4.0}, {}, 1,
+                               {'smem': 64}, 1, 1, {}, {}, tma_ops=(op,))
+        issue = SpanWorkProfile('issue', 16, 32, 'exact_bb', 1, {}, {'tensor_core': 4096.0}, 4, {}, 1, 1, {}, {})
+        gap = TransitionProfile('2:3', 1, 1, False, {'vec.alu': 3.5}, {'vec.alu': 0.5}, {'l2': 20}, (op,), ())
+        cta = (0, 0, 0)
+        spans = [MeasuredSpan(0, cta, warp, load.name, start, end, end - start, 0)
+                 for warp, start, end in ((0, 12, 28), (1, 8, 8), (0, 0, 4))]
+        spans.extend(MeasuredSpan(0, cta, warp, issue.name, 30, 45, 15, 0) for warp in range(4))
+        visits = [MeasuredTransition(0, cta, 1, gap.key, 4, 14, 10)]
+        profiles = {p.name: p for p in (load, issue)}
+        gaps = GapAttribution.prepare({0: spans}, profiles, {}, visits, {gap.key: gap})
+        replay = SmReplay(0, spans, profiles, DEFAULT_SM90_SPEC, clock_mhz=1000.0, gap_attribution=gaps)
+
+        summary = replay.summary()
+        series = replay.series(bucket_ns=10)
+        units = cast(dict[str, dict[str, object]], summary['units'])
+        tiers = cast(dict[str, dict[str, object]], summary['memory_tiers'])
+        self.assertEqual(units['vec.alu']['subcore_service_cycles'], [16.0, 16.0, 0.0, 0.0])
+        self.assertEqual(tiers['smem']['static_bytes'], 128)
+        self.assertEqual(tiers['l2']['static_bytes'], 20)
+        self.assertEqual(series.timestamps_ns, (0, 10, 20, 30, 40))
+        self.assertEqual(series.subcore_avg_pct, {'tensor_core': (0, 0, 0, 10, 0), 'vec.alu': (52, 18, 10, 0, 0)})
+        self.assertEqual(series.shared_metrics, {
+            'tensor_core_queue_depth': ('ops', (0, 0, 0, 1, 0)), 'tma_issues': ('count', (2, 0, 1, 0, 0)),
+            'smem_bw': ('B/cyc', (10, 3, 0, 0, 0)), 'l2_bw': ('B/cyc', (1, 1, 0, 0, 0)),
+        })
+        self.assertEqual(replay.plans['vec.alu'].requests, (
+            ServiceRequest('vec.alu', 4.0, 'one_subcore', 0, 0, 4, 0, None, 1),
+            ServiceRequest('vec.alu', 4.0, 'one_subcore', 1, 4, 14, 4, None, 0),
+            ServiceRequest('vec.alu', 4.0, 'one_subcore', 1, 8, 8, 8, None, 4),
+            ServiceRequest('vec.alu', 4.0, 'one_subcore', 0, 12, 28, 12, None, 2),
+        ))
+        self.assertEqual(replay.plans['tensor_core'].requests, (
+            ServiceRequest('tensor_core', 4096.0, 'all_subcores', None, 30, 45, 30, 45, 8),
+        ))
+        self.assertEqual(replay.memory_intervals, [
+            (1, 0, 4, {'smem': 0}), (0, 4, 14, {'l2': 20, 'smem': 64}),
+            (4, 8, 8, {'smem': 64}), (2, 12, 28, {'smem': 0}),
+        ])
+        guarded_memory = replay.memory_intervals[0][3]
+        self.assertIs(guarded_memory, replay.memory_intervals[3][3])
+        with self.assertRaises(TypeError):
+            cast(MutableMapping[str, int], guarded_memory)['smem'] = 128
+        self.assertEqual(replay.summary(), summary)
+        self.assertEqual(replay.series(bucket_ns=10), series)
+
+    def test_replay_static_memory_is_a_read_only_snapshot(self) -> None:
+        memory = {'smem': 32}
+        profile = SpanWorkProfile('load', 0, 16, 'exact_bb', 1, {}, {}, 1, memory, 1, 1, {}, {})
+        spans = [MeasuredSpan(0, (0, 0, 0), warp, profile.name, 0, 10, 10, 0) for warp in range(2)]
+        replay = SmReplay(0, spans, {profile.name: profile}, DEFAULT_SM90_SPEC, clock_mhz=1000.0)
+        cached = replay.memory_intervals[0][3]
+        self.assertIs(cached, replay.memory_intervals[1][3])
+        with self.assertRaises(TypeError):
+            cast(MutableMapping[str, int], cached)['smem'] = 128
+        memory['smem'] = 64
+        self.assertEqual(cached['smem'], 32)
+
+    def test_single_bucket_collective_converts_integer_work_before_partitioning(self) -> None:
+        work = 2**53 + 1
+        # Dividing the original integer rounds upward and crosses 0.5% pressure.
+        rate = 200.0 * ((work * 1.0) / 3)
+        units = dict(DEFAULT_SM90_SPEC.units)
+        units['vec.alu'] = replace(units['vec.alu'], rate_per_cycle=rate)
+        spec = replace(DEFAULT_SM90_SPEC, subcore_count=3, units=units)
+        profile = SpanWorkProfile('group', 0, 16, 'exact_bb', 1, {}, {'vec.alu': work}, 3, {}, 1, 1, {}, {})
+        spans = [MeasuredSpan(0, (0, 0, 0), warp, profile.name, 0, 1, 1, 0) for warp in range(3)]
+        replay = SmReplay(0, spans, {profile.name: profile}, spec, clock_mhz=1000.0)
+        self.assertEqual(replay.series(bucket_ns=1).subcore_per_partition_pct['vec.alu'], ((0,), (0,), (0,)))
+
+    def test_replay_keeps_chronological_float_addition_for_subcore_totals(self) -> None:
+        large = SpanWorkProfile('large', 0, 16, 'exact_bb', 1, {'vec.alu': float(2**53)}, {}, 1, {}, 1, 1, {}, {})
+        cta = (0, 0, 0)
+        # Gaps lead attribution order, but the large span precedes both small
+        # contributions chronologically. The partition's sequential sum loses both.
+        spans = [MeasuredSpan(0, cta, 0, large.name, 0, 2, 2, 0)]
+        gap = TransitionProfile('2:3', 1, 0, False, {'vec.alu': 1.0}, {}, {}, (), ())
+        profiles = {large.name: large}
+        visits = [MeasuredTransition(0, cta, 0, gap.key, start, start + 2, 2) for start in (2, 4)]
+        gaps = GapAttribution.prepare({0: spans}, profiles, {}, visits, {gap.key: gap})
+        replay = SmReplay(0, spans, profiles, DEFAULT_SM90_SPEC, clock_mhz=1000.0, gap_attribution=gaps)
+        self.assertEqual(replay.unit_work['vec.alu'], sum((float(2**53), 1.0, 1.0), 0.0))
+        self.assertEqual(replay.subcore_work['vec.alu'], [float(2**53), 0.0, 0.0, 0.0])
+
+    def test_wg_skew_top_k_keeps_first_groups_on_equal_keys(self) -> None:
+        spans = [MeasuredSpan(0, (cta, 0, 0), warp, 'phase', warp, end, end - warp, 0,
+                              ring_wrapped=(cta == 9))
+                 for cta, endpoints in ((9, (11, 15, 15)), (2, (11, 15, 15)), (3, (12, 16, 16)), (1, (13, 17, 17)))
+                 for warp, end in enumerate(endpoints)]
+        full = compute_wg_phase_skew(spans, clock_mhz=1000, top_k=4)
+        top = cast(list[dict[str, object]], full['top_stragglers'])
+        self.assertEqual([row['cta_id'] for row in top], [[1, 0, 0], [3, 0, 0], [9, 0, 0], [2, 0, 0]])
+        self.assertEqual([row['straggler_warp'] for row in top], [2, 2, 2, 2])
+        self.assertEqual(compute_wg_phase_skew(spans, clock_mhz=1000, top_k=3), dict(full, top_stragglers=top[:3]))
+        for top_k in (0, -1):
+            self.assertEqual(compute_wg_phase_skew(spans, clock_mhz=1000, top_k=top_k), dict(full, top_stragglers=[]))
 
     def test_fa3_dedup_wgmma_smsp_asymmetry_and_w11_skew(self) -> None:
         clock_mhz = 1680.0

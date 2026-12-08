@@ -4,29 +4,41 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import replace
 from contextlib import redirect_stdout
+from errno import EAGAIN
 import gzip
-from io import StringIO
+from io import BytesIO, RawIOBase, StringIO
 import json
+from mmap import mmap
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
-from typing import cast
+from typing import BinaryIO, cast
 from unittest.mock import patch
 
 from aiket import load_trace, summarize_standalone_buffer
 from aiket.calibration import AnchorCalibrator, ClockAnchor
 from aiket.decode import StandaloneScan, collect_trace, decode_standalone_buffer
 from aiket.hw import CriticalEdge, DependencyWitness, DeviceMemorySummary, SpanWorkProfile, TmaOpRecord
-from aiket.pftrace import write_merged_pftrace, write_pftrace_from_buffer, write_pftrace_from_dir
+from aiket.pftrace import TrackWriter, message, uint, varint, write_merged_pftrace, write_pftrace_from_buffer, write_pftrace_from_dir
 from aiket.profile import _collect_and_write_outputs, run_standalone_profile
 from aiket.show import format_hardware_summary, format_trace_summary
 from test_injector_sha256 import spliced_fixture
 
 GRID = (2, 1, 1)
 BLOCK = (64, 1, 1)
+
+
+class ShortTraceStream(RawIOBase):
+    def __init__(self) -> None:
+        super().__init__()
+        self.received = BytesIO()
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        return self.received.write(data[:4096])
 
 
 def capture_bytes(mode: str, rank: int = 0) -> tuple[bytes, dict[str, object], dict[str, object]]:
@@ -204,6 +216,22 @@ class BinaryTraceTests(unittest.TestCase):
                                 ClockAnchor(3584, 3840)])
         self.assertEqual(cal.calibrate_interval(800, 1400), (1424, 1724))
 
+    def test_monotonic_calibration_matches_random_access_at_segment_boundaries(self) -> None:
+        # The last pair has an invalid rate, so its fallback interpolation must clamp.
+        anchors = [ClockAnchor(100, 1024), ClockAnchor(164, 1056), ClockAnchor(168, 1058),
+                   ClockAnchor(1168, 1090)]
+        for samples in (anchors, anchors[:1]):
+            with self.subTest(anchors=len(samples)):
+                cal = AnchorCalibrator(samples, fallback_ns_per_cycle=1.0)
+                index, start, end, origin, cap, rate = cal.monotonic_segment(0)
+                for clock in (0, 99, 100, 101, 163, 164, 164, 165, 167, 168, 220, 1167, 1168, 1169, 2000):
+                    if end is not None and clock >= end:
+                        index, start, end, origin, cap, rate = cal.monotonic_segment(clock, index)
+                    else:
+                        pass
+                    result = origin + round((clock - start) * rate)
+                    self.assertEqual(min(result, cap) if cap is not None else result, cal.unwrapped_to_ns(clock))
+
     def test_dense_timer_ticks_measure_two_ghz(self) -> None:
         for repetitions in (10, 32):  # 960 ns and 3072 ns at 2 GHz.
             with self.subTest(repetitions=repetitions):
@@ -364,6 +392,45 @@ class BinaryTraceTests(unittest.TestCase):
         self.assertEqual(summary['total_events'], 3)
         self.assertEqual(summary['phase_stats']['loop']['p50_ns'], 40)
         self.assertEqual(summary['ring_wrapped_warps'], 1)
+
+    def test_sync_free_ring_skips_empty_slots_after_wrapping(self) -> None:
+        report = dict(kernel='ring', capacity_per_warp=4, warp_slab_bytes=64, warp_header_bytes=32,
+                      warp_record_bytes=8, overflow_mode='ring', sites=[
+                          dict(site_id=1, name='loop', phase='start'), dict(site_id=2, name='loop', phase='end')])
+        raw = bytearray(64)
+        struct.pack_into('<QIIQII', raw, 0, 1000, 100, 0, 1100, 200, 48)
+        struct.pack_into('<II', raw, 48, (120 << 6) | 1, 0)
+        struct.pack_into('<II', raw, 32, (150 << 6) | 2, 0)
+        scan = StandaloneScan(raw, report, (1, 1, 1), (32, 1, 1))
+        warp, = scan.warps()
+        self.assertTrue(warp.wrapped)
+        self.assertFalse(warp.overflow)
+        self.assertEqual(warp.event_count, 2)
+        self.assertEqual([(row.start, row.end, row.cycles) for row in warp.ranges], [(1020, 1050, 30)])
+
+    def test_sparse_mmap_warp_is_zero_copy_and_releases_view_before_yield(self) -> None:
+        slab = 16 * 1024 * 1024
+        report = dict(kernel='sparse', capacity_per_warp=(slab - 32) // 8, warp_slab_bytes=slab,
+                      warp_header_bytes=32, warp_record_bytes=8, sites=[dict(site_id=1, phase='mark')])
+        with mmap(-1, slab) as raw:
+            struct.pack_into('<QIIQII', raw, 0, 1000, 100, 0, 1032, 132, 40)
+            struct.pack_into('<II', raw, 32, (110 << 6) | 1, 0)
+            scan = StandaloneScan(raw, report, (1, 1, 1), (32, 1, 1))
+            warps = scan.warps(include_events=True)
+            tracemalloc.start()
+            try:
+                for warp in warps:
+                    self.assertEqual([event.timestamp for event in warp.events], [1010])
+                    break
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak, 256 * 1024)
+            struct.pack_into('<II', raw, 32, (110 << 6) | 63, 0)
+            with self.assertRaisesRegex(ValueError, 'Unknown site_id 63'):
+                next(scan.warps())
+        # The iterator stays suspended until after the mmap closes.
+        warps.close()
 
     def test_stop_sink_detects_dropped_events_and_preserves_neighbor(self) -> None:
         capacity = 4
@@ -564,6 +631,165 @@ class BinaryTraceTests(unittest.TestCase):
             expected.extend(('warp_lifetime', w['start_ns'], w['end_ns'], 0, None) for w in decoded['warp_lifetimes'])
             self.assertCountEqual(slices, expected)
             self.assertCountEqual(instants, [(e['name'], e['ts_ns'], e['payload']) for e in decoded['events'] if e['phase'] == 'mark'])
+
+    def test_direct_track_writer_packets_are_immediately_visible(self) -> None:
+        stream = BytesIO()
+        writer = TrackWriter(stream)
+        writer.begin_rank(['phase'], None)
+        prefix = stream.getvalue()
+        uuid, timestamp = 4096, 2**60
+
+        def event_packet(kind: int, body: bytes) -> bytes:
+            event = uint(9, kind) + uint(11, uuid) + body
+            return message(1, uint(10, 1) + uint(8, timestamp) + uint(13, 2) + message(11, event))
+
+        writer.event(uuid, timestamp, 1, 'phase', payload=4095, cycles=0)
+        prefix += event_packet(1, uint(3, 1) + uint(10, 2)
+                               + message(4, uint(1, 1) + uint(3, 4095)) + message(4, uint(1, 2) + uint(3, 0)))
+        self.assertEqual(stream.getvalue(), prefix)
+        writer.counter_event(uuid, timestamp, -1)
+        prefix += event_packet(4, uint(30, 0))
+        self.assertEqual(stream.getvalue(), prefix)
+        writer.counter_event(uuid, timestamp, -0.0)
+        prefix += event_packet(4, varint(44 << 3 | 1) + struct.pack('<d', -0.0))
+        self.assertEqual(stream.getvalue(), prefix)
+        writer.named_slice_event(uuid, timestamp, 1, 'λ' * 70)
+        prefix += event_packet(1, uint(3, 1) + message(23, ('λ' * 70).encode()))
+        self.assertEqual(stream.getvalue(), prefix)
+
+    def test_buffer_export_and_short_writes_match_independent_wire_bytes(self) -> None:
+        capacity = 6000
+        slab = 32 + 8 * capacity
+        report = dict(kernel='chunks', capacity_per_warp=capacity, warp_slab_bytes=slab,
+                      warp_header_bytes=32, warp_record_bytes=8,
+                      sites=[dict(site_id=1, name='phase', phase='start', payload_ur=0),
+                             dict(site_id=2, name='phase', phase='end')])
+        raw = bytearray(slab)
+        struct.pack_into('<QIIQII', raw, 0, 100_000, 100, 7, 100_000 + capacity, 100 + capacity, slab)
+        for i in range(capacity):
+            struct.pack_into('<II', raw, 32 + i * 8, (100 + i) << 6 | (1 + i % 2), i + 4095)
+        shape = (1, 1, 1), (32, 1, 1)
+        scan = StandaloneScan(raw, report, *shape)
+
+        def packet(body: bytes) -> bytes:
+            return message(1, uint(10, 1) + body)
+
+        def event(timestamp: int, kind: int, body: bytes = b'') -> bytes:
+            return packet(uint(8, timestamp) + uint(13, 2) + message(11, uint(9, kind) + uint(11, 2) + body))
+
+        entries = [(1, 1, b'aiket'), (3, 1, b'payload'), (3, 2, b'cycles'),
+                   (2, 1, b'warp_lifetime'), (2, 2, b'phase')]
+        names = b''.join(message(field, uint(1, iid) + message(2, name)) for field, iid, name in entries)
+        expected = bytearray(packet(uint(13, 1) + message(12, names)))
+        expected += packet(message(60, uint(1, 1) + message(2, b'SM 7')
+                                   + message(3, uint(1, 1) + message(6, b'SM 7'))))
+        thread = b'CTA (0,0,0) W0'
+        expected += packet(message(60, uint(1, 2) + message(2, thread) + uint(5, 1)
+                                   + message(4, uint(1, 1) + uint(2, 2) + message(5, thread))))
+        expected += event(100_000, 1, uint(3, 1) + uint(10, 1))
+        for i in range(0, capacity, 2):
+            annotations = message(4, uint(1, 1) + uint(3, i + 4095)) + message(4, uint(1, 2) + uint(3, 1))
+            expected += event(100_000 + i, 1, uint(3, 1) + uint(10, 2) + annotations)
+            expected += event(100_001 + i, 2)
+        expected += event(100_000 + capacity, 2)
+        self.assertGreater(len(expected), 65536)
+        short = ShortTraceStream()
+        writer = TrackWriter(cast(BinaryIO, short))
+        writer.scan(scan, None, None, None, 0, None)
+        self.assertEqual(short.received.getvalue(), expected)
+        counts = writer.counts()
+
+        warp, = scan.warps()
+        stream = BytesIO()
+        writer = TrackWriter(stream)
+        writer.begin_rank(['phase'], None)
+        writer.warp(warp.sm, warp.cta, warp.local, (warp.entry, warp.exit), warp.ranges, [], 0)
+        self.assertEqual(stream.getvalue(), expected)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'out.pftrace'
+            self.assertEqual(write_pftrace_from_buffer(raw, report, output, grid=shape[0], block=shape[1]), counts)
+            self.assertEqual(output.read_bytes(), expected)
+
+    def test_writer_retains_only_unwritten_bytes_after_flush_error(self) -> None:
+        payload = message(12, b'a' * 10000)
+        expected = message(1, uint(10, 0) + payload)
+        attr_blocking = BlockingIOError(EAGAIN, 'stream interrupted')
+        attr_blocking.characters_written = 3
+        for failure, partial in (
+            (None, 0),
+            (0, 0),
+            (OSError('stream interrupted'), 0),
+            (BlockingIOError(EAGAIN, 'stream interrupted'), 0),
+            (BlockingIOError(EAGAIN, 'stream interrupted', 17), 17),
+            (attr_blocking, 3),
+        ):
+            with self.subTest(failure=failure, partial=partial):
+                short = ShortTraceStream()
+                writer = TrackWriter(cast(BinaryIO, short))
+                write = short.write
+
+                def interrupted(data: bytes | bytearray | memoryview) -> int | None:
+                    if not short.received.tell():
+                        return write(data)
+                    elif isinstance(failure, BlockingIOError):
+                        if partial:
+                            write(data[:partial])
+                        else:
+                            pass
+                        raise failure
+                    elif isinstance(failure, OSError):
+                        raise failure
+                    else:
+                        return failure
+
+                expected_exc = BlockingIOError if isinstance(failure, BlockingIOError) else OSError
+                error = 'stream interrupted' if isinstance(failure, OSError) else 'Short write on trace stream'
+                with patch.object(short, 'write', side_effect=interrupted), self.assertRaisesRegex(expected_exc, error):
+                    writer.packet(payload)
+                written = 4096 + partial
+                self.assertEqual(short.received.getvalue(), expected[:written])
+                writer.flush()
+                self.assertEqual(short.received.getvalue(), expected)
+
+        # Descriptor and event counts remain accurate when their immediate flush raises and later recovers.
+        short = ShortTraceStream()
+        writer = TrackWriter(cast(BinaryIO, short))
+        orig_write = short.write
+        fail_once = BlockingIOError(EAGAIN, 'stream interrupted')
+        fail_once.characters_written = 3
+        with patch.object(short, 'write', side_effect=lambda data: (orig_write(data[:3]), (_ for _ in ()).throw(fail_once))):
+            with self.assertRaises(BlockingIOError):
+                writer.descriptor(1, 'SM 0', b'')
+        writer.flush()
+        with patch.object(short, 'write', side_effect=lambda data: (orig_write(data[:3]), (_ for _ in ()).throw(fail_once))):
+            with self.assertRaises(BlockingIOError):
+                writer.counter_event(1, 1000, 42)
+        writer.flush()
+        self.assertEqual(writer.counts(), {'packets': 2, 'track_events': 1, 'tracks': 1})
+        self.assertEqual(len(messages(fields(short.received.getvalue()), 1)), 2)
+
+    def test_scan_flushes_complete_packets_after_decode_error(self) -> None:
+        report = dict(kernel='broken', capacity_per_warp=2, warp_slab_bytes=48, warp_header_bytes=32,
+                      warp_record_bytes=8, sites=[dict(site_id=1, phase='mark', name='point')])
+        raw = bytearray(96)
+        struct.pack_into('<QIIQII', raw, 0, 1000, 100, 0, 1032, 132, 40)
+        struct.pack_into('<QIIQII', raw, 48, 2000, 200, 1, 2032, 232, 40)
+        struct.pack_into('<II', raw, 32, (110 << 6) | 1, 0)
+        struct.pack_into('<II', raw, 80, (210 << 6) | 63, 0)
+        scan = StandaloneScan(raw, report, (2, 1, 1), (32, 1, 1))
+        stream = BytesIO()
+        writer = TrackWriter(stream)
+        with self.assertRaisesRegex(ValueError, 'Unknown site_id 63 at warp 1'):
+            writer.scan(scan, None, None, None, 0, None)
+        prefix = stream.getvalue()
+        packets = messages(fields(prefix), 1)
+        self.assertEqual(len(packets), 6)
+        self.assertEqual([packet[8][0] for packet in packets if 11 in packet], [1000, 1010, 1032])
+        self.assertEqual([messages(packet, 11)[0][9][0] for packet in packets if 11 in packet], [1, 3, 2])
+        writer.event(2, 1033, 2)
+        last_event = uint(9, 2) + uint(11, 2)
+        self.assertEqual(stream.getvalue(), prefix + message(1, uint(10, 1) + uint(8, 1033)
+                                                             + uint(13, 2) + message(11, last_event)))
 
     def test_cli_and_direct_binary_merge(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

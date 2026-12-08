@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import gzip
 import heapq
+from itertools import chain
 import json
 from mmap import ACCESS_READ, mmap
 from pathlib import Path
@@ -158,6 +159,7 @@ class StandaloneScan:
                                        int(info.get('payload_addend', 0)),
                                        info.get('payload_register') is not None or info.get('payload_ur') is not None)
         self.sync_ids = {i for i, site in self.sites.items() if site.phase == 'sync'}
+        self.site_table = [self.sites.get(i) for i in range(SITE_ID_MASK + 1)]
         anchors: dict[int, list[ClockAnchor]] = defaultdict(list)
         raw_headers = [HEADER.unpack_from(raw, i * self.slab) for i in range(self.num_warps)]
         if self.header_smid_encoding == 'smid16_warpid16':
@@ -225,34 +227,39 @@ class StandaloneScan:
 
     def records(self, index: int, spans: tuple[range, ...]) -> Iterator[tuple[int, int, int | None, int]]:
         base = index * self.slab + HEADER.size
-        view = memoryview(self.raw)
-        skip_next = False
-        for span in spans:
-            words = RECORD.iter_unpack(view[base + span.start * RECORD.size:base + span.stop * RECORD.size])
-            for slot, (word, payload) in zip(span, words):
-                if skip_next:
-                    skip_next = False
-                    continue
-                elif word == 0:
-                    if self.mode == 'ring':
+        with memoryview(self.raw) as view:
+            skip_next = False
+            for span in spans:
+                for slot, (word, payload) in zip(span, RECORD.iter_unpack(
+                    view[base + span.start * RECORD.size:base + span.stop * RECORD.size]
+                )):
+                    if skip_next:
+                        skip_next = False
                         continue
+                    elif word == 0:
+                        if self.mode == 'ring':
+                            continue
+                        else:
+                            return
+                    elif word & SITE_ID_MASK in self.sync_ids:
+                        offset = base + (slot + 1) * RECORD.size
+                        if offset + RECORD.size > (index + 1) * self.slab:
+                            self.truncated_sync_warps.add(index)
+                            return
+                        clock, high = RECORD.unpack_from(view, offset)
+                        yield word, payload, clock, high
+                        skip_next = slot != self.capacity - 1
                     else:
-                        return
-                elif word & SITE_ID_MASK in self.sync_ids:
-                    offset = base + (slot + 1) * RECORD.size
-                    if offset + RECORD.size > (index + 1) * self.slab:
-                        self.truncated_sync_warps.add(index)
-                        return
-                    clock, high = RECORD.unpack_from(view, offset)
-                    yield word, payload, clock, high
-                    skip_next = slot != self.capacity - 1
-                else:
-                    yield word, payload, None, 0
+                        yield word, payload, None, 0
 
     def warps(self, cta_filter: Dimensions | None = None, sm_filter: set[int] | None = None,
               warp_filter: set[int] | None = None, *, include_events: bool = False,
               marks_only: bool = False, include_transitions: bool = False, visit_order: bool = False) -> Iterator[Warp]:
         collect_gaps = include_transitions and bool(self.transition_profiles)
+        transition_keys: dict[tuple[int | str, int | str], str] = {}
+        site_table = self.site_table
+        has_sync = bool(self.sync_ids)
+        ring = self.mode == 'ring'
         gx, gy, gz = self.grid
         if cta_filter is None:
             indices = range(self.num_warps)
@@ -275,6 +282,7 @@ class StandaloneScan:
             cal = self.calibrators[sm]
             entry_cycle = cal.unwrap_sample(clock)
             previous = entry_cycle
+            seg_idx, seg_start, seg_end, gt_start, gt_cap, rate = cal.monotonic_segment(previous)
             named: dict[str, deque[tuple[int, int, int, int, int]]] = defaultdict(deque)
             stack: list[tuple[str, int, int, int, int, int]] = []
             events: list[Event] = []
@@ -286,83 +294,117 @@ class StandaloneScan:
             spans, wrapped = self.slot_spans(index, head)
             candidates: list[MeasuredTransition] = []
             active_depth = 0
-            prev_site, prev_ns, prev_cycle = 'entry', entry, previous
+            prev_site: int | str = 'entry'
+            prev_ns, prev_cycle = entry, previous
             # Allow a timer tick of uncertainty when proving the headers are less than half a CLOCKLO wrap apart.
             exit_cycle = entry_cycle + s32_delta(clock, exit_clock)
             bounded_header = exit_ns >= entry and exit_ns - entry + GLOBALTIMER_TICK_NS < HALF32 * MIN_NS_PER_CYCLE
             slot = self.entry_hw_warp_ids[index]
             skip = None
-            for word, raw_payload, sync_clock, sync_hi in self.records(index, spans):
-                site_id = word & SITE_ID_MASK
-                if site_id not in self.sites:
-                    raise ValueError(f'Unknown site_id {site_id} at warp {index}')
-                site = self.sites[site_id]
-                if sync_clock is None:
-                    previous += ((word >> SITE_ID_BITS) - previous) & MASK26
-                    ns = cal.unwrapped_to_ns(previous)
-                else:
-                    previous += (sync_clock - previous) & 0xffffffff
-                    ns = (sync_hi << 32) | raw_payload
-                if collect_gaps:
-                    # Keep the calibrated event intact. Only transition endpoints share the raw
-                    # header's tick when both clocks put the event inside this warp's lifetime.
-                    if (sync_clock is None and bounded_header
-                            and (entry - GLOBALTIMER_TICK_NS <= ns < entry
-                                 or exit_ns < ns <= exit_ns + GLOBALTIMER_TICK_NS)
-                            and entry_cycle < previous < exit_cycle
-                            and previous - prev_cycle < (MASK26 + 1) // 2):
-                        transition_ns = entry if ns < entry else exit_ns
+            base = index * self.slab + HEADER.size
+            # Release the per-warp view before yielding to the caller.
+            with memoryview(self.raw) as raw_view:
+                for record in (
+                    self.records(index, spans) if has_sync else chain.from_iterable(
+                        RECORD.iter_unpack(raw_view[base + span.start * RECORD.size:base + span.stop * RECORD.size])
+                        for span in spans
+                    )
+                ):
+                    if len(record) == 4:
+                        word, raw_payload, sync_clock, sync_hi = record
                     else:
-                        transition_ns = ns
-                    if transition_ns < prev_ns:
-                        skip = 'inverted_event'
-                    elif active_depth == 0:
-                        candidates.append(MeasuredTransition(sm, cta, local, f'{prev_site}:{site_id}', prev_ns, transition_ns,
-                                                             previous - prev_cycle, slot))
+                        word, raw_payload = record
+                        sync_clock, sync_hi = None, 0
+                        if word:
+                            pass
+                        elif ring:
+                            continue
+                        else:
+                            break
+                    site_id = word & SITE_ID_MASK
+                    site = site_table[site_id]
+                    if site is None:
+                        raise ValueError(f'Unknown site_id {site_id} at warp {index}')
+                    if sync_clock is None:
+                        previous += ((word >> SITE_ID_BITS) - previous) & MASK26
+                        if seg_end is not None and previous >= seg_end:
+                            seg_idx, seg_start, seg_end, gt_start, gt_cap, rate = cal.monotonic_segment(previous, seg_idx)
+                        else:
+                            pass
+                        ns = gt_start + round((previous - seg_start) * rate)
+                        if gt_cap is not None and ns > gt_cap:
+                            ns = gt_cap
+                        else:
+                            pass
                     else:
-                        pass
-                    prev_site, prev_ns, prev_cycle = str(site_id), transition_ns, previous
-                else:
-                    pass
-                if sync_clock is not None:
-                    used += 2
-                    continue
-                else:
-                    pass
-                payload = ((raw_payload if site.has_payload else 0) + site.addend) & 0xffffffff
-                count += 1
-                used += 1
-                first = ns if first is None or ns < first else first
-                last = ns if last is None or ns > last else last
-                if include_events or (marks_only and site.phase in ('mark', 'point')):
-                    events.append(Event(site_id, ns, previous, payload, raw_payload))
-                else:
-                    pass
-                name = site.range_name
-                if site.phase == 'start':
-                    active_depth += 1
-                    named[name].append((ns, previous, payload, site_id, count))
-                elif site.phase == 'push':
-                    active_depth += 1
-                    stack.append((name, ns, previous, payload, site_id, count))
-                elif site.phase == 'end' and named[name]:
-                    active_depth -= 1
-                    start_ns, start_clock, start_payload, start_sid, ordinal = named[name].popleft()
-                    intervals.append(Interval(name, start_ns, ns, previous - start_clock, start_payload, start_sid, site_id))
-                    if visit_order:
-                        start_order.append(ordinal)
-                    else:
-                        pass
-                elif site.phase == 'pop' and stack:
-                    active_depth -= 1
-                    name, start_ns, start_clock, start_payload, start_sid, ordinal = stack.pop()
-                    intervals.append(Interval(name, start_ns, ns, previous - start_clock, start_payload, start_sid, site_id))
-                    if visit_order:
-                        start_order.append(ordinal)
+                        previous += (sync_clock - previous) & 0xffffffff
+                        ns = (sync_hi << 32) | raw_payload
+                    if collect_gaps:
+                        # Keep the calibrated event intact. Only transition endpoints share the raw
+                        # header's tick when both clocks put the event inside this warp's lifetime.
+                        if (sync_clock is None and bounded_header
+                                and (entry - GLOBALTIMER_TICK_NS <= ns < entry
+                                     or exit_ns < ns <= exit_ns + GLOBALTIMER_TICK_NS)
+                                and entry_cycle < previous < exit_cycle
+                                and previous - prev_cycle < (MASK26 + 1) // 2):
+                            transition_ns = entry if ns < entry else exit_ns
+                        else:
+                            transition_ns = ns
+                        if transition_ns < prev_ns:
+                            skip = 'inverted_event'
+                        elif active_depth == 0:
+                            pair = prev_site, site_id
+                            key = transition_keys.get(pair)
+                            if key is None:
+                                key = transition_keys[pair] = f'{prev_site}:{site_id}'
+                            else:
+                                pass
+                            candidates.append(MeasuredTransition(sm, cta, local, key, prev_ns, transition_ns,
+                                                                 previous - prev_cycle, slot))
+                        else:
+                            pass
+                        prev_site, prev_ns, prev_cycle = site_id, transition_ns, previous
                     else:
                         pass
-                else:
-                    unmatched += site.phase in ('end', 'pop')
+                    if sync_clock is not None:
+                        used += 2
+                        continue
+                    else:
+                        pass
+                    payload = ((raw_payload if site.has_payload else 0) + site.addend) & 0xffffffff
+                    count += 1
+                    used += 1
+                    first = ns if first is None or ns < first else first
+                    last = ns if last is None or ns > last else last
+                    if include_events or (marks_only and site.phase in ('mark', 'point')):
+                        events.append(Event(site_id, ns, previous, payload, raw_payload))
+                    else:
+                        pass
+                    name = site.range_name
+                    if site.phase == 'start':
+                        active_depth += 1
+                        named[name].append((ns, previous, payload, site_id, count))
+                    elif site.phase == 'push':
+                        active_depth += 1
+                        stack.append((name, ns, previous, payload, site_id, count))
+                    elif site.phase == 'end' and named[name]:
+                        active_depth -= 1
+                        start_ns, start_clock, start_payload, start_sid, ordinal = named[name].popleft()
+                        intervals.append(Interval(name, start_ns, ns, previous - start_clock, start_payload, start_sid, site_id))
+                        if visit_order:
+                            start_order.append(ordinal)
+                        else:
+                            pass
+                    elif site.phase == 'pop' and stack:
+                        active_depth -= 1
+                        name, start_ns, start_clock, start_payload, start_sid, ordinal = stack.pop()
+                        intervals.append(Interval(name, start_ns, ns, previous - start_clock, start_payload, start_sid, site_id))
+                        if visit_order:
+                            start_order.append(ordinal)
+                        else:
+                            pass
+                    else:
+                        unmatched += site.phase in ('end', 'pop')
             unmatched += len(stack) + sum(map(len, named.values()))
             if self.mode == 'stop':
                 limit_bytes = HEADER.size + self.capacity * RECORD.size
@@ -383,7 +425,13 @@ class StandaloneScan:
                 elif not exit_ns or exit_ns < prev_ns:
                     skip = 'missing_or_inverted_exit'
                 else:
-                    candidates.append(MeasuredTransition(sm, cta, local, f'{prev_site}:exit', prev_ns, exit_ns,
+                    pair = prev_site, 'exit'
+                    key = transition_keys.get(pair)
+                    if key is None:
+                        key = transition_keys[pair] = f'{prev_site}:exit'
+                    else:
+                        pass
+                    candidates.append(MeasuredTransition(sm, cta, local, key, prev_ns, exit_ns,
                                                          (exit_clock - prev_cycle) & 0xffffffff, slot))
             else:
                 pass
@@ -459,6 +507,9 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
     warp_lifetimes: list[WarpLifetime] = []
     visits = VisitDynamics()
     collect_hw = include_hw
+    profile_keys: dict[tuple[int, int], str] = {}
+    site_table = scan.site_table
+    site_has_payload = [site.has_payload if site is not None else False for site in site_table]
     earliest: int | None = None
     latest: int | None = None
     active = events = ranges = unmatched = overflow = wrapped = 0
@@ -513,7 +564,7 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
             else:
                 pass
             for event in warp.events:
-                site = scan.sites[event.site_id]
+                site = cast(Site, site_table[event.site_id])
                 event_rows.append(dict(location, site_id=event.site_id, name=site.name, phase=site.phase,
                                        ts_ns=event.timestamp, sm_cycles=event.clock, payload=event.payload,
                                        raw_payload=event.raw_payload))
@@ -526,11 +577,16 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
             cycles[interval.name].append(interval.cycles)
             payloads.add(interval.payload)
             if collect_hw:
-                prof_key = (
-                    f'{interval.start_site_id}:{interval.end_site_id}'
-                    if interval.start_site_id and interval.end_site_id
-                    else None
-                )
+                start_sid, end_sid = interval.start_site_id, interval.end_site_id
+                if start_sid and end_sid:
+                    pair = start_sid, end_sid
+                    prof_key = profile_keys.get(pair)
+                    if prof_key is None:
+                        prof_key = profile_keys[pair] = f'{start_sid}:{end_sid}'
+                    else:
+                        pass
+                else:
+                    prof_key = None
                 hw_spans.append(MeasuredSpan(
                     core_id=warp.sm,
                     cta=warp.cta,
@@ -542,7 +598,7 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
                     payload=interval.payload,
                     entry_hw_warp_id=warp.entry_hw_warp_id,
                     ring_wrapped=warp.wrapped,
-                    profile_key=prof_key, has_payload=scan.sites[interval.start_site_id].has_payload,
+                    profile_key=prof_key, has_payload=site_has_payload[start_sid],
                 ))
             else:
                 pass

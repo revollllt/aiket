@@ -184,6 +184,23 @@ class AnchorCalibrator:
         last = self.segments[-1]
         return last.gt_end + round((unwrapped_sm - last.sm_end) * last.ns_per_cycle)
 
+    def monotonic_segment(
+        self, unwrapped_sm: int, index: int = 0,
+    ) -> tuple[int, int, int | None, int, int | None, float]:
+        """Return cursor, clock origin, exclusive clock end, ns origin, ns cap, and slope."""
+        if not self.segments:
+            sm0, gt0 = self.anchors[0]
+            return 0, sm0, None, gt0, None, self.fallback_rate
+        first = self.segments[0]
+        if unwrapped_sm <= first.sm_start:
+            return 0, first.sm_start, first.sm_start + 1, first.gt_start, None, first.ns_per_cycle
+        index = bisect_right(self.segment_ends, unwrapped_sm, lo=index)
+        if index < len(self.segments):
+            segment = self.segments[index]
+            return index, segment.sm_start, segment.sm_end, segment.gt_start, segment.gt_end, segment.ns_per_cycle
+        last = self.segments[-1]
+        return index, last.sm_end, None, last.gt_end, None, last.ns_per_cycle
+
     def to_global_ns(self, sm_sample: int, *, hint_unwrapped_sm: int | None = None) -> int:
         return self.unwrapped_to_ns(self.unwrap_sample(sm_sample, hint_unwrapped_sm=hint_unwrapped_sm))
 

@@ -4,8 +4,8 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from heapq import heappush, heapreplace
 import math
-from typing import cast
 
 from ..machine import MachineSpec
 from ..profiles import MeasuredSpan, MeasuredTransition
@@ -311,7 +311,8 @@ def compute_wg_phase_skew(
     per_phase_unaligned: dict[str, int] = defaultdict(int)
     per_phase_wrapped_groups: dict[str, int] = defaultdict(int)
     per_phase_align_modes: dict[str, set[str]] = defaultdict(set)
-    stragglers: list[dict[str, object]] = []
+    stragglers: list[tuple[tuple[int, int, int], str, int, Dimensions, int, int | str, int, int, int, int, bool]] = []
+    seq = 0
 
     for (sm_id, cta, wg_id, phase_name), warp_map in by_wg_phase.items():
         if len(warp_map) < 2:
@@ -324,39 +325,52 @@ def compute_wg_phase_skew(
             if len(members) < 2:
                 continue
             else:
-                min_start = min(m.start_ns for m in members)
-                max_start = max(m.start_ns for m in members)
-                min_end = min(m.end_ns for m in members)
-                max_end = max(m.end_ns for m in members)
-                end_skew_ns = max_end - min_end
-                start_skew_ns = max_start - min_start
-                any_wrapped = any(m.ring_wrapped for m in members)
-                straggler = max(members, key=lambda m: (m.end_ns, m.warp_in_cta))
-                per_phase_end_skews[phase_name].append(end_skew_ns)
-                per_phase_start_skews[phase_name].append(start_skew_ns)
-                if len(members) == group_size:
-                    per_phase_full_groups[phase_name] += 1
+                first = members[0]
+            min_start = max_start = first.start_ns
+            min_end = max_end = first.end_ns
+            any_wrapped = first.ring_wrapped
+            straggler_warp = first.warp_in_cta
+            for member in members:
+                start, end, warp = member.start_ns, member.end_ns, member.warp_in_cta
+                if start < min_start:
+                    min_start = start
+                elif start > max_start:
+                    max_start = start
                 else:
                     pass
-                if any_wrapped:
-                    per_phase_wrapped_groups[phase_name] += 1
+                if end < min_end:
+                    min_end = end
+                elif end > max_end or (end == max_end and warp > straggler_warp):
+                    max_end, straggler_warp = end, warp
                 else:
                     pass
-                stragglers.append({
-                    'phase': phase_name,
-                    'sm_id': sm_id,
-                    'cta_id': list(cta),
-                    'wg_id': wg_id,
-                    'iter_key': iter_key,
-                    'participants': len(members),
-                    'straggler_warp': straggler.warp_in_cta,
-                    'end_skew_ns': end_skew_ns,
-                    'end_skew_cycles': int(round(end_skew_ns * clock_mhz / 1000.0)),
-                    'start_skew_ns': start_skew_ns,
-                    'min_end_ns': min_end,
-                    'max_end_ns': max_end,
-                    'ring_wrapped': any_wrapped,
-                })
+                any_wrapped |= member.ring_wrapped
+            end_skew_ns = max_end - min_end
+            start_skew_ns = max_start - min_start
+            if len(members) == group_size:
+                per_phase_full_groups[phase_name] += 1
+            else:
+                pass
+            if any_wrapped:
+                per_phase_wrapped_groups[phase_name] += 1
+            else:
+                pass
+            per_phase_end_skews[phase_name].append(end_skew_ns)
+            per_phase_start_skews[phase_name].append(start_skew_ns)
+            if top_k <= 0:
+                continue
+            else:
+                key = end_skew_ns, max_end, -seq
+            seq += 1
+            if len(stragglers) < top_k or key > stragglers[0][0]:
+                row = (key, phase_name, sm_id, cta, wg_id, iter_key, len(members),
+                       straggler_warp, start_skew_ns, min_end, any_wrapped)
+                if len(stragglers) < top_k:
+                    heappush(stragglers, row)
+                else:
+                    heapreplace(stragglers, row)
+            else:
+                continue
 
     phases_out: dict[str, dict[str, object]] = {}
     for phase_name in sorted(per_phase_end_skews):
@@ -381,15 +395,22 @@ def compute_wg_phase_skew(
             'max_start_skew_ns': starts[-1],
         }
 
-    stragglers.sort(
-        key=lambda row: (int(cast(int, row['end_skew_ns'])), int(cast(int, row['max_end_ns']))),
-        reverse=True,
-    )
+    top_stragglers = [
+        {
+            'phase': phase_name, 'sm_id': sm_id, 'cta_id': list(cta), 'wg_id': wg_id,
+            'iter_key': iter_key, 'participants': participants, 'straggler_warp': straggler_warp,
+            'end_skew_ns': end_skew_ns, 'end_skew_cycles': int(round(end_skew_ns * clock_mhz / 1000.0)),
+            'start_skew_ns': start_skew_ns, 'min_end_ns': min_end, 'max_end_ns': max_end,
+            'ring_wrapped': any_wrapped,
+        }
+        for (end_skew_ns, max_end, _), phase_name, sm_id, cta, wg_id, iter_key, participants,
+        straggler_warp, start_skew_ns, min_end, any_wrapped in sorted(stragglers, reverse=True)
+    ]
     return {
         'evidence': 'measured',
         'group_size': group_size,
         'phases': phases_out,
-        'top_stragglers': stragglers[:top_k],
+        'top_stragglers': top_stragglers,
     }
 
 
@@ -401,6 +422,10 @@ def max_concurrent_ctas_from_spans(spans: Sequence[MeasuredSpan | MeasuredTransi
             envelopes[span.cta] = (span.start_ns, span.end_ns)
         else:
             envelopes[span.cta] = (min(prev[0], span.start_ns), max(prev[1], span.end_ns))
+    return peak_cta_concurrency(envelopes)
+
+
+def peak_cta_concurrency(envelopes: Mapping[Dimensions, tuple[int, int]]) -> int:
     events: list[tuple[int, int]] = []
     for start_ns, end_ns in envelopes.values():
         events.append((start_ns, 1))
