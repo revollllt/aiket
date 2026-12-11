@@ -23,7 +23,7 @@ has four warps and each warp contributes one range. The constant payload is zero
 CTA/warp headers identify the work without retaining a new source task variable.
 All 4,096 fresh outputs are checked against the same-input float32 reference.
 
-Ask the agent to use the [optimization skill](../../.agents/skills/optimize-iket/SKILL.md):
+Ask the agent to use the [optimization skill](../../.agents/skills/optimize-kernel/SKILL.md):
 
 > Inspect this source, U, M and the official patched body. Preserve the ordinary
 > observation. Resolve the two source boundaries and native point templates,

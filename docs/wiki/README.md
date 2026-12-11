@@ -74,7 +74,7 @@ Organized into **6 Parts, 23 Chapters, plus a Glossary**, every chapter builds i
 | :--- | :--- | :--- |
 | [21 SM90 (Hopper) vs. SM120 (Blackwell) & Extending to New Architectures](21-sm90-vs-sm120-and-extending.md) | Six verified deltas, three `nvdisasm`-invisible silicon hazards (`LDCU`/`STG`/dead `LDC`) & 6-step porting checklist | [aiket/isa/arch.py](../../aiket/isa/arch.py), [docs/isa_notes/](../isa_notes/README.md) |
 | [22 Reading Production Traces: FA3, FlashMLA & KDA Case Studies](22-reading-production-traces.md) | 4-step visual workflow on H100 FA3, FlashMLA Dense/Sparse FP8 & SM120 KDA Triton, troubleshooting & coverage diagnostics | [docs/images/](../images/), [aiket/decode.py](../../aiket/decode.py) |
-| [23 Code-as-Policy: Automated Kernel Optimization & Rule Distillation with Coding Agents](23-agent-optimization-loop.md) | Low-token interfaces, `U + M -> A` / `F(M)` vs `F(A)` validation discipline & five engineering guardrails | [AGENTS.md](../../AGENTS.md), [SKILL.md](../../.agents/skills/optimize-iket/SKILL.md) |
+| [23 Code-as-Policy: Automated Kernel Optimization & Rule Distillation with Coding Agents](23-agent-optimization-loop.md) | Low-token interfaces, `U + M -> A` / `F(M)` vs `F(A)` validation discipline & five engineering guardrails | [AGENTS.md](../../AGENTS.md), [SKILL.md](../../.agents/skills/optimize-kernel/SKILL.md) |
 
 ### Appendix
 

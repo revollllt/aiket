@@ -4,7 +4,7 @@
 >
 > **本章目标**：深入理解 AIKET 最核心的「Code-as-Policy」架构哲学——如何把 Coding Agent 的语义理解/探索能力与确定性 Python/C++ 规则引擎解耦协作，掌握面向 Agent 的三大低 Token 数据接口，跑通「优化业务算子」与「进化 AIKET 规则库」两条实战闭环，并牢记不造假、不硬编码、区分验证层级的五条工程铁律。
 >
-> **对应源码**：[AGENTS.md](../../AGENTS.md)、[.agents/skills/optimize-iket/SKILL.md](../../.agents/skills/optimize-iket/SKILL.md)、[aiket/decode.py](../../aiket/decode.py)
+> **对应源码**：[AGENTS.md](../../AGENTS.md)、[.agents/skills/optimize-kernel/SKILL.md](../../.agents/skills/optimize-kernel/SKILL.md)、[aiket/decode.py](../../aiket/decode.py)
 
 ---
 
@@ -76,7 +76,7 @@ AIKET 把「机器可读、体积极小、按需下钻」做成了默认契约�
 
 ### 闭环 B：Code-as-Policy——进化 AIKET 自身的通用规则（含官方 IKET 验收路径）
 
-当 AIKET 在新内核或新编译器版本上遇到 fail-closed 报错时（例如 H100 FA3 `D=128` 实测曾触发 `ValueError: Unsupported predicate destination at 0x9fe0: VOTEU.ANY UR8, UPT, PT`，以及编写本手册时通过 Codex 审查发现的 `aiket/lineinfo.py` 小写 `HGMMA.64x64x16` 正则与 `aiket/standalone.py` 顺序边堵塞 `±window_shift` bug），[AGENTS.md](../../AGENTS.md) 与 [.agents/skills/optimize-iket/SKILL.md](../../.agents/skills/optimize-iket/SKILL.md) 规定了严格的四步演进与验收纪律：
+当 AIKET 在新内核或新编译器版本上遇到 fail-closed 报错时（例如 H100 FA3 `D=128` 实测曾触发 `ValueError: Unsupported predicate destination at 0x9fe0: VOTEU.ANY UR8, UPT, PT`，以及编写本手册时通过 Codex 审查发现的 `aiket/lineinfo.py` 小写 `HGMMA.64x64x16` 正则与 `aiket/standalone.py` 顺序边堵塞 `±window_shift` bug），[AGENTS.md](../../AGENTS.md) 与 [.agents/skills/optimize-kernel/SKILL.md](../../.agents/skills/optimize-kernel/SKILL.md) 规定了严格的四步演进与验收纪律：
 
 1. **隔离最小复现**：从现有的人类命名观测点与原始内核出发，用 `nvdisasm -c` 定位触发报错的真实指令或控制流形态，核实寄存器读写与硬件冒险语义；
 2. **抽象为通用规则，严禁特化**：在 `aiket/isa/`、`aiket/operands.py`、`aiket/hazards.py`、`aiket/standalone.py` 或 `aiket/restore.py` 中按指令族/结构规律实现，**严禁按内核名、固定 PC、输入 shape 或已知寄存器编号做分派**；
@@ -90,7 +90,7 @@ AIKET 把「机器可读、体积极小、按需下钻」做成了默认契约�
 
 ## 23.4 让 Agent 闭环绝不翻车的五条工程铁律
 
-汇总自 [AGENTS.md](../../AGENTS.md) 与 [SKILL.md](../../.agents/skills/optimize-iket/SKILL.md)：
+汇总自 [AGENTS.md](../../AGENTS.md) 与 [SKILL.md](../../.agents/skills/optimize-kernel/SKILL.md)：
 
 1. **严格区分「纯内核耗时」与「注入器外围耗时」**：`aiket profile` 每次发射前会做 `cuMemsetD8Async` 清零缓冲，因此评判业务优化是否提速，必须在**无注入的干净 Stock `U`** 上用预热后的 CUDA Event 或 CUPTI Activity 测纯 GPU 耗时；
 2. **禁止放行歧义匹配、未配对事件与违背硬件物理下界的采集**：遇到 `trace --marked` 报 `needs_review`、`--dry-run` 静态核对发现漏指令/异步无等待、`Unmatched > 0`、`Overflow warps > 0`，或实测 `p50_cycles < theoretical_floor`（见 [第 22.6 节](22-reading-production-traces.zh.md#226-选点准确性验真静态指令核对--硬件理论周期下界)），必须先修正 `sites.json` 或容量并重新验真，绝不允许在选点失真的前提下做性能归因或静默丢弃事件；

@@ -4,7 +4,7 @@
 >
 > **Chapter Goal**: Understand AIKET's core "Code-as-Policy" architectural philosophy—decoupling a Coding Agent's semantic reasoning and exploration from deterministic Python/C++ rule engines—master the three low-token data interfaces built for agents, walk through both practical loops ("optimizing production kernels" and "evolving AIKET's rule library"), and internalize five non-negotiable engineering guardrails against fabrication, hardcoding, and conflated verification tiers.
 >
-> **Source**: [AGENTS.md](../../AGENTS.md), [.agents/skills/optimize-iket/SKILL.md](../../.agents/skills/optimize-iket/SKILL.md), [aiket/decode.py](../../aiket/decode.py)
+> **Source**: [AGENTS.md](../../AGENTS.md), [.agents/skills/optimize-kernel/SKILL.md](../../.agents/skills/optimize-kernel/SKILL.md), [aiket/decode.py](../../aiket/decode.py)
 
 ---
 
@@ -81,7 +81,7 @@ Constraints:
 
 ### Loop B: Code-as-Policy — Evolving AIKET's General Rules (Including Official IKET Acceptance)
 
-Whenever AIKET hits a fail-closed error on a new kernel or compiler release—such as `ValueError: Unsupported predicate destination at 0x9fe0: VOTEU.ANY UR8, UPT, PT` encountered on H100 FA3 `D=128`, or the lowercase `HGMMA.64x64x16` regex bug in `aiket/lineinfo.py` and the sequential-edge blocking `±window_shift` bug in `aiket/standalone.py` uncovered during Codex review while writing this handbook—[AGENTS.md](../../AGENTS.md) and [.agents/skills/optimize-iket/SKILL.md](../../.agents/skills/optimize-iket/SKILL.md) enforce a strict four-step evolution and acceptance discipline:
+Whenever AIKET hits a fail-closed error on a new kernel or compiler release—such as `ValueError: Unsupported predicate destination at 0x9fe0: VOTEU.ANY UR8, UPT, PT` encountered on H100 FA3 `D=128`, or the lowercase `HGMMA.64x64x16` regex bug in `aiket/lineinfo.py` and the sequential-edge blocking `±window_shift` bug in `aiket/standalone.py` uncovered during Codex review while writing this handbook—[AGENTS.md](../../AGENTS.md) and [.agents/skills/optimize-kernel/SKILL.md](../../.agents/skills/optimize-kernel/SKILL.md) enforce a strict four-step evolution and acceptance discipline:
 
 1. **Isolate a minimal reproduction**: Starting from existing human-named observation sites and the original kernel, use `nvdisasm -c` to pinpoint the exact instruction or control-flow pattern triggering the refusal, verifying register read/write and hardware hazard semantics.
 2. **Generalize into a reusable rule—never specialize**: Implement by instruction family or structural invariant inside `aiket/isa/`, `aiket/operands.py`, `aiket/hazards.py`, `aiket/standalone.py`, or `aiket/restore.py`. **Never dispatch by kernel name, fixed PC, input shape, or known register number.**
@@ -95,7 +95,7 @@ Whenever AIKET hits a fail-closed error on a new kernel or compiler release—su
 
 ## 23.4 Five Ironclad Engineering Guardrails for Agent Loops
 
-Distilled from [AGENTS.md](../../AGENTS.md) and [SKILL.md](../../.agents/skills/optimize-iket/SKILL.md):
+Distilled from [AGENTS.md](../../AGENTS.md) and [SKILL.md](../../.agents/skills/optimize-kernel/SKILL.md):
 
 1. **Strictly separate pure kernel latency from injector host overhead**: `aiket profile` executes `cuMemsetD8Async` to zero the trace buffer before each launch; therefore, judge kernel speedups on **uninjected clean Stock `U`** using warmed-up CUDA Events or CUPTI Activity.
 2. **Never wave through ambiguous matches, unmatched events, or physically impossible cycle counts**: When `trace --marked` flags `needs_review`, `--dry-run` shows missing core opcodes or async-without-wait warnings, a capture reports `Unmatched > 0` or `Overflow warps > 0`, or measured `p50_cycles < theoretical_floor` (see [Section 22.6](22-reading-production-traces.md#226-verifying-site-accuracy-static-opcode-audit--hardware-cycle-floor-cross-check)), repair `sites.json` or buffer capacity and re-verify first—never attribute performance to a skewed span or drop events silently to tidy up a report.

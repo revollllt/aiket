@@ -74,7 +74,7 @@
 | :--- | :--- | :--- |
 | [21 SM90（Hopper）与 SM120（Blackwell）微架构实测差异及新架构扩展指南](21-sm90-vs-sm120-and-extending.zh.md) | 六大实证差异、三大 `nvdisasm` 不可见硬件冒险（`LDCU`/`STG`/死 `LDC`）与面向 SM100 等新架构的 6 步验证清单 | [aiket/isa/arch.py](../../aiket/isa/arch.py)、[docs/isa_notes/](../isa_notes/README.md) |
 | [22 实战案例拆解：像专家一样读懂 FA3 / FlashMLA / KDA 生产 Trace](22-reading-production-traces.zh.md) | 四步读图法，精析 H100 FA3、FlashMLA Dense/Sparse FP8 与 SM120 KDA Triton 实测图，排障速查与区间覆盖率诊断脚本 | [docs/images/](../images/)、[aiket/decode.py](../../aiket/decode.py) |
-| [23 Code-as-Policy：配合 Coding Agent 做自动化内核优化与规则沉淀闭环](23-agent-optimization-loop.zh.md) | 低 Token 数据接口、`U + M -> A` / `F(M)` vs `F(A)` 规则沉淀验收流程与五条工程铁律 | [AGENTS.md](../../AGENTS.md)、[SKILL.md](../../.agents/skills/optimize-iket/SKILL.md) |
+| [23 Code-as-Policy：配合 Coding Agent 做自动化内核优化与规则沉淀闭环](23-agent-optimization-loop.zh.md) | 低 Token 数据接口、`U + M -> A` / `F(M)` vs `F(A)` 规则沉淀验收流程与五条工程铁律 | [AGENTS.md](../../AGENTS.md)、[SKILL.md](../../.agents/skills/optimize-kernel/SKILL.md) |
 
 ### 附录
 

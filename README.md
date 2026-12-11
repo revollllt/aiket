@@ -13,9 +13,17 @@
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache_2.0-blue.svg"></a>
 </p>
 
-**AIKET** (Agentic In-Kernel Event Tracing) captures sub-nanosecond, per-warp execution timelines inside production NVIDIA GPU kernels—with **zero extra GPRs (`+0` GPR)** and **zero compiler intrusion**. Instead of inserting blocking timing macros before `nvcc`, AIKET lets your compiler generate an untouched production binary (`U.cubin`) and splices compact SM-cycle probes directly into SASS machine code after compilation.
+**AIKET** (Agentic In-Kernel Execution Toolkit) is a toolkit for GPU kernel optimization agents, built on zero-intrusion in-kernel event tracing. It captures sub-nanosecond, per-warp execution timelines inside production NVIDIA GPU kernels—with **zero extra GPRs (`+0` GPR)** and **zero compiler intrusion**. Instead of inserting blocking timing macros before `nvcc`, AIKET lets your compiler generate an untouched production binary (`U.cubin`) and splices compact SM-cycle probes directly into SASS machine code after compilation.
 
 Works across **CUDA C++**, **CUTLASS / CuTe C++**, **Triton**, **CuTe DSL (Python)**, **TileLang**, and prebuilt cubins—with zero third-party Python dependencies.
+
+### Three Pillars
+
+| Pillar | What it does | Status |
+| :--- | :--- | :--- |
+| **Trace profiler** | Zero-intrusion SM-cycle tracing with its own collector, record format, decoder and Perfetto output | In this repository: `aiket trace` |
+| **Hardware model** | Static per-instruction work model and replay of the observed launch; CUPTI PM and Range profiling calibrate and validate it at microsecond resolution | In this repository: `aiket show --hw`, `aiket export --hw-view`; nanosecond counter reconstruction in progress |
+| **SASS rewriting + Lean verification** | Controlled SASS transformations checked by a small Lean kernel before they run on the GPU | In development, not yet in this repository |
 
 ---
 
@@ -177,7 +185,7 @@ See [examples/affine/README.md](examples/affine/README.md), [examples/flashmla/R
 | **[Technical Handbook (English)](docs/wiki/README.md)** | 23-chapter deep dive with runnable CPU labs: ELF/`-lineinfo`, SASS CFG/liveness/OPEX/WGMMA, 128-bit encoding, CUPTI injection, `.pftrace`, and Coding Agent loops |
 | **[中文技术手册](docs/wiki/README.zh.md)** | 23 章完整中文版原理教程（全章配纯 CPU 动手实验）、真实内核读图实战与术语速查表 |
 | **[ISA Notes](docs/isa_notes/README.md)** | Silicon-verified SM90 & SM120 instruction encodings, ABI offsets, and hardware hazards |
-| **[Agent Skill](.agents/skills/optimize-iket/SKILL.md)** | Reusable Code-as-Policy workflow for Coding Agents (see [AGENTS.md](AGENTS.md)) |
+| **[Agent Skill](.agents/skills/optimize-kernel/SKILL.md)** | Reusable Code-as-Policy workflow for Coding Agents (see [AGENTS.md](AGENTS.md)) |
 
 ---
 
