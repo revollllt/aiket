@@ -1,7 +1,7 @@
-"""Standalone SM90 SM-clock binary splicer without an external profiler runtime.
+"""Standalone SM90/SM120 SM-clock binary splicer without an external profiler runtime.
 
 Splices a zero-atomic per-warp UR-addressed SM-clock recorder directly into an
-unmarked SM90 cubin:
+unmarked SM90 or SM120 cubin:
   * Appends one 8-byte aligned uint64 trace-buffer pointer kernel parameter.
   * Computes per-warp slab base/cursor in completely untouched uniform register
     pairs (0 persistent GPRs) and captures entry (globaltimer, SM clock, smid).
@@ -19,21 +19,24 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 import hashlib
+import json
+from pathlib import Path
 import re
+import shutil
 import struct
+import subprocess
+import tempfile
 
 from .elf import Cubin, decode_attributes, encode_attributes
 from .flow import control_flow, register_liveness
-from .hw.sm90_work import profile_site_pairs, profile_site_ranges, profile_site_transitions
-from .hw.static import compile_sm90
 from .hazards import pending_register_holds, pending_tensor_holds, tensor_fence_uses
 from .operands import parse_life_listing, parse_listing
-from .sites import StandaloneSite as StandaloneSite
-from .roles import RoleFacts, register_budgets
+from .roles import register_budgets
 from .isa import (
     Control,
     Instruction,
     SUPPORTED_ARCHS,
+    UnsupportedStaticDecodeError,
     arch_spec,
     brx_base,
     encode_nop,
@@ -59,7 +62,7 @@ from .isa.emit import (
     encode_elect,
     encode_exit,
     encode_imad_ru,
-    encode_isetp_restore_pred,
+    encode_isetp_pred_from_gpr,
     encode_lea_imm,
     encode_lea_rr,
     encode_lop3_and_imm,
@@ -76,13 +79,13 @@ from .isa.emit import (
     encode_uldc_u32,
     encode_uldc_u64,
 )
-from .trace_format import (
+from .sites import (
+    StandaloneSite, infer_phase_and_name,
     MAX_STANDALONE_SITES, SITE_ID_BITS, WARP_HEADER_BYTES, WARP_RECORD_BYTES, WARP_SYNC_RECORD_BYTES,
 )
 
 
 SM90_RESERVED_TAIL_GPRS = 2  # SM90/SM120 reserve the top 2 registers of nominal allocation
-SUPPORTED_STANDALONE_ARCHS = SUPPORTED_ARCHS
 C0_DIM_OFFSETS = {arch: arch_spec(arch).c0_dim_offsets for arch in SUPPORTED_ARCHS}
 UNSUPPORTED_CONTROL_OPCODES = frozenset({'BRXU', 'JMX', 'JMXU', 'CAL'})
 QUALIFIED_CALL_RET_OPCODES = frozenset({'CALL.REL.NOINC', 'RET.REL.NODEC'})
@@ -463,7 +466,7 @@ def _build_record_words(
         words.append(encode_uiadd3_64_imm(ur_cursor_pair, ur_cursor_pair, WARP_RECORD_BYTES,
                                          Control(stall=2, yield_flag=False, wait_mask=1 << sb_slot), arch=arch))
     if r_save_pred is not None:
-        words.append(encode_isetp_restore_pred(p_guard, r_save_pred, Control(stall=13, yield_flag=True)))
+        words.append(encode_isetp_pred_from_gpr(p_guard, r_save_pred, Control(stall=13, yield_flag=True)))
     else:
         pass
     return words
@@ -535,7 +538,7 @@ def _build_sync_anchor_words(
         words.append(encode_uiadd3_64_imm(ur_cursor_pair, ur_cursor_pair, WARP_SYNC_RECORD_BYTES,
                                          Control(stall=2, yield_flag=False, wait_mask=1 << sb_slot), arch=arch))
     if r_save_pred is not None:
-        words.append(encode_isetp_restore_pred(p_guard, r_save_pred, Control(stall=13, yield_flag=True)))
+        words.append(encode_isetp_pred_from_gpr(p_guard, r_save_pred, Control(stall=13, yield_flag=True)))
     else:
         pass
     return words
@@ -873,11 +876,9 @@ def splice_standalone_sm_clock(
     capacity: int = 64,
     extra_registers: int = 0,
     native_effects: bool = False,
-    role_facts: RoleFacts | None = None,
     window_shift: int = 3,
     overflow_mode: str = 'stop',
     pack_entry_warpid: bool = False,
-    tma_bytes_by_pc: Mapping[int, int] | None = None,
 ) -> tuple[bytes, dict[str, object]]:
     """Splice standalone SM-clock + guarded globaltimer-anchor tracer into unmarked U."""
     spec = arch_spec(original.arch)
@@ -905,11 +906,8 @@ def splice_standalone_sm_clock(
     if slab_bytes >= (1 << 31):
         raise ValueError(f'{overflow_mode} mode warp slab size must be less than 2^31 bytes; got {slab_bytes}')
 
-    if role_facts is not None and not native_effects:
-        raise ValueError('role_facts requires native_effects=True')
-    else:
-        reader = parse_life_listing if native_effects else parse_listing
-        rows = reader(original, original_listing)
+    reader = parse_life_listing if native_effects else parse_listing
+    rows = reader(original, original_listing)
 
     target_register_count = original.register_count + extra_registers
     if extra_registers:
@@ -955,10 +953,10 @@ def splice_standalone_sm_clock(
             used_registers.add(f'UR{base_ur}')
             used_registers.add(f'UR{base_ur + 1}')
 
-    budgets = register_budgets(rows, target_register_count)
-    holds = pending_register_holds(rows)
-    tensors = pending_tensor_holds(rows)
-    future = tensor_fence_uses(rows)
+    budgets = register_budgets(rows, target_register_count, successors=successors)
+    holds = pending_register_holds(rows, successors=successors)
+    tensors = pending_tensor_holds(rows, successors=successors)
+    future = tensor_fence_uses(rows, successors=successors)
 
     # Keep all site payload registers (GPR or UR) live through their observation points.
     payload_reads: dict[int, frozenset[str]] = {}
@@ -977,9 +975,10 @@ def splice_standalone_sm_clock(
             else:
                 pass
         payload_reads[pc] = frozenset(regs)
-    live = register_liveness([
-        replace(row, reads=row.reads | payload_reads.get(row.pc, frozenset())) for row in rows
-    ])
+    live = register_liveness(
+        [replace(row, reads=row.reads | payload_reads.get(row.pc, frozenset())) for row in rows],
+        successors=successors,
+    )
     entry_live_for_ur = frozenset() if entry_is_branch_target else live[rows[0].pc]
     ur_base_pair, ur_cursor_pair, ur_init_tmp = _select_unused_ur_pairs(
         used_registers, entry_live_for_ur, max_scratch_ur=spec.max_scratch_ur,
@@ -1182,7 +1181,9 @@ def splice_standalone_sm_clock(
             'meaning': site.meaning,
             'payload_register': site.payload_register,
             'payload_ur': site.payload_ur,
-            'payload_addend': site.payload_addend,
+            'payload_addend': site.payload_addend or 0,
+            'has_payload': (site.payload_register is not None or site.payload_ur is not None
+                            or site.payload_addend is not None),
             'scratch_gpr': r_clk,
             'guard_predicate': p_guard,
             'preserved_predicate': p_guard if r_save_pred is not None else None,
@@ -1386,14 +1387,6 @@ def splice_standalone_sm_clock(
     output_bytes = container.to_bytes()
     emitted_cubin = Cubin.parse(output_bytes, original.kernel)
 
-    if original.arch == 90:
-        compiled = compile_sm90(original.kernel, rows, successors=successors, tma_bytes_by_pc=tma_bytes_by_pc)
-        span_profiles = profile_site_ranges(rows, site_reports, compiled=compiled)
-        span_profiles_by_site = profile_site_pairs(rows, site_reports, compiled=compiled)
-    elif tma_bytes_by_pc:
-        raise ValueError('TMA byte overrides require an SM90 work profile')
-    else:
-        span_profiles, span_profiles_by_site = {}, {}
     # Only banks whose contents are in the canonical ELF stream can match across modules.
     bank_operand = re.compile(r'\bc(x?)\s*\[\s*([^\]]+?)\s*\]\s*\[', re.IGNORECASE)
     allowed_bank = r'(?:0x)?0*(?:0|2)' if original.constant2_index() is not None else r'(?:0x)?0+'
@@ -1451,20 +1444,6 @@ def splice_standalone_sm_clock(
         report['explicit_cluster'] = True
     else:
         pass
-    if span_profiles:
-        report['span_profiles'] = {name: prof.to_dict() for name, prof in span_profiles.items()}
-    else:
-        pass
-    if span_profiles_by_site:
-        report['span_profiles_by_site'] = {key: prof.to_dict() for key, prof in span_profiles_by_site.items()}
-    else:
-        pass
-    if original.arch == 90:
-        report['tma_read_summary'] = compiled.tma_read_summary
-        transitions = profile_site_transitions(rows, site_reports, compiled=compiled)
-        report['transition_profiles'] = {key: profile.to_dict() for key, profile in transitions.items()}
-    else:
-        pass
     return output_bytes, report
 
 
@@ -1490,3 +1469,110 @@ def init_slab_bytes(cubin: Cubin) -> int | None:
         slab = mad_lo >> 32
         return slab if WARP_HEADER_BYTES <= slab < (1 << 31) and slab % WARP_RECORD_BYTES == 0 else None
     return None
+
+
+def optimize_standalone(
+    original: Path,
+    sites: Path,
+    output: Path,
+    *,
+    capacity: int = 64,
+    extra_registers: int = 0,
+    native_effects: bool | None = None,
+    overflow_mode: str = 'stop',
+    pack_entry_warpid: bool = False,
+) -> dict[str, object]:
+    """Splice standalone SM-clock + guarded globaltimer-anchor recorder directly into U."""
+    plan = json.loads(sites.read_text())
+    kernel = str(plan['kernel'])
+    plan_native = plan.get('native_effects', False)
+    if type(plan_native) is not bool:
+        raise ValueError('native_effects must be a boolean')
+    auto_fallback = native_effects is None and not plan_native
+    use_native_effects = plan_native if native_effects is None else native_effects
+    standalone_sites: list[StandaloneSite] = []
+    for entry in plan['sites']:
+        name, phase = infer_phase_and_name(entry)
+        raw_addend = entry.get('payload_addend')
+        addend = int(raw_addend) if raw_addend is not None else 0
+        # Old plans wrote zero for unbound sites as well as register bindings.
+        has_literal = entry.get('has_payload', addend != 0) is True
+        standalone_sites.append(StandaloneSite(
+            original_pc=int(entry['original_pc']),
+            meaning=str(entry['meaning']),
+            name=name,
+            phase=phase,
+            payload_register=entry.get('payload_register'),
+            payload_ur=entry.get('payload_ur'),
+            payload_addend=addend if has_literal else None,
+            preserve_predicate=entry.get('preserve_predicate'),
+        ))
+    original_bytes = original.read_bytes()
+    original_image = Cubin.parse(original_bytes, kernel)
+    disassembler = shutil.which('nvdisasm')
+    if disassembler is None:
+        raise FileNotFoundError('nvdisasm must be available on PATH')
+
+    def _run_splice(native_mode: bool) -> tuple[bytes, dict[str, object]]:
+        if native_mode:
+            proc = subprocess.run(
+                [
+                    disassembler,
+                    '--print-life-ranges',
+                    '--cuda-function-index',
+                    str(original_image.symbol_index),
+                    str(original.resolve()),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0 and 'Invalid register count' in proc.stderr:
+                listing = subprocess.run(
+                    [disassembler, '--print-life-ranges', str(original.resolve())],
+                    stdout=subprocess.PIPE,
+                    text=True,
+                    check=True,
+                ).stdout
+            elif proc.returncode != 0:
+                raise subprocess.CalledProcessError(
+                    proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
+                )
+            else:
+                listing = proc.stdout
+        else:
+            listing = subprocess.run(
+                [disassembler, '--print-line-info-inline', str(original.resolve())],
+                stdout=subprocess.PIPE,
+                text=True,
+                check=True,
+            ).stdout
+        return splice_standalone_sm_clock(
+            original_image,
+            listing,
+            standalone_sites,
+            capacity=capacity,
+            extra_registers=extra_registers,
+            native_effects=native_mode,
+            overflow_mode=overflow_mode,
+            pack_entry_warpid=pack_entry_warpid,
+        )
+
+    used_native = use_native_effects
+    try:
+        candidate, report = _run_splice(use_native_effects)
+    except UnsupportedStaticDecodeError:
+        if not auto_fallback:
+            raise
+        used_native = True
+        candidate, report = _run_splice(True)
+    report['analysis_mode'] = 'native_effects' if used_native else 'standard'
+    with tempfile.TemporaryDirectory(prefix='aiket-standalone-') as directory:
+        candidate_path = Path(directory) / 'candidate.cubin'
+        candidate_path.write_bytes(candidate)
+        subprocess.run([disassembler, '--no-dataflow', str(candidate_path)],
+                       stdout=subprocess.DEVNULL, check=True)
+    output.write_bytes(candidate)
+    output.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n')
+    return report

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import replace
 from contextlib import redirect_stdout
 from errno import EAGAIN
 import gzip
@@ -20,12 +19,13 @@ from typing import BinaryIO, cast
 from unittest.mock import patch
 
 from aiket import load_trace, summarize_standalone_buffer
+from aiket.report import export_report, read_selection
 from aiket.calibration import AnchorCalibrator, ClockAnchor
-from aiket.decode import StandaloneScan, collect_trace, decode_standalone_buffer
-from aiket.hw import CriticalEdge, DependencyWitness, DeviceMemorySummary, SpanWorkProfile, TmaOpRecord
+from aiket.decode import StandaloneScan, decode_standalone_buffer
 from aiket.pftrace import TrackWriter, message, uint, varint, write_merged_pftrace, write_pftrace_from_buffer, write_pftrace_from_dir
-from aiket.profile import _collect_and_write_outputs, run_standalone_profile
-from aiket.show import format_hardware_summary, format_trace_summary
+from aiket.__main__ import collect_and_write_outputs
+from aiket.profile import run_standalone_profile
+from aiket.show import format_trace_summary
 from test_injector_sha256 import spliced_fixture
 
 GRID = (2, 1, 1)
@@ -44,7 +44,7 @@ class ShortTraceStream(RawIOBase):
 def capture_bytes(mode: str, rank: int = 0) -> tuple[bytes, dict[str, object], dict[str, object]]:
     capacity = 16
     slab = 32 + capacity * 8
-    sites = [('A start', 'start'), ('A end', 'end'), ('B push', 'push'), ('pop', 'pop'),
+    sites = [('A', 'start'), ('A', 'end'), ('B', 'push'), ('pop', 'pop'),
              ('point', 'mark'), ('anchor', 'sync')]
     report = dict(kernel='example', capacity_per_warp=capacity, warp_slab_bytes=slab,
                   warp_header_bytes=32, warp_record_bytes=8, overflow_mode=mode,
@@ -130,27 +130,103 @@ def cli(*args: str | Path) -> str:
 
 
 class BinaryTraceTests(unittest.TestCase):
-    def test_phase_witness_appends_one_modeled_dependency(self) -> None:
-        phase: dict[str, object] = {'confidence': 'exact_bb', 'diagnosis': 'mixed_or_dynamic_residual'}
-        summary = {'phases': {'read': phase}}
-        legacy = format_hardware_summary(summary)
-        edge = CriticalEdge(16, 'LDS', 32, 'FFMA', 'reg_ready', 'variable_proxy', 'tier:smem', 23)
-        witness = DependencyWitness(32, 'FFMA', 24, 1, 1, 23, 0, 'variable_proxy', False, 1, (edge,))
-        phase['dependency_witness'] = witness.to_dict()
-        rendered = format_hardware_summary(summary)
-        self.assertEqual(rendered[:-1], legacy)
-        for text in ('Largest modeled edge: 0x10 LDS → 0x20 FFMA', 'variable_proxy, tier:smem',
-                     '1 fixed (including 1 issue spacing)', '23 proxy cycles', 'no distinct-producer tie on selected path'):
-            self.assertIn(text, rendered[-1])
+    def test_source_provenance_nested_names_and_incomplete_peer(self) -> None:
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            phases = [('copy', 'start'), ('copy_start', 'start'), ('copy_start', 'end'), ('copy', 'end')]
+            sites = [dict(site_id=i, name=name, phase=phase) for i, (name, phase) in enumerate(phases, 1)]
+            report = dict(kernel='nested', backend='source_sm_clock', warp_header_bytes=32,
+                          warp_record_bytes=8, capacity_per_warp=6, warp_slab_bytes=96, sites=sites)
+            raw = bytearray(3 * 96)
+            for index, end in enumerate((1200, 0, 999)):
+                struct.pack_into('<QIIQII', raw, index * 96, 1000, 100, 0, end, 300, 0)
+                for slot in range(4):
+                    struct.pack_into('<II', raw, index * 96 + 32 + 8 * slot, ((110 + slot * 10) << 6) | slot + 1, 0)
+            (root / 'trace.bin').write_bytes(raw)
+            (root / 'launch.json').write_text(json.dumps(dict(grid=[1, 1, 1], block=[96, 1, 1])))
+            (root / 'patched.json').write_text(json.dumps(report))
+            decoded = load_trace(root)
+            self.assertEqual(decoded['backend'], 'source_sm_clock')
+            self.assertEqual([(r['name'], r['duration_sm_cycles']) for r in decoded['ranges'][:2]],
+                             [('copy_start', 10), ('copy', 30)])
+            self.assertIn('source_sm_clock', cli('show', root).splitlines()[0])
+            html = root / 'report.html'
+            export_report(root, html)
+            capture = json.loads(html.read_text().split('type="application/json">')[1].split('</script>')[0])[0]
+            self.assertEqual((capture['backend'], capture['missing_headers']), ('source_sm_clock', 2))
+            begin, end, _, _ = capture['rows'][0]['intervals'][1]
+            token = f'aiket/0/1000/0,0,0/0,0/{begin},{end}'
+            comparison = read_selection(root, token, peer_warp=0)['peer_comparison']
+            self.assertNotEqual(comparison['alignment'], 'shared_payload')
+            self.assertEqual([p['status'] for p in comparison['peers']], ['recorded', 'partial_records', 'partial_records'])
 
-        # The chain can tie earlier even though the displayed edge has no alternatives.
-        tied = replace(witness, ambiguous_ties=True, path_edge_count=2)
-        phase['dependency_witness'] = tied.to_dict()
-        line = format_hardware_summary(summary)[-1]
-        self.assertIn(', tie on selected path.', line)
-        self.assertNotIn('edge ties:', line)
-        phase['dependency_witness'] = replace(tied, limiting_edges=(replace(edge, tied_alternatives=2),)).to_dict()
-        self.assertIn('edge ties: 2', format_hardware_summary(summary)[-1])
+    def test_sass_literal_and_omitted_payloads(self) -> None:
+        sites = [dict(site_id=1, name='tile', payload_addend=3), dict(site_id=2, name='empty', payload_addend=0),
+                 dict(site_id=3, name='zero', payload_addend=0, has_payload=True)]
+        report = dict(kernel='slots', warp_header_bytes=32, warp_record_bytes=8,
+                      capacity_per_warp=2, warp_slab_bytes=56, sites=sites)
+        scan = StandaloneScan(bytes(56), report, (1, 1, 1), (32, 1, 1))
+        self.assertEqual(scan.backend, 'unknown')
+        self.assertEqual([site.has_payload for site in scan.sites.values()], [True, False, True])
+
+    def test_report_window_matches_original_warp_events(self) -> None:
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            save_capture(root)
+            html = root / 'report.html'
+            export_report(root, html)
+            embedded = html.read_text().split('type="application/json">')[1].split('</script>')[0]
+            capture = json.loads(embedded)[0]
+            row = capture['rows'][0]
+            start, end, cycles, site = row['intervals'][0]
+            token = f"aiket/0/{capture['origin']}/0,0,0/0,0/{start},{end}"
+            selection = read_selection(root, token)
+            (result,) = selection['warps']
+            expected = [(time, site_id) for time, site_id in row['events'] if start <= time <= end]
+            self.assertEqual([(event['time_ns'], event['site_id']) for event in result['events']], expected)
+            self.assertTrue(any(span['start_site_id'] == site and span['duration_sm_cycles'] == cycles
+                                and span['overlap_ns'] == end - start for span in result['ranges']))
+            with self.assertRaisesRegex(ValueError, 'time origin'):
+                read_selection(root, token.replace('/' + capture['origin'] + '/', '/1/'))
+
+    def test_peer_query_aligns_shifted_visits_and_unions_overlapping_phases(self) -> None:
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            capacity = 16
+            slab = 32 + 8 * capacity
+            raw = bytearray(4 * slab)
+            streams = [
+                [(1, 20), (5, 60), (2, 100)],
+                [(1, 3), (2, 6), (1, 10), (3, 40), (2, 50), (5, 55), (4, 65)],
+                [(3, 30), (4, 38)],
+            ]
+            for warp, events in enumerate(streams):
+                struct.pack_into('<QIIQII', raw, warp * slab, 5000, 1000, 7, 5200, 1200, 32 + len(events) * 8)
+                for slot, (site, cycle) in enumerate(events):
+                    struct.pack_into('<II', raw, warp * slab + 32 + slot * 8, ((1000 + cycle) << 6) | site, 0)
+            labels = [('A', 'start'), ('A', 'end'), ('B', 'start'), ('B', 'end'), ('mid', 'mark')]
+            report = dict(kernel='peer_test', capacity_per_warp=capacity, warp_slab_bytes=slab,
+                          warp_header_bytes=32, warp_record_bytes=8,
+                          sites=[dict(site_id=i, name=name, phase=phase)
+                                 for i, (name, phase) in enumerate(labels, 1)])
+            (root / 'patched.json').write_text(json.dumps(report))
+            (root / 'trace.bin').write_bytes(raw)
+            (root / 'launch.json').write_text(json.dumps(dict(grid=[1, 1, 1], block=[128, 1, 1])))
+            token = 'aiket/0/5000/0,0,0/0,0/20,100'
+            result = json.loads(cli('show', root, '--select', token, '--peers', '0'))
+            self.assertEqual([row['warp'] for row in result['warps']], [0])
+            reference, peer, other_phase, missing = result['peer_comparison']['peers']
+            self.assertEqual(reference['covered_cycles'], 80)
+            self.assertEqual(peer['aligned_visit']['observed_visit'], 2)
+            self.assertEqual(peer['aligned_visit']['start_minus_reference_cycles'], -10)
+            self.assertEqual(peer['covered_cycles'], 45)
+            self.assertEqual(peer['unmarked_windows'], [[45, 80]])
+            self.assertEqual(peer['marks'][0]['offset_cycles'], 35)
+            self.assertIsNone(other_phase['aligned_visit'])
+            self.assertEqual(other_phase['covered_cycles'], 8)
+            self.assertEqual(missing['status'], 'no_warp_header')
+            with self.assertRaisesRegex(ValueError, 'one complete interval'):
+                read_selection(root, token.replace('/20,100', '/21,100'), peer_warp=0)
 
     def test_quantized_warp_headers_use_kernel_body_clock(self) -> None:
         report = dict(kernel='clock', capacity_per_warp=1, warp_slab_bytes=40,
@@ -516,54 +592,6 @@ class BinaryTraceTests(unittest.TestCase):
                 self.assertEqual(result['active_warps'], 2)
                 self.assertEqual(result['total_events'], 1)
 
-    def test_filtered_legacy_hardware_summary_and_counter_samples(self) -> None:
-        epoch = 2**56
-        raw = bytearray(128)
-        for cta in range(2):
-            struct.pack_into('<QIIQII', raw, 64 * cta, epoch, 1000, 7 + cta, epoch + 10000, 11000, 48)
-            struct.pack_into('<IIII', raw, 64 * cta + 32, (1100 << 6) | 1, 0, (1300 << 6) | 2, 0)
-        budget = TmaOpRecord(16, 'expect_tx', 'SYNCS.ARRIVE.TRANS64', 400, 'static_expect_tx', None, 'unconditional', 'read')
-        profile = SpanWorkProfile('fill', 0, 32, 'exact_bb', 2, {'vec.alu': 16.0}, {}, 1,
-                                  {'smem': 400}, 2, 1, {}, {}, tma_ops=(budget,))
-        report = dict(kernel='fill', capacity_per_warp=4, warp_slab_bytes=64, warp_header_bytes=32,
-                      warp_record_bytes=8, sites=[dict(site_id=1, name='fill', phase='start'),
-                                                  dict(site_id=2, name='fill', phase='end')],
-                      span_profiles={'fill': profile.to_dict()})
-        scan = StandaloneScan(raw, report, (2, 1, 1), (32, 1, 1))
-        summary = collect_trace(scan, cta_filter=(1, 0, 0), sm_filter={8}, include_hw=True)
-        hw = cast(dict[str, object], summary['hardware_analysis'])
-        sm = cast(dict[str, object], hw['representative_sm'])
-        memory = cast(DeviceMemorySummary, hw['device_memory'])
-        self.assertEqual((hw['cluster'], hw['cluster_source']), (None, 'unknown'))
-        self.assertEqual(sm['subcore_mapping'], 'assumed_mod4_single_cta')
-        self.assertEqual(memory['partial_observation_reasons'], ['cta_filtered', 'sm_filtered'])
-        self.assertEqual(memory['known_read_bytes'], 400)
-        self.assertNotIn('transition_coverage', hw)
-        with tempfile.TemporaryDirectory() as directory:
-            out = Path(directory) / 'filtered.pftrace'
-            write_pftrace_from_buffer(raw, report, out, grid=(2, 1, 1), block=(32, 1, 1),
-                                      cta_filter=(1, 0, 0), sm_filter={8}, hw_view=True)
-            packets = messages(fields(out.read_bytes()), 1)
-        units: dict[bytes, bytes] = {}
-        names: dict[int, bytes] = {}
-        samples: dict[bytes, list[tuple[int, float]]] = defaultdict(list)
-        for packet in packets:
-            for desc in messages(packet, 60):
-                for counter in messages(desc, 8):
-                    name = cast(bytes, desc[2][0])
-                    names[cast(int, desc[1][0])] = name
-                    units[name] = cast(bytes, counter[6][0])
-            for event in messages(packet, 11):
-                if event[9] != [4]:
-                    continue
-                value = struct.unpack('<d', cast(bytes, event[44][0]))[0] if 44 in event else cast(int, event[30][0])
-                samples[names[cast(int, event[11][0])]].append((cast(int, packet[8][0]) - epoch, value))
-        fill = b'Device TMA destination fill (GB/s) [partial]'
-        alu = b'vec.alu (4-SMSP avg %)'
-        self.assertEqual((units[fill], units[alu]), (b'GB/s', b'%'))
-        self.assertEqual(samples[fill], [(t, 2.0 if t in (100, 200) else 0.0) for t in range(0, 10001, 100)])
-        self.assertEqual(samples[alu], [(100, 4), (200, 4), (300, 0)])
-
     def test_pftrace_wire_slices_instants_and_hierarchy(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -582,7 +610,7 @@ class BinaryTraceTests(unittest.TestCase):
             interning, = messages(packets[0], 12)
             tables = {kind: {r[1][0]: r[2][0].decode() for r in messages(interning, kind)} for kind in (1, 2, 3)}
             self.assertEqual(tables[1], {1: 'aiket'})
-            self.assertTrue({'A start', 'B push', 'warp_lifetime', 'anchor', 'point'} <= set(tables[2].values()))
+            self.assertTrue({'A', 'B', 'warp_lifetime', 'anchor', 'point'} <= set(tables[2].values()))
             self.assertEqual(tables[3], {1: 'payload', 2: 'cycles'})
             tracks: dict[int, str] = {}
             stacks: dict[int, list[tuple[str, int, int, int | None]]] = defaultdict(list)
@@ -843,7 +871,7 @@ class BinaryTraceTests(unittest.TestCase):
             self.assertEqual(json.loads(summary.read_text()),
                              {k: v for k, v in rows.items() if k not in ('ranges', 'warp_lifetimes')})
 
-    def test_decoder_module_uses_the_same_raw_capture_options(self) -> None:
+    def test_decode_command_supports_raw_capture_options(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             raw, report, launch = capture_bytes('stop')
@@ -854,7 +882,7 @@ class BinaryTraceTests(unittest.TestCase):
             timeline = root / 'trace.pftrace'
             buffer.write_bytes(raw)
             meta.write_text(json.dumps(report))
-            proc = subprocess.run([sys.executable, '-m', 'aiket.decode', buffer, meta, '--grid', *map(str, GRID),
+            proc = subprocess.run([sys.executable, '-m', 'aiket', 'decode', buffer, meta, '--grid', *map(str, GRID),
                                    '--block', *map(str, BLOCK), '--sm-clock-mhz', '1980', '--sm', '8',
                                    '--summary', summary, '--json', selection, '--include-events', '--pftrace', timeline],
                                   capture_output=True, text=True, check=True)
@@ -886,7 +914,8 @@ class BinaryTraceTests(unittest.TestCase):
             with patch('aiket.profile.build_injector_library', return_value=root / 'inject.so'), patch(
                 'aiket.profile.subprocess.run', side_effect=capture_command
             ):
-                summary = run_standalone_profile(root / 'patched.cubin', external_meta, ['demo'], out_dir=out)
+                run_standalone_profile(root / 'patched.cubin', external_meta, ['demo'], out_dir=out)
+                summary = collect_and_write_outputs(out)
             self.assertEqual((out / 'patched.json').read_bytes(), external_meta.read_bytes())
             self.assertEqual((out / 'trace.bin').read_bytes(), raw)
             self.assertEqual(load_trace(out)['phase_stats'], summary['phase_stats'])
@@ -915,11 +944,9 @@ class BinaryTraceTests(unittest.TestCase):
             out = Path(directory)
             save_capture(out)
             trace = out / 'trace.bin'
-            launch_path = out / 'launch.json'
             ranks = out / 'ranks'
             ranks.mkdir()
-            report = json.loads((out / 'patched.json').read_text())
-            summary = _collect_and_write_outputs(trace, launch_path, ranks, report, out_dir=out)
+            summary = collect_and_write_outputs(out)
             self.assertEqual(summary, json.loads((out / 'summary.json').read_text()))
             self.assertEqual({p.name for p in out.iterdir() if p.is_file()},
                              {'trace.bin', 'launch.json', 'patched.json', 'summary.json'})
@@ -927,7 +954,7 @@ class BinaryTraceTests(unittest.TestCase):
                 raw, report, launch = capture_bytes('stop', i)
                 (ranks / f'trace_{i}.bin').write_bytes(raw)
                 (ranks / f'launch_{i}.json').write_text(json.dumps(launch))
-            summary = _collect_and_write_outputs(trace, launch_path, ranks, report, out_dir=out, emit_pftrace=True)
+            summary = collect_and_write_outputs(out, emit_pftrace=True)
             self.assertEqual(summary['rank_count'], 2)
             self.assertEqual(json.loads((out / 'summary.json').read_text()), summary)
             self.assertTrue(trace.samefile(ranks / 'trace_0.bin'))

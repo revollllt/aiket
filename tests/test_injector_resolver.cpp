@@ -1,7 +1,14 @@
 // Host-only resolver and injector initialization regression.
 #include "../aiket/runtime/aiket_inject.cpp"
 #include <cassert>
+#include <sys/stat.h>
 #include <thread>
+
+bool is_target_function(CUcontext ctx, CUfunction function, const char* symbol,
+                        std::string& name, std::string& digest) {
+    std::unique_lock<std::mutex> lock(g_mutex);
+    return is_target_function_locked(lock, ctx, function, symbol, name, digest);
+}
 
 unsigned subscriptions = 0;
 CUptiResult CUPTIAPI cuptiSubscribe(CUpti_SubscriberHandle*, CUpti_CallbackFunc, void*) {
@@ -182,6 +189,356 @@ void test_lazy_materialization(const char* path) {
 }
 #endif
 
+// Exercise driver callback entry/exit pairs with host-owned allocation IDs.
+const auto original_func = reinterpret_cast<CUfunction>(41);
+const auto patched_func = reinterpret_cast<CUfunction>(42);
+const auto target_node = reinterpret_cast<CUgraphNode>(43);
+CUcontext pushed_context = nullptr;
+CUcontext primary_owner = nullptr;
+int primary_refs = 0;
+CUresult CUDAAPI cuDevicePrimaryCtxGetState(CUdevice dev, unsigned* flags, int* active) {
+    *flags = 0;
+    *active = dev == 7;
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuDevicePrimaryCtxRetain(CUcontext* ctx, CUdevice dev) {
+    assert(dev == 7);
+    ++primary_refs;
+    *ctx = primary_owner;
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuDevicePrimaryCtxRelease(CUdevice dev) {
+    assert(dev == 7);
+    --primary_refs;
+    return CUDA_SUCCESS;
+}
+CUstreamCaptureStatus capture_status = CU_STREAM_CAPTURE_STATUS_NONE;
+std::map<CUfunction, std::map<CUfunction_attribute, int>> attributes;
+bool reject_attribute = false;
+std::unordered_set<CUdeviceptr> allocations;
+CUdeviceptr graph_address = 0;
+CUdeviceptr cleared = 0;
+unsigned context_syncs = 0, event_queries = 0, event_waits = 0;
+CUresult event_status = CUDA_SUCCESS;
+const auto completion_event = reinterpret_cast<CUevent>(80);
+CUstream recorded_stream = nullptr;
+bool device_updatable = false;
+bool graph_reverted = false;
+unsigned graph_argument = 123;
+void* graph_params[] = {&graph_argument};
+size_t packed_size = sizeof(graph_argument);
+void* packed_params[] = {CU_LAUNCH_PARAM_BUFFER_POINTER, &graph_argument,
+                         CU_LAUNCH_PARAM_BUFFER_SIZE, &packed_size, CU_LAUNCH_PARAM_END};
+bool packed_graph = false;
+
+void check_sync_unlocked() {
+    std::thread([] {
+        assert(g_mutex.try_lock());
+        g_mutex.unlock();
+    }).join();
+}
+
+CUresult CUDAAPI cuEventCreate(CUevent* event, unsigned flags) {
+    assert(flags == CU_EVENT_DISABLE_TIMING);
+    *event = completion_event;
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuEventRecord(CUevent event, CUstream stream) {
+    assert(event == completion_event);
+    recorded_stream = stream;
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuStreamWaitEvent(CUstream stream, CUevent event, unsigned flags) {
+    assert(event == completion_event && recorded_stream && stream != recorded_stream && flags == 0);
+    assert(!cleared);
+    ++event_waits;
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuEventQuery(CUevent event) {
+    assert(event == completion_event);
+    check_sync_unlocked();
+    ++event_queries;
+    return event_status;
+}
+CUresult CUDAAPI cuEventDestroy(CUevent event) {
+    assert(event == completion_event && event_status == CUDA_SUCCESS);
+    recorded_stream = nullptr;
+    return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuCtxGetDevice(CUdevice* device) { *device = 7; return CUDA_SUCCESS; }
+CUresult CUDAAPI cuDeviceGetUuid(CUuuid*, CUdevice) { return CUDA_SUCCESS; }
+CUresult CUDAAPI cuCtxPushCurrent(CUcontext ctx) { pushed_context = ctx; return CUDA_SUCCESS; }
+CUresult CUDAAPI cuCtxPopCurrent(CUcontext* ctx) { *ctx = pushed_context; pushed_context = nullptr; return CUDA_SUCCESS; }
+CUresult CUDAAPI cuCtxSynchronize() {
+    check_sync_unlocked();
+    ++context_syncs;
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuStreamQuery(CUstream) { return CUDA_SUCCESS; }
+CUresult CUDAAPI cuStreamIsCapturing(CUstream, CUstreamCaptureStatus* status) {
+    *status = capture_status;
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuModuleLoadData(CUmodule*, const void*) { return CUDA_SUCCESS; }
+CUresult CUDAAPI cuModuleUnload(CUmodule) { return CUDA_SUCCESS; }
+CUresult CUDAAPI cuModuleGetFunction(CUfunction* func, CUmodule, const char*) {
+    *func = patched_func;
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuFuncGetParamInfo(CUfunction, size_t index, size_t* offset, size_t* size) {
+    if (index > 1) return CUDA_ERROR_INVALID_VALUE;
+    *offset = index ? 8 : 0;
+    *size = index ? sizeof(CUdeviceptr) : sizeof(graph_argument);
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuFuncGetAttribute(int* value, CUfunction_attribute attr, CUfunction func) {
+    *value = attributes[func][attr];
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuFuncSetAttribute(CUfunction func, CUfunction_attribute attr, int value) {
+    if (reject_attribute) return CUDA_ERROR_INVALID_VALUE;
+    attributes[func][attr] = value;
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMemAlloc(CUdeviceptr* address, size_t) {
+    assert(!device_updatable);
+    static CUdeviceptr next = 100;
+    *address = ++next;
+    allocations.insert(*address);
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMemFree(CUdeviceptr address) {
+    assert(allocations.erase(address) == 1);
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMemsetD8Async(CUdeviceptr address, unsigned char, size_t, CUstream) {
+    assert(allocations.count(address));
+    cleared = address;
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMemcpyDtoH(void* out, CUdeviceptr address, size_t bytes) {
+    assert(allocations.count(address));
+    std::memset(out, 0, bytes);
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuGraphGetNodes(CUgraph, CUgraphNode* nodes, size_t* count) {
+    *count = 1;
+    if (nodes) nodes[0] = target_node;
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuGraphNodeGetType(CUgraphNode, CUgraphNodeType* type) {
+    *type = CU_GRAPH_NODE_TYPE_KERNEL;
+    return CUDA_SUCCESS;
+}
+#ifdef CU_KERNEL_NODE_ATTRIBUTE_DEVICE_UPDATABLE_KERNEL_NODE
+CUresult CUDAAPI cuGraphKernelNodeGetAttribute(CUgraphNode node, CUkernelNodeAttrID attr, CUkernelNodeAttrValue* value) {
+    assert(node == target_node && attr == CU_KERNEL_NODE_ATTRIBUTE_DEVICE_UPDATABLE_KERNEL_NODE);
+    value->deviceUpdatableKernelNode.deviceUpdatable = device_updatable;
+    return CUDA_SUCCESS;
+}
+#endif
+CUresult CUDAAPI cuGraphKernelNodeGetParams(CUgraphNode, CUDA_KERNEL_NODE_PARAMS* params) {
+    params->func = original_func;
+    if (packed_graph) params->extra = packed_params;
+    else params->kernelParams = graph_params;
+    params->blockDimX = 32;
+    params->gridDimX = 2;
+    params->gridDimY = params->gridDimZ = params->blockDimY = params->blockDimZ = 1;
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuGraphExecKernelNodeSetParams(CUgraphExec, CUgraphNode node, const CUDA_KERNEL_NODE_PARAMS* params) {
+    assert(node == target_node);
+    if (params->func == original_func) {
+        assert(params->gridDimX == 2 && params->blockDimX == 32);
+        assert(packed_graph ? !params->kernelParams && params->extra : params->kernelParams && !params->extra);
+        if (packed_graph) assert(*static_cast<size_t*>(params->extra[3]) == sizeof(graph_argument));
+        unsigned value;
+        std::memcpy(&value, packed_graph ? params->extra[1] : params->kernelParams[0], sizeof(value));
+        assert(value == 123);
+        graph_reverted = true;
+        return CUDA_SUCCESS;
+    }
+    assert(params->func == patched_func);
+    if (packed_graph) {
+        assert(*static_cast<size_t*>(params->extra[3]) == 8 + sizeof(CUdeviceptr));
+        std::memcpy(&graph_address, static_cast<const uint8_t*>(params->extra[1]) + 8, sizeof(graph_address));
+    } else {
+        graph_address = *static_cast<CUdeviceptr*>(params->kernelParams[1]);
+    }
+    return CUDA_SUCCESS;
+}
+
+void test_capture_callbacks(const std::string& path) {
+    g_splice_config_text = "{}";
+    assert(make_cache_key("image", "kernel") == "image-aa8652173627a246");
+    g_patched_images.at("").param_count = 1;
+    current_function_name = "kernel";
+    CUcontext owner = reinterpret_cast<CUcontext>(51);
+    auto caller = reinterpret_cast<CUcontext>(52);
+    auto exec = reinterpret_cast<CUgraphExec>(53);
+    CUpti_CallbackData cb{};
+    cb.context = owner;
+    uint64_t sync_generation = 0;
+    cb.correlationData = &sync_generation;
+    cb.symbolName = "kernel";
+    auto callback = [&](CUpti_CallbackId id, const void* args, CUpti_ApiCallbackSite site, CUresult result = CUDA_SUCCESS) {
+        cb.callbackSite = site;
+        cb.functionParams = args;
+        cb.functionReturnValue = &result;
+        cupti_callback(nullptr, CUPTI_CB_DOMAIN_DRIVER_API, id, &cb);
+    };
+    cuGraphInstantiateWithFlags_params instantiate{&exec, reinterpret_cast<CUgraph>(54), 0};
+#ifdef CU_KERNEL_NODE_ATTRIBUTE_DEVICE_UPDATABLE_KERNEL_NODE
+    device_updatable = true;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithFlags, &instantiate, CUPTI_API_EXIT);
+    assert(!graph_address && allocations.empty());
+    device_updatable = false;
+#endif
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithFlags, &instantiate, CUPTI_API_EXIT);
+    graph_argument = 999;  // The template no longer holds the instantiated argument.
+    auto& state = g_contexts.at(owner);
+    assert(graph_address && !state.dirty && state.launch_generation == 0);
+    cuLaunchKernel_params direct{};
+    direct.gridDimY = direct.gridDimZ = direct.blockDimY = direct.blockDimZ = 1;
+    direct.blockDimX = 32;
+    const auto launch = CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz;
+    auto submit = [&](unsigned grid, CUresult result) {
+        direct.f = original_func;
+        direct.kernelParams = graph_params;
+        direct.gridDimX = grid;
+        callback(launch, &direct, CUPTI_API_ENTER);
+        assert(direct.f == patched_func && pending_launch);
+        callback(launch, &direct, CUPTI_API_EXIT, result);
+        assert(!pending_launch);
+    };
+    g_trace_dir.clear();
+    g_trace_out = path + ".trace";
+    g_meta_out = path + ".launch";
+    submit(4, CUDA_SUCCESS);
+    auto first = state.last.trace_buf;
+    submit(6, CUDA_ERROR_INVALID_VALUE);
+    assert(state.dirty && state.last.trace_buf == first && state.launch_generation == 1);
+    attributes[original_func][CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT] = 50;
+    attributes[original_func][CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH] = 2;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuCtxSynchronize, nullptr, CUPTI_API_ENTER);
+    assert(sync_generation == 1);
+    std::thread([&] { submit(8, CUDA_SUCCESS); }).join();
+    callback(CUPTI_DRIVER_TRACE_CBID_cuCtxSynchronize, nullptr, CUPTI_API_EXIT);
+    assert(state.dirty && !std::ifstream(g_meta_out));
+    assert(state.last.cluster[0] == 2 && attributes[patched_func] == attributes[original_func]);
+    submit(16, CUDA_SUCCESS);
+    assert(!allocations.count(first) && allocations.count(graph_address));
+    assert(state.last.grid[0] == 16 && state.launch_generation == 3);
+    reject_attribute = true;
+    attributes[original_func][CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED] = 1;
+    direct.f = original_func;
+    callback(launch, &direct, CUPTI_API_ENTER);
+    assert(!pending_launch && direct.f == original_func);
+    reject_attribute = false;
+    cuGraphLaunch_params replay{reinterpret_cast<CUgraphExec>(55), nullptr};
+    cleared = 0;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_ENTER);
+    assert(!pending_launch && !cleared);
+    replay.hGraph = exec;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_ENTER);
+    assert(cleared == graph_address && state.last.grid[0] == 16);
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_EXIT);
+    assert(state.last.grid[0] == 2 && state.last.trace_buf == graph_address && state.launch_generation == 4);
+    assert(recorded_stream == CU_STREAM_LEGACY);
+    cleared = 0;
+    replay.hStream = reinterpret_cast<CUstream>(56);
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_ENTER);
+    assert(event_waits == 1 && !context_syncs && !state.dirty && cleared == graph_address);
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_EXIT, CUDA_ERROR_INVALID_VALUE);
+    assert(!state.dirty && state.launch_generation == 4);
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_ENTER);
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_EXIT);
+    assert(state.dirty && recorded_stream == replay.hStream && event_waits == 1);
+
+    attributes[original_func][CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT] = 75;
+    reject_attribute = true;
+    cleared = 0;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_ENTER);
+    assert(graph_reverted && !pending_launch && !cleared && !state.graphs.at(exec).enabled);
+    reject_attribute = false;
+
+    std::ofstream(g_trace_out) << "previous slab";
+    std::ofstream(g_meta_out) << "previous metadata";
+    const std::string staging = g_trace_out + ".tmp." + std::to_string(getpid());
+    assert(mkdir(staging.c_str(), 0700) == 0);
+    flush_context_locked(state);
+    assert(state.dirty && !std::ifstream(g_meta_out));
+    // The trace can be written while its metadata destination is unavailable.
+    g_meta_out = path + "/missing/launch.json";
+    flush_context_locked(state);
+    assert(state.dirty && std::ifstream(g_trace_out));
+    g_meta_out = path + ".launch";
+    cuGraphExecDestroy_params destroy{exec};
+    cb.context = caller;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphExecDestroy, &destroy, CUPTI_API_EXIT);
+    assert(!state.dirty && !allocations.count(graph_address) && state.graphs.empty());
+    assert(!context_syncs && event_queries == 1 && !recorded_stream);
+    assert(std::ifstream(g_meta_out));
+    cb.context = owner;
+    // Packed arguments must also survive changes to both the template and staging storage.
+    packed_graph = true;
+    graph_reverted = false;
+    graph_argument = 123;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithFlags, &instantiate, CUPTI_API_EXIT);
+    graph_argument = 999;
+    g_tl_extra_buf.clear();
+    attributes[original_func][CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT] = 25;
+    reject_attribute = true;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_ENTER);
+    assert(graph_reverted && !pending_launch);
+    event_status = CUDA_ERROR_NOT_READY;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphExecDestroy, &destroy, CUPTI_API_EXIT);
+    assert(event_queries == 2 && allocations.count(graph_address));
+    reject_attribute = false;
+
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithFlags, &instantiate, CUPTI_API_EXIT);
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_ENTER);
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_EXIT);
+    assert(state.dirty && state.last.trace_buf == graph_address);
+    retire_graph(exec, false, target_node);
+    assert(!state.dirty && !state.graphs.at(exec).enabled);
+
+    g_source_recorder = true;
+    capture_status = CU_STREAM_CAPTURE_STATUS_ACTIVE;
+    callback(launch, &direct, CUPTI_API_ENTER);
+    assert(!pending_launch && direct.f == original_func);
+    capture_status = CU_STREAM_CAPTURE_STATUS_NONE;
+    submit(3, CUDA_SUCCESS);
+    callback(CUPTI_DRIVER_TRACE_CBID_cuCtxSynchronize, nullptr, CUPTI_API_ENTER);
+    callback(CUPTI_DRIVER_TRACE_CBID_cuCtxSynchronize, nullptr, CUPTI_API_EXIT);
+    assert(!state.dirty);
+    const auto stream = state.last.stream;
+    const auto thread_buffer = state.last.trace_buf;
+    assert(stream == stream_key(CU_STREAM_PER_THREAD, false));
+    std::thread([&] {
+        assert(stream_key(nullptr, true) != stream);
+        direct.hStream = CU_STREAM_PER_THREAD;
+        submit(3, CUDA_SUCCESS);
+        assert(state.last.stream != stream && state.last.trace_buf != thread_buffer);
+    }).join();
+    cb.context = caller;
+    cuCtxDestroy_v2_params teardown{owner};
+    callback(CUPTI_DRIVER_TRACE_CBID_cuCtxDestroy_v2, &teardown, CUPTI_API_ENTER);
+    assert(!state.dirty && !pushed_context);
+    state.dirty = true;
+    primary_owner = owner;
+    cuDevicePrimaryCtxRelease_params release{7};
+    callback(CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxRelease, &release, CUPTI_API_ENTER);
+    assert(!state.dirty && !pushed_context && primary_refs == 0);
+    state.dirty = true;
+    cuDevicePrimaryCtxRetain_params retain{&owner, 7};
+    callback(CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxRetain, &retain, CUPTI_API_EXIT);
+    cuDevicePrimaryCtxReset_v2_params reset{7};
+    callback(CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxReset_v2, &reset, CUPTI_API_ENTER);
+    assert(!state.dirty && !pushed_context);
+}
+
 int main(int argc, char** argv) {
     assert(argc == 5);
     const bool substr_mode = std::strcmp(argv[4], "substr") == 0;
@@ -305,4 +662,5 @@ int main(int argc, char** argv) {
     assert(g_locked_kernel.empty());
     assert(is_target_function(ctx, func, "kernel", name, source));
     assert(g_locked_kernel == "kernel");
+    test_capture_callbacks(std::string(argv[1]) + "." + std::to_string(getpid()));
 }

@@ -1,0 +1,507 @@
+"""Offline collective waits and single-CTA slot reuse from explicitly bound observations."""
+from __future__ import annotations
+
+import itertools
+import json
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .decode import MASK26, Dimensions, StandaloneScan
+
+
+@dataclass(frozen=True)
+class Point:
+    warp: int
+    order: int
+    site: int
+    cycle: int
+    ns: int
+    payload: int
+
+
+@dataclass
+class Wait:
+    begin: Point
+    end: Point
+    cycles: int
+    entry_depth: int | None = None
+
+
+@dataclass
+class Visit:
+    track: str
+    waits: list[Wait]
+    confirmed: list[list[Point]]
+    pending: list[list[Point]] = field(default_factory=list)
+    keep: int | None = None
+    slot: int | None = None
+    generation: int | None = None
+    releases: list[Point] = field(default_factory=list)
+    next_acquire: Wait | None = None
+    first_mma: list[list[Point]] = field(default_factory=list)
+    missing_consumers: list[int] = field(default_factory=list)
+
+
+@dataclass
+class Depth:
+    track: str
+    samples: list[tuple[int, int]]
+    peak: int
+    mean: float | None
+
+
+@dataclass
+class Role:
+    declared: str
+    state: str
+    lifetime_cycles: int
+    evidence: dict[str, list[int]] = field(default_factory=dict)
+    wait_cycles: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
+class Analysis:
+    cta: Dimensions
+    selection: str
+    origin: str
+    sites: dict[int, str]
+    roles: dict[int, Role]
+    backend: str
+    health: list[str] = field(default_factory=list)
+    findings: list[str] = field(default_factory=list)
+    unseen_sites: list[int] = field(default_factory=list)
+    visits: list[Visit] = field(default_factory=list)
+    depths: list[Depth] = field(default_factory=list)
+    outstanding: list[list[Point]] = field(default_factory=list)
+    perturbation: str = 'Unknown from this trace. Compare paired uninstrumented runs before claiming a gain.'
+
+    def depth(self, track: str, samples: list[tuple[int, int]]) -> None:
+        if any(end < start for (start, _), (end, _) in itertools.pairwise(samples)):
+            self.health.append(f'{track}: inverted time calibration. Check clock anchors.')
+            return
+        duration = samples[-1][0] - samples[0][0]
+        integral = sum((end - start) * value for (start, value), (end, _) in itertools.pairwise(samples))
+        self.depths.append(Depth(track, samples, max(value for _, value in samples),
+                                 integral / duration if duration else None))
+
+
+@dataclass
+class Transfer:
+    name: str
+    producer: int
+    consumers: list[int]
+    issue: int
+    wait: tuple[int, int] | None
+    release: int | None
+    acquire: tuple[int, int] | None
+    slot_bits: int
+
+
+class Plan:
+    def __init__(self, scan: StandaloneScan, path: Path) -> None:
+        spec = json.loads(path.read_text())
+        if not isinstance(spec, dict) or set(spec) - {'roles', 'wgmma', 'tma'}:
+            raise ValueError('Expected wgmma, tma or roles')
+        self.origin = min((h[0] for h in scan.headers if h[0]), default=0)
+        self.roles = {int(warp): role for warp, role in dict(spec.get('roles', {})).items()}
+        self.actions: dict[int, list[tuple[str, int]]] = defaultdict(list)
+        self.transfers: list[Transfer] = []
+
+        def site(key: str | int, phase: str = '') -> int:
+            matches = [i for i, s in scan.sites.items() if (i == key or s.name == key)
+                       and (not phase or s.phase == phase)]
+            if len(matches) != 1:
+                raise ValueError(f'{key!r} {phase} site candidates {matches}, specify a unique name or site ID')
+            return matches[0]
+
+        def interval(key: str | list[int]) -> tuple[int, int]:
+            if isinstance(key, list):
+                begin, end = key
+                return site(begin), site(end)
+            return site(key, 'start'), site(key, 'end')
+
+        for op in spec.get('tma', []):
+            members = [op['producer'], *op['consumers']]
+            bits = op.get('slot_bits', 32)
+            if (len(set(members)) != len(members) or len(members) < 2 or
+                    any(w not in range(scan.warps_per_cta) for w in members)):
+                raise ValueError('Specify one producer and distinct CTA consumers')
+            if type(bits) is not int or not 1 <= bits <= 32:
+                raise ValueError('slot_bits must be in 1..32')
+            if not isinstance(op['name'], str) or not op['name'] or any(t.name == op['name'] for t in self.transfers):
+                raise ValueError('Use distinct operation names')
+            self.transfers.append(Transfer(op['name'], members[0], members[1:], site(op['issue']),
+                                           interval(op['wait']) if 'wait' in op else None,
+                                           site(op['release']) if 'release' in op else None,
+                                           interval(op['acquire']) if 'acquire' in op else None, bits))
+
+        if 'wgmma' not in spec:
+            return
+        group = spec['wgmma']
+        if not group['commits'] or not group['waits']:
+            raise ValueError('Bind WGMMA commits and successful waits')
+        for key in group.get('starts', []):
+            self.actions[site(key)].append(('start', 0))
+        for key in group['commits']:
+            self.actions[site(key)].append(('commit', 0))
+        for wait in group['waits']:
+            keep = wait['keep']
+            if type(keep) is not int or not 0 <= keep <= 7:
+                raise ValueError('WGMMA keep must be an integer in 0..7')
+            begin, end = site(wait['begin']), site(wait['end'])
+            self.actions[begin].append(('wait', end))
+            self.actions[end].append(('return', keep))
+        for sid, actions in self.actions.items():
+            if len(actions) > 1 and [kind for kind, value in actions] != ['commit', 'wait']:
+                raise ValueError(f'Ambiguous WGMMA actions at site {sid}')
+
+
+def collective_epoch(track: str, epoch: tuple[list[Point], ...], actions: dict[int, list[tuple[str, int]]],
+                     result: Analysis, samples: list[tuple[int, int]], has_starts: bool) -> bool:
+    """Publish a drain-delimited epoch only after all four histories agree."""
+    pending: list[list[Point]] = []
+    starts: list[list[Point]] = []
+    waiting: list[Point] = []
+    first: list[Point] = []
+    expected = 0
+    visits = []
+    changes = []
+    for group in zip(*epoch):
+        points = list(group)
+        sid = points[0].site
+        boundary = max(p.ns for p in points)
+        for kind, value in actions[sid]:
+            if kind == 'start' and not first and not waiting:
+                first = points
+            elif kind == 'commit' and not waiting and bool(first) == has_starts:
+                pending.append(points)
+                starts.append(first)
+                first = []
+                changes.append((boundary, len(pending)))
+            elif kind == 'wait' and not waiting and not first:
+                waiting, expected = points, value
+            elif kind == 'return' and waiting and sid == expected:
+                waits = [Wait(b, e, e.cycle - b.cycle, len(pending)) for b, e in zip(waiting, points)]
+                # A wait N confirms only the oldest pending groups beyond the newest N.
+                count = max(0, len(pending) - value)
+                visits.append(Visit(track, waits, pending[:count], pending[count:], keep=value,
+                                    first_mma=starts[:count] if has_starts else []))
+                pending, starts = pending[count:], starts[count:]
+                changes.append((boundary, len(pending)))
+                waiting = []
+            else:
+                return False
+    if waiting or first:
+        return False
+    result.visits.extend(visits)
+    samples.extend(changes)
+    result.outstanding.extend(pending)
+    return True
+
+
+def collectives(result: Analysis, actions: dict[int, list[tuple[str, int]]],
+                rows: dict[int, list[Point]], invalid: set[int]) -> None:
+    if not actions:
+        return
+    has_starts = any(('start', 0) in kinds for kinds in actions.values())
+    for base in range(0, len(result.roles), 4):
+        track = f'WG{base // 4}'
+        members = range(base, base + 4)
+        sequences = []
+        for warp in members:
+            epochs: list[list[Point]] = [[]]
+            for point in rows.get(warp, []):
+                if point.site not in actions:
+                    continue
+                epochs[-1].append(point)
+                if actions[point.site][-1] == ('return', 0):
+                    epochs.append([])
+            sequences.append(epochs)
+        if not any(any(epochs) for epochs in sequences):
+            continue
+        if not any(('commit', 0) in actions[point.site] for epoch in sequences[0] for point in epoch):
+            result.findings.append(f'{track}: no commits on W{base}. Check all four members and commit coverage.')
+            continue
+        missing = [w for w, epochs in zip(members, sequences) if not any(epochs) or w in invalid]
+        if missing or len({len(epochs) for epochs in sequences}) != 1:
+            result.findings.append(f'{track}: missing or invalid members {missing} or inconsistent drain counts '
+                                   f'{[len(epochs)-1 for epochs in sequences]}. Check four warp histories.')
+            continue
+        samples: list[tuple[int, int]] = []
+        complete = True
+        for index, epoch in enumerate(zip(*sequences)):
+            signatures = [[p.site for p in seq] for seq in epoch]
+            if not any(signatures):
+                continue
+            if any(seq != signatures[0] for seq in signatures):
+                result.findings.append(f'{track} epoch {index}: site order differs {signatures}. Check commits and waits.')
+                complete = False
+                continue
+            if collective_epoch(track, epoch, actions, result, samples, has_starts):
+                continue
+            result.findings.append(f'{track} epoch {index}: inconsistent boundaries. Check start, commit and wait order.')
+            complete = False
+        if samples and complete:
+            result.depth(track, samples)
+
+
+def transfers(result: Analysis, scan: StandaloneScan, op: Transfer, rows: dict[int, list[Point]],
+              invalid: set[int], intervals: dict[tuple[int, str], list[Wait]]) -> None:
+    track = op.name
+    packed = op.slot_bits < 32
+    issues: dict[tuple[int, int], Point] = {}
+    releases: dict[tuple[int, int, int], Point] = {}
+    acquired: dict[tuple[int, int], Wait] = {}
+    consumed: dict[tuple[int, int, int], Wait] = {}
+    counts: dict[tuple[int, str, int], int] = defaultdict(int)
+    ambiguous: set[tuple[int, str, int]] = set()
+    for warp in [op.producer, *op.consumers]:
+        producer = warp == op.producer
+        span = op.acquire if producer else op.wait
+        marker = op.issue if producer else op.release
+        begin = None
+        for point in rows.get(warp, []):
+            if point.site == marker:
+                kind = 'issue' if producer else 'release'
+                source = point
+            elif span and point.site == span[0]:
+                if begin is not None:
+                    result.findings.append(f'{track} W{warp}: overlapping waits. Check success endpoints.')
+                    break
+                begin = point
+                continue
+            elif span and point.site == span[1]:
+                if begin is None:
+                    result.findings.append(f'{track} W{warp}: missing wait entry. Capture both boundaries.')
+                    break
+                kind = 'acquire' if producer else 'ready'
+                source, begin = begin, None
+                interval = Wait(source, point, point.cycle - source.cycle)
+                intervals[warp, f'{track} {kind}'].append(interval)
+            else:
+                continue
+            if warp in invalid or not scan.sites[source.site].has_payload:
+                continue
+            slot = source.payload & ((1 << op.slot_bits) - 1)
+            key = warp, kind, slot
+            generation = source.payload >> op.slot_bits if packed else counts[key] + int(kind == 'acquire')
+            counts[key] += 1
+            identity = slot, generation
+            if kind == 'issue':
+                duplicate = identity in issues
+                issues[identity] = source
+            elif kind == 'release':
+                duplicate = (*identity, warp) in releases
+                releases[slot, generation, warp] = source
+            elif kind == 'acquire':
+                duplicate = identity in acquired
+                acquired[identity] = interval
+            else:
+                duplicate = (*identity, warp) in consumed
+                consumed[slot, generation, warp] = interval
+            if duplicate:
+                ambiguous.add(key)
+        else:
+            if begin is None:
+                continue
+            result.findings.append(f'{track} W{warp}: missing successful wait return.')
+        ambiguous.update(k for k in counts if k[0] == warp)
+
+    if op.wait is None:
+        result.findings.append(f'{track}: missing consumer wait. Bind the first check and successful return with slot.')
+        return
+    if not all(scan.sites[s].has_payload for s in (op.issue, op.wait[0])):
+        result.findings.append(f'{track}: missing slot payload. Record slot or generation at issue and wait start.')
+        return
+    if not issues:
+        result.findings.append(f'{track}: no usable producer issue on W{op.producer}. Check the path and slot binding.')
+        return
+    candidates = []
+    gaps = set()
+    changes = []
+    next_issue: dict[tuple[int, int], Point] = {}
+    previous: dict[int, int] = {}
+    discontinuous = False
+    for slot, generation in issues:
+        if slot in previous:
+            prior = previous[slot]
+            next_issue[slot, prior] = issues[slot, generation]
+            if generation != prior + 1:
+                discontinuous = True
+                gaps.add(f'slot {slot} discontinuous generation {prior} -> {generation}')
+        previous[slot] = generation
+    for (slot, generation), issue in issues.items():
+        total = counts[op.producer, 'issue', slot]
+        following = next_issue.get((slot, generation))
+        if (op.producer, 'issue', slot) in ambiguous:
+            gaps.add(f'slot {slot} ambiguous producer')
+            continue
+        visit = Visit(track, [], [[issue]], slot=slot, generation=generation)
+        for warp in op.consumers:
+            consumer = slot, generation, warp
+            wait = consumed.get(consumer)
+            if (wait is None or (warp, 'ready', slot) in ambiguous or wait.end.cycle < issue.cycle
+                    or (following and wait.end.cycle >= following.cycle)
+                    or (not packed and counts[warp, 'ready', slot] != total)):
+                gaps.add(f'slot {slot} W{warp} missing or ambiguous successful wait')
+                visit.missing_consumers.append(warp)
+                continue
+            visit.waits.append(wait)
+            release = releases.get(consumer)
+            if (release and release.order > wait.end.order and (warp, 'release', slot) not in ambiguous
+                    and (not following or release.cycle <= following.cycle)
+                    and (packed or counts[warp, 'release', slot] == total)):
+                visit.releases.append(release)
+        if not visit.waits:
+            continue
+        candidates.append(visit)
+        changes.extend([(issue.cycle, issue.ns, 1), (max(w.end.cycle for w in visit.waits),
+                                                    max(w.end.ns for w in visit.waits), -1)])
+        if not following:
+            continue
+        if packed and following.payload >> op.slot_bits != generation + 1:
+            continue
+        acquire = acquired.get((slot, generation + 1))
+        if (acquire and len(visit.releases) == len(op.consumers)
+                and (op.producer, 'acquire', slot) not in ambiguous
+                and (packed or counts[op.producer, 'acquire', slot] == total - 1)
+                and issue.order < acquire.begin.order < acquire.end.order < following.order
+                and max(p.cycle for p in visit.releases) <= acquire.end.cycle):
+            visit.next_acquire = acquire
+        else:
+            gaps.add(f'slot {slot} reuse unknown, check release and next acquire')
+    result.visits.extend(candidates)
+    for gap in sorted(gaps):
+        result.findings.append(f'{track}: {gap}. Verify slot, generation and participant coverage.')
+    if discontinuous:
+        result.findings.append(f'{track}: generation order is incomplete. No depth.')
+        return
+    if (len(candidates) != len(issues) or any(v.missing_consumers for v in candidates)
+            or len(consumed) != len(issues) * len(op.consumers)):
+        result.findings.append(f'{track}: incomplete consumer set. No depth. Check rotation or add generation.')
+        return
+    depth = 0
+    samples = []
+    entries = sorted((w for v in candidates for w in v.waits), key=lambda w: w.begin.cycle, reverse=True)
+    for cycle, ns, delta in sorted(changes, key=lambda change: (change[0], -change[2])):
+        while entries and entries[-1].begin.cycle <= cycle:
+            entry = entries.pop()
+            entry.entry_depth = depth if entry.begin.cycle < cycle else None
+        depth += delta
+        samples.append((ns, depth))
+    result.depth(track, samples)
+
+
+def analyze_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions) -> Analysis:
+    origin = plan.origin
+    roles = {w: Role(plan.roles.get(w, ''), 'missing record', 0) for w in range(scan.warps_per_cta)}
+    result = Analysis(cta, 'requested CTA', str(origin), {i: s.name for i, s in scan.sites.items()}, roles, scan.backend)
+    rows: dict[int, list[Point]] = {}
+    invalid: set[int] = set()
+    intervals: dict[tuple[int, str], list[Wait]] = defaultdict(list)
+    observed = set()
+    sms = set()
+    for record in scan.warps(cta, include_events=True):
+        w = record.local
+        sms.add(record.sm)
+        role = roles[w]
+        points = [Point(w, i, e.site_id, e.clock, e.timestamp - origin, e.payload)
+                  for i, e in enumerate(record.events)]
+        rows[w] = points
+        sites = {p.site for p in points}
+        observed.update(sites)
+        entry, clock, sm, end, exit_clock = scan.headers[record.index][:5]
+        role.lifetime_cycles = (exit_clock - clock) & 0xffffffff
+        start = scan.calibrators[sm].unwrap_sample(clock)
+        faults = [label for label, flag in (
+            ('overflow', record.overflow), ('wrapped', record.wrapped), ('unmatched', record.unmatched),
+            ('ambiguous clock', end < entry or role.lifetime_cycles > MASK26 or
+             (points and points[-1].cycle > start + role.lifetime_cycles))) if flag]
+        if faults:
+            invalid.add(w)
+            result.health.append(f'W{w}: {", ".join(faults)}. Check boundaries, time anchors and capacity.')
+            role.state = 'incomplete'
+        elif not points:
+            role.state = 'declared idle' if role.declared == 'idle' else 'anchors only'
+        else:
+            role.state = 'no bound phase observed'
+        collective = sorted(plan.actions.keys() & sites)
+        role.evidence = {'WGMMA': collective} if collective else {}
+        for op in plan.transfers:
+            phases: dict[str, tuple[int | None, ...]] = {
+                'issue': (op.issue,), 'ready': op.wait or (), 'release': (op.release,), 'acquire': op.acquire or (),
+            }
+            for label, bindings in phases.items():
+                hits = sorted(sid for sid in bindings if sid is not None and sid in sites)
+                if not hits:
+                    continue
+                role.evidence[f'{op.name} {label}'] = hits
+        role.state = 'observed' if role.evidence and not faults else role.state
+        spans = sorted((v.start, v.end) for v in record.ranges)
+        if any(end > start for (_, end), (start, _) in itertools.pairwise(spans)):
+            result.findings.append(f'W{w}: overlapping ranges. Use the union before attributing time to phases.')
+        elif not role.evidence and len(spans) == 1 and len(points) == 2:
+            result.findings.append(f'W{w}: only outer range visible. Bind or capture one critical wait.')
+    if not rows:
+        raise ValueError(f'No warp records for CTA {cta}')
+    if len(sms) != 1:
+        invalid.update(rows)
+        result.health.append('Different SM clock domains in CTA. Check launch boundaries.')
+    else:
+        result.unseen_sites = sorted(scan.sites.keys() - observed)
+    for w in roles.keys() - rows.keys():
+        result.health.append(f'W{w}: missing record. Check capture coverage.')
+    uncovered = [w for w, role in roles.items() if role.state == 'anchors only']
+    result.findings.extend([f'W{uncovered}: anchors only. Check another active CTA before adding probes.']
+                           if uncovered else [])
+    collectives(result, plan.actions, rows, invalid)
+    for visit in result.visits:
+        for wait in visit.waits:
+            intervals[wait.begin.warp, visit.track].append(wait)
+    for op in plan.transfers:
+        transfers(result, scan, op, rows, invalid, intervals)
+    intervals.update({(w, 'all'): [] for w in rows})
+    for (warp, name), waits in list(intervals.items()):
+        if not waits or warp in invalid:
+            continue
+        if name != 'all':
+            intervals[warp, 'all'].extend(waits)
+        else:
+            waits.sort(key=lambda w: w.begin.order)
+        covered = 0
+        previous = waits[0].begin.cycle
+        for wait in waits:
+            covered += max(0, wait.end.cycle - max(previous, wait.begin.cycle))
+            previous = max(previous, wait.end.cycle)
+        roles[warp].wait_cycles[name] = covered
+        if name == 'all' and covered < sum(w.cycles for w in waits):
+            result.findings.append(f'W{warp}: overlapping waits. Use the union, check crossed boundaries.')
+    if result.visits:
+        return result
+    result.findings.append('No resolved waits. Check the selected phase and bind successful wait boundaries.')
+    return result
+
+
+def select_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions | None) -> Analysis:
+    if cta is not None:
+        return analyze_cta(scan, plan, cta)
+    best = None
+    gx, gy, gz = scan.grid
+    for index in range(gx * gy * gz):
+        start = index * scan.warps_per_cta
+        if not any(h[0] for h in scan.headers[start:start + scan.warps_per_cta]):
+            continue
+        candidate = analyze_cta(scan, plan, (index % gx, index // gx % gy, index // (gx * gy)))
+        complete = {d.track for d in candidate.depths}
+        groups = {f'WG{w // 4}' for w, role in candidate.roles.items() if 'WGMMA' in role.evidence}
+        if (candidate.visits and not candidate.health and all(op.name in complete for op in plan.transfers)
+                and (not plan.actions or groups and groups <= complete)):
+            candidate.selection = 'first active CTA with complete depth evidence'
+            return candidate
+        if best is None or len(candidate.visits) > len(best.visits):
+            best = candidate
+    if best is None:
+        raise ValueError('No recorded CTAs')
+    best.selection = 'partial coverage, most resolved visits'
+    return best

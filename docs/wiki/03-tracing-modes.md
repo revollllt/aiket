@@ -1,9 +1,11 @@
 # 03 Choosing Among the Three Tracing Modes
 
+> Compatibility examples in this chapter refer to `archive/official-iket-compat`. See [Getting Started](../../GETTING_STARTED.md) for current commands.
+
 > Language: **English** | [中文](03-tracing-modes.zh.md) | [Handbook Home](README.md)
 >
 > **Chapter Goal**: Master AIKET's three observation frontends (source line ranges, zero-intrusion CUDA macros, and `iket-cuda` macro compatibility), understand how each binds start/end sites and payloads, and know which mode fits each GPU kernel ecosystem.
-> **Source**: [aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh), [aiket/include/aiket_iket_compat.cuh](../../aiket/include/aiket_iket_compat.cuh), [aiket/lines.py](../../aiket/lines.py), [aiket/match.py](../../aiket/match.py)
+> **Source**: [aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh), [aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh), [aiket/lines.py](../../aiket/lines.py), [aiket/match.py](../../aiket/match.py)
 
 ---
 
@@ -101,7 +103,7 @@ Two key advantages:
 
 ## 3.4 Option 3: `iket-cuda` Macro Compatibility (`aiket_iket_compat.cuh`)
 
-If your codebase already uses [`iket-cuda`](https://github.com/revollllt/iket-cuda) macros (our CUDA macro wrapper built for the official IKET profiler protocol: `IKET_DECLARE_RANGE`, `IKET_RANGE_START/END`, `IKET_RANGE_PUSH/POP`), you do not need to rewrite a single call site—just swap the header to [aiket/include/aiket_iket_compat.cuh](../../aiket/include/aiket_iket_compat.cuh):
+If your codebase already uses [`iket-cuda`](https://github.com/revollllt/iket-cuda) macros (our CUDA macro wrapper built for the official IKET profiler protocol: `IKET_DECLARE_RANGE`, `IKET_RANGE_START/END`, `IKET_RANGE_PUSH/POP`), you do not need to rewrite a single call site—just swap the header to [aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh):
 
 ```cpp
 #include "aiket_iket_compat.cuh"
@@ -164,7 +166,7 @@ Practical checklist across GPU kernel ecosystems:
 | **CUDA C++** | Option 2 (or Option 1) | Compile with `-lineinfo`; pass `--cubin` for standalone cubins or `--kernel` for binaries embedded in executables / `.so` files |
 | **CUTLASS / CuTe C++** | Option 2 / Option 1 (Option 3 if already using `iket-cuda`) | Still compiled by `nvcc` as CUDA C++; deep template inlining and loop unrolling often produce multiple `@OCC` regions—always preview with `--dry-run`; bind `cute` coordinate registers already computed in `U` (or single-layer affine offsets) via `--payload` or Option 3 dual-build |
 | **Triton (Python)** | Option 1 (`--kernel` + `--range`/`--mark`) | Triton emits `-lineinfo` by default; trace directly by `.py` line numbers while CUPTI intercepts the JIT cubin |
-| **CuTe DSL (Python)** | Option 1 (`--kernel` + `--range`/`--mark`) | Python JIT kernels use CUPTI auto-interception; for explicit Python-side cubin replacement (e.g., official IKET backend), compile with `--keep-cubin` and call `bind_transformed_cute()` in [aiket/cute.py](../../aiket/cute.py) (see [Chapter 18](18-jit-cuda-graph-and-cute.md)) |
+| **CuTe DSL (Python)** | Option 1 (`--kernel` + `--range`/`--mark`) | Python JIT kernels use CUPTI auto-interception; for explicit Python-side cubin replacement (e.g., official IKET backend), compile with `--keep-cubin` and call `bind_transformed_cute()` in [aiket/cute.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/cute.py) (see [Chapter 18](18-jit-cuda-graph-and-cute.md)) |
 | **TileLang (Python → CUDA)** | Option 1 (`--kernel` + `--range`/`--mark`) | Ensure `-lineinfo` is enabled in compilation flags; inspect whether `-lineinfo` points to generated CUDA files or frontend lines, then confirm start/end PCs with `--dry-run` before capturing |
 
 ---

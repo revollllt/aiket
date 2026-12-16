@@ -15,10 +15,11 @@ import re
 from typing import TypedDict, cast
 
 from .elf import Cubin, discover_single_kernel
-from .hw.profiles import SpanPathWork
 from .isa import arch_spec, branch_target
 from .isa.sm90 import breaks_copy_sequence, copy_wait_groups
 from .lineinfo import SourceRow, line_info_listing, parse_source_rows
+from .markers import cuda_text, named_markers
+from .operands import decode_register_instruction
 from .sites import infer_phase_and_name
 
 RANGE_SPEC_RE = re.compile(
@@ -325,7 +326,7 @@ def _resolve_single_anchor(
         'phase': phase,
         'meaning': f'{name} {phase} ({file_display}:{matched_line})',
         'payload_register': None,
-        'payload_addend': 0,
+        'has_payload': False,
         'source_resolution': {
             'origin': origin,
             'requested_file': file_hint,
@@ -436,7 +437,7 @@ def _row_belongs_to_other_for_var(
 
 
 def _infer_single_loop_payload_register(
-    rows: Sequence[SourceRow],
+    rows: Sequence[SourceRow], text_bytes: bytes,
     site_pc: int,
     loop_head: int,
     loop_tail: int,
@@ -455,7 +456,20 @@ def _infer_single_loop_payload_register(
     for row in rows:
         if not (max(0, loop_head - 12 * 16) <= row.pc < loop_head):
             continue
-        if row.opcode == 'UMOV':
+        if preheader_inits:
+            word = int.from_bytes(text_bytes[row.pc:row.pc + 16], 'little')
+            writes = decode_register_instruction(row.pc, word, row.text).writes
+            for kind, register in list(preheader_inits):
+                if f'{kind}{register}' in writes:
+                    del preheader_inits[kind, register]
+        if row.predicate is not None:
+            continue
+        if (row.opcode == 'CS2R'
+                and (zero := re.fullmatch(r'R(\d+),\s*SRZ', row.operands))):
+            # Unqualified CS2R reads a 64-bit zero into a register pair.
+            base = int(zero[1])
+            preheader_inits['R', base] = preheader_inits['R', base + 1] = 0
+        elif row.opcode == 'UMOV':
             m = _UMOV_INIT_RE.fullmatch(row.operands)
             if m is not None:
                 val = 0 if m.group(2) == 'URZ' else int(m.group(2), 0)
@@ -527,17 +541,24 @@ def _infer_single_loop_payload_register(
         chosen_pool = any_in_loop
     else:
         return None
-    unique_regs = {(c[0], c[1]) for c in chosen_pool}
-    if len(unique_regs) != 1 or len(chosen_pool) != 1:
+    if len(chosen_pool) != 1:
         return None
     kind, reg_num, inc_pc, step = chosen_pool[0]
+    # Even nested loops and other source lines can overwrite the same physical register.
+    register_name = f'{kind}{reg_num}'
+    for row in rows:
+        if row.pc == inc_pc or not loop_head <= row.pc <= loop_tail:
+            continue
+        word = int.from_bytes(text_bytes[row.pc:row.pc + 16], 'little')
+        if register_name in decode_register_instruction(row.pc, word, row.text).writes:
+            return None
     addend = -step if site_pc > inc_pc else 0
     note = f"inferred from loop '{payload_expr}' at {Path(for_path).name}:{for_line} (inc@{inc_pc:#x})"
     return kind, reg_num, addend, note
 
 
 def _infer_loop_payload_register(
-    rows: Sequence[SourceRow],
+    rows: Sequence[SourceRow], text_bytes: bytes,
     site_pc: int,
     enclosing_loops: Sequence[tuple[int, int]],
     payload_expr: str,
@@ -545,14 +566,17 @@ def _infer_loop_payload_register(
     """Infer a unique constant-step loop induction register (R or UR) across nested loops."""
     if not enclosing_loops or not re.fullmatch(r'[A-Za-z_]\w*', payload_expr):
         return None
-    ordered_loops = sorted(enclosing_loops, key=lambda pair: pair[1] - pair[0])
+    tails: dict[int, int] = {}
+    for head, tail in enclosing_loops:
+        tails[head] = max(tails.get(head, tail), tail)
+    ordered_loops = sorted(tails.items(), key=lambda pair: pair[1] - pair[0])
     for idx, (loop_head, loop_tail) in enumerate(ordered_loops):
         inner_loops = [
             (ih, it) for ih, it in ordered_loops[:idx]
             if loop_head <= ih and it <= loop_tail and (ih, it) != (loop_head, loop_tail)
         ]
         hit = _infer_single_loop_payload_register(
-            rows, site_pc, loop_head, loop_tail, inner_loops, payload_expr
+            rows, text_bytes, site_pc, loop_head, loop_tail, inner_loops, payload_expr
         )
         if hit is not None:
             return hit
@@ -563,7 +587,7 @@ def _infer_loop_payload_register(
 
 def _apply_payload_binding(
     site: dict[str, object],
-    rows: Sequence[SourceRow],
+    rows: Sequence[SourceRow], text_bytes: bytes,
     *,
     payload_expr: str | None,
     override: PayloadOverride | None,
@@ -572,6 +596,7 @@ def _apply_payload_binding(
     res = site.get('source_resolution')
     if not isinstance(res, dict):
         return
+    site['has_payload'] = override is not None or payload_expr is not None
     if override is not None:
         if override.reg_kind == 'UR':
             site['payload_ur'] = override.reg_num
@@ -595,7 +620,7 @@ def _apply_payload_binding(
         return
     enc_raw = res.get('enclosing_loops', [])
     enc_loops = [(int(a), int(b)) for a, b in enc_raw] if isinstance(enc_raw, list) else []
-    inferred = _infer_loop_payload_register(rows, int(cast(int | str, site['original_pc'])), enc_loops, payload_expr)
+    inferred = _infer_loop_payload_register(rows, text_bytes, int(cast(int | str, site['original_pc'])), enc_loops, payload_expr)
     if inferred is not None:
         kind, reg_num, addend, note = inferred
         if kind == 'UR':
@@ -608,12 +633,9 @@ def _apply_payload_binding(
         add_str = f' {addend:+d}' if addend else ''
         res['payload_resolution'] = f'{kind}{reg_num}{add_str} ({note})'
     else:
-        warnings = res['warnings']
-        assert isinstance(warnings, list)
-        warnings.append(
-            f"payload expr '{payload_expr}' could not be uniquely inferred from -lineinfo; "
-            f'pass --payload {site["name"]}=R<n>|UR<n> or --marked M.cubin'
-        )
+        raise ValueError(f'{res["file_name"]}:{res["requested_line"]}: cannot bind payload {payload_expr!r} '
+                         f'from -lineinfo. Use --payload {site["name"]}=R<n>|UR<n>, --marked M.cubin '
+                         'or --backend source with the original nvcc command.')
 
 
 class RangeAudit(TypedDict):
@@ -756,12 +778,12 @@ def resolve_line_sites_from_listing(
             origin=rspec.origin,
         )
         _apply_payload_binding(
-            start_site, rows,
+            start_site, rows, text_bytes,
             payload_expr=rspec.start_payload_expr,
             override=overrides_by_name.get(rspec.name),
         )
         _apply_payload_binding(
-            end_site, rows,
+            end_site, rows, text_bytes,
             payload_expr=rspec.end_payload_expr,
             override=overrides_by_name.get(rspec.name),
         )
@@ -805,7 +827,7 @@ def resolve_line_sites_from_listing(
         )
         if pspec.phase != 'sync':
             _apply_payload_binding(
-                psite, rows,
+                psite, rows, text_bytes,
                 payload_expr=pspec.payload_expr,
                 override=overrides_by_name.get(pspec.name),
             )
@@ -848,147 +870,64 @@ def resolve_line_sites(
     )
 
 
-def _strip_c_comments(text: str) -> str:
-    """Replace C/C++ `//` and `/* ... */` comments with spaces while preserving newlines."""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    in_str = False
-    in_chr = False
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ''
-        if in_str:
-            out.append(ch)
-            if ch == '\\' and i + 1 < n:
-                out.append(nxt)
-                i += 2
-                continue
-            elif ch == '"':
-                in_str = False
-            else:
-                pass
-            i += 1
-        elif in_chr:
-            out.append(ch)
-            if ch == '\\' and i + 1 < n:
-                out.append(nxt)
-                i += 2
-                continue
-            elif ch == "'":
-                in_chr = False
-            else:
-                pass
-            i += 1
-        elif ch == '"':
-            in_str = True
-            out.append(ch)
-            i += 1
-        elif ch == "'":
-            in_chr = True
-            out.append(ch)
-            i += 1
-        elif ch == '/' and nxt == '/':
-            i += 2
-            while i < n and text[i] != '\n':
-                out.append(' ')
-                i += 1
-        elif ch == '/' and nxt == '*':
-            out.append(' ')
-            out.append(' ')
-            i += 2
-            while i < n:
-                if text[i] == '*' and i + 1 < n and text[i + 1] == '/':
-                    out.append(' ')
-                    out.append(' ')
-                    i += 2
-                    break
-                elif text[i] == '\n':
-                    out.append('\n')
-                    i += 1
-                else:
-                    out.append(' ')
-                    i += 1
-        else:
-            out.append(ch)
-            i += 1
-    return ''.join(out)
-
-
 _DECL_AIKET_RANGE_RE = re.compile(r'\bAIKET_DECLARE_(?:RANGE|PUSH_POP)\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*"([^"]+)"\s*\)')
 _DECL_AIKET_SINGLE_RE = re.compile(r'\bAIKET_DECLARE_(POINT|SYNC)\s*\(\s*(\d+)\s*,\s*"([^"]+)"\s*\)')
-_DECL_IKET_RE = re.compile(
-    r'\bIKET_DECLARE_(START_END|RANGE|MARK|SYNC)\s*\(\s*([A-Za-z_]\w*)\s*,\s*\d+\s*,\s*"([^"]+)"(?:\s*,[^)]*)?\)'
-)
-_CALL_NAMED_RE = re.compile(
-    r'\b(AIKET_START|AIKET_END|AIKET_POINT|AIKET_SYNC)\s*\(\s*(?:"([^"]+)"|([A-Za-z_]\w*))(?:\s*,\s*([^)]+?))?\s*\)'
-)
 _CALL_AIKET_ID_RE = re.compile(
     r'\b(AIKET_RANGE_START(?:_PAYLOAD)?|AIKET_RANGE_END(?:_PAYLOAD)?|'
     r'AIKET_EVENT_POINT(?:_PAYLOAD)?|AIKET_MARK(?:_PAYLOAD)?|AIKET_SYNC_ANCHOR)\s*\(\s*(\d+)(?:\s*,\s*([^)]+?))?\s*\)'
 )
-_CALL_IKET_RE = re.compile(
-    r'\b(IKET_RANGE_START|IKET_RANGE_END|IKET_RANGE_PUSH|IKET_MARK|IKET_SYNC)\s*\(\s*([A-Za-z_]\w*)(?:\s*,\s*([^)]+?))?\s*\)'
-)
-_CALL_IKET_POP_RE = re.compile(r'\bIKET_RANGE_POP\s*\(\s*\)')
 
 
 def _clean_payload_expr(raw: str | None) -> str | None:
     if raw is None:
         return None
     expr = raw.strip()
-    if not expr or re.fullmatch(r'0[uUlL]*', expr):
-        return None
+    if re.fullmatch(r'0[uUlL]*', expr):
+        return '0'
     return expr
 
 
 def scan_source_markers(source_paths: Sequence[Path]) -> tuple[list[LineRangeSpec], list[LinePointSpec]]:
-    """Scan CUDA source files for stripped AIKET_*/IKET_* macros without invoking nvcc."""
+    """Scan CUDA source files for stripped AIKET_* macros without invoking nvcc."""
     if not source_paths:
         raise ValueError('At least one CUDA source file is required for macro scanning')
-    stripped_files: list[tuple[Path, str]] = []
+    stripped_files: list[tuple[Path, str, str]] = []
     for path in source_paths:
         if not path.is_file():
             raise FileNotFoundError(f'Source file not found: {path}')
-        stripped_files.append((path, _strip_c_comments(path.read_text(errors='replace'))))
+        stripped_files.append((path, *cuda_text(path.read_text(errors='replace'))))
 
-    # Pass 1: Collect ID/handle -> human-readable name declarations across all files.
+    # Pass 1: Collect ID -> human-readable name declarations across all files.
     id_to_range_name: dict[int, tuple[str, str]] = {}  # id -> (name, 'start'|'end')
     id_to_point_name: dict[int, tuple[str, str]] = {}  # id -> (name, 'mark'|'sync')
-    ident_to_name: dict[str, str] = {}
-    for _, text in stripped_files:
+    for _, text, code in stripped_files:
         for m in _DECL_AIKET_RANGE_RE.finditer(text):
+            if code[m.start()] != 'A':
+                continue
             sid, eid, name = int(m.group(1)), int(m.group(2)), m.group(3)
             id_to_range_name[sid] = (name, 'start')
             id_to_range_name[eid] = (name, 'end')
         for m in _DECL_AIKET_SINGLE_RE.finditer(text):
+            if code[m.start()] != 'A':
+                continue
             kind = 'sync' if m.group(1) == 'SYNC' else 'mark'
             id_to_point_name[int(m.group(2))] = (m.group(3), kind)
-        for m in _DECL_IKET_RE.finditer(text):
-            ident_to_name[m.group(2)] = m.group(3)
 
     # Pass 2: Collect call-site line numbers per file and pair start/end ranges.
     ranges: list[LineRangeSpec] = []
     points: list[LinePointSpec] = []
-    for path, text in stripped_files:
+    for path, text, code in stripped_files:
         file_hint = path.name
         open_named: dict[str, list[tuple[int, str | None]]] = {}
-        open_push_stack: list[tuple[str, int, str | None]] = []
-        for line_no, raw_line in enumerate(text.splitlines(), start=1):
-            # Gather all macro hits on this line ordered by column offset.
-            hits: list[tuple[int, str, str, str | None]] = []  # (col, action, name, payload_expr)
-            for m in _CALL_NAMED_RE.finditer(raw_line):
-                macro = m.group(1)
-                name = m.group(2) if m.group(2) is not None else m.group(3)
-                pexpr = _clean_payload_expr(m.group(4))
-                action = {
-                    'AIKET_START': 'start',
-                    'AIKET_END': 'end',
-                    'AIKET_POINT': 'mark',
-                    'AIKET_SYNC': 'sync',
-                }[macro]
-                hits.append((m.start(), action, name, pexpr))
+        calls: dict[int, list[tuple[int, str, str, str | None]]] = defaultdict(list)
+        for marker in named_markers(text, code, path):
+            column = marker.start - text.rfind('\n', 0, marker.start) - 1
+            calls[marker.line].append((column, marker.phase, marker.name, _clean_payload_expr(marker.payload)))
+        for line_no, (raw_line, code_line) in enumerate(zip(text.split("\n"), code.split("\n")), start=1):
+            hits = calls.get(line_no, [])
             for m in _CALL_AIKET_ID_RE.finditer(raw_line):
+                if code_line[m.start()] != 'A':
+                    continue
                 macro = m.group(1)
                 site_id = int(m.group(2))
                 pexpr = _clean_payload_expr(m.group(3))
@@ -1010,21 +949,6 @@ def scan_source_markers(source_paths: Sequence[Path]) -> tuple[list[LineRangeSpe
                         hits.append((m.start(), pphase, pname, pexpr))
                     else:
                         hits.append((m.start(), 'mark', f'site_{site_id}', pexpr))
-            for m in _CALL_IKET_RE.finditer(raw_line):
-                macro, ident = m.group(1), m.group(2)
-                pexpr = _clean_payload_expr(m.group(3))
-                name = ident_to_name.get(ident, ident)
-                action = {
-                    'IKET_RANGE_START': 'start',
-                    'IKET_RANGE_END': 'end',
-                    'IKET_RANGE_PUSH': 'push',
-                    'IKET_MARK': 'mark',
-                    'IKET_SYNC': 'sync',
-                }[macro]
-                hits.append((m.start(), action, name, None if action == 'sync' else pexpr))
-            for m in _CALL_IKET_POP_RE.finditer(raw_line):
-                hits.append((m.start(), 'pop', '', None))
-
             hits.sort(key=lambda item: item[0])
             for _, action, name, pexpr in hits:
                 if action == 'start':
@@ -1040,18 +964,6 @@ def scan_source_markers(source_paths: Sequence[Path]) -> tuple[list[LineRangeSpe
                         start_payload_expr=start_pexpr,
                         end_payload_expr=pexpr,
                     ))
-                elif action == 'push':
-                    open_push_stack.append((name, line_no, pexpr))
-                elif action == 'pop':
-                    if not open_push_stack:
-                        raise ValueError(f'Unmatched IKET_RANGE_POP() at {file_hint}:{line_no}')
-                    pname, start_line, start_pexpr = open_push_stack.pop()
-                    ranges.append(LineRangeSpec(
-                        pname, file_hint, start_line, line_no,
-                        origin='source_macro',
-                        start_payload_expr=start_pexpr,
-                        end_payload_expr=None,
-                    ))
                 elif action in ('mark', 'sync'):
                     points.append(LinePointSpec(
                         name, action, file_hint, line_no,
@@ -1060,15 +972,15 @@ def scan_source_markers(source_paths: Sequence[Path]) -> tuple[list[LineRangeSpe
                     ))
                 else:
                     pass
-        unclosed = [name for name, q in open_named.items() if q] + [name for name, _, _ in open_push_stack]
+        unclosed = [name for name, q in open_named.items() if q]
         if unclosed:
-            raise ValueError(f'Unclosed start/push macro(s) in {file_hint}: {unclosed}')
+            raise ValueError(f'Unclosed start macro(s) in {file_hint}: {unclosed}')
         else:
             pass
     if not ranges and not points:
         names = ', '.join(p.name for p in source_paths)
         raise ValueError(
-            f'No AIKET_*/IKET_* macros found in {names}; add AIKET_START/AIKET_END markers '
+            f'No AIKET_* macros found in {names}; add AIKET_START/AIKET_END markers '
             f'or pass explicit --range NAME=FILE:L1-L2'
         )
     return ranges, points
@@ -1089,7 +1001,7 @@ def discover_source_files_from_listing(listing: str, kernel: str) -> list[Path]:
             if (
                 '/cuda/' in norm
                 or norm.startswith('/usr/')
-                or base in ('aiket_markers.cuh', 'aiket_iket_compat.cuh', 'iket.cuh')
+                or base == 'aiket_markers.cuh'
             ):
                 continue
             path = Path(full_path)
@@ -1107,7 +1019,7 @@ def resolve_source_marker_sites(
     payload_overrides: Sequence[PayloadOverride | str] = (),
     kernel: str | None = None,
 ) -> dict[str, object]:
-    """Scan stripped AIKET/IKET macros from source and map them onto clean U.cubin via -lineinfo."""
+    """Scan stripped AIKET macros from source and map them onto clean U.cubin via -lineinfo."""
     cubin_bytes = cubin_path.read_bytes()
     selected = kernel if kernel is not None else discover_single_kernel(cubin_bytes)
     image = Cubin.parse(cubin_bytes, selected)
@@ -1215,18 +1127,4 @@ def format_line_site_preview(plan: Mapping[str, object]) -> str:
         lines.append(f"  {audit['name']} [{audit['start_pc']:#x}, {audit['end_pc']:#x}){status}  "
                      f"instructions={audit['instruction_count']}  {counts}".rstrip())
         lines.extend(f'    WARNING : {warning}' for warning in audit['warnings'])
-    return '\n'.join(lines)
-
-
-def format_span_path_preview(report: Mapping[str, object]) -> str:
-    """Describe effective spliced site pairs, including any placement shifts."""
-    profiles = cast(Mapping[str, Mapping[str, object]], report.get('span_profiles_by_site', {}))
-    lines: list[str] = []
-    for pair, profile in profiles.items():
-        raw = cast(Mapping[str, object] | None, profile.get('path_work'))
-        if raw is None:
-            continue
-        path = SpanPathWork.from_dict(raw)
-        warning = 'WARNING: one-pass estimate; ' if path.work_basis() == 'path_estimate' else ''
-        lines.append(f'{profile["name"]} [{pair}]: {warning}{path.description()}')
     return '\n'.join(lines)

@@ -189,14 +189,25 @@ class MatchAndShowTests(unittest.TestCase):
         self.assertIn('1850.50 MHz', rendered)
         self.assertIn('Payload summary: 1 unique values', rendered)
 
-    def test_extract_iket_compat_end_and_pop_metadata(self) -> None:
+    def test_timer_store_and_unrelated_pmtrig_are_not_sentinels(self) -> None:
+        listing = """.text.demo_kernel:
+        /*0000*/ CS2R.32 R0, SR_GLOBALTIMERLO ;
+        /*0010*/ STS [UR4], R0 ;
+        /*0020*/ PMTRIG 0x1 ;
+        /*0030*/ EXIT ;
+        """
+        with self.assertRaisesRegex(ValueError, 'No AIKET sentinel'):
+            match_sites_between_cubins(SAMPLE_U_LISTING, listing, b'', 'demo_kernel')
+
+    def test_sentinel_metadata_uses_only_declared_ids(self) -> None:
         from aiket.match import extract_aiket_site_metadata
-        blob = b'\x00AIKET_SITE:1:start:softmax\x00AIKET_SITE:1_END:end:softmax\x00AIKET_SITE:5:sync:mid\x00'
+        blob = b'\x00AIKET_SITE:1:start:softmax\x00AIKET_SITE:2:end:softmax\x00AIKET_SITE:5:sync:mid\x00'
         meta = extract_aiket_site_metadata(blob)
         self.assertEqual(meta[1], ('start', 'softmax'))
         self.assertEqual(meta[2], ('end', 'softmax'))
         self.assertEqual(meta[5], ('sync', 'mid'))
-        self.assertEqual(meta[63], ('pop', 'iket_pop'))
+        self.assertNotIn(63, meta)
+        self.assertEqual(extract_aiket_site_metadata(b'AIKET_SITE:63:point:last\x00'), {63: ('point', 'last')})
 
 
 if __name__ == '__main__':

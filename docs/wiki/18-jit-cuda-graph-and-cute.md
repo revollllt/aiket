@@ -1,10 +1,12 @@
 # 18 Modern AI Framework Integration: Triton / DeepGEMM JIT, CUDA Graphs, and CuTe DSL
 
+> Compatibility examples in this chapter refer to `archive/official-iket-compat`. See [Getting Started](../../GETTING_STARTED.md) for current commands.
+
 > Language: **English** | [中文](18-jit-cuda-graph-and-cute.zh.md) | [Handbook Home](README.md)
 >
 > **Chapter Goal**: Understand how three modern AI kernel execution models—Triton / DeepGEMM runtime JIT, CUDA Graph capture/replay, and CUTLASS CuTe DSL host-MLIR embedded binaries—load and launch device code, and master the three targeted integration paths AIKET provides (CUPTI auto-splicing, `include/aiket/graph.hpp` graph-node replacement, and `aiket/cute.py` host-only IR replacement).
 >
-> **Source**: [aiket/runtime/aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp), [include/aiket/graph.hpp](../../include/aiket/graph.hpp), [aiket/cute.py](../../aiket/cute.py)
+> **Source**: [aiket/runtime/aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp), [include/aiket/graph.hpp](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/include/aiket/graph.hpp), [aiket/cute.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/cute.py)
 
 ---
 
@@ -22,7 +24,7 @@ Below, we break down AIKET's dedicated engineering solution for each of these th
 
 ## 18.2 Triton / DeepGEMM JIT Frameworks: First-Match Symbol Lock + In-Memory Module Capture
 
-When you run `aiket trace --kernel flash_fwd --range ... -- python bench.py` without `--cubin`, [aiket/profile.py](../../aiket/profile.py#L292-L373) enables **`match_substr=True`** (`AIKET_KERNEL_MATCH_SUBSTR=1`) and **`AIKET_AUTO_SPLICE=1`** by default.
+When you run `aiket trace --kernel flash_fwd --range ... -- python bench.py` without `--cubin`, [aiket/profile.py](../../aiket/profile.py#L253-L314) enables **`match_substr=True`** (`AIKET_KERNEL_MATCH_SUBSTR=1`) and **`AIKET_AUTO_SPLICE=1`** by default.
 
 Here is how the C++ injector coordinates cleanly with JIT frameworks ([aiket_inject.cpp:433-490](../../aiket/runtime/aiket_inject.cpp#L433-L490) and [L763-L792](../../aiket/runtime/aiket_inject.cpp#L763-L792)):
 1. **Capture on Module Load**: Whether Triton calls `cuModuleLoadData` or DeepGEMM loads a cached cubin, the moment the driver fires `CUPTI_CBID_RESOURCE_MODULE_LOADED`, the injector checks for the 4-byte `\x7fELF` header and the target substring inside the image, copying the raw cubin bytes into `g_captured_cubins`;
@@ -33,19 +35,13 @@ Here is how the C++ injector coordinates cleanly with JIT frameworks ([aiket_inj
 
 ---
 
-## 18.3 Dual-Track CUDA Graph Support: Automatic Interception vs. `include/aiket/graph.hpp`
+## 18.3 Tracing a CUDA Graph executable
 
-### Path A: Standalone CUPTI Explicit Graph-Node Interception (Zero Code Changes)
+After successful instantiation the [injector](../../aiket/runtime/aiket_inject.cpp) looks for a unique target kernel and updates its executable node with `cuGraphExecKernelNodeSetParams`. The original graph keeps its arguments. Each executable has its own buffer and geometry, independent of direct-launch buffer growth.
 
-For Standalone mode, [aiket/runtime/aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp#L903-L988) intercepts both explicit graph-node construction and graph replay (note: stream capture flows through ordinary `cuLaunchKernel` callbacks and currently has no dedicated stream-capture detection):
-1. **Explicit Node Construction (`cuGraphAddKernelNode` and `cuGraphAddKernelNode_v2`)**:
-   - After recognizing target `nodeParams->func` (the v2 branch likewise inspects `nodeParams->func` and does not separately resolve `CUkernel kern`), the injector loads `patched_func`, copies dynamic shared-memory and cluster attributes, allocates `trace_buf`, and zeroes it synchronously with `cuMemsetD8`;
-   - Writes the modified `func` and `kernelParams` / `extra` into a `thread_local CUDA_KERNEL_NODE_PARAMS_v1/v2` and redirects `params->nodeParams` to it—recording the node with the appended `trace_buf` parameter directly into the graph;
-2. **Replay (`cuGraphLaunch` and `cuGraphLaunch_ptsz`)**:
-   - On every `cuGraphLaunch` `CUPTI_API_ENTER`, the injector enqueues **`cuMemsetD8Async(trace_buf, 0, last_trace_bytes, hStream)`** on the launch stream, refreshing `host_launch_mono_ns` / `host_launch_real_ns` and marking `dirty = true`;
-   - **Applicability Boundary**: Because the graph node captures the `trace_buf` device pointer by value at node-creation time and `cuGraphLaunch` clears the context's current `trace_buf`, "automatically capturing the last complete replay" applies to **constrained graphs with a single target node, no subsequent buffer growth/reallocation, and serialized replays** (multiple target nodes in one graph or a larger intervening launch that reallocates `trace_buf` both break this assumption).
+Only registered `CUgraphExec` handles trigger capture. Reinstantiate after changing the target node or updating the executable. Destruction waits for outstanding work before freeing the allocation. Nested graphs, multiple targets and device launches are unsupported. Source recording requires direct launches.
 
-### Path B: Official IKET / C++ In-Place Graph-Node Replacement ([include/aiket/graph.hpp](../../include/aiket/graph.hpp))
+### Path B: Official IKET / C++ In-Place Graph-Node Replacement ([include/aiket/graph.hpp](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/include/aiket/graph.hpp))
 
 In the official IKET backend (Chapter 16), the transformed `A.cubin` **adds zero extra parameters** (preserving the original kernel ABI exactly). When a C++ host program already holds a stream-captured `CUgraph`, it can simply `#include <aiket/graph.hpp>` and call the header-only helper `aiket::replace_kernel(graph, symbol, cubin_path, module, operation)` before `cuGraphInstantiate`:
 
@@ -54,7 +50,7 @@ In the official IKET backend (Chapter 16), the transformed `A.cubin` **adds zero
 3. **Function Attribute & Dynamic Shared-Memory Migration**: Copies `NON_PORTABLE_CLUSTER_SIZE_ALLOWED`, `PREFERRED_SHARED_MEMORY_CARVEOUT`, and `MAX_DYNAMIC_SHARED_SIZE_BYTES` (sized to `parameters.sharedMemBytes`);
 4. **Node Update & Byte-Level Read-Back Verification**: Calls `cuGraphKernelNodeSetParams` to swap the node function, then immediately calls `cuGraphKernelNodeGetParams` and checks every original parameter buffer with `std::memcmp` (note: read-back verification runs after `SetParams`, and a read-back failure does not automatically roll back the modified node).
 
-> **Caller Lifetime & Hard Preconditions** (see [graph.hpp:10-16](../../include/aiket/graph.hpp#L10-L16)): (1) the current CUDA context must match the graph's context; (2) original captured input, output, and workspace buffers must remain alive; (3) pass an empty `CUmodule&`—once `cuModuleLoad` succeeds (even if a later check fails), the caller owns unloading it and must keep it alive until every dependent `CUgraph` and `CUgraphExec` is destroyed; (4) previously instantiated `CUgraphExec` objects are not updated and must be re-instantiated with `cuGraphInstantiate`.
+> **Caller Lifetime & Hard Preconditions** (see [graph.hpp:10-16](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/include/aiket/graph.hpp#L10-L16)): (1) the current CUDA context must match the graph's context; (2) original captured input, output, and workspace buffers must remain alive; (3) pass an empty `CUmodule&`—once `cuModuleLoad` succeeds (even if a later check fails), the caller owns unloading it and must keep it alive until every dependent `CUgraph` and `CUgraphExec` is destroyed; (4) previously instantiated `CUgraphExec` objects are not updated and must be re-instantiated with `cuGraphInstantiate`.
 
 ---
 
@@ -62,7 +58,7 @@ In the official IKET backend (Chapter 16), the transformed `A.cubin` **adds zero
 
 CUTLASS 4's Python **CuTe DSL** (`CudaDialectJitCompiledFunction`) embeds compiled device fatbin/cubin bytes directly into its host-side MLIR module as an `!llvm.array<N x i8>` `llvm.mlir.global`, which host glue code loads via `cudaLibraryLoadData`.
 
-`bind_transformed_cute(compiled, selected_function, replacement)` in [aiket/cute.py](../../aiket/cute.py#L18-L82) enforces these preconditions: `compiled` must be the default `CudaDialectJitCompiledFunction`, not yet loaded (`compiled.jit_module is None`), possess `compiled.ir_module`, have been compiled with `--keep-cubin` so byte-valued `compiled.artifacts.CUBIN` is present, and contain `selected_function` in `compiled.kernel_info`. Once verified, it reuses the SDK's own cache-hit **Host-only JIT seam**, never recompiling device code (`device_recompiled = False`):
+`bind_transformed_cute(compiled, selected_function, replacement)` in [aiket/cute.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/cute.py#L18-L82) enforces these preconditions: `compiled` must be the default `CudaDialectJitCompiledFunction`, not yet loaded (`compiled.jit_module is None`), possess `compiled.ir_module`, have been compiled with `--keep-cubin` so byte-valued `compiled.artifacts.CUBIN` is present, and contain `selected_function` in `compiled.kernel_info`. Once verified, it reuses the SDK's own cache-hit **Host-only JIT seam**, never recompiling device code (`device_recompiled = False`):
 
 ```text
 compiled (CudaDialectJitCompiledFunction, prior to first launch)

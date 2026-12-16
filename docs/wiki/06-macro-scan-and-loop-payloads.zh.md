@@ -1,10 +1,12 @@
 # 06 零侵入宏扫描与循环归纳变量（Payload）自动推断
 
+> 本章涉及的旧版兼容接口已归档至 `archive/official-iket-compat`。当前用法见[入门指南](../../GETTING_STARTED.md)。
+
 > 语言：**中文** | [English](06-macro-scan-and-loop-payloads.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：理解 AIKET 如何做到「源码里写语义化宏，同时在默认构建下不发射任何哨兵指令」，分清三类宏族在参数求值上的差异，拆解 `scan_source_markers()` 的注释剥离、跨文件声明与单行语法边界，并逐行推演**循环归纳变量启发式推断算法**（包括它为什么能推出 `UR4 - 1`，以及它在什么条件下会静默失准）。
 >
-> **对应源码**：[aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh)、[aiket/include/aiket_iket_compat.cuh](../../aiket/include/aiket_iket_compat.cuh)、[aiket/lines.py](../../aiket/lines.py)
+> **对应源码**：[aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh)、[aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh)、[aiket/lines.py](../../aiket/lines.py)
 
 ---
 
@@ -22,7 +24,7 @@
 
 ## 6.2 先分清三类宏族：哪些彻底丢弃参数，哪些仍会求值？
 
-打开 [aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh#L61-L91) 与 [aiket/include/aiket_iket_compat.cuh](../../aiket/include/aiket_iket_compat.cuh#L101-L114)，同样是在默认单编译模式（`-DAIKET_ENABLE=0`）下，三类宏对 `payload` 参数的展开行为并不完全相同：
+打开 [aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh#L61-L91) 与 [aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh#L101-L114)，同样是在默认单编译模式（`-DAIKET_ENABLE=0`）下，三类宏对 `payload` 参数的展开行为并不完全相同：
 
 | 宏族 | 默认展开结果（`-DAIKET_ENABLE=0`） | 是否发射哨兵指令 | 是否求值 `payload` 参数 |
 | :--- | :--- | :---: | :---: |

@@ -178,14 +178,14 @@ After picking `start_pc` and `end_pc`, `resolve_line_sites_from_listing()` ([aik
 - Any backward branch with `target <= row.pc` records the closed interval `(target, row.pc)`; whenever the enclosing interval lists for `start_pc` and `end_pc` differ, it emits a `loop_mismatch` warning.
 
 3. **Static SASS range opcode audit & async-without-wait warning (`audit_site_ranges()`, [aiket/lines.py](../../aiket/lines.py#L627-L679))**:
-   AIKET pairs ranges in declaration order (`start`/`end` FIFO by name, `push`/`pop` LIFO), scans the original `U` SASS inside each static half-open interval `[start_pc, end_pc)`, and renders `Static SASS ranges [start_pc, end_pc)` at the end of the preview ([aiket/lines.py](../../aiket/lines.py#L1182-L1193)):
+   AIKET pairs ranges in declaration order (`start`/`end` FIFO by name, `push`/`pop` LIFO), scans the original `U` SASS inside each static half-open interval `[start_pc, end_pc)`, and renders `Static SASS ranges [start_pc, end_pc)` at the end of the preview ([aiket/lines.py](../../aiket/lines.py#L1109-L1120)):
    - Reports total instruction count `instructions=<N>` (flagging `end_pc <= start_pc` as `(non-increasing, empty) instructions=0`);
    - Tallies key hardware opcode families inside the span:
      - **Async issue families**: `HGMMA`, `QGMMA`, `UTMALDG`, `UTMASTG`, `UTMAREDG`, `UBLKCP`, `UBLKRED`, `LDGSTS`;
      - **Sync/wait families**: `WARPGROUP.DEPBAR*` (preserving full opcode such as `WARPGROUP.DEPBAR.LE`), `BAR`, `BSYNC`, `WARPSYNC`, `SYNCS`, `DEPBAR`, `LDGDEPBAR`, `MEMBAR`, `FENCE`, `UCGABAR_WAIT`, `ACQBULK`;
      - **Other key compute opcodes**: `MUFU.<op>` (e.g., `MUFU.EX2`, `MUFU.RCP`), `QMMA`, `HMMA`;
    - **Async-without-wait warning**: whenever a range contains any async issue instruction but **zero** synchronization or wait instructions, it emits `Static range contains async issue instructions with no synchronization or wait. Timing may capture only issue latency, before the operations complete.`, helping prevent mistaking issue latency for completion time.
-   - **Shared across all frontends**: in addition to `--range` and `--source`, both `--marked --dry-run` ([aiket/match.py](../../aiket/match.py#L753-L754)) and `--sites --dry-run` ([aiket/__main__.py](../../aiket/__main__.py#L438-L442)) run the exact same `audit_site_ranges()` check.
+   - **Shared across all frontends**: in addition to `--range` and `--source`, both `--marked --dry-run` ([aiket/match.py](../../aiket/match.py#L653-L654)) and `--sites --dry-run` ([aiket/__main__.py](../../aiket/__main__.py#L527-L531)) run the exact same `audit_site_ranges()` check.
 
 > **Important caveats (known enforcement boundaries)**:
 > 1. Loop containment here is a fast approximation based on `head <= pc <= tail` closed intervals, and static range auditing similarly inspects the linear PC span `[start_pc, end_pc)` without full CFG dominator-tree or dynamic branch-frequency analysis (full CFG and control-flow analysis are covered in Chapter 09). In particular, the async-without-wait check is an opcode-presence heuristic: any recognized sync-family opcode inside `[start_pc, end_pc)` (even an unrelated or predicated `FENCE`) suppresses the warning without proving ordering or completion of a specific async op, and point-only plans emit no `Static SASS ranges` block;

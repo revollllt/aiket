@@ -1,5 +1,5 @@
 """CPU coverage for the CLI entry point and runtime splice configuration."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 from importlib import metadata
 from io import StringIO
@@ -11,7 +11,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import aiket
 from aiket.__main__ import main
+from aiket.standalone import optimize_standalone
 from aiket.profile import run_standalone_profile
 from test_injector_sha256 import spliced_fixture
 
@@ -49,31 +51,34 @@ class CliTests(unittest.TestCase):
             with self.subTest(args=args):
                 result = subprocess.run([sys.executable, '-m', 'aiket', *args], check=True,
                                         text=True, capture_output=True)
-                for command in ('trace', 'splice', 'match', 'profile', 'decode', 'show', 'merge', 'export'):
+                for command in ('trace', 'splice', 'match', 'profile', 'decode', 'show', 'merge', 'export', 'report'):
                     self.assertRegex(result.stdout, rf'(?m)^\s+{command}\s')
-                self.assertIn('aiket U.cubin M.cubin sites.json -o A.cubin', result.stdout)
+                self.assertNotIn('M.cubin sites.json', result.stdout)
                 self.assertNotIn('_runtime_splice', result.stdout)
 
-    def test_clock_sync_module_help(self) -> None:
-        command = [sys.executable, '-W', 'error::RuntimeWarning', '-m', 'aiket.clock_sync', '--help']
-        result = subprocess.run(command, check=True, capture_output=True, text=True)
-        self.assertIn('--sm-clock-mhz', result.stdout)
-        self.assertEqual(result.stderr, '')
-
-    def test_decode_import_leaves_splicer_unloaded(self) -> None:
-        subprocess.run([sys.executable, '-c', "import sys, aiket.decode\n"
-                        "assert 'aiket.trace_format' in sys.modules\n"
-                        "assert 'aiket.standalone' not in sys.modules"], check=True)
+    def test_decode_import_is_lightweight(self) -> None:
+        script = """import sys
+import aiket.decode
+assert not {'aiket.standalone', 'aiket.isa', 'aiket.flow', 'aiket.hazards', 'aiket.roles'} & sys.modules.keys()
+"""
+        subprocess.run([sys.executable, '-c', script], check=True)
+        result = subprocess.run([sys.executable, '-m', 'aiket.decode'], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('python3 -m aiket decode', result.stderr)
 
     def test_capture_cli_requests_only_the_optional_binary_timeline(self) -> None:
         for flags, enabled in (([], False), (['--pftrace'], True)):
-            with self.subTest(flags=flags), patch('aiket.__main__.run_standalone_profile') as profile:
+            with (self.subTest(flags=flags), patch('aiket.__main__.run_standalone_profile') as profile,
+                  patch('aiket.__main__.collect_and_write_outputs') as collect):
                 main(['profile', '--cubin', 'kernel.cubin', '--meta', 'patched.json', *flags, '--', 'target'])
                 profile.assert_called_once_with(Path('kernel.cubin'), Path('patched.json'), ['target'],
-                                                out_dir=Path('aiket_profile_out'), emit_pftrace=enabled)
-            with self.subTest(flags=flags), patch('aiket.__main__.run_runtime_trace') as trace:
+                                                out_dir=Path('aiket_profile_out'))
+                collect.assert_called_once_with(Path('aiket_profile_out'), emit_pftrace=enabled)
+            with (self.subTest(flags=flags), patch('aiket.__main__.run_runtime_trace') as trace,
+                  patch('aiket.__main__.collect_and_write_outputs') as collect):
                 main(['trace', '--kernel', 'demo', *flags, '--', 'target'])
-                self.assertIs(trace.call_args.kwargs['emit_pftrace'], enabled)
+                trace.assert_called_once()
+                collect.assert_called_once_with(Path('aiket_trace_out'), emit_pftrace=enabled)
 
     def test_root_version(self) -> None:
         for flag, installed in (('--version', True), ('-V', False)):
@@ -86,13 +91,25 @@ class CliTests(unittest.TestCase):
             lookup.assert_called_once_with('aiket')
             self.assertEqual(output.getvalue().strip(), 'aiket 1.2.3' if installed else 'aiket 0.0.1')
 
-    def test_official_positional_dispatch(self) -> None:
-        report = dict(original_slots=8, new_slots=10, official_metadata_preserved=True)
-        with patch('sys.argv', ['aiket', 'U.cubin', 'M.cubin', 'sites.json', '-o', 'A.cubin']), patch(
-            'aiket.__main__.optimize', return_value=report,
-        ) as optimize, redirect_stdout(StringIO()):
-            main()
-        optimize.assert_called_once_with(Path('U.cubin'), Path('M.cubin'), Path('sites.json'), Path('A.cubin'))
+    def test_standalone_api(self) -> None:
+        self.assertIs(aiket.optimize_standalone, optimize_standalone)
+        self.assertIn('optimize_standalone', aiket.__all__)
+        for name in ('optimize', 'metadata_snapshot', 'read_plan'):
+            self.assertNotIn(name, vars(aiket))
+
+    def test_removed_forms_are_rejected_by_parser(self) -> None:
+        for args in (
+            ['U.cubin', 'M.cubin', 'sites.json', '-o', 'A.cubin'],
+            ['show', 'capture', '--hw'],
+            ['splice', 'U.cubin', 'sites.json', '-o', 'patched.cubin', '--hw'],
+            ['export', 'capture', '-o', 'trace.pftrace', '--hw-view'],
+            ['decode', 'capture', '--expand-smsp'],
+            ['show', 'capture', '--machine', 'sm90'],
+            ['report', 'capture', '-o', 'report.html', '--counters', 'pm.json'],
+        ):
+            with self.subTest(args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:
+                main(args)
+            self.assertEqual(error.exception.code, 2)
 
     def test_runtime_config_tracks_file_contents(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

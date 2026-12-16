@@ -16,4 +16,4 @@ or decoding problems, include the relevant site or match summary and launch geom
 
 Include the AIKET version (`aiket --version`), Python version, OS and
 installation method. For GPU runs, include the GPU model, CUDA Toolkit and
-driver versions. For the official IKET path, include the IKET SDK version.
+driver versions and the backend listed in `patched.json`.

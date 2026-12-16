@@ -1,10 +1,12 @@
 # 07 双编译 `pmevent.mask` 哨兵与 `U <-> M` 上下文指纹匹配
 
+> 本章涉及的旧版兼容接口已归档至 `archive/official-iket-compat`。当前用法见[入门指南](../../GETTING_STARTED.md)。
+
 > 语言：**中文** | [English](07-sentinel-and-fingerprint-match.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：理解单编译 `-lineinfo` 推断何时到达边界，掌握最小双编译配方（`U.cubin` + `M.cubin`）与 `pmevent.mask` 哨兵的工作机制（包括它能恢复和不能恢复的 payload 边界），逐项手算 `match.py` 的四阶段确定性匹配公式，通过两轮 CPU 实验亲眼看到「寄存器重命名投票」「魔数错配静默丢 payload」以及「重复副本触发 `needs_review=True`」，并认识前端交给 Part 3 拼接器的标准 `sites.json` 契约。
 >
-> **对应源码**：[aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh)、[aiket/include/aiket_iket_compat.cuh](../../aiket/include/aiket_iket_compat.cuh)、[aiket/match.py](../../aiket/match.py)
+> **对应源码**：[aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh)、[aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh)、[aiket/match.py](../../aiket/match.py)
 
 ---
 
@@ -30,7 +32,7 @@
 
 ## 7.2 最小双编译配方与 `pmevent.mask` 哨兵原理
 
-注意第 06 章的命名宏（`AIKET_START/END`）永远展开为 `do {} while (0)`，**不能**靠打开 `-DAIKET_ENABLE=1` 变成哨兵。要走双编译哨兵路径，源码必须使用带显式站点 ID（`1..63`）的 `AIKET_DECLARE_*` + `AIKET_RANGE_*`/`AIKET_MARK*`（见 [aiket_markers.cuh](../../aiket/include/aiket_markers.cuh#L20-L59)）或 `iket-cuda` 兼容宏（[aiket_iket_compat.cuh](../../aiket/include/aiket_iket_compat.cuh#L45-L99)，其中 ID `63` 默认保留给 `IKET_RANGE_POP()` 的 LIFO 栈）：
+注意第 06 章的命名宏（`AIKET_START/END`）永远展开为 `do {} while (0)`，**不能**靠打开 `-DAIKET_ENABLE=1` 变成哨兵。要走双编译哨兵路径，源码必须使用带显式站点 ID（`1..63`）的 `AIKET_DECLARE_*` + `AIKET_RANGE_*`/`AIKET_MARK*`（见 [aiket_markers.cuh](../../aiket/include/aiket_markers.cuh#L20-L59)）或 `iket-cuda` 兼容宏（[aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh#L45-L99)，其中 ID `63` 默认保留给 `IKET_RANGE_POP()` 的 LIFO 栈）：
 
 ```cpp
 #include "aiket_markers.cuh"
@@ -110,7 +112,7 @@ asm volatile(
 
 ## 7.3 四阶段确定性指纹匹配（含 `U@0x30` 完整手算）
 
-在 `M` 里加了哨兵之后，编译器往往会把寄存器重新编号（`M` 的 `R7` 在 `U` 里变成 `R14`）、重命名标签、并做局部微调。`match_sites_between_cubins()`（[aiket/match.py](../../aiket/match.py#L551-L731)）用四步穿过这些扰动：
+在 `M` 里加了哨兵之后，编译器往往会把寄存器重新编号（`M` 的 `R7` 在 `U` 里变成 `R14`）、重命名标签、并做局部微调。`match_sites_between_cubins()`（[aiket/match.py](../../aiket/match.py#L455-L632)）用四步穿过这些扰动：
 
 ### 阶段 1：操作数归一化（`_normalize_operands`）
 
@@ -160,7 +162,7 @@ sim = (0.55 若 structural_sig 相等 否则 0.35) + 0.30 * stack_sim + 0.15 * e
 
 ## 7.4 哪些风险会触发复核（以及哪些静默边界仍需人工核对）
 
-`match_sites_between_cubins()`（[aiket/match.py](../../aiket/match.py#L632-L664)）会在满足以下任一条件时把站点标为 `needs_review = True`：
+`match_sites_between_cubins()`（[aiket/match.py](../../aiket/match.py#L532-L564)）会在满足以下任一条件时把站点标为 `needs_review = True`：
 
 | 触发条件 | 默认阈值 | 含义 |
 | :--- | :---: | :--- |
@@ -168,7 +170,7 @@ sim = (0.55 若 structural_sig 相等 否则 0.35) + 0.30 * stack_sim + 0.15 * e
 | **`margin < 0.05`** | `margin_threshold = 0.05` | 第一、二名候选得分过近（例如高度对称的展开副本，有限位置先验不足以拉开差距） |
 | **已有 `payload_base_reg_m` 但投票无解** | `u_payload_reg is None` | `M` 提取出了载荷寄存器，但在 `U` 邻域内没投出对应 GPR |
 
-**注意 Python API 与 CLI 的分工**：`match_sites_between_cubins()` 和独立命令 `aiket match` 只会生成并写出带 `needs_review` 标记和 `top_candidates`（前 3 候选）的 `sites.json`；真正执行「打印告警并在拼接前退出」门禁的是 **`aiket trace --marked`**（见 [aiket/__main__.py](../../aiket/__main__.py#L418-L435)）。加上 `--dry-run` 时，还会同步对匹配出的配对区间运行第 05 章的 `audit_site_ranges()` 静态 SASS 指令核对并打印预览（见 [aiket/match.py](../../aiket/match.py#L753-L754)）。人工或 Agent 核对/修正 `sites.json` 后，通过 `--sites sites.json` 直接使用，或加 `--allow-review` 放行。
+**注意 Python API 与 CLI 的分工**：`match_sites_between_cubins()` 和独立命令 `aiket match` 只会生成并写出带 `needs_review` 标记和 `top_candidates`（前 3 候选）的 `sites.json`；真正执行「打印告警并在拼接前退出」门禁的是 **`aiket trace --marked`**（见 [aiket/__main__.py](../../aiket/__main__.py#L510-L524)）。加上 `--dry-run` 时，还会同步对匹配出的配对区间运行第 05 章的 `audit_site_ranges()` 静态 SASS 指令核对并打印预览（见 [aiket/match.py](../../aiket/match.py#L653-L654)）。人工或 Agent 核对/修正 `sites.json` 后，通过 `--sites sites.json` 直接使用，或加 `--allow-review` 放行。
 
 > **务必知晓的一条静默边界（魔数错配丢 payload）**：
 > `detect_markers_in_m()` 只要看到范围内的 `PMTRIG 0x101..0x13f` 就会接受该站点；**只有当 `PMTRIG` 带谓词且向前 15 条内匹配到对应魔数 `0x5a1e7000 | id` 的 `ISETP` 时，才会填出 `payload_base_reg_m`**。如果因为编译器改写或手工错误导致 `ISETP` 的魔数不匹配（例如把 `0x5a1e7001` 误写成 `0x5a1e7002`），`payload_base_reg_m` 会保持为 `None`，此时虽然站点能高分匹配上 PC、`needs_review` 仍为 `False`，但 **`payload_register` 会静默变成 `None`**！因此复核 `sites.json` 时，务必同时核对「预期站点数、相位以及每个应带载荷站点的 `payload_register` 是否非空」。
@@ -267,7 +269,7 @@ Round 3 (wrong magic) : PC=0x0030 payload=None conf=0.8648 margin=0.1517 review=
 
 ## 7.6 统一中间契约 `sites.json`：所有前端与 Agent 精调的汇聚点
 
-`sites.json` 是 AIKET 整个前端层的**统一中间契约**——无论来自第 05 章的 `--range`、第 06 章的零侵入宏 `--source`、本章的双编译 `--marked` / `aiket match`，还是人工 / Coding Agent 审阅 `nvdisasm` 后精调的站点计划，最终都收敛成同一份包含顶层 `kernel` 与 `sites` 列表的 `sites.json` 拼接输入（各前端仅附带各自的可选诊断字段如 `source_resolution` 或 `matching`；见 [aiket/lines.py](../../aiket/lines.py#L320)、[aiket/match.py](../../aiket/match.py#L703) 与 [aiket/pipeline.py](../../aiket/pipeline.py#L202-L215)）：
+`sites.json` 是 AIKET 整个前端层的**统一中间契约**——无论来自第 05 章的 `--range`、第 06 章的零侵入宏 `--source`、本章的双编译 `--marked` / `aiket match`，还是人工 / Coding Agent 审阅 `nvdisasm` 后精调的站点计划，最终都收敛成同一份包含顶层 `kernel` 与 `sites` 列表的 `sites.json` 拼接输入（各前端仅附带各自的可选诊断字段如 `source_resolution` 或 `matching`；见 [aiket/lines.py](../../aiket/lines.py#L320)、[aiket/match.py](../../aiket/match.py#L600-L620) 与 [aiket/standalone.py](../../aiket/standalone.py)）：
 
 ```json
 {
@@ -286,7 +288,7 @@ Round 3 (wrong magic) : PC=0x0030 payload=None conf=0.8648 margin=0.1517 review=
 这套契约清晰划定了确定性工具与 Agent 的分工：
 - **常规内核一键确定性生成**：日常 CUDA / CUTLASS / Triton 内核直接用 `--source`、`--marked` 或 `--range` 生成 `sites.json`，无需手工读汇编；
 - **极端大核按需精调**：只有当极端模板展开、激进跨行调度或多分支汇聚的第三方大核在 `--dry-run` 中触发 `reordered` / `loop_mismatch` / `needs_review` / 异步无等待告警，或采集后出现 `Unmatched > 0` / 低于硬件理论周期下界时，才由工程师或 Coding Agent 阅读 `nvdisasm` 精调 `sites.json`；
-- **下游引擎完全统一**：修改后的 `sites.json`（需保留顶层精确 `kernel` 字段与每个站点的 `original_pc`/`meaning`）传入 `aiket trace --cubin U.cubin --sites sites.json --dry-run` 同样会执行 `audit_site_ranges()` 静态指令核对（见 [aiket/__main__.py](../../aiket/__main__.py#L438-L442)），随后进入完全相同的 SASS 拼接、CUPTI 注入与采集解码引擎。
+- **下游引擎完全统一**：修改后的 `sites.json`（需保留顶层精确 `kernel` 字段与每个站点的 `original_pc`/`meaning`）传入 `aiket trace --cubin U.cubin --sites sites.json --dry-run` 同样会执行 `audit_site_ranges()` 静态指令核对（见 [aiket/__main__.py](../../aiket/__main__.py#L527-L531)），随后进入完全相同的 SASS 拼接、CUPTI 注入与采集解码引擎。
 
 补充两点字段语义：第一，若某个站点没有绑定载荷寄存器，`payload_register` 和 `payload_ur` 均为 `null`（纯字面量则只填 `payload_addend`）；第二，交到后续 `standalone.py` 拼接时，如果 `original_pc` 寄存器完全饱和并触发了局部 ±3 指令窗口微移，拼接报告会分别记录用户请求的 `requested_pc` 和实际落点的 `original_pc`（见 [aiket/standalone.py](../../aiket/standalone.py#L1084-L1088)）。
 

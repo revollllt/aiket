@@ -1,10 +1,12 @@
 # 16 Official IKET Compatible Backend: How `restore_original_compute()` Re-Houses `U`'s Compute Stream Inside `M`'s Shell
 
+> Compatibility examples in this chapter refer to `archive/official-iket-compat`. See [Getting Started](../../GETTING_STARTED.md) for current commands.
+
 > Language: **English** | [中文](16-official-iket-backend.zh.md) | [Handbook Home](README.md)
 >
 > **Chapter Goal**: Understand the division of roles between the Official IKET compatible backend and the Standalone backend; master how `restore_original_compute()` transplants the native compute stream of uninstrumented production kernel `U` into the ELF shell of ordinary IKET build `M`; study placeholder address reuse (`UR` caching vs. `R`-bank address carrying), the observed 13-cycle `ELECT` guard-age spacing, `store_retirement_frontier()` deferred store retirement, and `iket.Context` metadata-conservation validation.
 >
-> **Source**: [aiket/restore.py](../../aiket/restore.py), [aiket/native.py](../../aiket/native.py), [aiket/flow.py](../../aiket/flow.py), [aiket/pipeline.py](../../aiket/pipeline.py)
+> **Source**: [aiket/restore.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py), [aiket/native.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/native.py), [aiket/flow.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/flow.py), [aiket/pipeline.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/pipeline.py)
 
 ---
 
@@ -28,17 +30,17 @@ Compare the two backends side by side:
 
 ## 16.2 Strict ABI Verification and the Four-Step Shell-Borrowing Pipeline
 
-Open [aiket/restore.py](../../aiket/restore.py#L78-L168). Rather than splicing immediately, `restore_original_compute()` first enforces strict ABI identity between `U` and `M`:
+Open [aiket/restore.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L78-L168). Rather than splicing immediately, `restore_original_compute()` first enforces strict ABI identity between `U` and `M`:
 - Both must have **`arch == 90`** (the official IKET backend is currently scoped and validated exclusively for observed SM90 forms);
 - Kernel symbol name, `parameter_base`, `parameter_size`, `shared_size`, and the entire `.nv.constant0.<kernel>` constant bank must match **byte for byte**;
 - Any `U` containing indirect branch targets (`indirect_targets`), `BRX`, or `c[0x4]` accesses is rejected outright;
 - `U` must not touch **`UR0` or `UR1`**, which are reserved for the official IKET auxiliary cursor (`{'UR0', 'UR1'} & used` is rejected immediately).
 
-It then assembles `U`'s compute stream and `M`'s probe templates into `M`'s ELF shell in four steps (see [restore.py:721-793](../../aiket/restore.py#L721-L793) and [L929-L995](../../aiket/restore.py#L929-L995)):
+It then assembles `U`'s compute stream and `M`'s probe templates into `M`'s ELF shell in four steps (see [restore.py:721-793](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L721-L793) and [L929-L995](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L929-L995)):
 1. **Remap Each Site's Native Template**: Remaps the registers, guard predicate, and OPEX control words of `[template_start..template_end]` (`CS2R` / `LOP3.LUT` / `STS` / `PMTRIG`) in `M` onto globally untouched GPRs (`unused_gprs`), predicates, and scoreboard slots chosen by physical availability analysis on `U`; when caching a `UR` placeholder address and dropping the template's `ULEA`, the removed `ULEA`'s stall cycles are accumulated onto the preceding instruction to conservatively preserve issue spacing;
 2. **Restore `U`'s Resource Attributes**: Preserves `M`'s `0x0A` parameter-section index prefix in `M`'s `.nv.info.<kernel>` while restoring the remaining attributes from `U`; in the global `.nv.info`, restores all resource entries for this kernel from `U` (setting `EIATTR_REGCOUNT 0x2F` to `U.register_count + extra_registers`);
 3. **Relocate `U`'s Branches and Replace `M`'s `.text`**: Writes the final `.text` via `container.replace_text(..., pc_map, entry_map=entry_map)`;
-4. **`metadata_snapshot()` Static Metadata Comparison & Disassembly Gate** ([pipeline.py:94-160](../../aiket/pipeline.py#L94-L160)): Parses both original `M` and transformed `A` with official `iket.Context`, asserting exact equality of `ranges`, `events`, and per-kernel `(event_id, payload_type)` multisets, then runs `nvdisasm --print-line-info-inline` before writing `A.cubin` + `A.json` (note: this is file-level static verification; actual loading, numerical correctness, dynamic record completeness, and matched timing still require live GPU validation in the application).
+4. **`metadata_snapshot()` Static Metadata Comparison & Disassembly Gate** ([pipeline.py:94-160](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/pipeline.py#L94-L160)): Parses both original `M` and transformed `A` with official `iket.Context`, asserting exact equality of `ranges`, `events`, and per-kernel `(event_id, payload_type)` multisets, then runs `nvdisasm --print-line-info-inline` before writing `A.cubin` + `A.json` (note: this is file-level static verification; actual loading, numerical correctness, dynamic record completeness, and matched timing still require live GPU validation in the application).
 
 ---
 
@@ -48,9 +50,9 @@ When official IKET templates store timestamps to the shared-memory placeholder a
 
 1. **`UR` Placeholder Address (Common Case)**:
    Locates `ULEA URx, URr, off, 0x18` and its preceding `S2UR URr, SR_CgaCtaId` in `M`'s first template. AIKET selects one globally unused `address_register` from `UR2..UR61`, emits just **2 initialization instructions** at kernel entry (`initialization`) to precompute and cache the placeholder address, and elides `ULEA` from every subsequent site (transferring its stall cycles to the previous instruction);
-   - Note the empirical hardware detail at [restore.py:918-921](../../aiket/restore.py#L918-L921): an **8-cycle stall** (`Control(stall=8, yield_flag=False, write_barrier=0)`) plus `wait_mask=1` must remain between `S2UR` and `ULEA`—relying on the scoreboard wait alone failed native cluster verification.
+   - Note the empirical hardware detail at [restore.py:918-921](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L918-L921): an **8-cycle stall** (`Control(stall=8, yield_flag=False, write_barrier=0)`) plus `wait_mask=1` must remain between `S2UR` and `ULEA`—relying on the scoreboard wait alone failed native cluster verification.
 2. **`R`-Bank (GPR) Paired Address Carrying (e.g., `PUSH`/`POP` Pairs, Requires `native_effects=True`)**:
-   When `M` uses `LEA Raddr, Rrank, 0x20, 0x18` + `STS [Raddr]`, AIKET requires the caller to specify in `sites.json` the `address_source_pc` (paired `PUSH` site), `address_rank_register`, and original definition/consumer witnesses for `SR_CgaCtaId` (`address_rank_definition_pc` / `address_rank_consumer_pc`), verifies that paired sites belong to the same source-proven role and that all `STS` instructions in `M` share a unique reaching `LEA` definition (predicated sites must also declare `full_warp_election=True`), and invokes **`carried_address_lifetime()`** in [aiket/native.py](../../aiket/native.py#L50-L93) to prove strictly:
+   When `M` uses `LEA Raddr, Rrank, 0x20, 0x18` + `STS [Raddr]`, AIKET requires the caller to specify in `sites.json` the `address_source_pc` (paired `PUSH` site), `address_rank_register`, and original definition/consumer witnesses for `SR_CgaCtaId` (`address_rank_definition_pc` / `address_rank_consumer_pc`), verifies that paired sites belong to the same source-proven role and that all `STS` instructions in `M` share a unique reaching `LEA` definition (predicated sites must also declare `full_warp_election=True`), and invokes **`carried_address_lifetime()`** in [aiket/native.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/native.py#L50-L93) to prove strictly:
    - No path bypasses `PUSH` to reach `POP`;
    - No path from `PUSH` to `POP` **crosses a `USETMAXREG` quota change**, hits another site, or reads/writes `Raddr` in any original instruction, and every PC along the way satisfies `Raddr < guaranteed_cap - 2`!
 
@@ -58,12 +60,12 @@ When official IKET templates store timestamps to the shared-memory placeholder a
 
 ## 16.4 Three Core Safety Mechanisms: 13-Cycle Election Spacing, Deferred Retirement Frontier, and Clock Policy
 
-### 1. Observed `ELECT` Form & 13-Cycle First-Guard Spacing ([aiket/native.py](../../aiket/native.py#L96-L141))
+### 1. Observed `ELECT` Form & 13-Cycle First-Guard Spacing ([aiket/native.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/native.py#L96-L141))
 
 - `native_election_form()` filters all `ELECT P[0-6], URZ, PT` instructions in `M` by text match and asserts that after masking out the control word and destination predicate bits, their encoding set equals `{0x380000000000000003f782f}` exactly—rejecting any other form;
 - `preserve_guard_readiness()` scans forward from `ELECT` to the first instruction whose low 3 guard bits `(word >> 12) & 7 == predicate`, sums the intervening `stall` cycles `elapsed`, and if it falls short of **`minimum_age = 13`** (a conservative rule tailored to this observed SM90 form), adds the deficit into `ELECT`'s own `stall` field (enabling `yield_flag=True` whenever `stall > 11`, and failing closed if the adjusted stall would exceed 15).
 
-### 2. Deferred Retirement Frontier: `store_retirement_frontier()` ([aiket/flow.py](../../aiket/flow.py#L151-L184) & [restore.py:576-603](../../aiket/restore.py#L576-L603))
+### 2. Deferred Retirement Frontier: `store_retirement_frontier()` ([aiket/flow.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/flow.py#L151-L184) & [restore.py:576-603](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L576-L603))
 
 Whereas Standalone retires `STG` source capture immediately at the end of each probe, the official IKET backend goes further: **it lets `STS`'s `read_barrier = slot` fly free downstream along the original kernel's CFG, inserting the wait only at the frontier where `read_barrier` (waiting for store source-operand capture) must finally be reclaimed!**
 
@@ -78,14 +80,14 @@ Among all candidate `(scratch, predicate, slot)` tuples, `restore.py:588` prefer
 - Unpredicated original instruction: ORs `1 << slot` directly into that instruction's existing `Control.wait_mask` (**zero extra instructions**);
 - Predicated original instruction (e.g., `@P1 FADD`): **never injects `wait_mask` onto a predicated instruction**; instead, `prefix_waits` inserts an unconditional `NOP (wait_mask = 1 << slot)` right before it!
 
-### 3. Clock Policy and the Three Clock Domains ([aiket/restore.py](../../aiket/restore.py#L22-L29) & [L317-L368](../../aiket/restore.py#L317-L368))
+### 3. Clock Policy and the Three Clock Domains ([aiket/restore.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L22-L29) & [L317-L368](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L317-L368))
 
 `restore_original_compute()` classifies each template's clock domain automatically:
 - **`sm`**: `SR_CLOCKLO` only (low-overhead cycle counter);
 - **`sync`**: `SR_CLOCKLO` + 64-bit `SR_GLOBALTIMER` (combined `CS2R` or split `LO`/`HI`, written via `STS.64 [...+0x8]`);
 - **`global`**: reads `SR_GLOBALTIMERLO` directly.
 
-Static admission is governed by `clock_policy` ([restore.py:890-904](../../aiket/restore.py#L890-L904)):
+Static admission is governed by `clock_policy` ([restore.py:890-904](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L890-L904)):
 - **`sm_first` (default)**: Permits `sm` sites, but whenever any `sm` site is present it requires at least one static `sync` site in the plan (note: this is a static site check and does not automatically guarantee that every SM hits enough runtime anchors or achieves a specific nanosecond accuracy);
 - **`sm_uncalibrated`**: Allows pure `sm` cycle tracing without requiring a `sync` site;
 - **`global_only`**: Accepts only `global` templates and rejects all `sm` / `sync` templates.

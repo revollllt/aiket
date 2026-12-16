@@ -31,9 +31,8 @@ Use `aiket --help` for the command list and `aiket trace --help` for trace optio
 The wheel installs the CUDA marker headers in the Python package at
 `aiket/include/*.cuh`. To locate the include directory for your compiler, run
 `python3 -c "from importlib.resources import files; print(files('aiket') / 'include')"`.
-The C++ graph helper installs at `<prefix>/include/aiket/graph.hpp`.
 
-> **Line info required:** Compile target CUDA kernels with `-lineinfo` (Triton
+> **For line and marker resolution:** Compile target CUDA kernels with `-lineinfo` (Triton
 > emits `-lineinfo` by default). For Hopper WGMMA/TMA kernels use `-arch=sm_90a`
 > (or `-arch=sm_90` for general Hopper); on Blackwell use `-arch=sm_120a`
 > (or `-arch=sm_120` for general SM120 kernels).
@@ -42,20 +41,28 @@ The C++ graph helper installs at `<prefix>/include/aiket/graph.hpp`.
 
 ## Choose One of Three Ways to Trace
 
+These three options use the SASS splicer. To compile the recorder directly
+into CUDA C++, see the [nvcc source recorder](#nvcc-source-recorder).
+
 | Mode | Source edits? | Extra compile? | Best for |
 | :--- | :---: | :---: | :--- |
 | **Option 1: Source line ranges (`--range` / `--mark`)** | None | None | Triton Python kernels, third-party CUDA / FlashInfer cubins |
 | **Option 2: Zero-intrusion CUDA macros (`aiket_markers.cuh`)** | Lightweight macros | None (single `U.cubin`) | Your own CUDA C++ kernels (recommended) |
-| **Option 3: `iket-cuda` / sentinel macros (`aiket_iket_compat.cuh` / `aiket_markers.cuh`)** | Swap `#include` or add ID macros | Optional offline `M.cubin` (**never runs on GPU**) | Existing `iket-cuda` kernels, or controlled CUDA / CUTLASS builds needing high-precision deterministic anchoring or non-loop GPR payloads |
+| **Option 3. Numbered AIKET sentinels (`--marked`)** | Explicit marker IDs | Companion `M.cubin` | Offline site and payload matching against `U.cubin` |
 
-**Unified `sites.json` contract & `--dry-run` static audit:** All frontends (`--range`, `--source`, `--marked`, or a manually/Agent-refined `--sites sites.json` plan) converge on the same `sites.json` contract and share the exact same downstream splicer, CUPTI injector, and decoder. Routine kernels generate `sites.json` in one deterministic CLI command; only when extreme template unrolling or multi-branch convergence in large third-party kernels triggers warnings or `Unmatched > 0` do you (or a Coding Agent) inspect `nvdisasm` to refine `sites.json`. Running `--dry-run` offline with `--cubin U.cubin` on any of those four frontends also prints `Static SASS ranges [start_pc, end_pc)` with key SASS opcode counts and async-without-wait warnings before touching the GPU (`At PC`/`Prev`/loop notes are included when `source_resolution` is present).
+Each SASS frontend resolves sites to the same `sites.json` format. For an
+existing plan use `--sites sites.json`. Run `--dry-run` with `--cubin U.cubin`
+to inspect the half-open SASS ranges, opcode counts and warnings about
+async issues without a wait. Check the actual placement in `patched.json`
+if the splicer shifted a requested site. Static counts describe the code
+between endpoints. Executed paths and completion depend on the workload.
 
 ---
 
 ### Option 1: Zero Source Edits — Trace by Source Line (`--range` / `--mark`)
 
 Works for both **Triton Python** and **CUDA C++** without editing kernel source
-code. AIKET maps `-lineinfo` line ranges onto exact SASS PCs
+code. AIKET uses `-lineinfo` to select candidate SASS regions
 ([aiket/lines.py](aiket/lines.py), [aiket/__main__.py](aiket/__main__.py)).
 
 #### Triton / PyTorch / JIT kernels (runtime auto-interception)
@@ -129,9 +136,14 @@ place `AIKET_START`, `AIKET_END`, `AIKET_POINT`, or `AIKET_SYNC` directly in
 
 During `nvcc` compilation, all four macros expand to `do {} while (0)`—leaving
 register allocation, instruction scheduling, and code layout untouched.
-`aiket trace` scans the source file, maps each macro to its exact SASS PC via
-`-lineinfo`, and uses best-effort loop-induction analysis to bind simple loop
-counter payloads (or constant integer literals) automatically
+`aiket trace` scans the source and uses `-lineinfo` to find nearby instructions.
+A missing range start snaps forward and a missing end snaps backward within
+the requested lines. The end probe normally follows the selected region.
+Stripped point and sync macros search up to six lines forward, then up to six
+lines backward. Explicit CLI point sites require a matching line. Inspect
+the requested and matched lines and the surrounding SASS in `--dry-run`.
+A source line alone cannot prove that a range includes an async wait.
+The resolver accepts integer literals and supported loop induction variables
 ([aiket/lines.py](aiket/lines.py)).
 
 Excerpt from [examples/mla_decode/mla_decode.cu](examples/mla_decode/mla_decode.cu):
@@ -181,76 +193,175 @@ python3 -m aiket trace \
 
 ---
 
-### Option 3: Drop-In `iket-cuda` Macro Compatibility (`aiket_iket_compat.cuh`)
+### Option 3. Anchor numbered markers with a companion cubin
 
-If your kernel already uses [iket-cuda](https://github.com/revollllt/iket-cuda)
-macros (our CUDA macro wrapper targeting the official IKET profiler), replace
-only the header include with
-[aiket/include/aiket_iket_compat.cuh](aiket/include/aiket_iket_compat.cuh):
+Declare explicit IDs from 1 through 63 in `aiket_markers.cuh`. For example,
+place these calls around work inside a kernel in `attn.cu`.
 
 ```cpp
-#include "aiket_iket_compat.cuh"
+#include "aiket_markers.cuh"
+AIKET_DECLARE_RANGE(1, 2, "qk_gemm");
 
-IKET_DECLARE_START_END(EVT_QK, 1, "qk_gemm");
-IKET_DECLARE_RANGE(EVT_SOFTMAX, 3, "softmax");
+// Inside the kernel, with kv in scope
+AIKET_RANGE_START_PAYLOAD(1, kv);
+// ... QK work ...
+AIKET_RANGE_END(2);
+```
 
-__global__ void attention_kernel(/* ... */) {
-    for (int kv = 0; kv < num_kv; ++kv) {
-        IKET_RANGE_START(EVT_QK, kv);
-        // ... QK ...
-        IKET_RANGE_END(EVT_QK, kv);
+Compile the same source twice. The companion image contains `pmevent.mask`
+sentinels and site declarations. [The matcher](aiket/match.py) uses them to
+identify original PCs and payload registers. Only U is spliced for capture.
 
-        IKET_RANGE_PUSH(EVT_SOFTMAX, kv);
-        // ... softmax ...
-        IKET_RANGE_POP();
-    }
+```bash
+nvcc -arch=sm_90a -O3 -lineinfo -DAIKET_ENABLE=0 -I aiket/include -cubin attn.cu -o U.cubin
+nvcc -arch=sm_90a -O3 -lineinfo -DAIKET_ENABLE=1 -I aiket/include -cubin attn.cu -o M.cubin
+aiket trace --cubin U.cubin --marked M.cubin --out-dir attn_trace_out --dry-run
+aiket trace --cubin U.cubin --sites attn_trace_out/sites.json --out-dir attn_trace_out -- ./run_attn
+```
+
+If any site needs review, the marked command writes candidate sites and
+stops before splicing. Inspect flagged candidates and correct the plan before
+using it. To generate just the plan, run `aiket match U.cubin M.cubin -o sites.json`.
+
+---
+
+## nvcc source recorder
+
+Write the same markers once for both backends. From the checked-in
+[MLA example](examples/mla_decode/mla_decode.cu), a range around the QK work
+and a point after the loop look like this.
+
+```cpp
+AIKET_START("qk_gemm", kv);
+// QK work
+AIKET_END("qk_gemm");
+// ... remaining stages and loop exit ...
+AIKET_POINT("epilogue");
+```
+
+Use `--backend sass` (the default) to keep the compiled schedule and
+resolve these markers through line info. Use `--backend source` to evaluate
+a side-effect-free 32-bit CUDA expression such as `(tile << 8) | slot`.
+If SASS cannot bind a requested payload, supply a verified `--payload`
+override or explicitly choose source recording.
+
+Run both from the repository root on Hopper. Both commands launch the same
+application with the same original cubin.
+
+```bash
+src=examples/mla_decode/mla_decode.cu
+build="nvcc -arch=sm_90a -std=c++17 -O3 --use_fast_math -lineinfo -I aiket/include -cubin $src -o U.cubin"
+$build
+aiket trace --backend sass --source "$src" --cubin U.cubin --out-dir sass_out \
+  -- python3 examples/mla_decode/run.py U.cubin
+aiket trace --backend source --source "$src" --cubin U.cubin --out-dir source_out \
+  --nvcc-command "$build" -- python3 examples/mla_decode/run.py U.cubin
+aiket show source_out
+aiket report source_out -o source_out/report.html
+```
+
+Omit `--nvcc-command` when an ancestor of the source contains a
+`compile_commands.json` with one matching nvcc invocation, or point to the
+file with `--compile-commands PATH`. Use the original flags, working directory
+and headers. Supply a direct nvcc command without wrappers or shell expansion.
+`--dry-run` compiles a temporary CUDA copy and checks its argument layout
+without launching the application. It prints the selected sites, payloads,
+buffer capacity, build command and register counts.
+
+AIKET assigns IDs in source order, inserts the recorder before early returns
+and appends one pointer to the temporary kernel. The CUPTI injector supplies
+the buffer and captures the last matching direct launch. Each stream has
+separate storage. The compiler can change the schedule, resource use and
+floating-point rounding. Compare outputs against the original and judge
+performance on uninstrumented builds.
+
+The source backend currently targets direct calls in one
+`extern "C" __global__ void` kernel in a single CUDA file. Use whole warps
+and at most 63 static marker calls. Use direct Driver API launches.
+Conditional preprocessing inside the kernel, marker wrappers, templates,
+JIT and CUDA Graph replay are outside this path. Lane 0 records its own
+progress. An early return closes its clock lifetime but leaves an unfinished
+range unmatched. Stop mode counts one slot per ordinary event and two for
+an optional `AIKET_SYNC("middle")`. Entry and exit already calibrate the
+SM clock against the global timer without a grid barrier.
+
+Two consecutive standalone statements such as `AIKET_END("qk");` followed by
+`AIKET_START("softmax", kv);` can share one SM clock read. Both events keep
+their IDs and consume one slot each. A zero gap here means the recorder used
+a common boundary. It says nothing about when asynchronous work completed.
+Sharing requires a payload-free end and a start with no payload, a simple
+identifier or a decimal integer. Intervening work, explicit syncs and
+unbraced conditional ends keep separate readings.
+
+### Advanced use with a caller-owned buffer
+
+Explicit IDs and `AIKET_TRACE_SCOPE` remain available for applications that
+manage their own buffer and launch the recorded image directly without CUPTI.
+
+Save the following as `source.cu`. Place one scope in the kernel body before
+any early return. Use the explicit-ID macros with IDs 1–63 unique across
+the cubin. Keep payload expressions free of side effects.
+
+```cpp
+#include "aiket_markers.cuh"
+AIKET_DECLARE_RANGE(1, 2, "square");
+AIKET_DECLARE_PAYLOAD(1);
+
+extern "C" __global__ void square(float* values, void* trace) {
+    AIKET_TRACE_SCOPE(trace);
+    unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
+    AIKET_RANGE_START_PAYLOAD(1, index);
+    values[index] *= values[index];
+    AIKET_RANGE_END(2);
 }
 ```
 
-Two build modes are supported:
+Compile and run from the repository root with CuPy installed. Use the same
+grid, block and cubin for allocation and launch. Each launch needs a zeroed
+buffer and a new output directory.
 
-1. **Single-build mode (default, `-DAIKET_ENABLE=0 -lineinfo`):**
-   Macros expand to no-ops (`do {} while (false)`), identical to Option 2:
-   ```bash
-   nvcc -arch=sm_120a -O3 -lineinfo -DAIKET_ENABLE=0 \
-     -I aiket/include -cubin attn.cu -o U.cubin
+```bash
+nvcc -std=c++17 -arch=sm_90a -O3 -I aiket/include -DAIKET_SOURCE_CAPACITY=2 \
+    -cubin source.cu -o source.cubin
+python3 - <<'PY'
+from pathlib import Path
+import cupy as cp
+from aiket import SourceTrace
 
-   python3 -m aiket trace --cubin U.cubin --source attn.cu \
-     --capacity 128 --out-dir attn_trace_out -- ./run_attn
-   ```
+image = Path("source.cubin").resolve()
+trace = SourceTrace(image, grid=(32, 1, 1), block=(128, 1, 1))
+buffer = cp.zeros(trace.nbytes, dtype=cp.uint8)
+values = cp.arange(4096, dtype=cp.float32)
+kernel = cp.RawModule(path=str(image)).get_function("square")
+kernel(trace.grid, trace.block, (values, buffer))
+summary = trace.save("source_trace_out", buffer.get().tobytes())
+assert summary["total_ranges"] == 128
+assert summary["overflow_warps"] == summary["unmatched_events"] == 0
+cp.testing.assert_array_equal(values, cp.arange(4096, dtype=cp.float32) ** 2)
+PY
+aiket show source_trace_out
+aiket export source_trace_out -o source_trace_out/trace.pftrace
+```
 
-2. **Dual-build sentinel mode (optional, `-DAIKET_ENABLE=1 -lineinfo` — zero extra GPU runtime overhead in standalone mode):**
-   For self-owned CUDA / CUTLASS builds where you want high-precision
-   deterministic site anchoring or non-loop GPR payloads (values already
-   computed in `U` or single-layer affine offsets; explicit-ID macros in
-   `aiket_markers.cuh` support this mode as well), compile a companion `M.cubin`
-   with `-DAIKET_ENABLE=1 -lineinfo`. Each site emits only 1–2 non-memory
-   sentinel instructions (a bare `pmevent.mask`, or `setp.eq.u32` plus a
-   predicated `pmevent.mask` when carrying a payload; zero shared memory, zero
-   runtime collector), and `--marked M.cubin` runs deterministic `U <-> M`
-   context fingerprint matching ([aiket/match.py](aiket/match.py)) to bind PCs
-   and payload registers back onto clean `U.cubin`. **In standalone `trace --marked`
-   / `match`, `M.cubin` never executes on the GPU**—AIKET still splices and runs
-   clean `U.cubin`, so for equivalent spliced probes and payloads, GPU runtime
-   overhead is identical to single-build (`--source`) and `--range` mode (by
-   contrast, only the official IKET `U + M -> A` comparison path runs `M.cubin`
-   under `run-iket` as its baseline). If any site needs review, AIKET writes the
-   candidate `sites.json`, prints the flagged sites and exits before splicing.
-   Inspect or edit the file (run `--cubin U.cubin --sites attn_trace_out/sites.json --dry-run`
-   to inspect static SASS range opcode counts and async-without-wait warnings)
-   and re-run with `--sites attn_trace_out/sites.json`. To accept the inferred
-   placements directly, add `--allow-review` to the marked command.
-   ```bash
-   nvcc -arch=sm_120a -O3 -lineinfo -DAIKET_ENABLE=0 \
-     -I aiket/include -cubin attn.cu -o U.cubin
-   nvcc -arch=sm_120a -O3 -lineinfo -DAIKET_ENABLE=1 \
-     -I aiket/include -cubin attn.cu -o M.cubin
+Declare each manual payload site with `AIKET_DECLARE_PAYLOAD(id)`. The named
+source backend generates these declarations automatically. A payload-free
+site cannot identify a slot, even if the raw record contains zero.
 
-   python3 -m aiket trace --cubin U.cubin --marked M.cubin \
-     --capacity 128 --out-dir attn_trace_out -- ./run_attn
-   ```
+Use whole warps per block. Lane 0 records its own progress and 32-bit
+payload (zero by default). It cannot see paths taken only by other lanes.
+Each warp samples `%globaltimer` and `%clock` at scope entry and exit,
+including normal C++ returns. These pairs calibrate each SM offline without
+a grid barrier. Ordinary events read only `%clock`. Use raw cycle differences
+for local durations. Cross-SM timestamps are estimates subject to timer
+quantization, sampling skew and clock changes.
 
----
+Capacity counts 8-byte slots per warp in stop mode. Each range needs two
+slots. A point needs one. Keep adjacent ordinary readings within 2^26
+cycles, including the gap from entry. For long gaps or additional calibration,
+declare `AIKET_DECLARE_SYNC(3, "middle")` and call `AIKET_SYNC_ANCHOR(3)`
+at the desired boundary (two slots). Use the existing `aiket.load_trace`,
+`show`, `report` and `export` readers. The `backend` in `patched.json` is
+`source_sm_clock` for the source recorder and `standalone_sm_clock` for SASS.
 
 ## Output Files & Viewing Traces
 
@@ -269,6 +380,13 @@ per-rank zero origin when the host bracket slack exceeds 50 ms or sync
 timestamps are missing. Use `--align none` to retain device timestamps or
 `--align global_timer` to subtract the earliest timestamp across all ranks.
 
+The summary includes `clock_summary` (anchor coverage and drift where
+resolvable), `launch_tail` (observed SM activity and last-exiting CTAs)
+and `visit_dynamics` (first, interior and last cycles by site pair and
+warp role). Repeated-visit statistics require at least three visits and
+exclude truncated histories. Check partial observation reasons and clock
+coverage before comparing CTAs. Use NCU for device-level counters.
+
 ```bash
 aiket show trace_out
 aiket export trace_out -o trace.pftrace
@@ -278,6 +396,46 @@ aiket export trace_out --cta 0,0,0 --sm 7 --json cta.json --include-events
 Open `trace.pftrace` in [Perfetto UI](https://ui.perfetto.dev). Use
 `-o trace.pftrace.gz` for compressed output. To write `trace.pftrace` during
 capture, add `--pftrace` to `trace` or `profile` before the target command.
+
+To browse a capture offline, run `aiket report trace_out -o report.html` and
+open the file in a browser. Choose a capture and CTA, or choose a phase and
+warp number and use **Find longest in capture**. The search ranks complete
+decoded intervals by their measured SM cycles. Black ticks mark point events. Sync records calibrate the clock. Scroll vertically over the timeline to zoom at the pointer, or use the
+zoom buttons. Scroll horizontally (or Shift + wheel) to pan. Drag across rows
+and time to select a window, then copy the selection:
+
+```bash
+aiket show trace_out --select "$TOKEN"
+```
+
+Use the same capture directory that produced the HTML. The JSON includes each
+intersecting interval (its full cycle count and overlap in nanoseconds), plus
+the original events inside the window, including both endpoints. The time
+axis is calibrated nanoseconds relative to the selected capture's earliest
+warp entry. Ranks have separate axes. The event timestamps in SM cycles
+are meaningful on their own SM. Overflow, wrap and unmatched counts remain
+visible in the report so that partial observations can be identified.
+
+After clicking an interval or finding the longest visit, add the reference warp
+number to compare its four-warp group in the same CTA:
+
+```bash
+aiket show trace_out --select "$TOKEN" --peers 4
+```
+
+`peer_comparison` uses the selected warp's unwrapped SM clock window. For each
+peer it reports the measured start and end offsets (peer minus reference),
+overlapping named ranges, point marks and uncovered windows in cycles. Coverage
+is the union of complete observed ranges, so nested ranges count once. Unmarked
+time can contain useful uninstrumented work.
+
+The selected endpoints must identify one complete range on the reference warp.
+The group comparison matches the same start/end sites, using shared unique
+payloads when available and temporal clustering otherwise. Temporal matches
+are inferred; `temporal_exact` means clusters are complete among participating
+rows, not that a logical iteration ID was recorded. `observed_visit` counts from
+one within each warp's recorded site pair, including only retained visits.
+Missing warp headers, partial records and absent matches are reported separately.
 
 For a multi-rank directory, `--json` and `aiket.load_trace` read the first
 rank in rank/device order. To inspect another rank, select its buffer and
@@ -301,9 +459,94 @@ span the earliest entry through latest exit among warps with complete lifetime
 headers. Payload statistics count paired ranges using their start payload.
 The upper median selects the representative CTA, with coordinates breaking ties.
 
-The figures below are rendered from captures on **NVIDIA H100
-  80GB HBM3 (SM90)** and **RTX PRO 6000D (SM120)** so full-kernel and zoomed
-  steady-state views can be read side by side.
+### Async waits and slot reuse
+
+Use an optional JSON plan with one capture directory. The readers analyze one
+whole CTA, keeping producer rows visible. By default they choose the first
+active CTA with complete depth evidence, falling back to the CTA with the
+most resolved visits. Specify `--cta X,Y,Z` to inspect a particular path.
+
+```bash
+aiket show trace_out --async-plan plan.json --visit 0
+aiket report trace_out --async-plan plan.json -o async.html
+aiket export trace_out --async-plan plan.json --json async.json -o async.pftrace
+```
+
+Omit `--visit` for all visits, role evidence, record health, coverage findings
+and depth samples. Visit and event ordinals start at zero. The HTML visit
+selector links a wait to the recorded boundaries. **Select related warps**
+includes the corresponding producer, consumer and reuse observations in the
+selection token, even if the main timeline is filtered.
+
+For a two-slot producer and two consumers, record the slot on the issue
+point, the start of the successful wait range, and the release point. The
+producer can also record a range around its wait for a previously filled
+slot to become reusable. Use distinct names for these four operations.
+
+```json
+{
+  "roles": {"0": "loader", "1": "reader A", "2": "reader B"},
+  "tma": [{
+    "name": "tiles", "producer": 0, "consumers": [1, 2],
+    "issue": "issue", "wait": "ready", "release": "release", "acquire": "acquire"
+  }]
+}
+```
+
+The declaration asserts one logical issue per fill, a known start and one
+successful wait per listed consumer per generation in slot order. Cover the
+entire retry loop through success. Single polls, rotating participants,
+multicast and separately marked pieces of a fill require more evidence.
+The default matches the kth occurrence per slot independently on each warp.
+An acquire precedes each reuse, skipping the first fill. For explicit
+generations set `"slot_bits": 1` for two slots and record
+`(generation << 1) | slot` at each identifying endpoint. Use the upcoming
+generation for acquire. A repeating parity bit alone cannot identify a
+generation. Source markers must supply the payload explicitly because the
+recorder also writes zero for an omitted value.
+
+Without release and acquire, reuse stays unknown. Omitting `wait` diagnoses
+producer-only coverage. A skipped or reversed generation on one slot suppresses
+depth for that transfer. Missing consumer evidence suppresses the combined
+depth even when individual edges remain available. TMA depth counts fills
+from issue until the last declared successful wait return. Waiting may start
+before issue. A coincident cross-warp depth change leaves entry depth unknown.
+
+For WGMMA use a plan like this, independently or alongside `tma`.
+
+```json
+{
+  "wgmma": {
+    "commits": ["commit_qk", "commit_pv"],
+    "waits": [
+      {"begin": "commit_pv", "end": "ret1", "keep": 1},
+      {"begin": "drain", "end": "ret0", "keep": 0}
+    ]
+  }
+}
+```
+
+Bind every commit and wait. A shared site commits before entering the wait.
+An optional `starts` list identifies one first MMA per group before commit.
+Without it the issue time remains unknown. Use unique site names or numeric
+IDs. For named TMA ranges the reader resolves start and end by phase, or
+accepts an explicit pair such as `[7, 8]`.
+
+Four matching warp histories produce one sequence. In this example the first
+return confirms QK and leaves PV unconfirmed. The drain confirms PV. After a
+disagreement a matching full drain can restore subsequent visits. A group
+without confirmation can already have finished. Depth is an upper bound at
+logical boundaries, with all four raw cycle readings retained. The plot uses
+the last member boundary. The mean weights each depth by calibrated time
+between the first and last changes. Entry depth and peak are separate.
+
+Wait totals union overlapping ranges per warp against that warp's anchored
+lifetime. The ranges include probe and scheduling effects. Unmarked time
+may contain useful work. Use the explicit role `idle` only for independently
+known idle paths. Compare candidate latency on paired uninstrumented runs
+before attributing a gain. The async plan changes no capture files.
+
+The following figures show recorded H100 (SM90) and RTX PRO 6000D (SM120) traces.
 
 ---
 
@@ -391,17 +634,6 @@ Run `aiket export mla_trace_out -o mla.pftrace` and open the result in
 
 ![SM120 mla_decode_kernel intra-kernel trace timeline](docs/images/trace_mla_decode_sm120.png)
 
-### Official IKET affine example
-
-The [affine example](examples/affine/README.md) includes the CUDA kernel,
-CuPy launcher, two-site plan and build commands. With the IKET SDK installed,
-build the unmarked and marked images, generate A, and collect it with
-`run-iket`. From `examples/affine/`, the transformation is:
-
-```bash
-aiket artifacts/U.cubin artifacts/M.cubin sites.json -o artifacts/A.cubin
-```
-
 ## Measured Production Kernel Showcases
 
 These four traces were captured from unmodified upstream builds with external
@@ -418,7 +650,7 @@ fine-grained `QK`, `softmax` (split or combined per compiler schedule), `PV`,
 and `final_rescale` phases—at `+0` GPRs, `0` unmatched events, `0` overflow
 warps, and `0.0` max numerical error against unmodified Stock `U`.
 
-#### 1. FlashAttention-3 Forward (`B=1, S=4096, H=64, D=128`, Causal BF16, All 12 Warps + Official IKET Comparison)
+#### 1. FlashAttention-3 Forward (`B=1, S=4096, H=64, D=128`, Causal BF16, All 12 Warps)
 
 Trace Dao-AILab's warp-specialized persistent FlashAttention-3 forward
 kernel for Llama-3 70B / Qwen-72B prefill (`Tile<128, 128, 128>`,
@@ -473,19 +705,15 @@ In the consumer steady-state loop (`W4–W11`), `nvcc` places the 66 `MUFU.EX2`
 instructions across `WARPGROUP.DEPBAR.LE` (`13` inside `softmax_online`,
 `p50 = 518 cyc ≥ 104` floor, and `53` inside `pv_wait_rescale`,
 `p50 = 819 cyc ≥ 424` floor).
-In the strictly controlled same-GPU, same-job comparison over the exact same 5
-phases and `809,984` ranges, Stock `U` runs in `393.5 µs` (mean of sandwiched
-30-iter post-warmup CUPTI medians: `393.36` before / `393.56` after), AIKET runs
-in `409.2 µs` (5-run median GPU span, `+4.0%`), and Official IKET runs in
-`432.0 µs` (5-run median GPU span, `+9.8%`, `2.4×` AIKET's excess—see the
-[AIKET vs. Official IKET comparison](docs/images/aiket_vs_iket_fa3_h100.png) in
-[README.md](README.md)):
+In that H100 run the unmodified kernel measured 393.5 µs using bracketing
+CUPTI medians. The instrumented kernel's median span over five runs was
+409.2 µs (+4.0%) for 809,984 recorded ranges.
 
 ![SM90 H100 FlashAttention-3 forward intra-kernel trace timeline](docs/images/trace_fa3_fwd_h100.png)
 
 #### 2. FlashMLA Dense Decode (`B=32, Q=1, H=128, D_qk=576, D_v=512, KV=8192`, Causal BF16, All 8 Warps)
 
-Trace DeepSeek-V3/R1's BF16 Hopper dense split-KV [FlashMLA](examples/flashmla/README.md)
+Trace DeepSeek-V3/R1's BF16 Hopper dense split-KV FlashMLA
 kernel at a realistic decode serving batch (`B=32, Q=1, KV=8192` → `4,096`
 64-token KV blocks distributed across all **132 H100 SMs**, `block=(256,1,1)` =
 all 8 warps across cooperating `WG0 W0–W3` and `WG1 W4–W7`):
@@ -672,8 +900,11 @@ the per-warp timeline in [Perfetto UI](https://ui.perfetto.dev).
 
 ### Choosing `--capacity` and `--overflow-mode`
 
-- **`--overflow-mode stop` (default):** High-speed **linear writer** (no
-  device-side bounds clamping). Set `--capacity` (default `128` in `trace`, `64`
+- **`--overflow-mode stop` (default)** retains records that start below the
+  logical capacity. The SASS writer clamps its cursor at a per-warp overflow
+  sink. Later writes reuse that sink. A sync starting in the final slot can
+  finish in the first padding slot. SASS reserves one extra slot without
+  syncs and three with syncs. Set `--capacity` (default `128` in `trace`, `64`
   in `splice`) ≥ the maximum number of events a single warp will emit:
   `2 × (range iterations) + (mark/point count) + 2 × (sync anchor count)`.
 - **`--overflow-mode ring`:** Fixed-size circular buffer per warp (uses 1 extra
@@ -689,7 +920,7 @@ the per-warp timeline in [Perfetto UI](https://ui.perfetto.dev).
 python3 -m aiket trace --cubin U.cubin --source kernel.cu \
   --overflow-mode ring --capacity 128 --out-dir ring_out -- ./my_app
 
-# Explicit payload register binding (--source or --range/--mark/--sync only; R0..R254 / UR0..UR62)
+# Explicit payload register binding (--source or --range/--mark only; R0..R254, UR0..UR62 on SM90 or UR0..UR254 on SM120)
 python3 -m aiket trace --cubin U.cubin --source kernel.cu \
   --payload qk_gemm=UR4-1 --out-dir pay_out -- ./my_app
 
@@ -706,7 +937,7 @@ aiket merge rank0 rank1 -o merged.pftrace --summary merged_summary.json
 ```
 
 For step-by-step control, the same pipeline is available as individual
-subcommands: `match`, `splice`, `profile`, `decode`, `show`, `export`, and `merge` (run
+subcommands: `match`, `splice`, `profile`, `decode`, `show`, `report`, `export`, and `merge` (run
 `python3 -m aiket <subcommand> --help`).
 
 ---
@@ -727,24 +958,6 @@ subcommands: `match`, `splice`, `profile`, `decode`, `show`, `export`, and `merg
   handles qualified SM90/SM120 instructions directly without `--print-life-ranges`
   (as in the Kimi KDA showcase above); see [docs/isa_notes/sm120.md](docs/isa_notes/sm120.md)
   for ISA details.
-- **Scientific scope:** Binary fidelity measures instruction and register
-  preservation, not unbiased phase timestamps or tensor-core busy-time accuracy.
-  The [H100 comparison](README.md) reports kernel duration and tracing overhead for one workload.
-
----
-
-## Advanced: Official IKET SDK Optimization Path (`U + M -> A`)
-
-If you are optimizing an existing official IKET SDK 4.6.2 collection pipeline
-(retaining official IKET collection, record formats, and `run-iket`
-postprocessing instead of using the standalone backend):
-
-```bash
-python3 -m aiket U.cubin M.cubin sites.json -o A.cubin
-```
-
-- Start with the minimal [CUDA C++ affine example](examples/affine/README.md) or
-  the [FlashMLA example](examples/flashmla/README.md).
-- To substitute `A.cubin` into an embedded AOT CUDA Graph or CuTe DSL launch,
-  use `aiket::replace_kernel` in [include/aiket/graph.hpp](include/aiket/graph.hpp)
-  or `bind_transformed_cute` in [aiket/cute.py](aiket/cute.py).
+- **Timing.** Check instruction and register preservation, numerical results
+  and measurement perturbation separately. Use the original uninstrumented
+  binary to benchmark a change.

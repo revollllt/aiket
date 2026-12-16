@@ -1,10 +1,12 @@
 /*
- * Lightweight zero-perturbation CUDA source markers for AIKET standalone tracing.
+ * CUDA source markers for AIKET.
  *
  * Compile clean U.cubin with -DAIKET_ENABLE=0 (default): all macros expand to no-ops.
  * Compile marked M.cubin with -DAIKET_ENABLE=1 -lineinfo: emits 1-2 non-memory PTX
  * sentinel instructions (pmevent.mask) plus ELF metadata strings so `aiket match`
  * deterministically recovers exact PCs and payload registers in clean U.cubin.
+ * Alternatively, -DAIKET_SOURCE_CAPACITY=N compiles an actual recorder into
+ * the kernel. Use explicit site IDs and AIKET_TRACE_SCOPE in this mode.
  */
 #pragma once
 
@@ -17,7 +19,11 @@
 #define AIKET_CAT2_(a, b) a##b
 #define AIKET_CAT_(a, b) AIKET_CAT2_(a, b)
 
-#if AIKET_ENABLE
+#if AIKET_ENABLE && defined(AIKET_SOURCE_CAPACITY)
+#error "Choose either AIKET sentinel matching or source recording"
+#endif
+
+#if AIKET_ENABLE || defined(AIKET_SOURCE_CAPACITY)
 
 #define AIKET_DECLARE_SITE(id, phase_str, name_str)                                   \
     __device__ __constant__ __attribute__((used)) const char                          \
@@ -38,6 +44,16 @@
 #define AIKET_DECLARE_SYNC(id, name_str)                                              \
     AIKET_DECLARE_SITE(id, "sync", name_str)
 
+#ifdef AIKET_SOURCE_CAPACITY
+#include "aiket_source.cuh"
+#define AIKET_DECLARE_PAYLOAD(id)                                                     \
+    __device__ __constant__ __attribute__((used)) const char                          \
+        AIKET_CAT_(__aiket_payload_meta_, id)[] = "AIKET_PAYLOAD:" #id
+#define AIKET_TRACE_SCOPE(buffer) ::aiket::SourceRecorder aiketRecorder(buffer)
+#define AIKET_MARK(id) aiketRecorder.record<id>(0u)
+#define AIKET_MARK_PAYLOAD(id, payload_u32) aiketRecorder.record<id>(payload_u32)
+#define AIKET_SYNC_ANCHOR(id) aiketRecorder.record<id, true>(0u)
+#else
 #define AIKET_MARK(id)                                                                \
     do {                                                                              \
         asm volatile("pmevent.mask %0;" : : "n"(0x100u | (unsigned int)(id)));        \
@@ -58,6 +74,8 @@
               "n"(0x100u | (unsigned int)(id)));                                      \
     } while (0)
 
+#endif
+
 #else
 
 #define AIKET_DECLARE_SITE(id, phase_str, name_str) static_assert(true, "")
@@ -70,13 +88,16 @@
 
 #endif
 
-/* Convenience aliases matching IKET-style range/event terminology. */
+/* Range and event aliases for explicit site IDs. */
 #define AIKET_RANGE_START(start_id) AIKET_MARK(start_id)
 #define AIKET_RANGE_END(end_id) AIKET_MARK(end_id)
 #define AIKET_RANGE_START_PAYLOAD(start_id, val) AIKET_MARK_PAYLOAD(start_id, val)
 #define AIKET_RANGE_END_PAYLOAD(end_id, val) AIKET_MARK_PAYLOAD(end_id, val)
 #define AIKET_EVENT_POINT(id) AIKET_MARK(id)
 #define AIKET_EVENT_POINT_PAYLOAD(id, val) AIKET_MARK_PAYLOAD(id, val)
+#ifndef AIKET_SOURCE_CAPACITY
+#define AIKET_DECLARE_PAYLOAD(id) static_assert(true, "")
+#define AIKET_TRACE_SCOPE(buffer) ((void)0)
 #define AIKET_SYNC_ANCHOR(id) AIKET_MARK(id)
 
 /*
@@ -89,3 +110,4 @@
 #define AIKET_END(...) do {} while (0)
 #define AIKET_POINT(...) do {} while (0)
 #define AIKET_SYNC(...) do {} while (0)
+#endif

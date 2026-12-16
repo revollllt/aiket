@@ -8,9 +8,6 @@ from pathlib import Path
 from typing import cast
 
 from .decode import Capture, collect_trace, rank_captures, summarize_captures
-from .hw.analyze import DeviceMemorySummary, TransitionCoverage
-from .hw.profiles import SpanPathWork
-from .hw.spec import MachineSpec
 
 
 def trace_int(value: object) -> int:
@@ -29,9 +26,14 @@ def format_ns(ns: int | float) -> str:
 
 def format_range_summary(decoded: Mapping[str, object], top_slowest: int) -> list[str]:
     lines: list[str] = []
-    ranges_obj = decoded.get('ranges', decoded.get('top_slowest'))
-    if isinstance(ranges_obj, list) and ranges_obj and top_slowest > 0:
-        typed_ranges = [r for r in ranges_obj if isinstance(r, Mapping)]
+    top_obj = decoded.get('top_slowest')
+    ranges_obj = decoded.get('ranges')
+    if isinstance(top_obj, list) and top_obj and (not isinstance(ranges_obj, list) or len(top_obj) >= top_slowest):
+        source_obj: object = top_obj
+    else:
+        source_obj = ranges_obj
+    if isinstance(source_obj, list) and source_obj and top_slowest > 0:
+        typed_ranges = [r for r in source_obj if isinstance(r, Mapping)]
         if typed_ranges:
             slowest = sorted(
                 typed_ranges,
@@ -77,14 +79,14 @@ def format_merged_summary(merged: Mapping[str, object], *, top_slowest: int = 5)
     """Render a compact cross-rank comparison table for a merged multi-GPU trace."""
     ranks = cast(list[Mapping[str, object]], merged['ranks'])
     lines = [
-        'AIKET Multi-GPU Merged Trace Summary',
+        f"AIKET Multi-GPU Merged Trace Summary [{merged.get('backend', 'unknown')}]",
         '=' * 78,
         f"Ranks / GPUs   : {len(ranks)}   Alignment : {merged['align_resolved']}",
         f"Align details  : {merged['align_reason']}",
         '',
         'Per-Rank Alignment & Execution Window',
     ]
-    header = f'{"Rank":<10} {"GPU":>4} {"Start":>10} {"Span":>10} {"SMs":>4} {"Warps":>7} {"Ranges":>8} {"Slack":>10}'
+    header = f'{"Rank":<10} {"GPU":>4} {"Start":>10} {"Span":>10} {"SMs":>4} {"Warps":>7} {"Ranges":>8} {"Slack":>10} Backend'
     lines.extend([header, '-' * len(header)])
     for rank in ranks:
         device = rank['device']
@@ -94,7 +96,7 @@ def format_merged_summary(merged: Mapping[str, object], *, top_slowest: int = 5)
         slack = rank['host_bracket_slack_ns']
         slack_text = format_ns(slack) if isinstance(slack, int) else '-'
         lines.append(f"{rank['label']:<10} {gpu:>4} {start:>10} {span:>10} {rank['anchored_sms']:>4} "
-                     f"{rank['active_warps']:>7} {rank['total_ranges']:>8} {slack_text:>10}")
+                     f"{rank['active_warps']:>7} {rank['total_ranges']:>8} {slack_text:>10} {rank.get('backend', 'unknown')}")
 
     phases = cast(Mapping[str, Mapping[str, int | float | None]], merged['combined_phase_stats'])
     if phases:
@@ -114,17 +116,8 @@ def format_merged_summary(merged: Mapping[str, object], *, top_slowest: int = 5)
 
     for rank in ranks:
         detail = format_launch_diagnostics(rank, top_slowest) + format_range_summary(rank, top_slowest)
-        hw_obj = rank.get('hardware_analysis')
-        if detail or isinstance(hw_obj, Mapping):
-            lines.extend(['', str(rank['label'])])
-            if detail:
-                lines.extend(detail)
-            else:
-                pass
-            if isinstance(hw_obj, Mapping):
-                lines.extend(format_hardware_summary(hw_obj))
-            else:
-                pass
+        if detail:
+            lines.extend(['', str(rank['label']), *detail])
         else:
             continue
     return '\n'.join(lines)
@@ -230,7 +223,7 @@ def format_trace_summary(decoded: Mapping[str, object], *, top_slowest: int = 5)
     overflow_warps = trace_int(decoded['overflow_warps'])
 
     lines: list[str] = [
-        'AIKET Standalone Trace Summary',
+        f"AIKET Standalone Trace Summary [{decoded.get('backend', 'unknown')}]",
         '=' * 78,
         f'Kernel         : {short_kernel}',
         f'Active warps   : {active_warps}   Anchored SMs : {anchored_sms}   '
@@ -254,7 +247,7 @@ def format_trace_summary(decoded: Mapping[str, object], *, top_slowest: int = 5)
             recommended <<= 1
         lines.append(
             f'WARNING: {overflow_warps} warp(s) hit slab capacity ({cap} slots); '
-            f're-run with --capacity {recommended} (or --overflow-mode ring) to avoid truncation.'
+            f're-run with --capacity {recommended} to avoid truncation.'
         )
     else:
         pass
@@ -293,276 +286,7 @@ def format_trace_summary(decoded: Mapping[str, object], *, top_slowest: int = 5)
 
     lines.extend(format_launch_diagnostics(decoded, top_slowest))
     lines.extend(format_range_summary(decoded, top_slowest))
-    hw_obj = decoded.get('hardware_analysis')
-    if isinstance(hw_obj, Mapping):
-        lines.extend(format_hardware_summary(hw_obj))
-    else:
-        pass
     return '\n'.join(lines)
-
-
-def format_hardware_summary(hw: Mapping[str, object]) -> list[str]:
-    """Render compact Layer 1 hardware pressure, WG skew, and phase diagnosis tables."""
-    lines: list[str] = [
-        '',
-        f"Hardware Analysis ({hw.get('machine', 'unknown')} | {hw.get('provenance', 'estimate')} "
-        f"| {hw.get('analyzed_sms', 0)} SM(s))",
-    ]
-    rep = hw.get('representative_sm')
-    if isinstance(rep, Mapping):
-        sm_id = rep.get('sm_id')
-        mapping = rep.get('subcore_mapping', 'unknown')
-        agg_status = rep.get('aggregation_status', 'ok')
-        win_cyc = rep.get('window_cycles', 0)
-        warps = rep.get('subcore_active_warps')
-        warp_note = f' subcore_warps={warps}' if warps is not None else ''
-        cta_note = ' [CTA-filtered demand only]' if rep.get('cta_filtered_demand_only') else ''
-        agg_note = f' [aggregation={agg_status}]' if agg_status != 'ok' else ''
-        lines.append(
-            f'Representative SM {sm_id}: window={win_cyc} cyc, mapping={mapping}, '
-            f'max_conc_ctas={rep.get("max_concurrent_ctas")}{warp_note}{cta_note}{agg_note}'
-        )
-        units = rep.get('units')
-        if isinstance(units, Mapping) and units:
-            header = f'{"Unit":<14} {"Scope":<8} {"Avg %":>7} {"Max %":>7} {"Skew":>6}  Subcore Pressures (%)'
-            lines.extend([header, '-' * len(header)])
-            for unit_name, ustats in sorted(units.items()):
-                if not isinstance(ustats, Mapping):
-                    continue
-                else:
-                    pass
-                scope = str(ustats.get('scope', ''))
-                avg_p = ustats.get('avg_pressure', ustats.get('pressure'))
-                max_p = ustats.get('max_pressure')
-                imb = ustats.get('imbalance_ratio')
-                sub_ps = ustats.get('subcore_pressures')
-                avg_s = f'{100.0 * float(avg_p):6.1f}%' if isinstance(avg_p, (int, float)) else '      -'
-                max_s = f'{100.0 * float(max_p):6.1f}%' if isinstance(max_p, (int, float)) else '      -'
-                imb_s = f'{float(imb):5.2f}x' if isinstance(imb, (int, float)) else '     -'
-                if isinstance(sub_ps, list):
-                    parts_s = '[' + ', '.join(f'{100.0 * float(cast(int | float, p)):.1f}' for p in sub_ps) + ']'
-                else:
-                    parts_s = '-'
-                lines.append(f'{str(unit_name):<14} {scope:<8} {avg_s:>7} {max_s:>7} {imb_s:>6}  {parts_s}')
-            for unit_name, ustats in sorted(units.items()):
-                if not isinstance(ustats, Mapping):
-                    continue
-                else:
-                    qsum = ustats.get('queue_summary')
-                if isinstance(qsum, Mapping):
-                    contradictions = cast(int, qsum.get('completion_contradictions', 0))
-                    wait_note = (
-                        f', {contradictions} wait-bound contradiction(s) (max +{qsum["max_contradiction_ns"]} ns)'
-                        if contradictions > 0 else ''
-                    )
-                    lines.append(
-                        f'  {unit_name} FIFO queue: {qsum.get("queued_jobs", 0)}/{qsum.get("job_count", 0)} queued, '
-                        f'p50 wait={qsum.get("p50_wait_ns", 0)} ns, p95 wait={qsum.get("p95_wait_ns", 0)} ns, '
-                        f'max depth={qsum.get("max_queue_depth", 0)}{wait_note}'
-                    )
-                else:
-                    continue
-        else:
-            pass
-    else:
-        pass
-
-    if 'transition_coverage' in hw:
-        coverage = cast(TransitionCoverage, hw['transition_coverage'])
-        lines.append(f'Inter-Span CFG Gaps: {coverage["observed_visits"]} visits, '
-                     f'{coverage["optional_branch_visits"]} optional, {coverage["cyclic_visits"]} cyclic, '
-                     f'{coverage["unattributed_visits"]} unattributed, '
-                     f'{coverage["deferred_collective_visits"]} deferred collective PC visits')
-        shares: dict[str, float] = {}
-        for unit, work in coverage['work_breakdown'].items():
-            recovered = work['gap_mandatory_work'] + work['gap_predicated_work']
-            if recovered > 0:
-                shares[unit] = recovered / (work['user_work'] + recovered)
-            else:
-                continue
-        if shares:
-            unit = max(shares, key=shares.__getitem__)
-            lines.append(f'  Largest gap share: {unit} {shares[unit]:.1%} of attributed work')
-        else:
-            lines.append('  No additional unit work attributed')
-    else:
-        pass
-
-    cluster_info = hw.get('cluster_analysis')
-    if isinstance(cluster_info, Mapping):
-        shape = hw['cluster']
-        lines.append(f'Cluster {shape} ({hw["cluster_source"]}): {cluster_info["complete_clusters"]} complete, '
-                     f'{cluster_info["partial_clusters"]} partial')
-        for label in ('entry_skew_ns', 'exit_skew_ns', 'common_overlap_ns'):
-            stats = cast(Mapping[str, int | None], cluster_info[label])
-            lines.append(f'  {label} p50/p95/max: {stats["p50"]}/{stats["p95"]}/{stats["max"]}')
-        for pair, phase in cast(Mapping[str, Mapping[str, object]], cluster_info['phase_skew']).items():
-            lines.append(f'  Sites {pair}: {phase["matched"]} matched, {phase["unaligned"]} unaligned')
-            skew = cast(Mapping[str, int | None], phase['end_skew_ns'])
-            if trace_int(phase['matched']) == 0 or None in (skew['p50'], skew['p95'], skew['max']):
-                continue
-            else:
-                lines[-1] += f', end skew p50/p95/max {skew["p50"]}/{skew["p95"]}/{skew["max"]} ns'
-            worst = phase['worst']
-            if isinstance(worst, Mapping):
-                lines[-1] += f' ({worst["name"]}, CTA {worst["cta"]}, rank {worst["rank"]}, SM {worst["sm"]})'
-            else:
-                continue
-    elif hw.get('cluster_opcodes') and hw.get('cluster') is None:
-        lines.append('Cluster geometry unknown')
-    else:
-        pass
-
-    if 'device_memory' in hw:
-        memory = cast(DeviceMemorySummary, hw['device_memory'])
-        reasons = ', '.join(memory['partial_observation_reasons'])
-        scope = f' [partial: {reasons}]' if reasons else ''
-        basis = memory.get('source_read_basis', 'missing_kernel_read_summary')
-        label = 'TMA fill / source payload (unicast)' if basis == 'unicast' else 'Known TMA destination fill'
-        lines.extend(['', 'Memory & TMA Traffic Summary' + scope,
-                      f'  {label} {memory["known_read_bytes"] / 1e6:.3f} MB ({memory["read_gb_per_s"]:.2f} GB/s), '
-                      f'write {memory["known_write_bytes"] / 1e6:.3f} MB ({memory["write_gb_per_s"]:.2f} GB/s) '
-                      f'over {memory["window_ns"]} ns'])
-        lower, upper = memory.get('source_read_min_bytes'), memory.get('source_read_max_bytes')
-        low_rate, high_rate = memory.get('source_read_min_gb_per_s'), memory.get('source_read_max_gb_per_s')
-        if basis == 'unicast' or not memory['known_read_bytes']:
-            pass
-        elif lower is None or upper is None:
-            lines.append(f'  TMA source payload unresolved ({basis})')
-        else:
-            size = f'{lower / 1e6:.3f}' if lower == upper else f'{lower / 1e6:.3f}–{upper / 1e6:.3f}'
-            fanouts = memory['read_fanout_range']
-            fanout_note = f', {fanouts[0]}×–{fanouts[1]}×' if fanouts and fanouts[0] != fanouts[1] else ''
-            if low_rate is not None and high_rate is not None:
-                rate = f'{low_rate:.2f}' if low_rate == high_rate else f'{low_rate:.2f}–{high_rate:.2f}'
-                rate_note = f'{rate} GB/s, '
-            else:
-                rate_note = ''
-            lines.append(f'  TMA source payload estimate {size} MB ({rate_note}{basis.replace("_", " ")}{fanout_note})')
-        reference = memory.get('l2_ref_gb_per_s')
-        if reference and low_rate is not None and high_rate is not None:
-            if low_rate == high_rate:
-                total_rate = low_rate + memory['write_gb_per_s']
-                lines.append(f'  Source payload rate / calibrated L2 reference: '
-                             f'{100 * total_rate / reference:.1f}% ({reference:.1f} GB/s) [read + write]')
-            else:
-                lines.append(f'  Calibrated L2 reference: {reference:.1f} GB/s')
-        else:
-            pass
-        lines.append(f'  Unknown issue visits: {memory["unknown_load_issues"]} read, {memory["unknown_store_issues"]} write')
-        lines.append('  PC       Phase / opcode                 Span hits  Conditional  Bytes/hit  Known MB  Unknown  Source / guard')
-        for row in memory['rows']:
-            amount = row['bytes_per_hit']
-            basis = row['byte_source'] + (' (supplemental read)' if row['supplemental_read'] else '')
-            lines.append(f'  {row["pc"]:#08x} {row["phase_name"]}/{row["opcode"]}  {row["observed_hits"]:9}  '
-                         f'{row["conditional_hits"]:11}  {str(amount) if amount is not None else "?":>9}  '
-                         f'{row["total_bytes"] / 1e6:8.3f}  {row["unknown_hits"]:7}  {basis}/{row["guard_status"]}')
-    else:
-        pass
-
-    wg_skew = hw.get('wg_phase_skew')
-    if isinstance(wg_skew, Mapping):
-        phases = wg_skew.get('phases')
-        if isinstance(phases, Mapping) and phases:
-            lines.append('')
-            lines.append('Intra-WG Phase End Skew (measured)')
-            header = f'{"Phase":<24} {"Groups":>7} {"p50 Skew":>10} {"p95 Skew":>10} {"Max Skew":>10}'
-            lines.extend([header, '-' * len(header)])
-            for pname, pstats in sorted(phases.items()):
-                if not isinstance(pstats, Mapping):
-                    continue
-                else:
-                    grp_cnt = int(cast(int, pstats['group_count']))
-                    p50_sk = int(cast(int, pstats['p50_end_skew_ns']))
-                    p95_sk = int(cast(int, pstats['p95_end_skew_ns']))
-                    max_sk = int(cast(int, pstats['max_end_skew_ns']))
-                    lines.append(
-                        f'{str(pname):<24} {grp_cnt:>7} {format_ns(p50_sk):>10} '
-                        f'{format_ns(p95_sk):>10} {format_ns(max_sk):>10}'
-                    )
-            top_stragglers = wg_skew.get('top_stragglers')
-            if isinstance(top_stragglers, list) and top_stragglers:
-                worst = top_stragglers[0]
-                if isinstance(worst, Mapping) and int(cast(int, worst.get('end_skew_ns', 0))) > 0:
-                    worst_ns = int(cast(int, worst['end_skew_ns']))
-                    lines.append(
-                        f'Worst straggler: {worst["phase"]} on SM {worst["sm_id"]} CTA {worst["cta_id"]} '
-                        f'WG{worst["wg_id"]} W{worst["straggler_warp"]} (+{format_ns(worst_ns)})'
-                    )
-                else:
-                    pass
-            else:
-                pass
-        else:
-            pass
-    else:
-        pass
-
-    pressure_status = hw.get('launch_elapsed_pressure_status')
-    if pressure_status is not None:
-        reasons = ', '.join(cast(list[str], hw.get('launch_elapsed_pressure_reasons', [])))
-        lines.extend(('', f'Launch elapsed pressure ({pressure_status}{", " + reasons if reasons else ""})'))
-        for unit, pressure in cast(Mapping[str, Mapping[str, object]], hw['device_unit_pressure']).items():
-            value = cast(float | None, pressure['launch_elapsed_pressure'])
-            percent = 'n/a' if value is None else f'{value:.2%}'
-            lines.append(f'  {unit}: {percent} ({pressure.get("work_basis", "unassessed")})')
-    else:
-        pass
-
-    diag_phases = hw.get('phases')
-    if isinstance(diag_phases, Mapping) and diag_phases:
-        profiled = [
-            (str(pname), pstats)
-            for pname, pstats in sorted(diag_phases.items())
-            if isinstance(pstats, Mapping) and pstats.get('confidence') != 'unprofiled'
-        ]
-        if profiled:
-            name_w = max(24, max(len(p) for p, _ in profiled))
-            lines.append('')
-            lines.append('Phase Hardware Bounds & Diagnosis')
-            header = f'{"Phase":<{name_w}} {"Conf":<18} {"p50":>7} {"Tput":>7} {"Lat":>7} {"Resid":>7}  Diagnosis'
-            lines.extend([header, '-' * len(header)])
-            for pname, pstats in profiled:
-                bounds = cast(Mapping[str, object], pstats.get('bounds_cycles', {}))
-                unit_tputs = cast(Mapping[str, float], bounds.get('unit_tput', {}))
-                max_tput = max(unit_tputs.values(), default=0.0)
-                raw_lat = bounds.get('critical_path_lat')
-                lat_s = f'{float(cast(int | float, raw_lat)):7.1f}' if raw_lat is not None else '  stale'
-                if bounds.get('critical_path_status') == 'withheld_path_dependent':
-                    lat_s = 'n/a'
-                else:
-                    pass
-                p50_cyc = int(cast(int, pstats.get('measured_p50_cycles', 0)))
-                residual = cast(float | None, pstats.get('residual_cycles', 0.0))
-                resid = 'n/a' if residual is None else f'{residual:.1f}'
-                lines.append(
-                    f'{pname:<{name_w}} {str(pstats.get("confidence", "")):<18} {p50_cyc:>7} '
-                    f'{max_tput:>7.1f} {lat_s:>7} {resid:>7}  {pstats.get("diagnosis", "")}'
-                )
-                if bounds.get('work_basis') == 'path_estimate':
-                    path = SpanPathWork.from_dict(cast(Mapping[str, object], pstats['path_work']))
-                    lines.append(f'  One-pass work estimate: {path.description()}')
-                else:
-                    pass
-                witness = pstats.get('dependency_witness')
-                if not isinstance(witness, Mapping) or not witness['limiting_edges']:
-                    continue
-                edge = witness['limiting_edges'][0]
-                tie = 'tie on selected path' if witness['ambiguous_ties'] else 'no distinct-producer tie on selected path'
-                edge_ties = f", edge ties: {edge['tied_alternatives']}" if edge['tied_alternatives'] else ''
-                lines.append(
-                    f"  Largest modeled edge: {edge['producer_pc']:#x} {edge['producer_opcode']} → "
-                    f"{edge['consumer_pc']:#x} {edge['consumer_opcode']} ({edge['edge_kind']}, "
-                    f"{edge['latency_kind']}, {edge['latency_source']}, {edge['cycles']:g} cyc{edge_ties}). "
-                    f"Path: {witness['fixed_cycles']:g} fixed (including {witness['issue_spacing_cycles']:g} issue spacing), "
-                    f"{witness['variable_proxy_cycles']:g} proxy cycles, "
-                    f"{witness['unmodeled_cycles']:g} unmodeled cycles, {tie}."
-                )
-        else:
-            pass
-    else:
-        pass
-    return lines
 
 
 def load_decoded_or_raw(
@@ -572,13 +296,11 @@ def load_decoded_or_raw(
     grid: tuple[int, int, int] | None = None,
     block: tuple[int, int, int] | None = None,
     cluster: tuple[int, int, int] | None = None,
-    include_hw: bool = False,
-    machine_spec: MachineSpec | None = None,
 ) -> dict[str, object]:
     """Load a pre-decoded JSON file, or decode a raw .bin/.bin.gz trace on the fly."""
     if primary.is_dir():
         summary = primary / 'summary.json'
-        if summary.is_file() and not include_hw and machine_spec is None and cluster is None:
+        if summary.is_file() and cluster is None:
             return json.loads(summary.read_text())
         if (primary / 'ranks').is_dir():
             report = json.loads((meta or primary / 'patched.json').read_text())
@@ -586,7 +308,7 @@ def load_decoded_or_raw(
             for capture in captures:
                 capture.cluster_override = cluster
             if captures:
-                return summarize_captures(captures, include_hw=include_hw, machine_spec=machine_spec)
+                return summarize_captures(captures)
             else:
                 pass
         else:
@@ -597,11 +319,6 @@ def load_decoded_or_raw(
     if primary.suffix == '.json' and cluster is not None:
         raise ValueError('A cluster override requires a raw capture')
     elif primary.suffix == '.json':
-        if machine_spec is not None:
-            raise ValueError(
-                f'Cannot recompute hardware analysis with --machine on pre-decoded JSON {primary}; '
-                'pass a capture directory or raw trace.bin instead.'
-            )
         return json.loads(primary.read_text())
     report = json.loads((meta or primary.with_name('patched.json')).read_text())
     launch_path = primary.with_name('launch.json')
@@ -615,4 +332,4 @@ def load_decoded_or_raw(
     else:
         pass
     with Capture(primary, report, launch, cluster).scan() as scan:
-        return collect_trace(scan, launch_meta=launch, include_hw=include_hw, machine_spec=machine_spec)
+        return collect_trace(scan, launch_meta=launch)

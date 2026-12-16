@@ -12,10 +12,9 @@ from typing import cast
 from unittest import mock
 
 from aiket import optimize_standalone
-from aiket.hw.profiles import SpanPathWork
 from aiket.isa import UnsupportedStaticDecodeError
 from aiket.operands import decode_register_instruction
-from aiket.__main__ import _run_subcommand
+from aiket.__main__ import collect_and_write_outputs, main
 from aiket.lineinfo import SourceRow
 from aiket.lines import (
     RangeAudit,
@@ -149,14 +148,11 @@ class LinesAndTraceTests(unittest.TestCase):
             sites.write_text(json.dumps(plan))
             report = dict(original_slots=2, new_slots=4, original_register_count=4,
                           candidate_register_count=4, warp_slab_bytes=64)
-            path = SpanPathWork('corridor_once', 1, 1, 0, False, False, False, False,
-                                {'lsu': 1.0}, {}, {}, {})
-            report['span_profiles_by_site'] = {'1:2': {'name': 'copy', 'path_work': path.to_dict()}}
             command = ['trace', '--kernel', 'kernel', '--cubin', str(original), '--dry-run', '--out-dir', directory]
             with (mock.patch('aiket.__main__.optimize_standalone', return_value=report),
                   mock.patch('aiket.__main__.line_info_listing', return_value=listing) as disassemble,
                   redirect_stdout(StringIO()) as sites_output):
-                _run_subcommand([*command, '--sites', str(sites)])
+                main([*command, '--sites', str(sites)])
             disassemble.assert_called_once_with(original)
             self.assertEqual(json.loads(sites.read_text())['range_audits'], [])
             self.assertIn('copy [0x10, 0x20)  instructions=1  LDGSTS=1', sites_output.getvalue())
@@ -166,12 +162,9 @@ class LinesAndTraceTests(unittest.TestCase):
                   mock.patch('aiket.match.Cubin.parse'),
                   mock.patch('aiket.match.line_info_listing', side_effect=[listing, marked_listing]),
                   redirect_stdout(StringIO()) as marked_output):
-                _run_subcommand([*command, '--marked', str(marked)])
+                main([*command, '--marked', str(marked)])
             sites_summary = sites_output.getvalue().split('Static SASS ranges', 1)[1].split('\nSpliced', 1)[0]
             marked_summary = marked_output.getvalue().split('Static SASS ranges', 1)[1].split('\nSpliced', 1)[0]
-            for preview in (sites_output, marked_output):
-                self.assertIn('copy [1:2]: WARNING: one-pass estimate', preview.getvalue())
-                self.assertIn('branches=1, optional PCs=1', preview.getvalue())
             self.assertEqual(sites_summary, marked_summary)
             self.assertEqual(json.loads((root / 'sites.json').read_text())['warning_count'], 1)
             for option, argument, resolver in (
@@ -182,8 +175,8 @@ class LinesAndTraceTests(unittest.TestCase):
                       mock.patch(f'aiket.__main__.{resolver}', return_value=plan),
                       mock.patch('aiket.__main__.optimize_standalone', return_value=report),
                       redirect_stdout(StringIO()) as output):
-                    _run_subcommand([*command, option, argument])
-                    self.assertIn('copy [1:2]: WARNING: one-pass estimate', output.getvalue())
+                    main([*command, option, argument])
+                    self.assertIn('Spliced', output.getvalue())
 
     def test_parse_range_and_point_specs(self) -> None:
         r1 = parse_range_spec('softmax=tiled_softmax.cu:24-31')
@@ -297,8 +290,8 @@ class LinesAndTraceTests(unittest.TestCase):
             original, sites, output = root / 'U.cubin', root / 'sites.json', root / 'A.cubin'
             original.touch()
             sites.write_text('{"kernel": "demo", "sites": []}')
-            with (mock.patch('aiket.pipeline.Cubin.parse'), mock.patch('aiket.pipeline.subprocess.run', return_value=mock.Mock(returncode=0, stdout='')),
-                  mock.patch('aiket.pipeline.shutil.which', return_value='nvdisasm'),
+            with (mock.patch('aiket.standalone.Cubin.parse'), mock.patch('aiket.standalone.subprocess.run', return_value=mock.Mock(returncode=0, stdout='')),
+                  mock.patch('aiket.standalone.shutil.which', return_value='nvdisasm'),
                   mock.patch('aiket.standalone.splice_standalone_sm_clock') as splice):
                 splice.side_effect = [UnsupportedStaticDecodeError('unknown form'), (b'A', {})]
                 report = optimize_standalone(original, sites, output)
@@ -317,12 +310,12 @@ class LinesAndTraceTests(unittest.TestCase):
                     self.assertIs(raised.exception, error)
                     splice.assert_called_once()
 
-    def test_scan_source_markers_supports_aiket_and_iket_and_ignores_comments(self) -> None:
+    def test_scan_named_and_numbered_markers_ignores_comments(self) -> None:
         source = """// AIKET_START(commented_out)
 /* AIKET_START(block_comment) */
 AIKET_DECLARE_RANGE(1, 2, "smem_load");
-IKET_DECLARE_START_END(vec_phase, 10, "vec_scale", uint32_t);
-IKET_DECLARE_SYNC(mid_sync, 12, "mid_sync");
+AIKET_DECLARE_RANGE(10, 11, "vec_scale");
+AIKET_DECLARE_SYNC(12, "mid_sync");
 
 __global__ void k(float* x) {
     AIKET_START(fast_phase);
@@ -331,10 +324,10 @@ __global__ void k(float* x) {
     AIKET_RANGE_START_PAYLOAD(1, 0);
     x[1] = 2.0f;
     AIKET_RANGE_END_PAYLOAD(2, 0);
-    IKET_RANGE_START(vec_phase, 0);
+    AIKET_RANGE_START(10);
     x[2] = 3.0f;
-    IKET_RANGE_END(vec_phase, 0);
-    IKET_SYNC(mid_sync);
+    AIKET_RANGE_END(11);
+    AIKET_SYNC_ANCHOR(12);
     AIKET_POINT(done_mark);
 }
 """
@@ -362,6 +355,13 @@ __global__ void k(float* x) {
             bad_path.write_text('AIKET_START(unclosed);\n')
             with self.assertRaises(ValueError):
                 scan_source_markers([bad_path])
+
+    def test_numbered_markers_ignore_literal_text_and_keep_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'k.cu'
+            path.write_text('const char *text = "AIKET_MARK(9)"; AIKET_MARK_PAYLOAD(3, 0u);\n')
+            _, points = scan_source_markers([path])
+        self.assertEqual([(point.name, point.payload_expr) for point in points], [('site_3', '0')])
 
     def test_runtime_splice_rejects_sibling_sites(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -393,9 +393,9 @@ __global__ void k(float* x) {
 
     def test_runtime_auto_profile_contract_and_cli_validation(self) -> None:
         with self.assertRaises(SystemExit):
-            _run_subcommand(['trace', '--out-dir', '/tmp/aiket_no_kernel', '--', 'echo', 'hi'])
+            main(['trace', '--out-dir', '/tmp/aiket_no_kernel', '--', 'echo', 'hi'])
         with self.assertRaises(SystemExit):
-            _run_subcommand(['trace', '--kernel', 'foo', '--dry-run', '--', 'echo', 'hi'])
+            main(['trace', '--kernel', 'foo', '--dry-run', '--', 'echo', 'hi'])
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -446,15 +446,15 @@ __global__ void k(float* x) {
                 for loading_env in ({}, {'CUDA_MODULE_LOADING': 'LAZY'}, {'CUDA_MODULE_LOADING': 'EAGER'}):
                     with self.subTest(loading_env=loading_env), mock.patch.dict('os.environ', loading_env, clear=True):
                         captured_env.clear()
-                        decoded = run_runtime_trace(
+                        run_runtime_trace(
                             'demo_kernel',
                             ['echo', 'ok'],
                             splice_config={'ranges': ['p=demo.cu:10-20'], 'capacity': 8},
                             out_dir=out_dir,
                             cache_dir=cache_dir,
-                            emit_pftrace=True,
                             target_cubin_sha256='AB' * 32,
                         )
+                        decoded = collect_and_write_outputs(out_dir, emit_pftrace=True)
                         self.assertEqual(captured_env.get('CUDA_MODULE_LOADING'), loading_env.get('CUDA_MODULE_LOADING'))
 
             self.assertEqual(captured_env['AIKET_AUTO_SPLICE'], '1')
@@ -522,6 +522,37 @@ __global__ void k(float* x) {
             preview = format_line_site_preview(plan)
             self.assertIn("Payload : UR4 (inferred from loop 't'", preview)
             self.assertIn("Payload : UR4 -1 (inferred from loop 't'", preview)
+
+            # nvcc can initialize a counter in the upper half of a 64-bit zero.
+            paired = listing.replace('UMOV UR4, URZ', 'CS2R R10, SRZ').replace(
+                'UIADD3 UR4, UR4, 0x1, URZ', 'VIADD R11, R11, 0x1')
+            plan = resolve_line_sites_from_listing(paired, 'k', text_bytes, ranges=ranges)
+            preview = format_line_site_preview(plan)
+            self.assertIn("Payload : R11 (inferred from loop 't'", preview)
+            self.assertIn("Payload : R11 -1 (inferred from loop 't'", preview)
+            with self.assertRaisesRegex(ValueError, 'cannot bind payload'):
+                resolve_line_sites_from_listing(paired.replace('CS2R ', 'CS2R.32 '), 'k', text_bytes, ranges=ranges)
+
+            for source, clobber in [('LDG.E R1, [R2.64]', 'MOV R11, R8'), ('FMUL R1, R1, 2.0', 'MOV.64 R10, R8')]:
+                with self.subTest(clobber=clobber), self.assertRaisesRegex(ValueError, 'cannot bind payload'):
+                    resolve_line_sites_from_listing(paired.replace(source, clobber), 'k', text_bytes, ranges=ranges)
+
+            # Both backedges target 0x10. The longer path clobbers the induction register.
+            shared = paired.replace('EXIT ;', 'MOV R11, R8 ;\n/*0070*/ @!P1 BRA `(.L_loop) ;\n/*0080*/ EXIT ;')
+            later = encode_bra(1, True, 0x70, 0x10, Control(stall=1, yield_flag=False))
+            extended = text_bytes + later.to_bytes(16, 'little') + nop.to_bytes(16, 'little')
+            with self.assertRaisesRegex(ValueError, 'cannot bind payload'):
+                resolve_line_sites_from_listing(shared, 'k', extended, ranges=ranges)
+
+            # Move the loop one instruction later to insert a preheader clobber.
+            overwritten = paired
+            for pc in range(0x60, 0, -16):
+                overwritten = overwritten.replace(f'/*{pc:04x}*/', f'/*{pc + 16:04x}*/')
+            overwritten = overwritten.replace('CS2R R10, SRZ ;', 'CS2R R10, SRZ ;\n        /*0010*/ MOV R11, R8 ;')
+            branch = encode_bra(0, True, 0x60, 0x20, Control(stall=1, yield_flag=False))
+            words = b''.join(word.to_bytes(16, 'little') for word in [nop] * 6 + [branch, nop])
+            with self.assertRaisesRegex(ValueError, 'cannot bind payload'):
+                resolve_line_sites_from_listing(overwritten, 'k', words, ranges=ranges)
 
         # Verify UR payload record probe builds 7 words (+0 extra GPR) and decodes with addend:
         rec_words = _build_record_words(1, 0, 4, 255, 0, 0, payload_ur=4)

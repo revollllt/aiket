@@ -54,7 +54,7 @@ bit:   125..122   121..116     115..113       112..110        109       108..105
 
 ## 11.3 Hazard Model 1: Six-Slot Scoreboard Barriers (`pending_register_holds`)
 
-Once `read_barrier`, `write_barrier`, and `wait_mask` in OPEX are clear, `scoreboard_holds()` ([aiket/flow.py](../../aiket/flow.py#L187-L234)) and `pending_register_holds()` ([aiket/hazards.py](../../aiket/hazards.py#L115-L176)) follow immediately. It is a **forward reaching-holds dataflow analysis** tracking `ScoreboardHolds(reads, writes)` at every PC, where each entry is a pair `(sb_slot, register_name)`:
+Once `read_barrier`, `write_barrier`, and `wait_mask` in OPEX are clear, `scoreboard_holds()` ([aiket/flow.py](../../aiket/flow.py#L167-L213)) and `pending_register_holds()` ([aiket/hazards.py](../../aiket/hazards.py#L115-L176)) follow immediately. It is a **forward reaching-holds dataflow analysis** tracking `ScoreboardHolds(reads, writes)` at every PC, where each entry is a pair `(sb_slot, register_name)`:
 
 ```python
 control = Control.from_word(instruction.word)

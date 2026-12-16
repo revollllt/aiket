@@ -1,0 +1,104 @@
+# AIKET Architecture (v2)
+
+AIKET (Agentic In-Kernel Execution Toolkit) is an **Agent-native, zero-intrusion,
+in-kernel GPU timeline profiler** for NVIDIA Hopper (`SM90`) and Blackwell
+(`SM120`).
+
+Its purpose is singular: give Coding Agents and kernel engineers trustworthy,
+per-warp SM-cycle visibility inside complex GPU kernels where coarse hardware
+counters are blind—without perturbing compilation, adding registers, or
+exposing low-level binary plumbing to everyday workflows.
+
+---
+
+## 1. Product Scope & Non-Goals
+
+### Division of labor with NCU
+
+| Optimization layer | Questions to answer | Primary tool |
+| :--- | :--- | :--- |
+| **Macro** | Roofline, occupancy, spills, L2/HBM bandwidth, coalescing, bank conflicts | **NCU / benchmark** (do not duplicate) |
+| **Meso** | Which CTAs do useful work? SM load balance and tail skew? Warp roles? Does TMA/WGMMA async overlap happen? Who waits on whom? | **AIKET** |
+| **Diff & Fidelity** | What changed between two kernel versions or vs. a reference (e.g., cuDNN/FA3)? Did probes distort the measurement? | **Planned for M2** (`aiket compare` and fidelity diagnostics) |
+| **Micro** | Exact SASS PC boundaries or closed-source cubin inspection | **AIKET** (`sites.json` expert mode) |
+
+### Explicit Non-Goals
+
+The following are intentionally outside the AIKET product repository (prior
+explorations are preserved on Git tags and outside this repo):
+
+- No microarchitecture simulator or nanosecond hardware-counter reconstruction.
+- No SASS-rewriting compiler or Lean formal-verification pipeline.
+- No heuristic hardware-unit FIFO pressure replay (`aiket/hw/` archived at tag `archive/hw-model-v1`).
+- No legacy official IKET compatibility track (`restore.py`/`pipeline.py`/`run-iket` archived at tag `archive/official-iket-compat`).
+- No bundled CUPTI PM counter extension duplicating NCU.
+
+---
+
+## 2. Three-Tier Agent Interface
+
+All SASS frontends resolve to `sites.json`. Both backends use the same
+capture files (`trace.bin`, `launch.json`, `patched.json`, `summary.json`).
+The `backend` field distinguishes `standalone_sm_clock` from `source_sm_clock`.
+
+1. **Level 0 — Auto-profile (`--auto`, planned for M3).** Automatic discovery
+   of loop, synchronization and async boundaries will complement CTA lifetimes.
+   Today, use `--range` and `--mark` with line information for zero-edit tracing.
+2. **Level 1 — Named markers.** `AIKET_START`, `AIKET_END` and `AIKET_POINT`
+   work with both backends. The default `--backend sass` inserts probes after
+   compilation. Inspect resolved PCs, snapped lines and static wait warnings
+   with `--dry-run`. Numbered sentinel matching via `--marked` is also available.
+   The opt-in `--backend source` compiles a temporary CUDA file to evaluate
+   32-bit expressions. Recompilation can change scheduling and register use.
+3. **Level 2 — Expert sites and comparison.** Explicit SASS plans (`--sites`)
+   and register bindings are available today. `aiket compare` is planned for M2.
+
+---
+
+## 3. Five-Layer Unidirectional Module Architecture
+
+The Layer 5 CLI (`__main__.py`) orchestrates L2 site resolution, L3
+instrumentation and L4 decoding. The presentation views (`show.py`,
+`report.py` and `pftrace.py`) depend only on L4. Instrumentation and
+decoding share site and binary contracts without importing one another.
+
+```text
+L5 CLI   ──► L2, L3, L4 and views
+L5 views ──► L4 decode and diagnostics
+L4       ──► L2 site and marker declarations
+L3       ──► L2 site resolution and L1 binary operations
+L2       ──► L1 binary and ISA core
+```
+
+### Layer Contracts
+
+- **Layer 1 (`isa/`, `elf.py`, `flow.py`, `operands.py`, `hazards.py`, `roles.py`)**:
+  Deterministic SM90/SM120 SASS decoding, CFG/liveness, `USETMAXREG` role
+  register budgets, scoreboard & async WGMMA hazards, 128-bit encoding, and ELF
+  relocation. Fail-closed on unsupported forms.
+- **Layer 2 (`sites.py`, `lineinfo.py`, `markers.py`, `lines.py`, `match.py`)**
+  Resolves marker, line and sentinel inputs into site plans. Includes static
+  SASS range audits. Automatic discovery is planned for M3.
+- **Layer 3 (`standalone.py`, `source.py`, `profile.py`, `runtime/`)**:
+  Produces runnable instrumented binaries (`sass` zero-intrusion splicing or
+  explicit `source` nvcc recording) and captures traces via the zero-trampoline
+  CUPTI injector (`libaiket_inject.so`).
+- **Layer 4 (`trace_format.py`, `calibration.py`, `decode.py`, `async_trace.py`, `diagnostics.py`)**:
+  Owns decoded records, clock calibration, launch tails, repeated visits,
+  warp-peer comparison and explicit async wait analysis.
+- **Layer 5 (`__main__.py`, `show.py`, `report.py`, `pftrace.py`)**
+  Coordinates commands and renders terminal, HTML and Perfetto output from
+  the shared decode and diagnostic results.
+
+---
+
+## 4. Product Contracts
+
+- **Capture record**: `trace.bin`, `launch.json`, `patched.json`, and
+  `summary.json`. Additive, versioned schema changes only; readers degrade
+  explicitly when optional fields are absent.
+- **`sites.json`**: Single interface between all frontends and the splicer.
+- **Code-as-Policy**: Deterministic, CPU-tested code proves safety, computes
+  diagnostics, and formats views; agents choose what to investigate and make
+  optimization edits. Never dispatch logic by kernel name, fixed PC, input
+  shape, or hardcoded register number.

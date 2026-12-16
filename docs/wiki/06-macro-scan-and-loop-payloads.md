@@ -1,10 +1,12 @@
 # 06 Zero-Intrusion Macro Scanning and Loop Induction Payload Inference
 
+> Compatibility examples in this chapter refer to `archive/official-iket-compat`. See [Getting Started](../../GETTING_STARTED.md) for current commands.
+
 > Language: **English** | [中文](06-macro-scan-and-loop-payloads.zh.md) | [Handbook Home](README.md)
 >
 > **Chapter Goal**: Understand how AIKET lets you place semantic macros in kernel source while emitting zero sentinel instructions in the default build, distinguish how the three macro families handle payload argument evaluation, dissect `scan_source_markers()`'s comment stripping, cross-file declarations, and single-line syntax boundaries, and trace the **loop induction-variable heuristic** step by step (including why it derives `UR4 - 1` and when it can silently misinfer).
 >
-> **Source**: [aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh), [aiket/include/aiket_iket_compat.cuh](../../aiket/include/aiket_iket_compat.cuh), [aiket/lines.py](../../aiket/lines.py)
+> **Source**: [aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh), [aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh), [aiket/lines.py](../../aiket/lines.py)
 
 ---
 
@@ -22,7 +24,7 @@ Putting live timing macros directly into source code, on the other hand, injects
 
 ## 6.2 Distinguish the Three Macro Families: Which Drop Arguments Completely, and Which Still Evaluate Them?
 
-Inspecting [aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh#L61-L91) and [aiket/include/aiket_iket_compat.cuh](../../aiket/include/aiket_iket_compat.cuh#L101-L114), even under the default single-build mode (`-DAIKET_ENABLE=0`), the three macro families do not treat `payload` arguments identically:
+Inspecting [aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh#L61-L91) and [aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh#L101-L114), even under the default single-build mode (`-DAIKET_ENABLE=0`), the three macro families do not treat `payload` arguments identically:
 
 | Macro Family | Default Expansion (`-DAIKET_ENABLE=0`) | Emits Sentinel Instructions? | Evaluates `payload` Expression? |
 | :--- | :--- | :---: | :---: |

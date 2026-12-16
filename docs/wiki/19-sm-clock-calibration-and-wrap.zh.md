@@ -1,10 +1,12 @@
 # 19 多 SM 时钟同步与 26-bit / 32-bit 计数器回绕还原：`AnchorCalibrator` 数学全解
 
+> 本章涉及的旧版兼容接口已归档至 `archive/official-iket-compat`。当前用法见[入门指南](../../GETTING_STARTED.md)。
+
 > 语言：**中文** | [English](19-sm-clock-calibration-and-wrap.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：理解为何热路径优先采 32-bit SM 本地时钟 `SR_CLOCKLO` 而非 64-bit `SR_GLOBALTIMER`，彻底掌握 `u32_delta` / `s32_delta` 与 26-bit 增量解卷算术，精读 `AnchorCalibrator` 分段线性校准模型（自动跟踪 DVFS 漂移与跨回绕插值），以及多卡 / 跨节点 `align_trace_clocks()` 的四级时间轴对齐策略。
 >
-> **对应源码**：[aiket/calibration.py](../../aiket/calibration.py)、[aiket/clock_sync.py](../../aiket/clock_sync.py)、[aiket/decode.py](../../aiket/decode.py)
+> **对应源码**：[aiket/calibration.py](../../aiket/calibration.py)、[aiket/decode.py](../../aiket/decode.py)
 
 ---
 
@@ -70,7 +72,7 @@ $$\text{rate} = \frac{\text{gt}_1 - \text{gt}_0}{\text{sm}_1 - \text{sm}_0} \qua
 2. 取全部存在有效 `measured_ns_per_cycle` 的 SM 的中位数作为全 Launch 回退斜率 `fallback`：当 `fallback != nominal` 时，所有段均有效（包括无分段的单锚点 SM）的校准器会直接就地更新 `cal.fallback_rate = fallback`，含退化段的 SM 则用 `fallback` 重建校准器；
 3. 若整个 Launch 都没有有效实测段，才退回调用方传入的 `sm_clock_mhz`（默认 `DEFAULT_SM_CLOCK_MHZ = 1800.0`）。
 
-> 顺带一提，[aiket/clock_sync.py](../../aiket/clock_sync.py)（调用 `calibration.py:calibrate_decoded_results()`）是另一条独立入口，用于对已解码的官方 IKET JSON 做离线校准：按每个 warp（`locIdx`）优先建独立 `AnchorCalibrator`，缺失时再回退到同 SM 校准器。
+> 顺带一提，[aiket/clock_sync.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/clock_sync.py)（调用 `calibration.py:calibrate_decoded_results()`）是另一条独立入口，用于对已解码的官方 IKET JSON 做离线校准：按每个 warp（`locIdx`）优先建独立 `AnchorCalibrator`，缺失时再回退到同 SM 校准器。
 
 ### 第 3 步：任意 32-bit 采样解卷（`unwrap_sample`，`L159-L169`）
 - 如果调用方给了 `hint_unwrapped_sm`，直接 `hint + s32_delta(hint & MASK32, raw)`；

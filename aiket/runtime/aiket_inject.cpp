@@ -1,9 +1,8 @@
 /*
  * Standalone zero-trampoline CUPTI Driver API injector for AIKET.
  *
- * Loaded via CUDA_INJECTION64_PATH=libaiket_inject.so. Intercepts target kernel
- * launches (cuLaunchKernel, cuLaunchKernelEx, cuGraphAddKernelNode,
- * cuGraphAddKernelNode_v2) across both kernelParams (void**) and packed extra
+ * Loaded via CUDA_INJECTION64_PATH=libaiket_inject.so. Handles direct launches
+ * and instantiated graph nodes across both kernelParams (void**) and packed extra
  * (CU_LAUNCH_PARAM_BUFFER_POINTER) argument conventions.
  *
  * Supports two operating modes:
@@ -33,7 +32,9 @@
 #include <iomanip>
 #include <iterator>
 #include <list>
+#include <map>
 #include <mutex>
+#include <thread>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -131,31 +132,73 @@ std::unordered_map<std::string, PatchedImage> g_patched_images;
 struct LoadedFunction {
     CUmodule module = nullptr;
     CUfunction function = nullptr;
+    CUfunction layout_owner = nullptr;
+    std::optional<size_t> orig_param_count;
+    std::optional<size_t> appended_param_offset;
 };
 
-struct ContextState {
-    // The process locks one symbol and splice configuration; the source digest distinguishes artifacts.
-    std::unordered_map<std::string, LoadedFunction> functions;
+struct TraceBuffer {
+    CUdeviceptr address = 0;
+    size_t capacity = 0;
+};
+
+using StreamKey = std::pair<CUstream, std::thread::id>;
+
+StreamKey stream_key(CUstream stream, bool ptsz) {
+    if (stream == CU_STREAM_PER_THREAD || (!stream && ptsz))
+        return {CU_STREAM_PER_THREAD, std::this_thread::get_id()};
+    return {stream ? stream : CU_STREAM_LEGACY, {}};
+}
+
+struct Launch {
     const PatchedImage* active_image = nullptr;
     CUfunction patched_func = nullptr;
     CUdeviceptr trace_buf = 0;
-    size_t trace_capacity = 0;
+    StreamKey stream{};
     size_t last_trace_bytes = 0;
-    uint32_t grid[3] = {0, 0, 0};
-    uint32_t block[3] = {0, 0, 0};
-    std::array<unsigned int, 3> cluster{};
-    uint64_t launch_count = 0;
-    int device_ordinal = -1;
-    std::string device_uuid;
+    std::array<unsigned, 3> grid{}, block{}, cluster{};
     uint64_t host_launch_mono_ns = 0;
     uint64_t host_launch_real_ns = 0;
+};
+
+struct GraphCapture {
+    CUgraphNode node;
+    CUDA_KERNEL_NODE_PARAMS original;
+    Launch launch;
+    CUevent completion = nullptr;
+    std::vector<uint8_t> arguments;
+    std::vector<size_t> argument_offsets;
+    bool enabled = true;
+    bool defer_free = false;
+};
+
+struct ContextState {
+    std::unordered_map<std::string, LoadedFunction> functions;
+    // Never clear a still-unpublished capture to prepare a potentially failing launch.
+    std::map<StreamKey, std::array<TraceBuffer, 2>> stream_buffers;
+    std::unordered_map<CUgraphExec, GraphCapture> graphs;
+    std::unordered_set<CUdeviceptr> submitting;
+    Launch last;
+    uint64_t launch_generation = 0;  // Successful launches, in publication order.
+    int device_ordinal = -1;
+    std::string device_uuid;
     bool dirty = false;
 };
+
+struct PendingLaunch {
+    CUcontext context;
+    uint32_t correlation;
+    Launch launch;
+    CUgraphExec exec;
+};
+thread_local std::optional<PendingLaunch> pending_launch;
+std::unordered_map<CUdevice, CUcontext> primary_contexts;
 
 std::mutex g_mutex;
 std::string g_target_kernel;
 bool g_match_substr = false;
 bool g_auto_splice = false;
+bool g_source_recorder = false;
 std::string g_locked_kernel;
 std::string g_splice_python;
 std::string g_splice_config_path;
@@ -178,8 +221,13 @@ thread_local CUdeviceptr g_tl_buf_ptr = 0;
 thread_local std::vector<uint8_t> g_tl_extra_buf;
 thread_local size_t g_tl_extra_size = 0;
 thread_local std::vector<void*> g_tl_extra_kv;
-thread_local CUDA_KERNEL_NODE_PARAMS_v1 g_tl_node_params_v1;
-thread_local CUDA_KERNEL_NODE_PARAMS_v2 g_tl_node_params_v2;
+
+// Suppress recursive callbacks only for the duration of injector driver calls.
+struct InternalCall {
+    bool previous = g_in_internal_call;
+    InternalCall() { g_in_internal_call = true; }
+    ~InternalCall() { g_in_internal_call = previous; }
+};
 
 bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out) {
     std::ifstream in(path, std::ios::binary | std::ios::ate);
@@ -212,6 +260,8 @@ bool write_file_bytes(const std::string& path, const uint8_t* data, size_t size)
         return false;
     }
     out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+    out.flush();
+    out.close();
     return static_cast<bool>(out);
 }
 
@@ -320,7 +370,7 @@ uint64_t fnv1a_64(const uint8_t* data, size_t len, uint64_t seed = 1469598103934
 
 std::string make_cache_key(const std::string& digest, const std::string& kernel_name) {
     // Python includes SHA-256 digests of explicit file inputs in the serialized config.
-    std::string cfg = "sm90-stop-clamp-v8\n" + kernel_name + "\n" + g_splice_config_text;
+    std::string cfg = "sm90-stop-clamp-v9\n" + kernel_name + "\n" + g_splice_config_text;
     uint64_t h2 = fnv1a_64(reinterpret_cast<const uint8_t*>(cfg.data()), cfg.size(),
                            0x9e3779b97f4a7c15ULL);
     std::ostringstream oss;
@@ -350,6 +400,11 @@ size_t report_field(const std::string& text, const char* key) {
 }
 
 bool validate_patched_stride(const aiket::CubinView& elf, const std::string& kernel, size_t configured_slab) {
+    if (g_source_recorder) {
+        if (elf.source_stride_matches(configured_slab)) return true;
+        std::fprintf(stderr, "[aiket_inject] source capacity mismatch for %s\n", kernel.c_str());
+        return false;
+    }
     const auto encoded_slab = elf.init_slab_bytes(kernel);
     if (!encoded_slab) {
         std::fprintf(stderr, "[aiket_inject] missing or invalid INIT slab stride for %s\n", kernel.c_str());
@@ -571,9 +626,8 @@ std::optional<uint32_t> resolve_owning_cubin(CUcontext ctx, CUfunction func, std
         {
             if (module) return std::nullopt;
             lock.unlock();
-            g_in_internal_call = true;
+            InternalCall internal;
             status = cuFuncGetModule(&queried_module, func);
-            g_in_internal_call = false;
             lock.lock();
         }
         if (status != CUDA_SUCCESS || lookup.invalidated(ctx, std::nullopt, queried_module)) return std::nullopt;
@@ -584,28 +638,26 @@ std::optional<uint32_t> resolve_owning_cubin(CUcontext ctx, CUfunction func, std
     return std::nullopt;
 }
 
-bool is_target_function(CUcontext ctx, CUfunction func, const char* symbol_name, std::string& exact_name,
-                        std::string& source_digest) {
+bool is_target_function_locked(std::unique_lock<std::mutex>& lock, CUcontext ctx, CUfunction func,
+                               const char* symbol_name, std::string& exact_name, std::string& source_digest) {
     if (!func || g_materializing_owner) return false;
     const bool track_identity = g_auto_splice || !g_target_cubin_sha256.empty() || !g_target_kernel_sha256.empty();
-    std::unique_lock<std::mutex> lock(g_mutex);
-    if (track_identity) {
-        auto& identity = g_identities[ctx];
-        auto known = identity.matches.find(func);
-        if (known != identity.matches.end()) {
-            exact_name = g_locked_kernel;
-            if (!known->second) return false;
-            source_digest = *known->second;
-            return true;
-        }
+    auto& identity = g_identities[ctx];
+    auto known = identity.matches.find(func);
+    // A bare CUfunction can be recycled without an unload event. Only reuse
+    // matches backed by the module lifetime tracked by the resource callbacks.
+    if (track_identity && known != identity.matches.end()) {
+        if (!known->second) return false;
+        exact_name = g_locked_kernel;
+        source_digest = *known->second;
+        return true;
     }
     const char* name = symbol_name;
     if (!name) {
         const auto unloads = g_owner_unloads;
         lock.unlock();
-        g_in_internal_call = true;
+        InternalCall internal;
         CUresult status = cuFuncGetName(&name, func);
-        g_in_internal_call = false;
         lock.lock();
         if (status != CUDA_SUCCESS || !name || unloads != g_owner_unloads) {
             if (g_debug) std::fprintf(stderr, "[aiket_inject] unresolved function name (%d); skipping launch\n", int(status));
@@ -628,6 +680,7 @@ bool is_target_function(CUcontext ctx, CUfunction func, const char* symbol_name,
     }
     if (!track_identity) {
         g_locked_kernel = exact_name;
+        source_digest.clear();
         return true;
     }
     auto id = resolve_owning_cubin(ctx, func, lock);
@@ -639,14 +692,14 @@ bool is_target_function(CUcontext ctx, CUfunction func, const char* symbol_name,
                      exact_name.c_str(), static_cast<void*>(ctx));
         return false;
     }
-    auto& identity = context->second;
-    const auto& image = identity.cubins.at(*id);
+    auto& resolved_identity = context->second;
+    const auto& image = resolved_identity.cubins.at(*id);
     const auto& kernel_digest = image.kernel_digests.at(exact_name);
     if ((!g_target_cubin_sha256.empty() && g_target_cubin_sha256 != image.sha256) ||
         (!g_target_kernel_sha256.empty() && g_target_kernel_sha256 != kernel_digest) ||
         (!g_locked_module_sha256.empty() && g_locked_module_sha256 != image.sha256) ||
         (!g_locked_kernel_sha256.empty() && g_locked_kernel_sha256 != kernel_digest)) {
-        identity.matches[func] = std::nullopt;
+        resolved_identity.matches[func] = std::nullopt;
         if (g_debug) std::fprintf(stderr, "[aiket_inject] skipping %s cubin %s kernel %s (identity mismatch)\n",
                                   exact_name.c_str(), image.sha256.c_str(), kernel_digest.c_str());
         return false;
@@ -659,19 +712,23 @@ bool is_target_function(CUcontext ctx, CUfunction func, const char* symbol_name,
         if ((!verified.empty() && verified != kernel_digest) ||
             (verified.empty() && (!g_target_kernel_sha256.empty() || !g_locked_kernel_sha256.empty()))) {
             std::fprintf(stderr, "[aiket_inject] splice report cannot verify kernel identity for %s\n", exact_name.c_str());
-            identity.matches[func] = std::nullopt;
+            resolved_identity.matches[func] = std::nullopt;
             return false;
         }
         if (verified.empty()) g_locked_module_sha256 = source_digest;
         else g_locked_kernel_sha256 = verified;
     }
     g_locked_kernel = exact_name;
-    identity.matches[func] = source_digest;
+    resolved_identity.matches[func] = source_digest;
     return true;
 }
 
-size_t count_func_params(CUfunction func, const PatchedImage& image) {
+size_t count_func_params(CUfunction func, LoadedFunction& loaded, const PatchedImage& image) {
+    if (loaded.orig_param_count) {
+        return *loaded.orig_param_count;
+    }
     if (image.param_count) {
+        loaded.orig_param_count = *image.param_count;
         return *image.param_count;
     }
     size_t idx = 0;
@@ -683,94 +740,75 @@ size_t count_func_params(CUfunction func, const PatchedImage& image) {
         }
         ++idx;
     }
+    loaded.orig_param_count = idx;
     return idx;
 }
 
-void copy_func_attributes(CUfunction src, CUfunction dst, unsigned int shared_mem_bytes) {
-    static const CUfunction_attribute kAttrs[] = {
+bool copy_func_attributes(CUfunction src, CUfunction dst, std::array<unsigned, 3>& cluster) {
+    constexpr CUfunction_attribute attributes[] = {
+        CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH,
+        CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT,
+        CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH,
         CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
         CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
         CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
         CU_FUNC_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE,
     };
-    bool copied_smem = false;
-    for (CUfunction_attribute attr : kAttrs) {
-        int val = 0;
-        if (cuFuncGetAttribute(&val, attr, src) == CUDA_SUCCESS) {
-            cuFuncSetAttribute(dst, attr, val);
-            if (attr == CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES) {
-                copied_smem = true;
-            }
+    for (size_t i = 0; i < std::size(attributes); ++i) {
+        const auto attr = attributes[i];
+        int original, patched;
+        if (cuFuncGetAttribute(&original, attr, src) != CUDA_SUCCESS ||
+            cuFuncGetAttribute(&patched, attr, dst) != CUDA_SUCCESS ||
+            (original != patched &&
+             (cuFuncSetAttribute(dst, attr, original) != CUDA_SUCCESS ||
+              cuFuncGetAttribute(&patched, attr, dst) != CUDA_SUCCESS || original != patched))) {
+            std::fprintf(stderr, "[aiket_inject] cannot reproduce function attribute %d; skipping swap\n", int(attr));
+            return false;
         }
+        if (i < cluster.size()) cluster[i] = static_cast<unsigned>(original);
     }
-    if (!copied_smem && shared_mem_bytes > 49152U) {
-        cuFuncSetAttribute(dst, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                           static_cast<int>(shared_mem_bytes));
-    }
+    return true;
 }
 
-bool rewrite_launch_arguments(CUfunction orig_func, ContextState* state, const PatchedImage& image, void** orig_kernel_params,
+bool rewrite_launch_arguments(CUfunction orig_func, LoadedFunction& loaded, CUdeviceptr trace_buf,
+                              const PatchedImage& image, void** orig_kernel_params,
                               void** orig_extra, void*** out_kernel_params, void*** out_extra);
 
-ContextState* ensure_patched_context(CUcontext ctx, CUfunction orig_func,
-                                     const std::string& exact_kernel_name, const std::string& source_digest,
-                                     unsigned int shared_mem_bytes,
-                                     uint32_t gx, uint32_t gy, uint32_t gz,
-                                     uint32_t bx, uint32_t by, uint32_t bz,
-                                     size_t& out_trace_bytes, void**& kernel_params, void**& extra,
-                                     bool is_direct_launch, const CUlaunchConfig* config = nullptr) {
-    ContextState& state = g_contexts[ctx];
+bool prepare_launch(ContextState& state, Launch& launch, TraceBuffer& buffer, CUfunction orig_func,
+                    const std::string& exact_kernel_name, const std::string& source_digest,
+                    void**& kernel_params, void**& extra, const CUlaunchConfig* config) {
     if (state.device_ordinal < 0) {
         CUdevice dev = 0;
-        if (cuCtxGetDevice(&dev) == CUDA_SUCCESS) {
-            state.device_ordinal = static_cast<int>(dev);
-            state.device_uuid = format_device_uuid(dev);
+        if (cuCtxGetDevice(&dev) != CUDA_SUCCESS) {
+            std::fprintf(stderr, "[aiket_inject] cannot resolve launch device\n");
+            return false;
         }
+        state.device_ordinal = static_cast<int>(dev);
+        state.device_uuid = format_device_uuid(dev);
     }
     const auto& image = g_patched_images.at(source_digest);
     auto& loaded = state.functions[source_digest];
     if (!loaded.function) {
-        if (!image_stride_matches(image, exact_kernel_name)) return nullptr;
+        if (!image_stride_matches(image, exact_kernel_name)) return false;
         if (cuModuleLoadData(&loaded.module, image.bytes.data()) != CUDA_SUCCESS) {
             std::fprintf(stderr, "[aiket_inject] cuModuleLoadData failed for %s\n", exact_kernel_name.c_str());
-            return nullptr;
+            return false;
         }
         if (cuModuleGetFunction(&loaded.function, loaded.module, exact_kernel_name.c_str()) != CUDA_SUCCESS) {
             std::fprintf(stderr, "[aiket_inject] cuModuleGetFunction failed for %s\n", exact_kernel_name.c_str());
             cuModuleUnload(loaded.module);
             loaded = {};
-            return nullptr;
+            return false;
         }
     }
-    state.patched_func = loaded.function;
-    copy_func_attributes(orig_func, state.patched_func, shared_mem_bytes);
-
-    std::array<unsigned int, 3> cluster{};
-    constexpr CUfunction_attribute axes[] = {
-        CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH, CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT,
-        CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH
-    };
-    for (size_t axis = 0; axis < cluster.size(); ++axis) {
-        int patched = 0;
-        if (cuFuncGetAttribute(&patched, axes[axis], state.patched_func) != CUDA_SUCCESS) {
-            std::fprintf(stderr, "[aiket_inject] cannot read patched cluster dimension %zu\n", axis);
-            return nullptr;
-        }
-        // CUPTI can supply a CUDART handle that the Driver attribute API cannot query.
-        // The patched module retains the original cubin's static cluster dimensions.
-        int original = 0;
-        const CUresult orig_st = cuFuncGetAttribute(&original, axes[axis], orig_func);
-        if (orig_st == CUDA_SUCCESS && original != patched &&
-            (cuFuncSetAttribute(state.patched_func, axes[axis], original) != CUDA_SUCCESS ||
-             cuFuncGetAttribute(&patched, axes[axis], state.patched_func) != CUDA_SUCCESS ||
-             original != patched)) {
-            std::fprintf(stderr, "[aiket_inject] required cluster dimension %zu differs: %d vs %d\n",
-                         axis, original, patched);
-            return nullptr;
-        } else {
-            cluster[axis] = static_cast<unsigned int>(patched);
-        }
+    launch.patched_func = loaded.function;
+    if (loaded.layout_owner != orig_func) {
+        loaded.orig_param_count.reset();
+        loaded.appended_param_offset.reset();
+        loaded.layout_owner = orig_func;
     }
+    auto& cluster = launch.cluster;
+    if (!copy_func_attributes(orig_func, loaded.function, cluster)) return false;
     for (unsigned int i = 0; config && i < config->numAttrs; ++i) {
         const auto& attr = config->attrs[i];
         if (attr.id == CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION) {
@@ -780,7 +818,7 @@ ContextState* ensure_patched_context(CUcontext ctx, CUfunction orig_func,
                 continue;
             } else if (cluster[0] && cluster != configured) {
                 std::fprintf(stderr, "[aiket_inject] launch and required function cluster dimensions disagree\n");
-                return nullptr;
+                return false;
             } else {
                 cluster = configured;
                 break;
@@ -789,56 +827,36 @@ ContextState* ensure_patched_context(CUcontext ctx, CUfunction orig_func,
             continue;
         }
     }
-    uint64_t threads_per_cta = static_cast<uint64_t>(bx) * by * bz;
-    uint64_t warps_per_cta = (threads_per_cta + 31ULL) / 32ULL;
-    uint64_t total_warps = static_cast<uint64_t>(gx) * gy * gz * warps_per_cta;
-    size_t needed = static_cast<size_t>(total_warps * image.slab_bytes);
-    if (needed == 0) {
-        return nullptr;
-    }
-    if (needed > state.trace_capacity) {
-        if (state.trace_buf != 0) {
-            cuMemFree(state.trace_buf);
-            state.trace_buf = 0;
-            state.trace_capacity = 0;
-            state.last_trace_bytes = 0;
-            state.dirty = false;
+    const auto& grid = launch.grid;
+    const auto& block = launch.block;
+    uint64_t threads = uint64_t(block[0]) * block[1] * block[2];
+    size_t needed = uint64_t(grid[0]) * grid[1] * grid[2] * ((threads + 31) / 32) * image.slab_bytes;
+    if (!needed) return false;
+    if (needed > buffer.capacity) {
+        if (buffer.address && cuMemFree(buffer.address) != CUDA_SUCCESS) {
+            std::fprintf(stderr, "[aiket_inject] failed to release old trace buffer\n");
+            return false;
         }
-        if (cuMemAlloc(&state.trace_buf, needed) != CUDA_SUCCESS) {
+        buffer = {};
+        if (cuMemAlloc(&buffer.address, needed) != CUDA_SUCCESS) {
             std::fprintf(stderr, "[aiket_inject] cuMemAlloc(%zu) failed\n", needed);
-            return nullptr;
+            return false;
         }
-        state.trace_capacity = needed;
+        buffer.capacity = needed;
     }
-    if (!rewrite_launch_arguments(orig_func, &state, image, kernel_params, extra, &kernel_params, &extra)) {
-        return nullptr;
-    } else if (is_direct_launch && cluster == std::array<unsigned int, 3>{}) {
-        state.cluster = {1, 1, 1};
-    } else {
-        state.cluster = cluster;
-    }
-    state.active_image = &image;
-    state.last_trace_bytes = needed;
-    state.grid[0] = gx;
-    state.grid[1] = gy;
-    state.grid[2] = gz;
-    state.block[0] = bx;
-    state.block[1] = by;
-    state.block[2] = bz;
-    state.launch_count += 1;
-    state.host_launch_mono_ns = monotonic_now_ns();
-    state.host_launch_real_ns = realtime_now_ns();
-    state.dirty = true;
-    out_trace_bytes = needed;
-    return &state;
+    launch.trace_buf = buffer.address;
+    launch.active_image = &image;
+    launch.last_trace_bytes = needed;
+    return rewrite_launch_arguments(orig_func, loaded, buffer.address, image, kernel_params, extra,
+                                    &kernel_params, &extra);
 }
 
-bool rewrite_launch_arguments(CUfunction orig_func, ContextState* state, const PatchedImage& image,
-                              void** orig_kernel_params, void** orig_extra,
+bool rewrite_launch_arguments(CUfunction orig_func, LoadedFunction& loaded, CUdeviceptr trace_buf,
+                              const PatchedImage& image, void** orig_kernel_params, void** orig_extra,
                               void*** out_kernel_params, void*** out_extra) {
-    size_t orig_n = count_func_params(orig_func, image);
+    size_t orig_n = count_func_params(orig_func, loaded, image);
     if (orig_kernel_params != nullptr) {
-        g_tl_buf_ptr = state->trace_buf;
+        g_tl_buf_ptr = trace_buf;
         g_tl_params.resize(orig_n + 1);
         for (size_t i = 0; i < orig_n; ++i) {
             g_tl_params[i] = orig_kernel_params[i];
@@ -880,24 +898,25 @@ bool rewrite_launch_arguments(CUfunction orig_func, ContextState* state, const P
             std::fprintf(stderr, "[aiket_inject] extra launch has non-zero size with null buffer pointer\n");
             return false;
         }
-        size_t appended_offset = 0;
-        size_t param_off = 0;
-        size_t param_sz = 0;
-        if (cuFuncGetParamInfo(state->patched_func, orig_n, &param_off, &param_sz) == CUDA_SUCCESS &&
-            param_sz == sizeof(CUdeviceptr)) {
-            appended_offset = param_off;
-        } else if (image.param_offset) {
-            appended_offset = *image.param_offset;
-        } else {
-            appended_offset = (orig_size + 7ULL) & ~7ULL;
+        if (!loaded.appended_param_offset) {
+            size_t param_off = 0;
+            size_t param_sz = 0;
+            if (cuFuncGetParamInfo(loaded.function, orig_n, &param_off, &param_sz) == CUDA_SUCCESS &&
+                param_sz == sizeof(CUdeviceptr)) {
+                loaded.appended_param_offset = param_off;
+            } else if (image.param_offset) {
+                loaded.appended_param_offset = *image.param_offset;
+            } else {
+                loaded.appended_param_offset = (orig_size + 7ULL) & ~7ULL;
+            }
         }
+        size_t appended_offset = *loaded.appended_param_offset;
         size_t new_size = std::max(orig_size, appended_offset + sizeof(CUdeviceptr));
         g_tl_extra_buf.assign(new_size, 0);
         if (orig_size > 0) {
             std::memcpy(g_tl_extra_buf.data(), orig_buf_ptr, orig_size);
         }
-        CUdeviceptr trace_ptr = state->trace_buf;
-        std::memcpy(g_tl_extra_buf.data() + appended_offset, &trace_ptr, sizeof(CUdeviceptr));
+        std::memcpy(g_tl_extra_buf.data() + appended_offset, &trace_buf, sizeof(CUdeviceptr));
         g_tl_extra_size = new_size;
 
         g_tl_extra_kv.assign(orig_extra, orig_extra + idx + 1);
@@ -908,7 +927,7 @@ bool rewrite_launch_arguments(CUfunction orig_func, ContextState* state, const P
         return true;
     }
     if (orig_n == 0) {
-        g_tl_buf_ptr = state->trace_buf;
+        g_tl_buf_ptr = trace_buf;
         g_tl_params.assign(1, &g_tl_buf_ptr);
         *out_kernel_params = g_tl_params.data();
         *out_extra = nullptr;
@@ -918,15 +937,13 @@ bool rewrite_launch_arguments(CUfunction orig_func, ContextState* state, const P
 }
 
 void flush_context_locked(ContextState& state) {
-    if (!state.dirty || state.trace_buf == 0 || state.last_trace_bytes == 0) {
-        return;
-    }
+    if (!state.dirty || state.submitting.count(state.last.trace_buf)) return;
+    const Launch& launch = state.last;
     uint64_t host_sync_mono_ns = monotonic_now_ns();
     uint64_t host_sync_real_ns = realtime_now_ns();
-    std::vector<uint8_t> host(state.last_trace_bytes);
-    g_in_internal_call = true;
-    CUresult st = cuMemcpyDtoH(host.data(), state.trace_buf, state.last_trace_bytes);
-    g_in_internal_call = false;
+    std::vector<uint8_t> host(launch.last_trace_bytes);
+    InternalCall internal;
+    CUresult st = cuMemcpyDtoH(host.data(), launch.trace_buf, launch.last_trace_bytes);
     if (st != CUDA_SUCCESS) {
         std::fprintf(stderr, "[aiket_inject] cuMemcpyDtoH failed (%d)\n", static_cast<int>(st));
         return;
@@ -937,23 +954,15 @@ void flush_context_locked(ContextState& state) {
     long pid_val = static_cast<long>(getpid());
     std::string host_name = current_hostname();
 
-    const auto& image = *state.active_image;
-    if (g_auto_splice && g_published_cache_base != image.cache_base) {
-        if ((!g_patched_meta_out.empty() && !copy_file_exact(image.cache_base + ".json", g_patched_meta_out)) ||
-            (!g_patched_cubin_out.empty() && !copy_file_exact(image.cache_base + ".cubin", g_patched_cubin_out))) {
-            std::fprintf(stderr, "[aiket_inject] failed to publish cached cubin/metadata for %s\n", resolved.c_str());
-            return;
-        }
-        g_published_cache_base = image.cache_base;
-    }
+    const auto& image = *launch.active_image;
     std::ostringstream meta_ss;
     meta_ss << "{\n"
             << "  \"kernel\": \"" << json_escape(resolved) << "\",\n"
-            << "  \"grid\": [" << state.grid[0] << ", " << state.grid[1] << ", " << state.grid[2] << "],\n"
-            << "  \"block\": [" << state.block[0] << ", " << state.block[1] << ", " << state.block[2] << "],\n"
+            << "  \"grid\": [" << launch.grid[0] << ", " << launch.grid[1] << ", " << launch.grid[2] << "],\n"
+            << "  \"block\": [" << launch.block[0] << ", " << launch.block[1] << ", " << launch.block[2] << "],\n"
             << "  \"slab_bytes\": " << image.slab_bytes << ",\n"
-            << "  \"trace_bytes\": " << state.last_trace_bytes << ",\n"
-            << "  \"launch_count\": " << state.launch_count << ",\n"
+            << "  \"trace_bytes\": " << launch.last_trace_bytes << ",\n"
+            << "  \"launch_count\": " << state.launch_generation << ",\n"
             << "  \"pid\": " << pid_val << ",\n"
             << "  \"device\": " << state.device_ordinal << ",\n"
             << "  \"device_uuid\": \"" << json_escape(state.device_uuid) << "\",\n"
@@ -963,52 +972,78 @@ void flush_context_locked(ContextState& state) {
     } else {
         meta_ss << "null";
     }
-    if (state.cluster[0] && state.cluster[1] && state.cluster[2]) {
-        meta_ss << ",\n  \"cluster\": [" << state.cluster[0] << ", " << state.cluster[1]
-                << ", " << state.cluster[2] << "]";
+    if (launch.cluster[0] && launch.cluster[1] && launch.cluster[2]) {
+        meta_ss << ",\n  \"cluster\": [" << launch.cluster[0] << ", " << launch.cluster[1]
+                << ", " << launch.cluster[2] << "]";
     } else {
         // No concrete cluster dimensions belong to this capture.
     }
     meta_ss << ",\n"
             << "  \"hostname\": \"" << json_escape(host_name) << "\",\n"
-            << "  \"host_launch_monotonic_ns\": " << state.host_launch_mono_ns << ",\n"
+            << "  \"host_launch_monotonic_ns\": " << launch.host_launch_mono_ns << ",\n"
             << "  \"host_sync_monotonic_ns\": " << host_sync_mono_ns << ",\n"
-            << "  \"host_launch_realtime_ns\": " << state.host_launch_real_ns << ",\n"
+            << "  \"host_launch_realtime_ns\": " << launch.host_launch_real_ns << ",\n"
             << "  \"host_sync_realtime_ns\": " << host_sync_real_ns << "\n"
             << "}\n";
     std::string meta_json = meta_ss.str();
 
+    std::vector<std::pair<std::string, std::string>> outputs;
     if (!g_trace_dir.empty()) {
         std::ostringstream tag;
-        tag << "r";
-        if (has_rank) {
-            tag << rank_val;
-        } else {
-            tag << "u";
-        }
-        tag << "_d" << state.device_ordinal << "_p" << pid_val;
-        std::string rank_trace = g_trace_dir + "/trace_" + tag.str() + ".bin";
-        std::string rank_meta = g_trace_dir + "/launch_" + tag.str() + ".json";
-        std::string rank_meta_tmp = rank_meta + ".tmp";
-        write_file_bytes(rank_trace, host.data(), host.size());
-        if (write_file_bytes(rank_meta_tmp,
-                             reinterpret_cast<const uint8_t*>(meta_json.data()),
-                             meta_json.size())) {
-            std::rename(rank_meta_tmp.c_str(), rank_meta.c_str());
+        tag << "r" << (has_rank ? std::to_string(rank_val) : "u")
+            << "_d" << state.device_ordinal << "_p" << pid_val;
+        outputs.emplace_back(g_trace_dir + "/trace_" + tag.str() + ".bin",
+                             g_trace_dir + "/launch_" + tag.str() + ".json");
+    }
+    if (!g_trace_out.empty()) outputs.emplace_back(g_trace_out, g_meta_out);
+    if (outputs.empty()) {
+        std::fprintf(stderr, "[aiket_inject] no trace destination configured\n");
+        return;
+    }
+    // Invalidate both rank and root pairs before the first staging write can fail.
+    for (const auto& [trace, metadata] : outputs) {
+        if (!metadata.empty() && unlink(metadata.c_str()) != 0 && errno != ENOENT) {
+            std::fprintf(stderr, "[aiket_inject] cannot invalidate metadata %s\n", metadata.c_str());
+            return;
         }
     }
-    if (!g_trace_out.empty()) {
-        write_file_bytes(g_trace_out, host.data(), host.size());
+    const std::string suffix = ".tmp." + std::to_string(pid_val);
+    for (const auto& [trace, metadata] : outputs) {
+        const std::string temp = trace + suffix;
+        if (!write_file_bytes(temp, host.data(), host.size()) || std::rename(temp.c_str(), trace.c_str()) != 0) {
+            std::remove(temp.c_str());
+            std::fprintf(stderr, "[aiket_inject] cannot publish trace %s\n", trace.c_str());
+            return;
+        }
     }
-    if (!g_meta_out.empty()) {
-        std::string tmp_meta = g_meta_out + ".tmp." + std::to_string(pid_val);
-        if (write_file_bytes(tmp_meta,
-                             reinterpret_cast<const uint8_t*>(meta_json.data()),
-                             meta_json.size())) {
-            std::rename(tmp_meta.c_str(), g_meta_out.c_str());
+    if (g_auto_splice && g_published_cache_base != image.cache_base) {
+        if ((!g_patched_cubin_out.empty() && !copy_file_exact(image.cache_base + ".cubin", g_patched_cubin_out)) ||
+            (!g_patched_meta_out.empty() && !copy_file_exact(image.cache_base + ".json", g_patched_meta_out))) {
+            std::fprintf(stderr, "[aiket_inject] failed to publish cached cubin/metadata for %s\n", resolved.c_str());
+            return;
+        }
+        g_published_cache_base = image.cache_base;
+    }
+    for (const auto& [trace, metadata] : outputs) {
+        if (metadata.empty()) continue;
+        const std::string temp = metadata + suffix;
+        if (!write_file_bytes(temp, reinterpret_cast<const uint8_t*>(meta_json.data()), meta_json.size()) ||
+            std::rename(temp.c_str(), metadata.c_str()) != 0) {
+            std::remove(temp.c_str());
+            std::fprintf(stderr, "[aiket_inject] cannot publish metadata %s\n", metadata.c_str());
+            return;
         }
     }
     state.dirty = false;
+}
+
+void invalidate_context_caches_locked(CUcontext ctx) {
+    auto ctx_it = g_contexts.find(ctx);
+    if (ctx_it != g_contexts.end()) {
+        for (auto& entry : ctx_it->second.functions) {
+            entry.second.layout_owner = nullptr;
+        }
+    }
 }
 
 template<typename Map, typename Value>
@@ -1042,6 +1077,7 @@ void forget_cubin(CUcontext ctx, ModuleIdentities& state, uint32_t id) {
     }
 #endif
     state.matches.clear();
+    invalidate_context_caches_locked(ctx);
 }
 
 constexpr CUpti_CallbackId load_callbacks[] = {
@@ -1185,6 +1221,7 @@ void record_resource(CUpti_CallbackId cbid, const CUpti_ResourceData& res) {
         std::lock_guard<std::mutex> lock(g_mutex);
         record_unload({res.context, std::nullopt, nullptr});
         g_identities.erase(res.context);
+        erase_value(primary_contexts, res.context);
         g_contexts.erase(res.context);
         return;
     }
@@ -1225,6 +1262,307 @@ void record_resource(CUpti_CallbackId cbid, const CUpti_ResourceData& res) {
     g_identities[res.context].cubins[mod.moduleId] = std::move(image);
 }
 
+bool can_record_stream(CUstream stream) {
+    CUstreamCaptureStatus status;
+    if (cuStreamIsCapturing(stream, &status) != CUDA_SUCCESS || status != CU_STREAM_CAPTURE_STATUS_NONE) {
+        std::fprintf(stderr, "[aiket_inject] cannot instrument a capturing or unqueryable stream\n");
+        return false;
+    }
+    return true;
+}
+
+bool begin_capture(const CUpti_CallbackData& cb, ContextState& state, Launch launch, CUgraphExec exec = nullptr) {
+    if (pending_launch || state.submitting.count(launch.trace_buf)) {
+        std::fprintf(stderr, "[aiket_inject] overlapping launch submission; skipping capture\n");
+        return false;
+    }
+    if (state.last.trace_buf == launch.trace_buf) state.dirty = false;
+    CUresult status = cuMemsetD8Async(launch.trace_buf, 0, launch.last_trace_bytes, launch.stream.first);
+    if (status != CUDA_SUCCESS) {
+        std::fprintf(stderr, "[aiket_inject] trace buffer zeroing failed (%d)\n", int(status));
+        return false;
+    }
+    launch.host_launch_mono_ns = monotonic_now_ns();
+    launch.host_launch_real_ns = realtime_now_ns();
+    state.submitting.insert(launch.trace_buf);
+    pending_launch = PendingLaunch{cb.context, cb.correlationId, launch, exec};
+    return true;
+}
+
+void finish_capture(bool success) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto pending = *pending_launch;
+    pending_launch.reset();
+    auto ctx = g_contexts.find(pending.context);
+    if (ctx == g_contexts.end()) return;
+    auto& state = ctx->second;
+    state.submitting.erase(pending.launch.trace_buf);
+    if (pending.exec) {
+        auto graph = state.graphs.find(pending.exec);
+        if (graph == state.graphs.end()) return;
+        InternalCall internal;
+        // Even a failed replay can leave its preceding clear queued on this stream.
+        if (cuEventRecord(graph->second.completion, pending.launch.stream.first) != CUDA_SUCCESS) {
+            std::fprintf(stderr, "[aiket_inject] cannot track graph completion; retaining buffer until teardown\n");
+            graph->second.defer_free = true;
+            return;
+        }
+    }
+    if (!success) return;
+    state.last = pending.launch;
+    ++state.launch_generation;
+    state.dirty = true;
+}
+
+void intercept_launch_entry(const CUpti_CallbackData& cb, CUfunction& function,
+                            std::array<unsigned, 3> grid, std::array<unsigned, 3> block,
+                            void**& params, void**& extra, StreamKey stream, const CUlaunchConfig* config = nullptr) {
+    std::unique_lock<std::mutex> lock(g_mutex);
+    std::string kernel, digest;
+    if (!is_target_function_locked(lock, cb.context, function, cb.symbolName, kernel, digest)) return;
+    InternalCall internal;
+    if (!can_record_stream(stream.first)) return;
+    if (g_source_recorder && (block[0] * block[1] * block[2]) % 32) {
+        std::fprintf(stderr, "[aiket_inject] source recording requires whole warps\n");
+        return;
+    }
+    auto& state = g_contexts[cb.context];
+    auto& buffers = state.stream_buffers[stream];
+    auto available = std::find_if(buffers.begin(), buffers.end(), [&](const TraceBuffer& buffer) {
+        return !state.submitting.count(buffer.address) && (!state.dirty || state.last.trace_buf != buffer.address);
+    });
+    if (available == buffers.end()) {
+        std::fprintf(stderr, "[aiket_inject] concurrent submissions to one stream; skipping swap\n");
+        return;
+    }
+    Launch launch;
+    launch.grid = grid;
+    launch.block = block;
+    launch.stream = stream;
+    void** rewritten = params;
+    void** packed = extra;
+    if (!prepare_launch(state, launch, *available, function, kernel, digest, rewritten, packed, config)) return;
+    if (launch.cluster == std::array<unsigned, 3>{}) launch.cluster = {1, 1, 1};
+    if (!begin_capture(cb, state, launch)) return;
+    function = launch.patched_func;
+    params = rewritten;
+    extra = packed;
+}
+
+// Patch only the executable. Templates, clones and other instantiations never
+// inherit the appended pointer, and direct-launch buffers cannot alias it.
+void instrument_graph(CUcontext ctx, CUgraph graph, CUgraphExec exec, unsigned long long flags) {
+    if (g_source_recorder) return;
+    size_t count = 0;
+    if (cuGraphGetNodes(graph, nullptr, &count) != CUDA_SUCCESS) {
+        std::fprintf(stderr, "[aiket_inject] cannot enumerate graph nodes\n");
+        return;
+    }
+    std::vector<CUgraphNode> nodes(count);
+    if (cuGraphGetNodes(graph, nodes.data(), &count) != CUDA_SUCCESS) {
+        std::fprintf(stderr, "[aiket_inject] cannot read graph nodes\n");
+        return;
+    }
+    std::unique_lock<std::mutex> lock(g_mutex);
+    CUgraphNode target = nullptr;
+    CUDA_KERNEL_NODE_PARAMS params{};
+    std::string kernel, digest;
+    for (CUgraphNode node : nodes) {
+        CUgraphNodeType type;
+        if (cuGraphNodeGetType(node, &type) != CUDA_SUCCESS || type == CU_GRAPH_NODE_TYPE_GRAPH) {
+            std::fprintf(stderr, "[aiket_inject] cannot track nested or unresolved graph nodes\n");
+            return;
+        }
+        if (type != CU_GRAPH_NODE_TYPE_KERNEL) continue;
+        CUDA_KERNEL_NODE_PARAMS candidate{};
+        if (cuGraphKernelNodeGetParams(node, &candidate) != CUDA_SUCCESS || !candidate.func) {
+            std::fprintf(stderr, "[aiket_inject] graph kernel requires a resolved CUfunction\n");
+            return;
+        }
+        std::string name, source;
+        if (!is_target_function_locked(lock, ctx, candidate.func, nullptr, name, source)) continue;
+        if (target || !ctx || (flags & CUDA_GRAPH_INSTANTIATE_FLAG_DEVICE_LAUNCH)) {
+            std::fprintf(stderr, "[aiket_inject] graph capture requires one target and a host launch context\n");
+            return;
+        }
+        target = node;
+        params = candidate;
+        kernel = name;
+        digest = source;
+    }
+    if (!target) return;
+    InternalCall internal;
+#ifdef CU_KERNEL_NODE_ATTRIBUTE_DEVICE_UPDATABLE_KERNEL_NODE
+    CUkernelNodeAttrValue value{};
+    if (cuGraphKernelNodeGetAttribute(target, CU_KERNEL_NODE_ATTRIBUTE_DEVICE_UPDATABLE_KERNEL_NODE,
+                                      &value) != CUDA_SUCCESS || value.deviceUpdatableKernelNode.deviceUpdatable) {
+        std::fprintf(stderr, "[aiket_inject] graph capture requires a verified fixed grid\n");
+        return;
+    }
+#endif
+    auto& state = g_contexts[ctx];
+    GraphCapture capture{};
+    capture.node = target;
+    capture.original = params;
+    auto& launch = capture.launch;
+    launch.grid = {params.gridDimX, params.gridDimY, params.gridDimZ};
+    launch.block = {params.blockDimX, params.blockDimY, params.blockDimZ};
+    TraceBuffer buffer;
+    bool prepared = prepare_launch(state, launch, buffer, params.func, kernel, digest,
+                                   params.kernelParams, params.extra, nullptr);
+    // The source graph owns the pointers returned by GetParams. Save the actual
+    // argument bytes now so a template edit cannot change the rollback launch.
+    if (prepared && capture.original.kernelParams) {
+        const size_t count = *state.functions.at(digest).orig_param_count;
+        for (size_t i = 0; i < count; ++i) {
+            size_t offset, size;
+            if (cuFuncGetParamInfo(params.func, i, &offset, &size) != CUDA_SUCCESS) {
+                prepared = false;
+                break;
+            }
+            capture.argument_offsets.push_back(offset);
+            capture.arguments.resize(offset + size);
+            std::memcpy(capture.arguments.data() + offset, capture.original.kernelParams[i], size);
+        }
+    } else if (prepared && capture.original.extra) {
+        // rewrite_launch_arguments already validated and copied the packed buffer.
+        void** extra = capture.original.extra;
+        while (*extra != CU_LAUNCH_PARAM_BUFFER_SIZE) extra += 2;
+        size_t size = *static_cast<const size_t*>(extra[1]);
+        capture.arguments.assign(g_tl_extra_buf.begin(), g_tl_extra_buf.begin() + size);
+    }
+    capture.original.kernelParams = nullptr;
+    capture.original.extra = nullptr;
+    params.func = launch.patched_func;
+    if (!prepared || cuEventCreate(&capture.completion, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS ||
+        cuGraphExecKernelNodeSetParams(exec, target, &params) != CUDA_SUCCESS) {
+        std::fprintf(stderr, "[aiket_inject] cannot instrument graph executable\n");
+        if (capture.completion && cuEventDestroy(capture.completion) != CUDA_SUCCESS)
+            std::fprintf(stderr, "[aiket_inject] cannot release graph event\n");
+        if (buffer.address && cuMemFree(buffer.address) != CUDA_SUCCESS)
+            std::fprintf(stderr, "[aiket_inject] cannot release unused graph buffer\n");
+        return;
+    }
+    state.graphs.emplace(exec, std::move(capture));
+}
+
+void launch_graph(const CUpti_CallbackData& cb, CUgraphExec& exec, StreamKey stream) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto context = g_contexts.find(cb.context);
+    if (context == g_contexts.end()) return;
+    auto& state = context->second;
+    auto graph = state.graphs.find(exec);
+    if (graph == state.graphs.end() || !graph->second.enabled) return;
+    InternalCall internal;
+    auto& capture = graph->second;
+    auto& launch = capture.launch;
+    if (!can_record_stream(stream.first)) {
+        // A captured replay can copy the pointer into another graph.
+        capture.defer_free = true;
+    }
+    // The external clear is not part of the executable's implicit replay order.
+    if (!capture.defer_free && copy_func_attributes(capture.original.func, launch.patched_func, launch.cluster) &&
+        (!launch.stream.first || launch.stream == stream ||
+         cuStreamWaitEvent(stream.first, capture.completion, 0) == CUDA_SUCCESS)) {
+        launch.stream = stream;
+        if (begin_capture(cb, state, launch, exec)) return;
+    }
+
+    auto original = capture.original;
+    size_t size = capture.arguments.size();
+    void* extra[] = {CU_LAUNCH_PARAM_BUFFER_POINTER, capture.arguments.data(),
+                     CU_LAUNCH_PARAM_BUFFER_SIZE, &size, CU_LAUNCH_PARAM_END};
+    std::vector<void*> params;
+    for (size_t offset : capture.argument_offsets) params.push_back(capture.arguments.data() + offset);
+    if (!params.empty()) original.kernelParams = params.data();
+    else if (size) original.extra = extra;
+    if (cuGraphExecKernelNodeSetParams(exec, capture.node, &original) == CUDA_SUCCESS) {
+        capture.enabled = false;
+        std::fprintf(stderr, "[aiket_inject] graph instrumentation disabled; original node reinstated\n");
+    } else {
+        // The application may already have removed the source node.
+        std::fprintf(stderr, "[aiket_inject] cannot reinstate original graph node; refusing replay\n");
+        exec = nullptr;
+    }
+}
+
+void retire_graph(CUgraphExec exec, bool destroyed, CUgraphNode changed = nullptr) {
+    std::unique_lock<std::mutex> lock(g_mutex);
+    for (auto& [ctx, state] : g_contexts) {
+        auto graph = state.graphs.find(exec);
+        if (graph == state.graphs.end()) continue;
+        if (changed && changed != graph->second.node) return;
+        if (!destroyed) {
+            // An update may leave the instrumented node in place without further events.
+            if (state.last.trace_buf == graph->second.launch.trace_buf) state.dirty = false;
+            graph->second.enabled = false;
+            graph->second.defer_free = true;
+            std::fprintf(stderr, "[aiket_inject] graph updated; capture disabled until re-instantiation\n");
+            return;
+        }
+        const CUcontext owner = ctx;
+        const auto buffer = graph->second.launch.trace_buf;
+        const auto event = graph->second.completion;
+        bool retain = graph->second.defer_free || state.submitting.count(buffer);
+        state.graphs.erase(graph);
+        lock.unlock();
+
+        InternalCall internal;
+        if (cuCtxPushCurrent(owner) != CUDA_SUCCESS) {
+            std::fprintf(stderr, "[aiket_inject] graph resources retained until context teardown\n");
+            return;
+        }
+        // Leave busy buffers and their events to CUDA context teardown.
+        const auto ready = retain ? CUDA_ERROR_NOT_READY : cuEventQuery(event);
+        if (ready == CUDA_SUCCESS) {
+            if (cuEventDestroy(event) != CUDA_SUCCESS)
+                std::fprintf(stderr, "[aiket_inject] failed to release graph event\n");
+            lock.lock();
+            auto context = g_contexts.find(owner);
+            if (context != g_contexts.end()) {
+                auto& current = context->second;
+                if (current.last.trace_buf == buffer) flush_context_locked(current);
+                retain = current.dirty && current.last.trace_buf == buffer;
+            } else {
+                retain = true;
+            }
+            lock.unlock();
+            if (!retain && cuMemFree(buffer) != CUDA_SUCCESS)
+                std::fprintf(stderr, "[aiket_inject] failed to free graph buffer\n");
+        } else if (ready != CUDA_ERROR_NOT_READY) {
+            std::fprintf(stderr, "[aiket_inject] graph event query failed (%d); retaining until teardown\n", int(ready));
+        }
+        CUcontext popped;
+        if (cuCtxPopCurrent(&popped) != CUDA_SUCCESS)
+            std::fprintf(stderr, "[aiket_inject] failed to pop graph context\n");
+        return;
+    }
+}
+
+void flush_before_destroy(CUcontext ctx, std::unique_lock<std::mutex>& lock) {
+    auto found = g_contexts.find(ctx);
+    if (found == g_contexts.end() || !found->second.dirty) return;
+    const auto generation = found->second.launch_generation;
+    lock.unlock();
+    InternalCall internal;
+    if (cuCtxPushCurrent(ctx) != CUDA_SUCCESS) {
+        std::fprintf(stderr, "[aiket_inject] cannot enter context for final flush\n");
+        return;
+    }
+    if (cuCtxSynchronize() == CUDA_SUCCESS) {
+        lock.lock();
+        found = g_contexts.find(ctx);
+        if (found != g_contexts.end() && found->second.launch_generation == generation)
+            flush_context_locked(found->second);
+        lock.unlock();
+    } else {
+        std::fprintf(stderr, "[aiket_inject] final context synchronization failed\n");
+    }
+    CUcontext popped;
+    if (cuCtxPopCurrent(&popped) != CUDA_SUCCESS)
+        std::fprintf(stderr, "[aiket_inject] failed to pop capture context\n");
+}
+
 void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
                              CUpti_CallbackId cbid, const void* cbdata_raw) {
     if (g_in_internal_call) {
@@ -1252,10 +1590,66 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
         record_load(cbid, *cb);
         return;
     }
-    if (cb->callbackSite == CUPTI_API_EXIT && cb->functionReturnValue &&
-        *static_cast<const CUresult*>(cb->functionReturnValue) == CUDA_SUCCESS) {
-        const void* args = cb->functionParams;
+    const bool exiting = cb->callbackSite == CUPTI_API_EXIT;
+    const bool success = exiting && cb->functionReturnValue &&
+                         *static_cast<const CUresult*>(cb->functionReturnValue) == CUDA_SUCCESS;
+    if (exiting && pending_launch && pending_launch->correlation == cb->correlationId) {
+        finish_capture(success);
+        return;
+    }
+    const void* args = cb->functionParams;
+    if (success) {
         switch (cbid) {
+            case CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxRetain: {
+                const auto& p = *static_cast<const cuDevicePrimaryCtxRetain_params*>(args);
+                std::lock_guard<std::mutex> lock(g_mutex);
+                primary_contexts[p.dev] = *p.pctx;
+                return;
+            }
+            case CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiate: {
+                const auto& p = *static_cast<const cuGraphInstantiate_params*>(args);
+                return instrument_graph(cb->context, p.hGraph, *p.phGraphExec, 0);
+            }
+            case CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiate_v2: {
+                const auto& p = *static_cast<const cuGraphInstantiate_v2_params*>(args);
+                return instrument_graph(cb->context, p.hGraph, *p.phGraphExec, 0);
+            }
+            case CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithFlags: {
+                const auto& p = *static_cast<const cuGraphInstantiateWithFlags_params*>(args);
+                return instrument_graph(cb->context, p.hGraph, *p.phGraphExec, p.flags);
+            }
+            case CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithParams: {
+                const auto& p = *static_cast<const cuGraphInstantiateWithParams_params*>(args);
+                return instrument_graph(cb->context, p.hGraph, *p.phGraphExec, p.instantiateParams->flags);
+            }
+            case CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithParams_ptsz: {
+                const auto& p = *static_cast<const cuGraphInstantiateWithParams_ptsz_params*>(args);
+                return instrument_graph(cb->context, p.hGraph, *p.phGraphExec, p.instantiateParams->flags);
+            }
+            case CUPTI_DRIVER_TRACE_CBID_cuGraphExecDestroy:
+                return retire_graph(static_cast<const cuGraphExecDestroy_params*>(args)->hGraphExec, true);
+            case CUPTI_DRIVER_TRACE_CBID_cuGraphExecUpdate:
+                return retire_graph(static_cast<const cuGraphExecUpdate_params*>(args)->hGraphExec, false);
+            case CUPTI_DRIVER_TRACE_CBID_cuGraphExecUpdate_v2:
+                return retire_graph(static_cast<const cuGraphExecUpdate_v2_params*>(args)->hGraphExec, false);
+            case CUPTI_DRIVER_TRACE_CBID_cuGraphExecKernelNodeSetParams: {
+                const auto& p = *static_cast<const cuGraphExecKernelNodeSetParams_params*>(args);
+                return retire_graph(p.hGraphExec, false, p.hNode);
+            }
+            case CUPTI_DRIVER_TRACE_CBID_cuGraphExecKernelNodeSetParams_v2: {
+                const auto& p = *static_cast<const cuGraphExecKernelNodeSetParams_v2_params*>(args);
+                return retire_graph(p.hGraphExec, false, p.hNode);
+            }
+#if CUDA_VERSION >= 12020
+            case CUPTI_DRIVER_TRACE_CBID_cuGraphExecNodeSetParams: {
+                const auto& p = *static_cast<const cuGraphExecNodeSetParams_params*>(args);
+                return retire_graph(p.hGraphExec, false, p.hNode);
+            }
+#endif
+            case CUPTI_DRIVER_TRACE_CBID_cuGraphNodeSetEnabled: {
+                const auto& p = *static_cast<const cuGraphNodeSetEnabled_params*>(args);
+                return retire_graph(p.hGraphExec, false, p.hNode);
+            }
             case CUPTI_DRIVER_TRACE_CBID_cuModuleUnload: {
                 CUmodule mod = static_cast<const cuModuleUnload_params*>(args)->hmod;
                 std::lock_guard<std::mutex> lock(g_mutex);
@@ -1265,6 +1659,7 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
                 if (image != state.modules.end()) forget_cubin(cb->context, state, image->second);
                 erase_value(state.function_modules, mod);
                 state.matches.clear();
+                invalidate_context_caches_locked(cb->context);
                 return;
             }
 #if CUDA_VERSION >= 12000
@@ -1279,6 +1674,7 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
                     if (image != state.libraries.end()) forget_cubin(entry.first, state, image->second);
                     erase_value(state.function_libraries, lib);
                     state.matches.clear();
+                    invalidate_context_caches_locked(entry.first);
                 }
                 return;
             }
@@ -1288,226 +1684,114 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
 
     if (g_materializing_owner) return;
 
-    if ((cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel ||
-         cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz) &&
-        cb->callbackSite == CUPTI_API_ENTER) {
-        auto* params = const_cast<cuLaunchKernel_params*>(
-            static_cast<const cuLaunchKernel_params*>(cb->functionParams));
-        std::string exact_kernel, source_digest;
-        if (params == nullptr || !is_target_function(cb->context, params->f, cb->symbolName, exact_kernel, source_digest)) {
-            return;
-        }
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_in_internal_call = true;
-        size_t trace_bytes = 0;
-        void** new_kp = params->kernelParams;
-        void** new_extra = params->extra;
-        ContextState* state = ensure_patched_context(
-            cb->context, params->f, exact_kernel, source_digest, params->sharedMemBytes,
-            params->gridDimX, params->gridDimY, params->gridDimZ,
-            params->blockDimX, params->blockDimY, params->blockDimZ,
-            trace_bytes, new_kp, new_extra, true);
-        if (state == nullptr) {
-            g_in_internal_call = false;
-            return;
-        } else {
-            cuMemsetD8Async(state->trace_buf, 0, trace_bytes, params->hStream);
-            params->f = state->patched_func;
-            params->kernelParams = new_kp;
-            params->extra = new_extra;
-        }
-        g_in_internal_call = false;
-        return;
-    }
-
-    if ((cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel ||
-         cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel_ptsz) &&
-        cb->callbackSite == CUPTI_API_ENTER) {
-        auto* params = const_cast<cuLaunchCooperativeKernel_params*>(
-            static_cast<const cuLaunchCooperativeKernel_params*>(cb->functionParams));
-        std::string exact_kernel, source_digest;
-        if (params == nullptr || !is_target_function(cb->context, params->f, cb->symbolName, exact_kernel, source_digest)) {
-            return;
-        }
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_in_internal_call = true;
-        size_t trace_bytes = 0;
-        void** new_kp = params->kernelParams;
-        void** new_extra = nullptr;
-        ContextState* state = ensure_patched_context(
-            cb->context, params->f, exact_kernel, source_digest, params->sharedMemBytes,
-            params->gridDimX, params->gridDimY, params->gridDimZ,
-            params->blockDimX, params->blockDimY, params->blockDimZ,
-            trace_bytes, new_kp, new_extra, true);
-        if (state == nullptr) {
-            g_in_internal_call = false;
-            return;
-        } else {
-            cuMemsetD8Async(state->trace_buf, 0, trace_bytes, params->hStream);
-            params->f = state->patched_func;
-            params->kernelParams = new_kp;
-        }
-        g_in_internal_call = false;
-        return;
-    }
-
-    if ((cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx ||
-         cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz) &&
-        cb->callbackSite == CUPTI_API_ENTER) {
-        auto* params = const_cast<cuLaunchKernelEx_params*>(
-            static_cast<const cuLaunchKernelEx_params*>(cb->functionParams));
-        std::string exact_kernel, source_digest;
-        if (params == nullptr || params->config == nullptr ||
-            !is_target_function(cb->context, params->f, cb->symbolName, exact_kernel, source_digest)) {
-            return;
-        }
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_in_internal_call = true;
-        size_t trace_bytes = 0;
-        const CUlaunchConfig* cfg = params->config;
-        void** new_kp = params->kernelParams;
-        void** new_extra = params->extra;
-        ContextState* state = ensure_patched_context(
-            cb->context, params->f, exact_kernel, source_digest, cfg->sharedMemBytes,
-            cfg->gridDimX, cfg->gridDimY, cfg->gridDimZ,
-            cfg->blockDimX, cfg->blockDimY, cfg->blockDimZ,
-            trace_bytes, new_kp, new_extra, true, cfg);
-        if (state == nullptr) {
-            g_in_internal_call = false;
-            return;
-        } else {
-            cuMemsetD8Async(state->trace_buf, 0, trace_bytes, cfg->hStream);
-            params->f = state->patched_func;
-            params->kernelParams = new_kp;
-            params->extra = new_extra;
-        }
-        g_in_internal_call = false;
-        return;
-    }
-
-    if (cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphAddKernelNode && cb->callbackSite == CUPTI_API_ENTER) {
-        auto* params = const_cast<cuGraphAddKernelNode_params*>(
-            static_cast<const cuGraphAddKernelNode_params*>(cb->functionParams));
-        std::string exact_kernel, source_digest;
-        if (params == nullptr || params->nodeParams == nullptr ||
-            !is_target_function(cb->context, params->nodeParams->func, cb->symbolName, exact_kernel, source_digest)) {
-            return;
-        }
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_in_internal_call = true;
-        const CUDA_KERNEL_NODE_PARAMS_v1* orig = params->nodeParams;
-        size_t trace_bytes = 0;
-        void** new_kp = orig->kernelParams;
-        void** new_extra = orig->extra;
-        ContextState* state = ensure_patched_context(
-            cb->context, orig->func, exact_kernel, source_digest, orig->sharedMemBytes,
-            orig->gridDimX, orig->gridDimY, orig->gridDimZ,
-            orig->blockDimX, orig->blockDimY, orig->blockDimZ,
-            trace_bytes, new_kp, new_extra, false);
-        if (state == nullptr) {
-            g_in_internal_call = false;
-            return;
-        } else {
-            cuMemsetD8(state->trace_buf, 0, trace_bytes);
-            g_tl_node_params_v1 = *orig;
-            g_tl_node_params_v1.func = state->patched_func;
-            g_tl_node_params_v1.kernelParams = new_kp;
-            g_tl_node_params_v1.extra = new_extra;
-            params->nodeParams = &g_tl_node_params_v1;
-        }
-        g_in_internal_call = false;
-        return;
-    }
-
-    if (cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphAddKernelNode_v2 && cb->callbackSite == CUPTI_API_ENTER) {
-        auto* params = const_cast<cuGraphAddKernelNode_v2_params*>(
-            static_cast<const cuGraphAddKernelNode_v2_params*>(cb->functionParams));
-        std::string exact_kernel, source_digest;
-        if (params == nullptr || params->nodeParams == nullptr ||
-            !is_target_function(cb->context, params->nodeParams->func, cb->symbolName, exact_kernel, source_digest)) {
-            return;
-        }
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_in_internal_call = true;
-        const CUDA_KERNEL_NODE_PARAMS_v2* orig = params->nodeParams;
-        size_t trace_bytes = 0;
-        void** new_kp = orig->kernelParams;
-        void** new_extra = orig->extra;
-        ContextState* state = ensure_patched_context(
-            cb->context, orig->func, exact_kernel, source_digest, orig->sharedMemBytes,
-            orig->gridDimX, orig->gridDimY, orig->gridDimZ,
-            orig->blockDimX, orig->blockDimY, orig->blockDimZ,
-            trace_bytes, new_kp, new_extra, false);
-        if (state == nullptr) {
-            g_in_internal_call = false;
-            return;
-        } else {
-            cuMemsetD8(state->trace_buf, 0, trace_bytes);
-            g_tl_node_params_v2 = *orig;
-            g_tl_node_params_v2.func = state->patched_func;
-            g_tl_node_params_v2.kernelParams = new_kp;
-            g_tl_node_params_v2.extra = new_extra;
-            params->nodeParams = &g_tl_node_params_v2;
-        }
-        g_in_internal_call = false;
-        return;
-    }
-
-    if ((cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch ||
-         cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz) &&
-        cb->callbackSite == CUPTI_API_ENTER) {
-        const auto* params = static_cast<const cuGraphLaunch_params*>(cb->functionParams);
-        std::lock_guard<std::mutex> lock(g_mutex);
-        auto it = g_contexts.find(cb->context);
-        if (it != g_contexts.end() && it->second.trace_buf != 0 && it->second.last_trace_bytes > 0) {
-            g_in_internal_call = true;
-            cuMemsetD8Async(it->second.trace_buf, 0, it->second.last_trace_bytes,
-                            params != nullptr ? params->hStream : nullptr);
-            g_in_internal_call = false;
-            // An executable graph can have different attributes from the last direct launch.
-            it->second.cluster = {};
-            it->second.dirty = true;
-            it->second.launch_count += 1;
-            it->second.host_launch_mono_ns = monotonic_now_ns();
-            it->second.host_launch_real_ns = realtime_now_ns();
-        }
-        return;
-    }
-
-    if ((cbid == CUPTI_DRIVER_TRACE_CBID_cuStreamSynchronize ||
-         cbid == CUPTI_DRIVER_TRACE_CBID_cuStreamSynchronize_ptsz ||
-         cbid == CUPTI_DRIVER_TRACE_CBID_cuCtxSynchronize ||
+    const bool context_sync = cbid == CUPTI_DRIVER_TRACE_CBID_cuCtxSynchronize
 #if CUDA_VERSION >= 13000
-         cbid == CUPTI_DRIVER_TRACE_CBID_cuCtxSynchronize_v2 ||
+                              || cbid == CUPTI_DRIVER_TRACE_CBID_cuCtxSynchronize_v2
 #endif
-         cbid == CUPTI_DRIVER_TRACE_CBID_cuEventSynchronize) &&
-        cb->callbackSite == CUPTI_API_EXIT) {
+                              ;
+    if (context_sync || cbid == CUPTI_DRIVER_TRACE_CBID_cuStreamSynchronize ||
+        cbid == CUPTI_DRIVER_TRACE_CBID_cuStreamSynchronize_ptsz ||
+        cbid == CUPTI_DRIVER_TRACE_CBID_cuEventSynchronize) {
         std::lock_guard<std::mutex> lock(g_mutex);
         auto it = g_contexts.find(cb->context);
-        if (it != g_contexts.end() && it->second.dirty) {
-            flush_context_locked(it->second);
+        if (!exiting) {
+            *cb->correlationData = it == g_contexts.end() ? 0 : it->second.launch_generation;
+            return;
         }
-        return;
-    }
-
-    if ((cbid == CUPTI_DRIVER_TRACE_CBID_cuCtxDestroy_v2 ||
-         cbid == CUPTI_DRIVER_TRACE_CBID_cuCtxDestroy ||
-         cbid == CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxRelease ||
-         cbid == CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxRelease_v2 ||
-         cbid == CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxReset ||
-         cbid == CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxReset_v2) &&
-        cb->callbackSite == CUPTI_API_ENTER) {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        for (auto& kv : g_contexts) {
-            if (kv.second.dirty) {
-                g_in_internal_call = true;
-                cuCtxSynchronize();
-                g_in_internal_call = false;
-                flush_context_locked(kv.second);
+        if (!success || it == g_contexts.end() || !it->second.dirty) return;
+        if (context_sync) {
+            if (it->second.launch_generation > *cb->correlationData) return;
+        } else {
+            const auto& stream = it->second.last.stream;
+            if (stream.first == CU_STREAM_PER_THREAD && stream.second != std::this_thread::get_id()) return;
+            InternalCall internal;
+            CUresult ready = cuStreamQuery(stream.first);
+            if (ready == CUDA_ERROR_NOT_READY) return;
+            if (ready != CUDA_SUCCESS) {
+                std::fprintf(stderr, "[aiket_inject] trace stream query failed (%d)\n", int(ready));
+                return;
             }
         }
+        flush_context_locked(it->second);
         return;
     }
+    if (exiting || !args) return;
+    switch (cbid) {
+        case CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel:
+        case CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz: {
+            auto& p = *const_cast<cuLaunchKernel_params*>(static_cast<const cuLaunchKernel_params*>(args));
+            return intercept_launch_entry(*cb, p.f, {p.gridDimX, p.gridDimY, p.gridDimZ},
+                {p.blockDimX, p.blockDimY, p.blockDimZ}, p.kernelParams, p.extra,
+                stream_key(p.hStream, cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz));
+        }
+        case CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel:
+        case CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel_ptsz: {
+            auto& p = *const_cast<cuLaunchCooperativeKernel_params*>(
+                static_cast<const cuLaunchCooperativeKernel_params*>(args));
+            void** extra = nullptr;
+            return intercept_launch_entry(*cb, p.f, {p.gridDimX, p.gridDimY, p.gridDimZ},
+                {p.blockDimX, p.blockDimY, p.blockDimZ}, p.kernelParams, extra,
+                stream_key(p.hStream, cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel_ptsz));
+        }
+        case CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx:
+        case CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz: {
+            auto& p = *const_cast<cuLaunchKernelEx_params*>(static_cast<const cuLaunchKernelEx_params*>(args));
+            if (!p.config) return;
+            const auto& cfg = *p.config;
+            return intercept_launch_entry(*cb, p.f, {cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ},
+                {cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ}, p.kernelParams, p.extra,
+                stream_key(cfg.hStream, cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz), p.config);
+        }
+        case CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch: {
+            auto& p = *const_cast<cuGraphLaunch_params*>(static_cast<const cuGraphLaunch_params*>(args));
+            return launch_graph(*cb, p.hGraph, stream_key(p.hStream, false));
+        }
+        case CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz: {
+            auto& p = *const_cast<cuGraphLaunch_ptsz_params*>(static_cast<const cuGraphLaunch_ptsz_params*>(args));
+            return launch_graph(*cb, p.hGraphExec, stream_key(p.hStream, true));
+        }
+    }
+    std::unique_lock<std::mutex> lock(g_mutex);
+    CUdevice device;
+    switch (cbid) {
+        case CUPTI_DRIVER_TRACE_CBID_cuCtxDestroy:
+            return flush_before_destroy(static_cast<const cuCtxDestroy_params*>(args)->ctx, lock);
+        case CUPTI_DRIVER_TRACE_CBID_cuCtxDestroy_v2:
+            return flush_before_destroy(static_cast<const cuCtxDestroy_v2_params*>(args)->ctx, lock);
+        case CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxRelease:
+            device = static_cast<const cuDevicePrimaryCtxRelease_params*>(args)->dev;
+            break;
+        case CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxRelease_v2:
+            device = static_cast<const cuDevicePrimaryCtxRelease_v2_params*>(args)->dev;
+            break;
+        case CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxReset:
+            device = static_cast<const cuDevicePrimaryCtxReset_params*>(args)->dev;
+            break;
+        case CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxReset_v2:
+            device = static_cast<const cuDevicePrimaryCtxReset_v2_params*>(args)->dev;
+            break;
+        default:
+            return;
+    }
+    auto primary = primary_contexts.find(device);
+    if (primary != primary_contexts.end()) return flush_before_destroy(primary->second, lock);
+
+    // The primary context may already have existed when CUPTI subscribed.
+    if (std::none_of(g_contexts.begin(), g_contexts.end(), [device](const auto& entry) {
+            return entry.second.dirty && entry.second.device_ordinal == device;
+        })) return;
+    InternalCall internal;
+    unsigned flags;
+    int active;
+    CUcontext target;
+    if (cuDevicePrimaryCtxGetState(device, &flags, &active) != CUDA_SUCCESS || !active ||
+        cuDevicePrimaryCtxRetain(&target, device) != CUDA_SUCCESS) {
+        std::fprintf(stderr, "[aiket_inject] cannot resolve primary context for device %d\n", device);
+        return;
+    }
+    flush_before_destroy(target, lock);
+    if (cuDevicePrimaryCtxRelease(device) != CUDA_SUCCESS)
+        std::fprintf(stderr, "[aiket_inject] failed to release temporary primary context reference\n");
 }
 
 }  // namespace
@@ -1519,6 +1803,8 @@ extern "C" int InitializeInjection(void) {
     if (initialized) return 1;
     const char* auto_splice = std::getenv("AIKET_AUTO_SPLICE");
     const bool auto_splice_enabled = auto_splice != nullptr && std::strcmp(auto_splice, "1") == 0;
+    const char* source_recorder = std::getenv("AIKET_SOURCE_RECORDER");
+    g_source_recorder = !auto_splice_enabled && source_recorder && std::strcmp(source_recorder, "1") == 0;
     size_t slab_bytes = 0;
     if (!auto_splice_enabled &&
         (!parse_strict_size_t(std::getenv("AIKET_SLAB_BYTES"), slab_bytes) || !aiket::valid_slab_bytes(slab_bytes))) {
@@ -1559,7 +1845,7 @@ extern "C" int InitializeInjection(void) {
     g_target_cubin_sha256 = digest ? digest : "";
     const char* kernel_digest = std::getenv("AIKET_TARGET_KERNEL_SHA256");
     g_target_kernel_sha256 = kernel_digest ? kernel_digest : "";
-    g_match_substr = (g_auto_splice || (g_target_cubin_sha256.empty() && g_target_kernel_sha256.empty())) &&
+    g_match_substr = !g_source_recorder && (g_auto_splice || (g_target_cubin_sha256.empty() && g_target_kernel_sha256.empty())) &&
                      match_substr && std::strcmp(match_substr, "1") == 0;
     g_trace_out = trace_out != nullptr ? trace_out : "";
     g_meta_out = meta_out != nullptr ? meta_out : "";
@@ -1588,10 +1874,20 @@ extern "C" int InitializeInjection(void) {
         PatchedImage image;
         image.slab_bytes = slab_bytes;
         if (orig_n_env != nullptr) {
-            image.param_count = static_cast<size_t>(std::strtoull(orig_n_env, nullptr, 10));
+            size_t parsed_n = 0;
+            if (!parse_strict_size_t(orig_n_env, parsed_n)) {
+                std::fprintf(stderr, "[aiket_inject] invalid AIKET_ORIG_PARAM_COUNT: %s\n", orig_n_env);
+                return 0;
+            }
+            image.param_count = parsed_n;
         }
         if (param_off_env != nullptr) {
-            image.param_offset = static_cast<size_t>(std::strtoull(param_off_env, nullptr, 10));
+            size_t parsed_off = 0;
+            if (!parse_strict_size_t(param_off_env, parsed_off)) {
+                std::fprintf(stderr, "[aiket_inject] invalid AIKET_APPENDED_PARAM_OFFSET: %s\n", param_off_env);
+                return 0;
+            }
+            image.param_offset = parsed_off;
         }
         if (!read_file_bytes(cubin, image.bytes)) {
             std::fprintf(stderr, "[aiket_inject] failed to read patched cubin: %s\n", cubin);
@@ -1641,17 +1937,17 @@ extern "C" int InitializeInjection(void) {
         return false;
     };
     if (!enable(CUPTI_CB_DOMAIN_RESOURCE, CUPTI_CBID_RESOURCE_CONTEXT_DESTROY_STARTING)) return 0;
+    for (auto id : {CUPTI_DRIVER_TRACE_CBID_cuModuleUnload,
+#if CUDA_VERSION >= 12000
+                    CUPTI_DRIVER_TRACE_CBID_cuLibraryUnload,
+#endif
+                   }) {
+        if (!enable(CUPTI_CB_DOMAIN_DRIVER_API, id)) return 0;
+    }
     if (identity_enabled) {
         if (!enable(CUPTI_CB_DOMAIN_RESOURCE, CUPTI_CBID_RESOURCE_MODULE_LOADED) ||
             !enable(CUPTI_CB_DOMAIN_RESOURCE, CUPTI_CBID_RESOURCE_MODULE_UNLOAD_STARTING)) return 0;
         for (auto id : load_callbacks) {
-            if (!enable(CUPTI_CB_DOMAIN_DRIVER_API, id)) return 0;
-        }
-        for (auto id : {CUPTI_DRIVER_TRACE_CBID_cuModuleUnload,
-#if CUDA_VERSION >= 12000
-                        CUPTI_DRIVER_TRACE_CBID_cuLibraryUnload,
-#endif
-                       }) {
             if (!enable(CUPTI_CB_DOMAIN_DRIVER_API, id)) return 0;
         }
     }
@@ -1662,8 +1958,21 @@ extern "C" int InitializeInjection(void) {
         CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel_ptsz,
         CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx,
         CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz,
-        CUPTI_DRIVER_TRACE_CBID_cuGraphAddKernelNode,
-        CUPTI_DRIVER_TRACE_CBID_cuGraphAddKernelNode_v2,
+        CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxRetain,
+        CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiate,
+        CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiate_v2,
+        CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithFlags,
+        CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithParams,
+        CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithParams_ptsz,
+        CUPTI_DRIVER_TRACE_CBID_cuGraphExecDestroy,
+        CUPTI_DRIVER_TRACE_CBID_cuGraphExecUpdate,
+        CUPTI_DRIVER_TRACE_CBID_cuGraphExecUpdate_v2,
+        CUPTI_DRIVER_TRACE_CBID_cuGraphExecKernelNodeSetParams,
+        CUPTI_DRIVER_TRACE_CBID_cuGraphExecKernelNodeSetParams_v2,
+#if CUDA_VERSION >= 12020
+        CUPTI_DRIVER_TRACE_CBID_cuGraphExecNodeSetParams,
+#endif
+        CUPTI_DRIVER_TRACE_CBID_cuGraphNodeSetEnabled,
         CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch,
         CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz,
         CUPTI_DRIVER_TRACE_CBID_cuStreamSynchronize,
@@ -1681,7 +1990,7 @@ extern "C" int InitializeInjection(void) {
         CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxReset_v2,
     };
     for (CUpti_CallbackId id : cbids) {
-        cuptiEnableCallback(1, g_subscriber, CUPTI_CB_DOMAIN_DRIVER_API, id);
+        if (!enable(CUPTI_CB_DOMAIN_DRIVER_API, id)) return 0;
     }
     initialized = true;
     return 1;

@@ -81,6 +81,16 @@ public:
         return names;
     }
 
+    bool source_stride_matches(size_t slab) const {
+        if (slab <= 48 || !valid_slab_bytes(slab)) return false;
+        // The source recorder embeds its slot count in device constant memory.
+        const std::string declaration = "AIKET_SOURCE_CAPACITY:" + std::to_string((slab - 48) / 8) + '\0';
+        for (const auto& section : sections) {
+            if (section.name == ".nv.constant3") return section.data.find(declaration) != Bytes::npos;
+        }
+        return false;
+    }
+
     std::optional<size_t> init_slab_bytes(const std::string& kernel) const {
         const unsigned abi = static_cast<uint8_t>(image[8]);
         if (abi != 7 && abi != 8) return std::nullopt;

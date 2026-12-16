@@ -1,5 +1,7 @@
 # AIKET 技术手册：从零读懂零侵入 GPU 内核级 Tracing（23 章完整教程）
 
+> 本章涉及的旧版兼容接口已归档至 `archive/official-iket-compat`。当前用法见[入门指南](../../GETTING_STARTED.md)。
+
 > 语言：**中文** | [English](README.md) | 快速命令参考：[GETTING_STARTED.md](../../GETTING_STARTED.md) | 架构 ISA 笔记：[docs/isa_notes/](../isa_notes/README.md)
 
 本手册面向两类读者：一类是日常编写 CUDA、CuTe 或 Triton 内核、希望看清每个 warp 内部阶段耗时与流水线气泡的 GPU 工程师；另一类是对 GPU 底层 SASS 机器码还不熟悉、但想一步步看懂「二进制无侵入插桩」究竟如何工作的开发者。
@@ -29,7 +31,7 @@
 | :--- | :--- | :--- |
 | [01 为什么需要内核内细粒度 Tracing](01-intro.zh.md) | 从 SM/CTA/Warp 讲起，`nsys`/`ncu` 的观测盲区、源码插桩为何扭曲内核，以及 AIKET 二进制拼接思路与 H100 FA3 实测对比 | [README.md](../../README.md)、[aiket_vs_iket_fa3_h100.png](../images/aiket_vs_iket_fa3_h100.png) |
 | [02 环境搭建与第一个 Trace](02-setup-and-first-trace.zh.md) | 安装、编译并运行内置 `mla_decode` 示例，认识 4 件套产物与 `aiket show` / `aiket export` / `aiket.load_trace` | [examples/mla_decode/](../../examples/mla_decode/README.md)、[aiket/__main__.py](../../aiket/__main__.py) |
-| [03 三种接入方式如何选](03-tracing-modes.zh.md) | 零改动行号（Option 1）、零编译侵入宏（Option 2）、兼容 `iket-cuda` 宏（Option 3）对比与选型清单 | [aiket_markers.cuh](../../aiket/include/aiket_markers.cuh)、[aiket_iket_compat.cuh](../../aiket/include/aiket_iket_compat.cuh) |
+| [03 三种接入方式如何选](03-tracing-modes.zh.md) | 零改动行号（Option 1）、零编译侵入宏（Option 2）、兼容 `iket-cuda` 宏（Option 3）对比与选型清单 | [aiket_markers.cuh](../../aiket/include/aiket_markers.cuh)、[aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh) |
 
 ### Part 2：前端——从 `.cubin` 与源码到精确 SASS PC（第 04–07 章）
 
@@ -38,7 +40,7 @@
 | [04 Cubin ELF 剖析、EIATTR 属性与内核参数追加](04-cubin-elf-and-params.zh.md) | 64-bit CUDA ELF 布局、ABI v7/v8 `e_flags`、`.nv.info` 与 `EIATTR` 四类属性、`append_u64_parameter()` 追加隐藏指针参数 | [aiket/elf.py](../../aiket/elf.py) |
 | [05 `-lineinfo` 解析、`@OCC` 多区域切分与静态落点预览](05-lineinfo-and-occ-regions.zh.md) | `nvdisasm --print-line-info-inline` 行号映射、`-O3` 循环展开拆出的 `@1/@2` 区域、`reordered`/`loop_mismatch` 告警与静态锚点权衡 | [aiket/lineinfo.py](../../aiket/lineinfo.py)、[aiket/lines.py](../../aiket/lines.py) |
 | [06 零编译侵入宏扫描与循环变量 Payload 自动推断](06-macro-scan-and-loop-payloads.zh.md) | `aiket_markers.cuh` 纯编译期零指令宏、沿循环回边逆向识别诱导变量与提前自增 `payload_addend = -1` 补偿 | [aiket_markers.cuh](../../aiket/include/aiket_markers.cuh)、[aiket/lines.py](../../aiket/lines.py) |
-| [07 双编译 `U <-> M` 哨兵匹配与操作码指纹对齐](07-sentinel-and-fingerprint-match.zh.md) | `aiket_iket_compat.cuh` `PMTRIG` 哨兵识别、前后上下文操作码指纹打分、贪心二分对齐与 `needs_review` 歧义拦截 | [aiket_iket_compat.cuh](../../aiket/include/aiket_iket_compat.cuh)、[aiket/match.py](../../aiket/match.py) |
+| [07 双编译 `U <-> M` 哨兵匹配与操作码指纹对齐](07-sentinel-and-fingerprint-match.zh.md) | `aiket_iket_compat.cuh` `PMTRIG` 哨兵识别、前后上下文操作码指纹打分、贪心二分对齐与 `needs_review` 歧义拦截 | [aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh)、[aiket/match.py](../../aiket/match.py) |
 
 ### Part 3：SASS 静态分析与物理安全证明（第 08–12 章）
 
@@ -57,15 +59,15 @@
 | [13 手搓 128-bit SM90 / SM120 SASS 机器码：`aiket/isa/emit.py` 编码器全解](13-encoding-128bit-sass.zh.md) | 128-bit 机器字三段布局、全部 19 个最小完备编码器与 `ArchSpec` 封装的 SM90/SM120 硬件编码和时序差异 | [aiket/isa/emit.py](../../aiket/isa/emit.py)、[aiket/isa/arch.py](../../aiket/isa/arch.py) |
 | [14 Standalone 零原子无外部运行时探针：`INIT`、`RECORD`、`SYNC`、冷 `EXIT` 与环形缓冲](14-standalone-probes-and-ring.zh.md) | Per-warp slab 内存布局、双持久 UR 对、`INIT`/`RECORD`/`SYNC`/冷 `EXIT` 去重、`stop` 线性前提与无分支 3 指令 `ring` 回绕 | [aiket/standalone.py](../../aiket/standalone.py)、[aiket/trace_format.py](../../aiket/trace_format.py) |
 | [15 二进制重定位全解析：`pc_map` / `branch_entry_map`、`BRA` / `BSSY`、`CALL.REL` 与 `BRX` 跳转表](15-binary-relocation-bra-call-brx.zh.md) | 双地址映射表、`BRA`/`BSSY`/`CALL.REL`+`MOV`+`RET.REL`/`BRX`+`.nv.constant2` 四类重定位与 ELF 躯壳收尾 | [aiket/isa/sm90.py](../../aiket/isa/sm90.py)、[aiket/standalone.py](../../aiket/standalone.py)、[aiket/elf.py](../../aiket/elf.py) |
-| [16 官方 IKET 兼容后端：`restore_original_compute()` 如何把 `U` 的计算流装回 `M` 的躯壳](16-official-iket-backend.zh.md) | `U + M -> A` 借壳还原、`UR` 缓存 vs `R` 簇地址搬运、观测态 `ELECT` 13 周期规则、`store_retirement_frontier()` 与元数据守恒 | [aiket/restore.py](../../aiket/restore.py)、[aiket/native.py](../../aiket/native.py)、[aiket/pipeline.py](../../aiket/pipeline.py) |
+| [16 官方 IKET 兼容后端：`restore_original_compute()` 如何把 `U` 的计算流装回 `M` 的躯壳](16-official-iket-backend.zh.md) | `U + M -> A` 借壳还原、`UR` 缓存 vs `R` 簇地址搬运、观测态 `ELECT` 13 周期规则、`store_retirement_frontier()` 与元数据守恒 | [aiket/restore.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py)、[aiket/native.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/native.py)、[aiket/pipeline.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/pipeline.py) |
 
 ### Part 5：运行期拦截、校准与可视化（第 17–20 章）
 
 | 章节 | 核心内容 | 对应源码 |
 | :--- | :--- | :--- |
 | [17 零代码入侵的秘密：CUPTI C++ 注入器、参数追加改写与内容哈希自动缓存](17-cupti-injection-and-cache.zh.md) | `CUDA_INJECTION64_PATH` 自编译、`EAGER` 模块捕获与 FNV-1a 自动拼接缓存、`kernelParams`/`extra` 双传参改写与多 Rank 落盘 | [aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp)、[aiket/profile.py](../../aiket/profile.py) |
-| [18 现代 AI 框架实战：Triton / DeepGEMM JIT、CUDA Graph 与 CuTe DSL 适配](18-jit-cuda-graph-and-cute.zh.md) | JIT 子串首锁、Standalone CUDA Graph 拦截与 `include/aiket/graph.hpp` 节点替换、`aiket/cute.py` Host-only MLIR 替换 | [aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp)、[graph.hpp](../../include/aiket/graph.hpp)、[aiket/cute.py](../../aiket/cute.py) |
-| [19 多 SM 时钟同步与 26-bit / 32-bit 计数器回绕还原：`AnchorCalibrator` 数学全解](19-sm-clock-calibration-and-wrap.zh.md) | `u32_delta`/`s32_delta` 与 26-bit 增量解卷、`AnchorCalibrator` 分段线性校准与 DVFS 跟踪、多卡 `align_trace_clocks()` 与 `straggler_ratio` | [aiket/calibration.py](../../aiket/calibration.py)、[aiket/clock_sync.py](../../aiket/clock_sync.py)、[aiket/decode.py](../../aiket/decode.py) |
+| [18 现代 AI 框架实战：Triton / DeepGEMM JIT、CUDA Graph 与 CuTe DSL 适配](18-jit-cuda-graph-and-cute.zh.md) | JIT 子串首锁、Standalone CUDA Graph 拦截与 `include/aiket/graph.hpp` 节点替换、`aiket/cute.py` Host-only MLIR 替换 | [aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp)、[graph.hpp](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/include/aiket/graph.hpp)、[aiket/cute.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/cute.py) |
+| [19 多 SM 时钟同步与 26-bit / 32-bit 计数器回绕还原：`AnchorCalibrator` 数学全解](19-sm-clock-calibration-and-wrap.zh.md) | `u32_delta`/`s32_delta` 与 26-bit 增量解卷、`AnchorCalibrator` 分段线性校准与 DVFS 跟踪、多卡 `align_trace_clocks()` 与 `straggler_ratio` | [aiket/calibration.py](../../aiket/calibration.py)、[aiket/decode.py](../../aiket/decode.py) |
 | [20 紧凑二进制存储、零依赖 Protobuf `.pftrace` 渲染与多卡合并](20-compact-binary-pftrace-and-merge.zh.md) | `StandaloneScan` 两遍扫描与 `ring` 环绕展开、18 行纯 Python Perfetto Protobuf 编码器、交叉区间 LIFO 分道与 `show`/`export`/`merge` | [aiket/decode.py](../../aiket/decode.py)、[aiket/pftrace.py](../../aiket/pftrace.py)、[aiket/show.py](../../aiket/show.py) |
 
 ### Part 6：架构扩展、实战读图与 Agent 闭环（第 21–23 章）

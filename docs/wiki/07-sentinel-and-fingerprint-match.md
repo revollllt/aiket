@@ -1,10 +1,12 @@
 # 07 Dual-Build `pmevent.mask` Sentinels and `U <-> M` Context Fingerprint Matching
 
+> Compatibility examples in this chapter refer to `archive/official-iket-compat`. See [Getting Started](../../GETTING_STARTED.md) for current commands.
+
 > Language: **English** | [中文](07-sentinel-and-fingerprint-match.zh.md) | [Handbook Home](README.md)
 >
 > **Chapter Goal**: Understand when single-build `-lineinfo` inference reaches its limit, master the minimal dual-build recipe (`U.cubin` + `M.cubin`) and `pmevent.mask` sentinel mechanism (including which payloads can and cannot be recovered), work through `match.py`'s four-stage deterministic scoring formula by hand, run a three-round CPU lab demonstrating register-renaming votes, silent payload loss on magic mismatch, and `needs_review=True` on duplicated copies, and inspect the standard `sites.json` contract passed from Part 2 to the Part 3 splicer.
 >
-> **Source**: [aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh), [aiket/include/aiket_iket_compat.cuh](../../aiket/include/aiket_iket_compat.cuh), [aiket/match.py](../../aiket/match.py)
+> **Source**: [aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh), [aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh), [aiket/match.py](../../aiket/match.py)
 
 ---
 
@@ -30,7 +32,7 @@ At the same time, establish one essential **payload-recovery boundary** up front
 
 ## 7.2 Minimal Dual-Build Recipe and `pmevent.mask` Sentinel Mechanics
 
-Note that Chapter 06's named macros (`AIKET_START/END`) always expand to `do {} while (0)` and **cannot** be turned into sentinels by setting `-DAIKET_ENABLE=1`. To use the dual-build sentinel path, source code must use explicit site IDs (`1..63`) via `AIKET_DECLARE_*` + `AIKET_RANGE_*`/`AIKET_MARK*` (see [aiket_markers.cuh](../../aiket/include/aiket_markers.cuh#L20-L59)) or the `iket-cuda` compatibility macros ([aiket_iket_compat.cuh](../../aiket/include/aiket_iket_compat.cuh#L45-L99), where ID `63` is reserved by default for `IKET_RANGE_POP()`'s LIFO stack):
+Note that Chapter 06's named macros (`AIKET_START/END`) always expand to `do {} while (0)` and **cannot** be turned into sentinels by setting `-DAIKET_ENABLE=1`. To use the dual-build sentinel path, source code must use explicit site IDs (`1..63`) via `AIKET_DECLARE_*` + `AIKET_RANGE_*`/`AIKET_MARK*` (see [aiket_markers.cuh](../../aiket/include/aiket_markers.cuh#L20-L59)) or the `iket-cuda` compatibility macros ([aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh#L45-L99), where ID `63` is reserved by default for `IKET_RANGE_POP()`'s LIFO stack):
 
 ```cpp
 #include "aiket_markers.cuh"
@@ -110,7 +112,7 @@ Only when Pass 1 finds **zero** lightweight `PMTRIG 0x101..0x13f` sentinels does
 
 ## 7.3 Four-Stage Deterministic Fingerprint Matching (With a Full Hand Calculation at `U@0x30`)
 
-Adding sentinels to `M` often causes the compiler to renumber registers (`R7` in `M` becomes `R14` in `U`), rename branch labels, and perturb local scheduling. `match_sites_between_cubins()` ([aiket/match.py](../../aiket/match.py#L551-L731)) sees through these perturbations in four stages:
+Adding sentinels to `M` often causes the compiler to renumber registers (`R7` in `M` becomes `R14` in `U`), rename branch labels, and perturb local scheduling. `match_sites_between_cubins()` ([aiket/match.py](../../aiket/match.py#L455-L632)) sees through these perturbations in four stages:
 
 ### Stage 1: Operand Normalization (`_normalize_operands`)
 
@@ -160,7 +162,7 @@ Whenever `best_sim >= 0.65`, it casts `weight = max(1, round(best_sim * 10))` vo
 
 ## 7.4 What Triggers Review (and Which Silent Boundary Still Needs Human Verification)
 
-`match_sites_between_cubins()` ([aiket/match.py](../../aiket/match.py#L632-L664)) sets `needs_review = True` whenever any of the following holds:
+`match_sites_between_cubins()` ([aiket/match.py](../../aiket/match.py#L532-L564)) sets `needs_review = True` whenever any of the following holds:
 
 | Trigger Condition | Default Threshold | Meaning |
 | :--- | :---: | :--- |
@@ -168,7 +170,7 @@ Whenever `best_sim >= 0.65`, it casts `weight = max(1, round(best_sim * 10))` vo
 | **`margin < 0.05`** | `margin_threshold = 0.05` | Top two candidates score too close together (e.g., symmetric unrolled copies where the bounded proximity prior cannot separate them cleanly) |
 | **`payload_base_reg_m` present but voting failed** | `u_payload_reg is None` | `M` extracted a payload register, but neighborhood voting found no matching GPR in `U` |
 
-**Note the Python API vs. CLI split**: `match_sites_between_cubins()` and the standalone command `aiket match` only emit `sites.json` annotated with `needs_review` and `top_candidates` (top 3); the gate that actually prints the warning and exits before splicing lives in **`aiket trace --marked`** (see [aiket/__main__.py](../../aiket/__main__.py#L418-L435)). Passing `--dry-run` also runs Chapter 05's `audit_site_ranges()` static SASS opcode audit over the matched pairs and prints the placement preview (see [aiket/match.py](../../aiket/match.py#L753-L754)). After an engineer or Agent inspects/edits `sites.json`, pass it directly with `--sites sites.json`, or override the gate with `--allow-review`.
+**Note the Python API vs. CLI split**: `match_sites_between_cubins()` and the standalone command `aiket match` only emit `sites.json` annotated with `needs_review` and `top_candidates` (top 3); the gate that actually prints the warning and exits before splicing lives in **`aiket trace --marked`** (see [aiket/__main__.py](../../aiket/__main__.py#L510-L524)). Passing `--dry-run` also runs Chapter 05's `audit_site_ranges()` static SASS opcode audit over the matched pairs and prints the placement preview (see [aiket/match.py](../../aiket/match.py#L653-L654)). After an engineer or Agent inspects/edits `sites.json`, pass it directly with `--sites sites.json`, or override the gate with `--allow-review`.
 
 > **A silent boundary you must know (magic mismatch drops payload)**:
 > `detect_markers_in_m()` accepts any in-range `PMTRIG 0x101..0x13f` as a site; **it populates `payload_base_reg_m` only when `PMTRIG` is predicated and an `ISETP` matching the exact magic `0x5a1e7000 | id` appears within 15 instructions before it**. If a compiler rewrite or manual typo breaks the magic constant (e.g., `0x5a1e7002` instead of `0x5a1e7001`), `payload_base_reg_m` stays `None`—the site still matches its PC with a high score and `needs_review=False`, yet **`payload_register` silently becomes `None`**! When reviewing `sites.json`, always check the expected site count, phases, and that every payload-bearing site actually has a non-null `payload_register`.
@@ -267,7 +269,7 @@ Round 3 (wrong magic) : PC=0x0030 payload=None conf=0.8648 margin=0.1517 review=
 
 ## 7.6 Unified Intermediate Contract `sites.json`: Where Every Frontend and Agent Refinement Converges
 
-`sites.json` is the **unified intermediate contract** for AIKET's entire frontend layer—whether produced by Chapter 05's `--range`, Chapter 06's zero-intrusion macros (`--source`), this chapter's dual-build `--marked` / `aiket match`, or an engineer / Coding Agent refining PCs from `nvdisasm`, every path converges on the same splice input JSON containing top-level `kernel` and `sites` (with frontend-specific optional metadata such as `source_resolution` or `matching`; see [aiket/lines.py](../../aiket/lines.py#L320), [aiket/match.py](../../aiket/match.py#L703), and [aiket/pipeline.py](../../aiket/pipeline.py#L202-L215)):
+`sites.json` is the **unified intermediate contract** for AIKET's entire frontend layer—whether produced by Chapter 05's `--range`, Chapter 06's zero-intrusion macros (`--source`), this chapter's dual-build `--marked` / `aiket match`, or an engineer / Coding Agent refining PCs from `nvdisasm`, every path converges on the same splice input JSON containing top-level `kernel` and `sites` (with frontend-specific optional metadata such as `source_resolution` or `matching`; see [aiket/lines.py](../../aiket/lines.py#L320), [aiket/match.py](../../aiket/match.py#L600-L620), and [aiket/standalone.py](../../aiket/standalone.py)):
 
 ```json
 {
@@ -286,7 +288,7 @@ Round 3 (wrong magic) : PC=0x0030 payload=None conf=0.8648 margin=0.1517 review=
 This contract defines a clean split between deterministic tooling and agentic judgment:
 - **One-shot deterministic generation for routine kernels**: standard CUDA, CUTLASS, and Triton kernels generate `sites.json` directly via `--source`, `--marked`, or `--range` without manual disassembly reading;
 - **On-demand Agent refinement for extreme kernels**: only when extreme template unrolling, heavy cross-line code motion, or multi-branch convergence in large third-party kernels triggers `--dry-run` warnings (`reordered`, `loop_mismatch`, `needs_review`, async-without-wait) or post-capture anomalies (`Unmatched > 0` or measured cycles below hardware throughput floors) does an engineer or Coding Agent read `nvdisasm` to refine `sites.json`;
-- **Identical downstream engine**: passing a refined plan (preserving top-level exact `kernel` and per-site `original_pc`/`meaning`) via `aiket trace --cubin U.cubin --sites sites.json --dry-run` runs the exact same `audit_site_ranges()` static SASS audit (see [aiket/__main__.py](../../aiket/__main__.py#L438-L442)) and feeds the identical SASS splicer, CUPTI injector, and trace decoder downstream.
+- **Identical downstream engine**: passing a refined plan (preserving top-level exact `kernel` and per-site `original_pc`/`meaning`) via `aiket trace --cubin U.cubin --sites sites.json --dry-run` runs the exact same `audit_site_ranges()` static SASS audit (see [aiket/__main__.py](../../aiket/__main__.py#L527-L531)) and feeds the identical SASS splicer, CUPTI injector, and trace decoder downstream.
 
 Two schema details: first, when a site has no register payload, both `payload_register` and `payload_ur` are `null` (pure literals populate only `payload_addend`); second, when downstream `standalone.py` encounters full register saturation at `original_pc` and nudges the probe within its local ±3-instruction window, the splice report records both the user-requested `requested_pc` and the final placed `original_pc` (see [aiket/standalone.py](../../aiket/standalone.py#L1084-L1088)).
 

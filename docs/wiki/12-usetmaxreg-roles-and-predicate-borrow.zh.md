@@ -25,7 +25,7 @@
 
 ## 12.2 路径敏感配额状态机：`register_budgets()` 如何跟紧 `TRY_ALLOC` 重试环？
 
-看一段 Hopper 内核里 `setmaxnreg.inc` 编译出的真实 SASS 协议（见 [aiket/roles.py](../../aiket/roles.py#L121-L236) 注释）：
+看一段 Hopper 内核里 `setmaxnreg.inc` 编译出的真实 SASS 协议（见 [aiket/roles.py](../../aiket/roles.py#L36) 注释）：
 
 ```text
   ┌──► 0x10: USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 232    # 尝试扩容到 232；成功则 UP0=True，失败则 UP0=False
@@ -36,16 +36,16 @@
 
 如果只做普通「不带条件事实」的数据流合并，分析器走到 `0x30` 时会认为「失败路径（`cap = 168`）也有可能掉到 `0x40`」，于是算出 `guaranteed_caps[0x40] = min(168, 232) = 168`——完全丢失了扩容事实！
 
-`register_budgets()`（[aiket/roles.py](../../aiket/roles.py#L172-L236)）的解法非常漂亮：**在有限状态 `(cap, original_cap, facts)` 中同时携带当前配额与存活的布尔谓词事实 `facts`**：
+`register_budgets()`（[aiket/roles.py](../../aiket/roles.py#L81)）的解法非常漂亮：**在有限状态 `(cap, facts)` 中同时携带当前配额与存活的布尔谓词事实 `facts`**：
 
 1. **在 `USETMAXREG.TRY_ALLOC.CTAPOOL UPk, requested` 处分裂成两个关联状态**：
-   - 失败分支：`(cap, original_cap, retained | {UPk: False})`（配额维持原值 `cap`，且记住 `UPk == False`）；
-   - 成功分支：`(requested, original_requested, retained | {UPk: True})`（配额升为 `requested`，且记住 `UPk == True`）；
+   - 失败分支：`(cap, retained | {UPk: False})`（配额维持原值 `cap`，且记住 `UPk == False`）；
+   - 成功分支：`(requested, retained | {UPk: True})`（配额升为 `requested`，且记住 `UPk == True`）；
    - 同时做健全性校验：`requested` 必须在 `24..256` 之间且是 `8` 的倍数，并且不能低于当前可达 `cap`（`DEALLOC` 则不能高于当前可达 `cap`）。
 2. **跟踪 `PLOP3.LUT` 谓词复制**：精确识别 `PLOP3.LUT Pd, PT, PT, PT, [!]UPk, 0x80, 0`（`0x80` 对应三输入真值表 `A & B & C`，因为 `A=B=PT`，实质就是 `Pd = [!]UPk`），把 `UPk` 的真假值传播给 `P0`！
 3. **在条件分支 `BRA` / `BRA.U` 处按已知事实精确剪枝**：
-   - 当状态 `(168, ..., {P0: False})` 走到 `0x30: @!P0 BRA 0x10` 时，`guard_value = not False = True`，**只能走跳转边回 `0x10`**，绝不会漏进 `0x40`；
-   - 当状态 `(232, ..., {P0: True})` 走到 `0x30: @!P0 BRA 0x10` 时，`guard_value = not True = False`，**只能走顺序边进 `0x40`**！
+   - 当状态 `(168, {P0: False})` 走到 `0x30: @!P0 BRA 0x10` 时，`guard_value = not False = True`，**只能走跳转边回 `0x10`**，绝不会漏进 `0x40`；
+   - 当状态 `(232, {P0: True})` 走到 `0x30: @!P0 BRA 0x10` 时，`guard_value = not True = False`，**只能走顺序边进 `0x40`**！
 4. **任何改写谓词的指令都会清掉对应旧事实**（`retained = {p: v for p, v in facts if p not in instruction.writes}`），未知定义只损失精度、绝不伪造成功分配；最后对每个可达 PC 取 `guaranteed_caps[pc] = min(possible_caps[pc])`。注意整个配额模型建立在一个前提之上：**原内核自身的 launch 配置与 warpgroup `setmaxnreg` 协议是合法的**（分析器验证配额边界与单调性，但不替用户验证 CTA 级总寄存器池是否死锁），在此前提下 `guaranteed_caps[pc]` 给出任意到达路径都满足的下界。
 
 ---
@@ -56,17 +56,13 @@
 
 **不行！** 在已观测的 SM90 / SM120 实卡生产内核镜像（如 H20 静态 `240`、H100 动态 `160` 配额，以及 SM120 RTX 6000D 的 `238` 和 `255` 内核）上，AIKET 采用了一条基于实证的保守后端规则：**保留名义配额上限的末尾 2 个寄存器编号不作借用**（例如 `guaranteed_cap = 240` 时可用前缀为 `R0..R237`，`255` 时为 `R0..R252`），避免触及后端或硬件保留尾槽引发异常。
 
-因此 [aiket/standalone.py](../../aiket/standalone.py#L76) 与 `_usable_gpr_cap()` 和 [aiket/roles.py](../../aiket/roles.py#L115-L118) 严格执行保守上限：
+拼接器用 [`_usable_gpr_cap()`](../../aiket/standalone.py#L186-L188) 限制可借用的寄存器编号。
 
 ```python
 SM90_RESERVED_TAIL_GPRS = 2
 cap = max(0, min(guaranteed_cap - SM90_RESERVED_TAIL_GPRS, 255))
 # 允许分配的 scratch GPR 严格落在 range(0, cap) 内（例如 guaranteed_cap=168 -> R0..R165）
 ```
-
-> 顺带提一下 `roles.py` 里的另外两个辅助接口（主要服务于第 16 章的官方 IKET 后端与原生生命表模式）：
-> - `warp_lifetime_accesses(rows, role_facts)`：由调用方显式提供经源码证明的 `RoleFacts`（`block_threads` + 每个 warp 在已知角色分派分支上的目标选择），绝不自动瞎猜角色，只在此前提下计算每个 PC 上可能到达的 warp 集合及其生命周期访问集；
-> - `apply_quota_edits(rows, edits)`：在明确用户请求时直接修改 8-bit `USETMAXREG` 立即数字段（opcode `0x9c8`，bits `32..39`，范围 `24..248` 且为 8 的倍数），仅做确定性改写而不做配额搜索。
 
 ---
 

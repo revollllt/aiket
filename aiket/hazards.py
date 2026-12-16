@@ -11,7 +11,7 @@ register budgets and qualified fixed-latency boundary padding.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass
 import re
 
@@ -32,7 +32,11 @@ class TensorHolds:
     committed: frozenset[str] = frozenset()
 
 
-def pending_tensor_holds(instructions: Sequence[Instruction]) -> dict[int, TensorHolds]:
+def pending_tensor_holds(
+    instructions: Sequence[Instruction],
+    *,
+    successors: Mapping[int, Set[int]] | None = None,
+) -> dict[int, TensorHolds]:
     """Propagate native SM90 WGMMA lifetimes over reachable control flow.
 
     The decoder supplies full operand tuples. A trailing gsb0 commits the
@@ -40,9 +44,9 @@ def pending_tensor_holds(instructions: Sequence[Instruction]) -> dict[int, Tenso
     predicated commits/waits also retain their skipped-path state. This is a
     conservative full-completion model, not an age model for partial waits.
     """
-    successors = control_flow(instructions)
+    cfg = control_flow(instructions) if successors is None else successors
     by_pc = {instruction.pc: instruction for instruction in instructions}
-    pending = {pc: TensorHolds() for pc in successors}
+    pending = {pc: TensorHolds() for pc in cfg}
     queue = deque([instructions[0].pc])
     queued = {instructions[0].pc}
     visited: set[int] = set()
@@ -72,7 +76,7 @@ def pending_tensor_holds(instructions: Sequence[Instruction]) -> dict[int, Tenso
         else:
             pass
         visited.add(pc)
-        for target in successors[pc]:
+        for target in cfg[pc]:
             merged = TensorHolds(pending[target].open | open_operands,
                                  pending[target].committed | committed)
             if target not in visited or merged != pending[target]:
@@ -87,7 +91,11 @@ def pending_tensor_holds(instructions: Sequence[Instruction]) -> dict[int, Tenso
     return pending
 
 
-def tensor_fence_uses(instructions: Sequence[Instruction]) -> dict[int, frozenset[str]]:
+def tensor_fence_uses(
+    instructions: Sequence[Instruction],
+    *,
+    successors: Mapping[int, Set[int]] | None = None,
+) -> dict[int, frozenset[str]]:
     """GPRs a future MMA accesses before an original unguarded register fence.
 
     An initializing MMA still writes its accumulator tuple. Ordinary liveness
@@ -96,13 +104,13 @@ def tensor_fence_uses(instructions: Sequence[Instruction]) -> dict[int, frozense
     by excluding these tuples instead. Partial and complete tensor waits do
     not establish this ordering; guarded fences retain the skipped path.
     """
-    successors = control_flow(instructions)
+    cfg = control_flow(instructions) if successors is None else successors
     future = {instruction.pc: frozenset() for instruction in instructions}
     changed = True
     while changed:
         changed = False
         for instruction in reversed(instructions):
-            incoming = frozenset().union(*(future[pc] for pc in successors[instruction.pc]))
+            incoming = frozenset().union(*(future[pc] for pc in cfg[instruction.pc]))
             if instruction.predicate in DISABLED_GUARDS:
                 pass
             elif instruction.opcode == 'WARPGROUP.ARRIVE' and instruction.predicate is None:
@@ -117,7 +125,11 @@ def tensor_fence_uses(instructions: Sequence[Instruction]) -> dict[int, frozense
     return future
 
 
-def pending_register_holds(instructions: Sequence[Instruction]) -> dict[int, ScoreboardHolds]:
+def pending_register_holds(
+    instructions: Sequence[Instruction],
+    *,
+    successors: Mapping[int, Set[int]] | None = None,
+) -> dict[int, ScoreboardHolds]:
     """Return may-pending register reads/writes immediately before each PC.
 
     Joins union paths, including loop backedges. Only unguarded control-field
@@ -177,4 +189,4 @@ def pending_register_holds(instructions: Sequence[Instruction]) -> dict[int, Sco
             raise ValueError('Tensor operands in ordinary scoreboard slots need separate qualification')
         else:
             continue
-    return scoreboard_holds(instructions)
+    return scoreboard_holds(instructions, successors=successors)

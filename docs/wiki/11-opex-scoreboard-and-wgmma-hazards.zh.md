@@ -54,7 +54,7 @@ bit:   125..122   121..116     115..113       112..110        109       108..105
 
 ## 11.3 冒险模型 1：Scoreboard 6 组记分牌屏障（`pending_register_holds`）
 
-看懂了 OPEX 里的 `read_barrier`、`write_barrier` 和 `wait_mask`，[aiket/flow.py](../../aiket/flow.py#L187-L234) 的 `scoreboard_holds()` 与 [aiket/hazards.py](../../aiket/hazards.py#L115-L176) 的 `pending_register_holds()` 逻辑就非常直观了：它是一个**前向可达数据流分析**，在每个 PC 上维护 `ScoreboardHolds(reads, writes)`，每一项都是二元组 `(sb_slot, register_name)`：
+看懂了 OPEX 里的 `read_barrier`、`write_barrier` 和 `wait_mask`，[aiket/flow.py](../../aiket/flow.py#L167-L213) 的 `scoreboard_holds()` 与 [aiket/hazards.py](../../aiket/hazards.py#L115-L176) 的 `pending_register_holds()` 逻辑就非常直观了：它是一个**前向可达数据流分析**，在每个 PC 上维护 `ScoreboardHolds(reads, writes)`，每一项都是二元组 `(sb_slot, register_name)`：
 
 ```python
 control = Control.from_word(instruction.word)

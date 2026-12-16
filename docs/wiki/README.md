@@ -1,5 +1,7 @@
 # AIKET Technical Handbook: Zero-Overhead In-Kernel GPU Tracing from First Principles (23 Chapters)
 
+> Compatibility examples in this chapter refer to `archive/official-iket-compat`. See [Getting Started](../../GETTING_STARTED.md) for current commands.
+
 > Language: **English** | [中文](README.zh.md) | Quick CLI Reference: [GETTING_STARTED.md](../../GETTING_STARTED.md) | Architecture ISA Notes: [docs/isa_notes/](../isa_notes/README.md)
 
 This handbook serves two audiences: GPU engineers writing CUDA, CuTe, or Triton kernels who want to see per-warp phase latencies and pipeline bubbles without perturbing production schedules; and systems developers who want a ground-up, textbook-style tour of how zero-extra-GPR SASS binary splicing works under the hood.
@@ -29,7 +31,7 @@ Organized into **6 Parts, 23 Chapters, plus a Glossary**, every chapter builds i
 | :--- | :--- | :--- |
 | [01 Why In-Kernel Tracing Matters](01-intro.md) | SM/CTA/Warp fundamentals, `nsys`/`ncu` blind spots, why source macros distort `-O3` schedules, and H100 FA3 benchmarks | [README.md](../../README.md), [aiket_vs_iket_fa3_h100.png](../images/aiket_vs_iket_fa3_h100.png) |
 | [02 Setup & Your First Trace](02-setup-and-first-trace.md) | Installing AIKET, running `examples/mla_decode`, reading the 4 default artifacts, and using `show` / `export` / `load_trace` | [examples/mla_decode/](../../examples/mla_decode/README.md), [aiket/__main__.py](../../aiket/__main__.py) |
-| [03 Choosing Among Tracing Modes](03-tracing-modes.md) | Comparing Option 1 (`-lineinfo`), Option 2 (`aiket_markers.cuh`), and Option 3 (`iket-cuda` compat) across CUDA/CUTLASS/Triton/CuTe | [aiket_markers.cuh](../../aiket/include/aiket_markers.cuh), [aiket_iket_compat.cuh](../../aiket/include/aiket_iket_compat.cuh) |
+| [03 Choosing Among Tracing Modes](03-tracing-modes.md) | Comparing Option 1 (`-lineinfo`), Option 2 (`aiket_markers.cuh`), and Option 3 (`iket-cuda` compat) across CUDA/CUTLASS/Triton/CuTe | [aiket_markers.cuh](../../aiket/include/aiket_markers.cuh), [aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh) |
 
 ### Part 2: Frontend — From `.cubin` & Source to Exact SASS PCs (Chapters 04–07)
 
@@ -38,7 +40,7 @@ Organized into **6 Parts, 23 Chapters, plus a Glossary**, every chapter builds i
 | [04 Cubin ELF Anatomy, EIATTR Attributes & Parameter Appending](04-cubin-elf-and-params.md) | 64-bit CUDA ELF layout, ABI v7/v8 `e_flags`, `.nv.info` & 4 `EIATTR` classes, and `append_u64_parameter()` | [aiket/elf.py](../../aiket/elf.py) |
 | [05 `-lineinfo` Parsing, `@OCC` Regions & Static Anchor Previews](05-lineinfo-and-occ-regions.md) | `nvdisasm --print-line-info-inline`, unrolled `@1/@2` occurrences, `reordered`/`loop_mismatch` warnings & static-anchor tradeoffs | [aiket/lineinfo.py](../../aiket/lineinfo.py), [aiket/lines.py](../../aiket/lines.py) |
 | [06 Zero-Compilation-Intrusion Macro Scanning & Loop Payload Inference](06-macro-scan-and-loop-payloads.md) | Compile-time-invisible `aiket_markers.cuh` macros, backedge induction-variable recovery & early-increment `payload_addend = -1` | [aiket_markers.cuh](../../aiket/include/aiket_markers.cuh), [aiket/lines.py](../../aiket/lines.py) |
-| [07 Dual-Build `U <-> M` Sentinel Matching & Opcode Fingerprints](07-sentinel-and-fingerprint-match.md) | `aiket_iket_compat.cuh` `PMTRIG` sentinels, surrounding opcode-window fingerprints, greedy bipartite matching & `needs_review` | [aiket_iket_compat.cuh](../../aiket/include/aiket_iket_compat.cuh), [aiket/match.py](../../aiket/match.py) |
+| [07 Dual-Build `U <-> M` Sentinel Matching & Opcode Fingerprints](07-sentinel-and-fingerprint-match.md) | `aiket_iket_compat.cuh` `PMTRIG` sentinels, surrounding opcode-window fingerprints, greedy bipartite matching & `needs_review` | [aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh), [aiket/match.py](../../aiket/match.py) |
 
 ### Part 3: SASS Static Analysis & Physical Safety Proofs (Chapters 08–12)
 
@@ -57,15 +59,15 @@ Organized into **6 Parts, 23 Chapters, plus a Glossary**, every chapter builds i
 | [13 Hand-Encoding 128-Bit SM90 / SM120 SASS: Inside `emit.py`](13-encoding-128bit-sass.md) | Three-part 128-bit instruction layout, all 19 minimal probe encoders & `ArchSpec` SM90 vs SM120 encoding/timing deltas | [aiket/isa/emit.py](../../aiket/isa/emit.py), [aiket/isa/arch.py](../../aiket/isa/arch.py) |
 | [14 Standalone Zero-Atomic Probes: `INIT`, `RECORD`, `SYNC`, Cold `EXIT` & Ring Buffers](14-standalone-probes-and-ring.md) | Per-warp slab layout, persistent UR pairs, `INIT`/`RECORD`/`SYNC`/deduped cold `EXIT`, linear `stop` rules & branchless 3-insn `ring` | [aiket/standalone.py](../../aiket/standalone.py), [aiket/trace_format.py](../../aiket/trace_format.py) |
 | [15 Binary Relocation: `pc_map` / `branch_entry_map`, `BRA` / `BSSY`, `CALL.REL` & `BRX`](15-binary-relocation-bra-call-brx.md) | Dual PC maps, `BRA`/`BSSY`/`CALL.REL`+`MOV`+`RET.REL`/`BRX`+`.nv.constant2` relocations & ELF metadata finalization | [aiket/isa/sm90.py](../../aiket/isa/sm90.py), [aiket/standalone.py](../../aiket/standalone.py), [aiket/elf.py](../../aiket/elf.py) |
-| [16 Official IKET Compatibility Backend (`restore_original_compute`)](16-official-iket-backend.md) | Restoring `U` compute into `M`'s shell (`U + M -> A`), `UR`/`R` placeholder addresses, age-13 `ELECT`, retirement frontiers & metadata check | [aiket/restore.py](../../aiket/restore.py), [aiket/native.py](../../aiket/native.py), [aiket/pipeline.py](../../aiket/pipeline.py) |
+| [16 Official IKET Compatibility Backend (`restore_original_compute`)](16-official-iket-backend.md) | Restoring `U` compute into `M`'s shell (`U + M -> A`), `UR`/`R` placeholder addresses, age-13 `ELECT`, retirement frontiers & metadata check | [aiket/restore.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py), [aiket/native.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/native.py), [aiket/pipeline.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/pipeline.py) |
 
 ### Part 5: Runtime Injection, Calibration & Visualization (Chapters 17–20)
 
 | Chapter | Highlights | Source |
 | :--- | :--- | :--- |
 | [17 Zero-Code-Change CUPTI Injection, Argument Rewriting & Auto-Splice Cache](17-cupti-injection-and-cache.md) | `CUDA_INJECTION64_PATH`, `EAGER` capture & FNV-1a cache, `kernelParams`/`extra` rewriting & multi-rank flushing | [aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp), [aiket/profile.py](../../aiket/profile.py) |
-| [18 Modern AI Stacks: Triton / DeepGEMM JIT, CUDA Graphs & CuTe DSL](18-jit-cuda-graph-and-cute.md) | JIT substring lock, Standalone Graph hooks vs `include/aiket/graph.hpp` replacement, and `aiket/cute.py` host-only MLIR rebind | [aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp), [graph.hpp](../../include/aiket/graph.hpp), [aiket/cute.py](../../aiket/cute.py) |
-| [19 Multi-SM Clock Calibration & 26-/32-Bit Counter Unwrapping](19-sm-clock-calibration-and-wrap.md) | `u32_delta`/`s32_delta` & 26-bit unwrapping, piecewise-linear `AnchorCalibrator`, DVFS tracking & multi-GPU `align_trace_clocks()` | [aiket/calibration.py](../../aiket/calibration.py), [aiket/clock_sync.py](../../aiket/clock_sync.py), [aiket/decode.py](../../aiket/decode.py) |
+| [18 Modern AI Stacks: Triton / DeepGEMM JIT, CUDA Graphs & CuTe DSL](18-jit-cuda-graph-and-cute.md) | JIT substring lock, Standalone Graph hooks vs `include/aiket/graph.hpp` replacement, and `aiket/cute.py` host-only MLIR rebind | [aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp), [graph.hpp](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/include/aiket/graph.hpp), [aiket/cute.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/cute.py) |
+| [19 Multi-SM Clock Calibration & 26-/32-Bit Counter Unwrapping](19-sm-clock-calibration-and-wrap.md) | `u32_delta`/`s32_delta` & 26-bit unwrapping, piecewise-linear `AnchorCalibrator`, DVFS tracking & multi-GPU `align_trace_clocks()` | [aiket/calibration.py](../../aiket/calibration.py), [aiket/decode.py](../../aiket/decode.py) |
 | [20 Compact Binary Storage, Zero-Dependency `.pftrace` & Multi-GPU Merge](20-compact-binary-pftrace-and-merge.md) | Two-pass `StandaloneScan` & `ring` unrolling, 18-line stdlib Perfetto protobuf writer, LIFO lane splitting & `show`/`export`/`merge` | [aiket/decode.py](../../aiket/decode.py), [aiket/pftrace.py](../../aiket/pftrace.py), [aiket/show.py](../../aiket/show.py) |
 
 ### Part 6: Architectures, Production Traces & Agent Loops (Chapters 21–23)

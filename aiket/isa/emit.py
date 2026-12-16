@@ -265,8 +265,8 @@ def encode_sel_save_pred(r_dst: int, pred_src: int, control: Control) -> int:
     return control.apply((hi << 64) | lo)
 
 
-def encode_isetp_restore_pred(pred_dst: int, r_src: int, control: Control) -> int:
-    """Encode `ISETP.NE.AND Pd, PT, Rsrc, RZ, PT` (restores Pd from Rsrc != 0)."""
+def encode_isetp_pred_from_gpr(pred_dst: int, r_src: int, control: Control) -> int:
+    """Encode `ISETP.NE.AND Pd, PT, Rsrc, RZ, PT` (sets Pd from Rsrc != 0)."""
     check_pred(pred_dst)
     check_gpr(r_src)
     lo = (255 << 32) | (r_src << 24) | 0x720C

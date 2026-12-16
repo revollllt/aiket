@@ -21,7 +21,7 @@ NVIDIA CUDA 驱动内建了一个官方扩展入口：只要进程启动时环�
 
 ## 17.2 双运行模式：预拼接 vs 运行期自动拼接（`AIKET_AUTO_SPLICE=1`）
 
-`InitializeInjection()`（[aiket_inject.cpp:1478](../../aiket/runtime/aiket_inject.cpp#L1478)）支持两种模式：
+`InitializeInjection()`（[aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp)）支持两种模式：
 
 | 维度 | 预拼接模式（`aiket profile`） | 运行期自动拼接模式（`aiket trace` 无 `--cubin`；注：CLI 要求 `--marked` 搭配 `--cubin`） |
 | :--- | :--- | :--- |
@@ -32,53 +32,33 @@ NVIDIA CUDA 驱动内建了一个官方扩展入口：只要进程启动时环�
 
 注意自动拼接模式里的三个关键工程细节与边界：
 1. **模块加载方式**：两种模式均继承 `CUDA_MODULE_LOADING`，未设置时使用 CUDA 默认值。在 CUDA 13.1 上，CUDART 直接启动内核时，`LAZY` 允许注入器在查询函数时确认模块归属。显式使用 `EAGER` 时，模块可能在主上下文初始化期间加载，此时无法确定其归属。如果遇到 `unresolved owning cubin`，可用 `CUDA_MODULE_LOADING=LAZY` 重试。
-2. **缓存失效边界**：Python 在写 `splice_config.json` 前会把显式输入文件（`sources`、`sites`、`marked`）的 **SHA-256 摘要**写进 `input_digests` 并以 `sort_keys=True` 确定性序列化，C++ 将其并入 `h2`。但注意：**磁盘缓存键目前不包含拼接器代码版本号**，多卡汇总仍假定各 rank 共享同一内核镜像与布局，升级 AIKET 代码后建议清理 `~/.cache/aiket/spliced/`；
-3. **如何防递归注入地回调 Python 拼接器？**（[aiket_inject.cpp:398](../../aiket/runtime/aiket_inject.cpp#L398)）
+2. **缓存失效边界**。缓存键包含 `sm90-stop-clamp-v9`、精确符号和序列化的拼接配置。显式输入文件的内容摘要写入 `input_digests`，版本前缀隔离采用旧载荷解析规则的缓存。
+3. **如何防递归注入地回调 Python 拼接器？**（[aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp)）
    缓存未命中时，C++ `fork()` 出子进程，在 `execvp(python, "-m", "aiket", "_runtime_splice", ...)` **之前立刻调用 `unsetenv("CUDA_INJECTION64_PATH")`**，避免子进程误加载注入库；拼接产物分别通过带 PID 后缀的 `.tmp.<pid>` 文件与 `std::rename()` 写入缓存目录。
 
 ---
 
 ## 17.3 拦截全家族启动 API 与两套参数约定的透明改写
 
-Standalone 拼接器在 `.cubin` 里给目标内核末尾追加了 1 个 `uint64_t trace_buf` 参数（第 04 章），所以注入器必须在每次启动目标内核的 **`CUPTI_API_ENTER`** 阶段做四件事：
+直接启动时，注入器在 `CUPTI_API_ENTER` 核对符号和镜像归属，刷新原函数的动态共享内存上限、carveout、簇维度、非便携簇许可和调度偏好。参数布局可以复用。无法复制所需属性时放弃替换。
 
-```text
-用户调用 cuLaunchKernel / cuLaunchKernelEx / cuLaunchCooperativeKernel / cuGraphAddKernelNode[_v2]
-  │
-  ▼ [CUPTI_API_ENTER 回调]
-  1. is_target_function()（内部独立持 g_mutex）：确认符号及其所属镜像后锁定目标；旧版仅按符号匹配时，每次启动都核对符号名
-  2. 获取 g_mutex 并置 thread_local g_in_internal_call = true，进入 ensure_patched_context():
-       - 在每个 CUcontext 内按源镜像加载 patched_func，调用 copy_func_attributes() 尽力复制 4 项属性：
-         * CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES（防止 >48KB 动态共享内存启动失败）
-         * CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT
-         * CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED
-         * CU_FUNC_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE
-       - 计算 needed = total_warps * g_slab_bytes，按需 cuMemAlloc / 复用该 context 的 state.trace_buf
-       - 记录宿主单调时间（优先 CLOCK_MONOTONIC_RAW，不可用回退 CLOCK_MONOTONIC）与 CLOCK_REALTIME
-  3. rewrite_launch_arguments(): 在 thread_local 缓冲里把 trace_buf 追加到参数列表末尾
-  4. 发起 cuMemsetD8Async(trace_buf, 0, trace_bytes, hStream) 清零（建图阶段用同步 cuMemsetD8），
-     然后就地改写 params->f / params->kernelParams / params->extra
-  │
-  ▼ 驱动直接发射 patched_func（无需任何 trampoline 包装核）
-```
+注入器按流分配缓冲，线程默认流额外区分宿主线程。驱动返回成功后才发布这次启动的时间和几何信息。图实例单独持有缓冲，详见[第 18 章](18-jit-cuda-graph-and-cute.zh.md)。
 
-看看 `rewrite_launch_arguments()`（[aiket_inject.cpp:799](../../aiket/runtime/aiket_inject.cpp#L799)）如何同时兼容 CUDA 的**两种底层传参约定**（`kernelParams` 优先；其中 `cuLaunchCooperativeKernel` 只走指针数组路径）：
+看看 `rewrite_launch_arguments()`（[aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp)）如何同时兼容 CUDA 的**两种底层传参约定**（`kernelParams` 优先；其中 `cuLaunchCooperativeKernel` 只走指针数组路径）：
 1. **标准指针数组 `kernelParams`（`void**`，大多数 CUDA Runtime / PyTorch / CUTLASS 使用）**：
-   把原 `orig_n` 个参数指针拷入 `thread_local std::vector<void*> g_tl_params`，把 `g_tl_buf_ptr = state->trace_buf` 的地址塞到 `g_tl_params[orig_n]`，直接令 `params->kernelParams = g_tl_params.data()`；
+   把原 `orig_n` 个参数指针拷入 `thread_local std::vector<void*> g_tl_params`，把 `g_tl_buf_ptr = trace_buf` 的地址塞到 `g_tl_params[orig_n]`，直接令 `params->kernelParams = g_tl_params.data()`；
 2. **打包字节缓冲 `extra`（`CU_LAUNCH_PARAM_BUFFER_POINTER` + `CU_LAUNCH_PARAM_BUFFER_SIZE`，常见于部分 Driver API / JIT 框架）**：
    扫描 `orig_extra` 键值对找到原缓冲指针与字节长度 `orig_size`；仅当 `cuFuncGetParamInfo(patched_func, orig_n, ...)` 成功且返回大小等于 `sizeof(CUdeviceptr)` 时采用其偏移，否则用元数据 `AIKET_APPENDED_PARAM_OFFSET`，最后才用 8 字节对齐 `(orig_size + 7) & ~7` 推算 `appended_offset`；拷贝原缓冲进 `g_tl_extra_buf`（扩大到 `max(orig_size, appended_offset + 8)` 并零填充对齐间隙），在 `+appended_offset` 处写入 `trace_buf`，再写回 `g_tl_extra_kv`。
 
-> 为什么用 **`thread_local` 变量**（`g_tl_params`、`g_tl_extra_buf` 等）？因为 CUPTI `CUPTI_API_ENTER` 回调返回后，CUDA Driver 会立刻在当前线程读取 `params->kernelParams` / `params->extra`；`thread_local` 保护宿主侧参数暂存不被并发发射线程互相覆写（注意 GPU 侧 `trace_buf` 仍按 `CUcontext` 共享）。而 `g_in_internal_call` 同样是 `thread_local`，用于在注入器内部调用 CUDA Driver API 时让本工具的嵌套回调提前返回（但仍须遵循 CUPTI 回调内调用 CUDA API 的一般约束）。
+> 为什么用 **`thread_local` 变量**（`g_tl_params`、`g_tl_extra_buf` 等）？因为 CUPTI `CUPTI_API_ENTER` 回调返回后，CUDA Driver 会立刻在当前线程读取 `params->kernelParams` / `params->extra`；`thread_local` 保护宿主侧参数暂存不被并发发射线程互相覆写。而 `g_in_internal_call` 同样是 `thread_local`，用于在注入器内部调用 CUDA Driver API 时让本工具的嵌套回调提前返回（但仍须遵循 CUPTI 回调内调用 CUDA API 的一般约束）。
 
 ---
 
 ## 17.4 自动回传与多 Rank 落盘（`flush_context_locked`）
 
-内核发射后，注入器订阅了两类同步与销毁事件来触发 `flush_context_locked()`（[aiket_inject.cpp:883](../../aiket/runtime/aiket_inject.cpp#L883)）：
-- **显式同步退出时（`CUPTI_API_EXIT`）**：`cuStreamSynchronize[_ptsz]`、`cuCtxSynchronize[_v2]`、`cuEventSynchronize`——当该 `CUcontext` 处于 `dirty` 状态时，记录 `host_sync_monotonic_ns` / `host_sync_realtime_ns` 并调用 `cuMemcpyDtoH` 落盘（注意当前实现不检查原同步 API 返回值或流/事件与目标 launch 的精确绑定关系，默认要求目标 launch 已在同步前完成）；
-- **上下文销毁/重置前（`CUPTI_API_ENTER`）**：`cuCtxDestroy[_v2]`、`cuDevicePrimaryCtxRelease[_v2]`、`cuDevicePrimaryCtxReset[_v2]`——若仍有 `dirty` 上下文，尝试执行 `cuCtxSynchronize()` 并回传（针对单 context 进程有效；多 context 场景下建议显式在对应流上同步）。
+同步成功后，注入器检查目标流是否完成。销毁上下文时按参数指定的上下文回传，释放或重置主上下文时按设备查找对应主上下文。写入二进制成功后才发布启动元数据。写入或重命名失败时保留待写状态。
 
-在多卡分布式任务（如 `torchrun` / `mpirun` / Slurm）下，每个进程按优先级检测 `RANK` → `SLURM_PROCID` → `OMPI_COMM_WORLD_RANK` → `PMI_RANK` → `LOCAL_RANK`（均未设置时记为 `ru`），落盘为 `ranks/trace_r<rank|u>_d<dev>_p<pid>.bin` 与 `ranks/launch_r<rank|u>_d<dev>_p<pid>.json`（同时也会写根目录的 `trace.bin` / `launch.json`；结束后 [profile.py:119-149](../../aiket/profile.py#L119-L149) 会将单 rank 文件移回根目录，或多 rank 场景下用首份完整 rank 硬链重建根目录文件对）。 JSON 中记录的宿主时间戳字段为 `host_launch_monotonic_ns`、`host_sync_monotonic_ns`、`host_launch_realtime_ns` 与 `host_sync_realtime_ns`。
+在多卡分布式任务（如 `torchrun` / `mpirun` / Slurm）下，每个进程按优先级检测 `RANK` → `SLURM_PROCID` → `OMPI_COMM_WORLD_RANK` → `PMI_RANK` → `LOCAL_RANK`（均未设置时记为 `ru`），落盘为 `ranks/trace_r<rank|u>_d<dev>_p<pid>.bin` 与 `ranks/launch_r<rank|u>_d<dev>_p<pid>.json`（同时也会写根目录的 `trace.bin` / `launch.json`；结束后 [collect_and_write_outputs](../../aiket/__main__.py) 会将单 rank 文件移回根目录，或多 rank 场景下用首份完整 rank 硬链重建根目录文件对）。 JSON 中记录的宿主时间戳字段为 `host_launch_monotonic_ns`、`host_sync_monotonic_ns`、`host_launch_realtime_ns` 与 `host_sync_realtime_ns`。
 
 ---
 
@@ -102,7 +82,7 @@ def fnv1a_64(data: bytes, seed: int = 14695981039346656037) -> int:
 def make_cache_key(cubin: bytes, kernel_name: str, splice_cfg: dict) -> str:
     cubin_digest = hashlib.sha256(cubin).hexdigest()
     cfg_text = json.dumps(splice_cfg, indent=2, sort_keys=True) + "\n"
-    config_bytes = ("sm90-guarded-recheck-v7\n" + kernel_name + "\n" + cfg_text).encode()
+    config_bytes = ("sm90-stop-clamp-v9\n" + kernel_name + "\n" + cfg_text).encode()
     h2 = fnv1a_64(config_bytes, seed=0x9E3779B97F4A7C15)
     return f"{cubin_digest}-{h2:016x}"
 
@@ -129,10 +109,10 @@ print(f"capacity edited : {k3} (hit={k1 == k3})")
 预期输出：
 
 ```text
-base key        : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-fe0e3fdb40cae577
-reordered keys  : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-fe0e3fdb40cae577 (hit=True)
-source edited   : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-74f13f2dfa8b8203 (hit=False)
-capacity edited : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-ebbe4274cb07da47 (hit=False)
+base key        : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-f8081a34bfe5cba7
+reordered keys  : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-f8081a34bfe5cba7 (hit=True)
+source edited   : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-dfdfc256822777f3 (hit=False)
+capacity edited : 71bdd283f9f4e66eadbf0f117ac0cb24dbcbeb5178d024727572fde94634c27d-6e86b833bb38b337 (hit=False)
 ```
 
 仔细看三组对比：字典键顺序打乱后因为 `sort_keys=True` 仍然命中同一缓存键；而只要显式记录在 `input_digests` 里的源码摘要或配置容量改动，16 位十六进制后缀随之变化，前面的 cubin SHA-256 保持不变。

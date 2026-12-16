@@ -25,7 +25,7 @@ Consider what happens if static analysis ignores dynamic budgets:
 
 ## 12.2 Path-Sensitive Budget State Machine: Tracking the `TRY_ALLOC` Retry Loop in `register_budgets()`
 
-Look at the real SASS sequence emitted for Hopper's `setmaxnreg.inc` (see the comments in [aiket/roles.py](../../aiket/roles.py#L121-L236)):
+Look at the real SASS sequence emitted for Hopper's `setmaxnreg.inc` (see the comments in [aiket/roles.py](../../aiket/roles.py#L36)):
 
 ```text
   ┌──► 0x10: USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 232    # try growing to 232; UP0=True on success, False on failure
@@ -36,16 +36,16 @@ Look at the real SASS sequence emitted for Hopper's `setmaxnreg.inc` (see the co
 
 A naive path-insensitive dataflow merge arriving at `0x30` would conclude that the failure state (`cap = 168`) can also fall through to `0x40`, computing `guaranteed_caps[0x40] = min(168, 232) = 168` and losing the expansion completely.
 
-`register_budgets()` ([aiket/roles.py](../../aiket/roles.py#L172-L236)) solves this cleanly by carrying **both the active quota and live boolean predicate facts in each finite state `(cap, original_cap, facts)`**:
+`register_budgets()` ([aiket/roles.py](../../aiket/roles.py#L81)) solves this cleanly by carrying **both the active quota and live boolean predicate facts in each finite state `(cap, facts)`**:
 
 1. **Split into two correlated states at `USETMAXREG.TRY_ALLOC.CTAPOOL UPk, requested`**:
-   - Failure state: `(cap, original_cap, retained | {UPk: False})` (keeps `cap`, records `UPk == False`).
-   - Success state: `(requested, original_requested, retained | {UPk: True})` (raises cap to `requested`, records `UPk == True`).
+   - Failure state: `(cap, retained | {UPk: False})` (keeps `cap`, records `UPk == False`).
+   - Success state: `(requested, retained | {UPk: True})` (raises cap to `requested`, records `UPk == True`).
    - Enforces sanity checks at the same time: `requested` must lie in `24..256`, be a multiple of `8`, and be `>= cap` (while `DEALLOC` must be `<= cap`).
 2. **Track `PLOP3.LUT` predicate copies**: Recognizes `PLOP3.LUT Pd, PT, PT, PT, [!]UPk, 0x80, 0` (`0x80` is the 3-input truth table `A & B & C`; with `A = B = PT`, this reduces to `Pd = [!]UPk`) and propagates `UPk`'s boolean value to `P0`.
 3. **Prune branches precisely at `BRA` / `BRA.U` using known facts**:
-   - When state `(168, ..., {P0: False})` reaches `0x30: @!P0 BRA 0x10`, `guard_value = not False = True`, so it **can only take the branch back to `0x10`** and never leaks into `0x40`.
-   - When state `(232, ..., {P0: True})` reaches `0x30: @!P0 BRA 0x10`, `guard_value = not True = False`, so it **can only fall through to `0x40`**.
+   - When state `(168, {P0: False})` reaches `0x30: @!P0 BRA 0x10`, `guard_value = not False = True`, so it **can only take the branch back to `0x10`** and never leaks into `0x40`.
+   - When state `(232, {P0: True})` reaches `0x30: @!P0 BRA 0x10`, `guard_value = not True = False`, so it **can only fall through to `0x40`**.
 4. **Invalidate overwritten predicate facts**: Any instruction writing a predicate clears its stale fact (`retained = {p: v for p, v in facts if p not in instruction.writes}`), so unknown definitions only lose precision and never fabricate a successful allocation. Finally, each reachable PC takes `guaranteed_caps[pc] = min(possible_caps[pc])`. Note the explicit modeling assumption: **the original kernel's launch configuration and warpgroup `setmaxnreg` protocol are assumed valid** (the analyzer checks quota bounds and monotonicity, not CTA-wide deadlock freedom); under that assumption, `guaranteed_caps[pc]` is a sound lower bound across all reaching paths.
 
 ---
@@ -56,17 +56,13 @@ Once `guaranteed_caps[cand_pc]` is known, can the splicer freely borrow every GP
 
 **No.** Across observed SM90 and SM120 production kernel images (including H20 static `240`, H100 dynamic `160`, and SM120 RTX 6000D `238` and `255` kernels), AIKET enforces an empirically grounded conservative backend rule: **reserve the top 2 register indices below the nominal quota ceiling and never borrow them** (for example, `guaranteed_cap = 240` yields usable prefix `R0..R237`, and `255` yields `R0..R252`), avoiding faults from touching backend- or hardware-reserved tail slots.
 
-Both [aiket/standalone.py](../../aiket/standalone.py#L76) (`_usable_gpr_cap()`) and [aiket/roles.py](../../aiket/roles.py#L115-L118) enforce this cap strictly:
+The splicer enforces the limit in [`_usable_gpr_cap()`](../../aiket/standalone.py#L186-L188).
 
 ```python
 SM90_RESERVED_TAIL_GPRS = 2
 cap = max(0, min(guaranteed_cap - SM90_RESERVED_TAIL_GPRS, 255))
 # Allocatable scratch GPRs lie strictly in range(0, cap) (e.g., guaranteed_cap=168 -> R0..R165)
 ```
-
-> Note two additional helpers in `roles.py` (primarily serving Chapter 16's official IKET backend and native liveness-table mode):
-> - `warp_lifetime_accesses(rows, role_facts)`: takes caller-supplied, source-proven `RoleFacts` (`block_threads` plus each warp's known branch outcome at role-dispatch branches)—never guessing roles automatically—and computes the set of warps that can reach each PC along with their lifetime access sets.
-> - `apply_quota_edits(rows, edits)`: when explicitly requested by the caller, deterministically rewrites the 8-bit `USETMAXREG` immediate field (opcode `0x9c8`, bits `32..39`, range `24..248` in steps of 8) without performing any speculative quota search.
 
 ---
 

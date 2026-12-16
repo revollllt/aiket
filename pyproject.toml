@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "aiket"
 version = "0.0.1"
-description = "In-kernel event tracing and IKET instrumentation optimization for NVIDIA GPUs"
+description = "In-kernel GPU timeline profiling for NVIDIA SM90 and SM120"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -29,7 +29,4 @@ include = ["aiket", "aiket.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-aiket = ["runtime/*.cpp", "runtime/*.h", "include/*.cuh", "py.typed"]
-
-[tool.setuptools.data-files]
-"include/aiket" = ["include/aiket/graph.hpp"]
+aiket = ["report.html", "runtime/*.cpp", "runtime/*.h", "include/*.cuh", "py.typed"]

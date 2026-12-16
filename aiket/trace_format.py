@@ -1,7 +1,51 @@
-"""Binary layout of standalone per-warp trace buffers."""
-WARP_HEADER_BYTES = 32
-WARP_RECORD_BYTES = 8
-WARP_SYNC_RECORD_BYTES = 16
-SITE_ID_BITS = 6
-SITE_ID_MASK = (1 << SITE_ID_BITS) - 1
-MAX_STANDALONE_SITES = SITE_ID_MASK  # 1..63; 0 is reserved for empty slots
+"""Decoded per-warp records shared by the trace reader and diagnostics."""
+from dataclasses import dataclass, field
+from typing import NamedTuple
+
+Dimensions = tuple[int, int, int]
+
+
+class Site(NamedTuple):
+    name: str
+    phase: str
+    range_name: str
+    addend: int
+    has_payload: bool
+
+
+class Event(NamedTuple):
+    site_id: int
+    timestamp: int
+    clock: int
+    payload: int
+    raw_payload: int
+
+
+class Interval(NamedTuple):
+    name: str
+    start: int
+    end: int
+    cycles: int
+    payload: int
+    start_site_id: int = 0
+    end_site_id: int = 0
+
+
+@dataclass
+class Warp:
+    index: int
+    cta: Dimensions
+    local: int
+    sm: int
+    entry: int
+    exit: int
+    events: list[Event]
+    ranges: list[Interval]
+    event_count: int
+    unmatched: int
+    overflow: bool
+    wrapped: bool
+    first_ns: int | None
+    last_ns: int | None
+    entry_hw_warp_id: int | None = None
+    range_start_order: list[int] = field(default_factory=list)

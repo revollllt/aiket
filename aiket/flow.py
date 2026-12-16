@@ -139,15 +139,19 @@ def control_flow(instructions: Sequence[Instruction | PredicateInstruction]) -> 
             continue
     return successors
 
-def register_liveness(instructions: Sequence[Instruction | PredicateInstruction]) -> dict[int, frozenset[str]]:
+def register_liveness(
+    instructions: Sequence[Instruction | PredicateInstruction],
+    *,
+    successors: Mapping[int, Set[int]] | None = None,
+) -> dict[int, frozenset[str]]:
     """Backward fixed point over exactly the operand domain of the decoder."""
-    successors = control_flow(instructions)
+    cfg = control_flow(instructions) if successors is None else successors
     live: dict[int, frozenset[str]] = {instruction.pc: frozenset() for instruction in instructions}
     changed = True
     while changed:
         changed = False
         for instruction in reversed(instructions):
-            outgoing = frozenset().union(*(live[pc] for pc in successors[instruction.pc]))
+            outgoing = frozenset().union(*(live[pc] for pc in cfg[instruction.pc]))
             killed = instruction.writes if instruction.predicate is None else frozenset()
             incoming = instruction.reads | (outgoing - killed)
             changed |= incoming != live[instruction.pc]
@@ -155,48 +159,16 @@ def register_liveness(instructions: Sequence[Instruction | PredicateInstruction]
     return live
 
 
-def store_retirement_frontier(by_pc: Mapping[int, Instruction], successors: Mapping[int, Set[int]],
-                              pc: int, held: Set[str], slot: int,
-                              site_pcs: Set[int]) -> tuple[set[int], set[int]]:
-    """Retire before clobber, slot reuse, register release or the next probe."""
-    pending = [pc]
-    visited: set[int] = set()
-    frontier: set[int] = set()
-    probe_frontier: set[int] = set()
-    while pending:
-        current = pending.pop()
-        if current in visited:
-            if current == pc:
-                frontier.add(current)
-                probe_frontier.add(current)
-            else:
-                pass
-            continue
-        else:
-            visited.add(current)
-        row = by_pc[current]
-        control = Control.from_word(row.word)
-        if current != pc and current in site_pcs:
-            frontier.add(current)
-            probe_frontier.add(current)
-            continue
-        elif control.wait_mask & (1 << slot) and row.predicate is None:
-            frontier.add(current)
-            continue
-        elif (row.opcode == 'USETMAXREG.DEALLOC.CTAPOOL' or row.writes & held
-              or slot in (control.read_barrier, control.write_barrier) or not successors[current]):
-            frontier.add(current)
-        else:
-            pending.extend(successors[current])
-    return frontier, probe_frontier
-
-
 @dataclass(frozen=True)
 class ScoreboardHolds:
     reads: frozenset[tuple[int, str]] = frozenset()
     writes: frozenset[tuple[int, str]] = frozenset()
 
-def scoreboard_holds(instructions: Sequence[Instruction | PredicateInstruction]) -> dict[int, ScoreboardHolds]:
+def scoreboard_holds(
+    instructions: Sequence[Instruction | PredicateInstruction],
+    *,
+    successors: Mapping[int, Set[int]] | None = None,
+) -> dict[int, ScoreboardHolds]:
     """Propagate decoded operand holds; only unguarded waits release them.
 
     The operand domain belongs to the caller: full registers or predicates only.
@@ -204,9 +176,9 @@ def scoreboard_holds(instructions: Sequence[Instruction | PredicateInstruction])
     Logical redefinition never releases a hardware hold. Unreachable code
     contributes no holds; joins and loop backedges retain every possible hold.
     """
-    successors = control_flow(instructions)
+    cfg = control_flow(instructions) if successors is None else successors
     by_pc = {instruction.pc: instruction for instruction in instructions}
-    pending = {pc: ScoreboardHolds() for pc in successors}
+    pending = {pc: ScoreboardHolds() for pc in cfg}
     queue = deque([instructions[0].pc])
     queued = {instructions[0].pc}
     visited: set[int] = set()
@@ -227,7 +199,7 @@ def scoreboard_holds(instructions: Sequence[Instruction | PredicateInstruction])
         else:
             pass
         visited.add(pc)
-        for target in successors[pc]:
+        for target in cfg[pc]:
             merged = ScoreboardHolds(pending[target].reads | reads, pending[target].writes | writes)
             if target not in visited or merged != pending[target]:
                 pending[target] = merged
@@ -239,34 +211,3 @@ def scoreboard_holds(instructions: Sequence[Instruction | PredicateInstruction])
             else:
                 pass
     return pending
-
-
-def reaching_scoreboard_producers(rows: Sequence[Instruction], successors: dict[int, set[int]]) -> dict[int, frozenset[tuple[int, int]]]:
-    """Keep producer identity so renaming one store cannot rename other holds."""
-    by_pc = {row.pc: row for row in rows}
-    incoming: dict[int, frozenset[tuple[int, int]]] = {row.pc: frozenset() for row in rows}
-    queue = deque([rows[0].pc])
-    queued = {rows[0].pc}
-    visited: set[int] = set()
-    while queue:
-        pc = queue.popleft()
-        queued.remove(pc)
-        row = by_pc[pc]
-        control = Control.from_word(row.word)
-        released = control.wait_mask if row.predicate is None else 0
-        outgoing = frozenset((slot, producer) for slot, producer in incoming[pc] if not released & (1 << slot))
-        outgoing |= {(slot, pc) for slot in (control.read_barrier, control.write_barrier)
-                     if slot < 6 and row.predicate not in DISABLED_GUARDS}
-        visited.add(pc)
-        for target in successors[pc]:
-            merged = incoming[target] | outgoing
-            if target not in visited or merged != incoming[target]:
-                incoming[target] = merged
-                if target not in queued:
-                    queue.append(target)
-                    queued.add(target)
-                else:
-                    pass
-            else:
-                pass
-    return incoming

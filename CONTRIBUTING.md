@@ -24,6 +24,7 @@ python -m venv "$wheel_env"
 
 Also verify that the installed wheel includes the package resources
 (`runtime/aiket_inject.cpp`, `include/aiket_markers.cuh`,
-`include/aiket_iket_compat.cuh`, `py.typed`) and `include/aiket/graph.hpp`.
+`include/aiket_source.cuh`, `report.html`, `runtime/kernel_identity.h`,
+`runtime/sha256.h` and `py.typed`).
 Report any GPU collection or timing measurements separately from the CPU and
 packaging checks.

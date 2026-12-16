@@ -1,10 +1,12 @@
 # 18 现代 AI 框架实战：Triton / DeepGEMM JIT、CUDA Graph 与 CuTe DSL 适配
 
+> 本章涉及的旧版兼容接口已归档至 `archive/official-iket-compat`。当前用法见[入门指南](../../GETTING_STARTED.md)。
+
 > 语言：**中文** | [English](18-jit-cuda-graph-and-cute.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：理解 Triton / DeepGEMM 运行期 JIT 内核、CUDA Graph 静态图录制/回放，以及 CUTLASS CuTe DSL 主机 MLIR 内嵌二进制三大现代 AI 框架的加载机制，掌握 AIKET 为它们分别设计的三条精准介入通道（CUPTI 自动拼接、`include/aiket/graph.hpp` 图节点替换、以及 `aiket/cute.py` Host-only IR 替换）。
 >
-> **对应源码**：[aiket/runtime/aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp)、[include/aiket/graph.hpp](../../include/aiket/graph.hpp)、[aiket/cute.py](../../aiket/cute.py)
+> **对应源码**：[aiket/runtime/aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp)、[include/aiket/graph.hpp](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/include/aiket/graph.hpp)、[aiket/cute.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/cute.py)
 
 ---
 
@@ -22,7 +24,7 @@
 
 ## 18.2 Triton / DeepGEMM 等 JIT 框架：子串首锁 + 内存模块捕获
 
-当你不传 `--cubin` 直接运行 `aiket trace --kernel flash_fwd --range ... -- python bench.py` 时，[aiket/profile.py](../../aiket/profile.py#L292-L373) 默认打开 **`match_substr=True`**（设置 `AIKET_KERNEL_MATCH_SUBSTR=1`）和 **`AIKET_AUTO_SPLICE=1`**。
+当你不传 `--cubin` 直接运行 `aiket trace --kernel flash_fwd --range ... -- python bench.py` 时，[aiket/profile.py](../../aiket/profile.py#L253-L314) 默认打开 **`match_substr=True`**（设置 `AIKET_KERNEL_MATCH_SUBSTR=1`）和 **`AIKET_AUTO_SPLICE=1`**。
 
 看看 C++ 注入器如何优雅地跟 JIT 框架配合（[aiket_inject.cpp:433-490](../../aiket/runtime/aiket_inject.cpp#L433-L490) & [L763-L792](../../aiket/runtime/aiket_inject.cpp#L763-L792)）：
 1. **JIT 编译完成加载瞬间抓包**：无论是 Triton 调用 `cuModuleLoadData` 还是 DeepGEMM 加载缓存 cubin，驱动一触发 `CUPTI_CBID_RESOURCE_MODULE_LOADED`，注入器就检查前 4 字节为 `\x7fELF` 且缓冲区内包含目标子串，把原始 cubin 字节拷进 `g_captured_cubins`；
@@ -33,19 +35,13 @@
 
 ---
 
-## 18.3 CUDA Graph 的双轨支持：自动拦截 vs `include/aiket/graph.hpp`
+## 18.3 CUDA Graph 实例的追踪
 
-### 路径 A：Standalone CUPTI 显式图节点拦截（零代码改动）
+[注入器](../../aiket/runtime/aiket_inject.cpp)在实例化成功后查找唯一的目标内核节点，通过 `cuGraphExecKernelNodeSetParams` 修改可执行实例。原图保留原参数。每个实例单独持有缓冲和启动信息，直接启动扩容不会释放图使用的地址。
 
-针对 Standalone 模式，[aiket/runtime/aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp#L903-L988) 显式拦截了 CUDA Graph 显式建图与回放的两个入口（注：流捕获走的是普通 `cuLaunchKernel` 回调，当前未做专门的 stream-capture 识别）：
-1. **显式建图阶段（`cuGraphAddKernelNode` 与 `cuGraphAddKernelNode_v2`）**：
-   - 识别目标 `nodeParams->func`（v2 分支同样基于 `nodeParams->func`，未单独解析 `CUkernel kern`）后，加载 `patched_func`、拷贝动态共享内存和簇属性、分配 `trace_buf` 并用同步 `cuMemsetD8` 清零；
-   - 把修改后的 `func`、`kernelParams` / `extra` 写入 `thread_local CUDA_KERNEL_NODE_PARAMS_v1/v2`，并把 `params->nodeParams` 指向它——CUDA Driver 会把这份包含追加 `trace_buf` 参数的节点录进图里；
-2. **回放阶段（`cuGraphLaunch` 与 `cuGraphLaunch_ptsz`）**：
-   - 每次调用 `cuGraphLaunch` 进入 `CUPTI_API_ENTER` 时，注入器在该上下文的 `hStream` 上先插一条 **`cuMemsetD8Async(trace_buf, 0, last_trace_bytes, hStream)`**，同时刷新 `host_launch_mono_ns` / `host_launch_real_ns` 与 `dirty = true`；
-   - **适用范围边界**：由于图节点在建图时按值拷贝了当时的 `trace_buf` 设备地址，且 `cuGraphLaunch` 按 `CUcontext` 清理当前 `trace_buf`，因此「自动捕获最后一轮完整回放」适用于**单目标节点、缓冲大小不再增长重分配、串行回放**的受限图场景（同一图内多目标节点或中途触发更大 launch 重分配 `trace_buf` 均会破坏该假设）。
+回放时只处理登记过的 `CUgraphExec`。图更新后需重新实例化。销毁实例时先等待在途工作完成，再释放缓冲。嵌套图、多目标图和设备侧启动不在支持范围内。源码记录要求直接启动。
 
-### 路径 B：Official IKET / C++ 图节点原地替换（[include/aiket/graph.hpp](../../include/aiket/graph.hpp)）
+### 路径 B：Official IKET / C++ 图节点原地替换（[include/aiket/graph.hpp](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/include/aiket/graph.hpp)）
 
 在官方 IKET 后端（第 16 章）里，改造后的 `A.cubin` **不增加任何参数**（ABI 与原内核完全一致）。此时如果 C++ 宿主程序已经通过流捕获拿到了 `CUgraph`，可以直接 `#include <aiket/graph.hpp>`，在 `cuGraphInstantiate` 之前调用单头文件函数 `aiket::replace_kernel(graph, symbol, cubin_path, module, operation)`：
 
@@ -54,7 +50,7 @@
 3. **函数属性与动态共享内存迁移**：迁移 `NON_PORTABLE_CLUSTER_SIZE_ALLOWED`、`PREFERRED_SHARED_MEMORY_CARVEOUT` 与 `MAX_DYNAMIC_SHARED_SIZE_BYTES`（按 `parameters.sharedMemBytes`）；
 4. **节点更新与字节回读校验**：调用 `cuGraphKernelNodeSetParams` 替换节点函数，立刻再调 `cuGraphKernelNodeGetParams` 逐个 `std::memcmp` 核对所有原参数字节未被改动（注意：回读校验发生在 `SetParams` 之后，若回读失败不会自动回滚已修改的节点）。
 
-> **调用方生命周期与前置硬约束**（见 [graph.hpp:10-16](../../include/aiket/graph.hpp#L10-L16)）：① 当前 CUDA context 必须是该图的 context；② 保持原始捕获、输入/输出与工作区缓冲存活；③ 传入一个空的 `CUmodule&`，一旦 `cuModuleLoad` 成功（即使后续校验失败）均由调用方负责释放，且须保留至所有依赖该图的 `CUgraph` 与 `CUgraphExec` 销毁；④ 已实例化的旧 `CUgraphExec` 不会被更新，必须重新 `cuGraphInstantiate`。
+> **调用方生命周期与前置硬约束**（见 [graph.hpp:10-16](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/include/aiket/graph.hpp#L10-L16)）：① 当前 CUDA context 必须是该图的 context；② 保持原始捕获、输入/输出与工作区缓冲存活；③ 传入一个空的 `CUmodule&`，一旦 `cuModuleLoad` 成功（即使后续校验失败）均由调用方负责释放，且须保留至所有依赖该图的 `CUgraph` 与 `CUgraphExec` 销毁；④ 已实例化的旧 `CUgraphExec` 不会被更新，必须重新 `cuGraphInstantiate`。
 
 ---
 
@@ -62,7 +58,7 @@
 
 CUTLASS 4 的 Python **CuTe DSL**（`CudaDialectJitCompiledFunction`）把设备端编译好的 fatbin / cubin 作为一个 `!llvm.array<N x i8>` 类型的 `llvm.mlir.global` 字节串直接嵌进了主机端 MLIR 模块里，主机代码通过 `cudaLibraryLoadData` 加载它。
 
-[aiket/cute.py](../../aiket/cute.py#L18-L82) 的 `bind_transformed_cute(compiled, selected_function, replacement)` 要求输入满足以下前置条件：必须是默认的 `CudaDialectJitCompiledFunction`、尚未首次加载（`compiled.jit_module is None`）、具备 `compiled.ir_module`、编译时开启 `--keep-cubin` 保留了字节型 `compiled.artifacts.CUBIN`，且 `selected_function` 位于 `compiled.kernel_info` 中。满足后，它借用 SDK 缓存命中时的同一条 **Host-only JIT 接缝**，完全不重编设备端代码（`device_recompiled = False`）：
+[aiket/cute.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/cute.py#L18-L82) 的 `bind_transformed_cute(compiled, selected_function, replacement)` 要求输入满足以下前置条件：必须是默认的 `CudaDialectJitCompiledFunction`、尚未首次加载（`compiled.jit_module is None`）、具备 `compiled.ir_module`、编译时开启 `--keep-cubin` 保留了字节型 `compiled.artifacts.CUBIN`，且 `selected_function` 位于 `compiled.kernel_info` 中。满足后，它借用 SDK 缓存命中时的同一条 **Host-only JIT 接缝**，完全不重编设备端代码（`device_recompiled = False`）：
 
 ```text
 compiled (CudaDialectJitCompiledFunction，尚未首次 launch)

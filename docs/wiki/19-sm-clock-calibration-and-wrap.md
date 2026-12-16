@@ -1,10 +1,12 @@
 # 19 Multi-SM Clock Calibration & 26-bit / 32-bit Counter Wrap Recovery: The Mathematics of `AnchorCalibrator`
 
+> Compatibility examples in this chapter refer to `archive/official-iket-compat`. See [Getting Started](../../GETTING_STARTED.md) for current commands.
+
 > Language: **English** | [中文](19-sm-clock-calibration-and-wrap.zh.md) | [Handbook Home](README.md)
 >
 > **Chapter Goal**: Understand why the hot path samples the 32-bit per-SM local clock `SR_CLOCKLO` rather than the 64-bit `SR_GLOBALTIMER`, master `u32_delta` / `s32_delta` and 26-bit incremental unwrap arithmetic, walk through `AnchorCalibrator`'s piecewise-linear calibration model (which tracks DVFS drift and interpolates cleanly across wrap boundaries), and examine the four-tier multi-GPU / cross-node timeline alignment strategy in `align_trace_clocks()`.
 >
-> **Source**: [aiket/calibration.py](../../aiket/calibration.py), [aiket/clock_sync.py](../../aiket/clock_sync.py), [aiket/decode.py](../../aiket/decode.py)
+> **Source**: [aiket/calibration.py](../../aiket/calibration.py), [aiket/decode.py](../../aiket/decode.py)
 
 ---
 
@@ -70,7 +72,7 @@ To keep closely spaced entry/exit warp headers or dense `32 ns` ticks from biasi
 2. Compute the launch-wide `fallback` as the median across SMs with a valid `measured_ns_per_cycle`: when `fallback != nominal`, calibrators whose segments are all valid (including single-anchor SMs with zero segments) update `cal.fallback_rate = fallback` in place, while SMs with degenerate segments are rebuilt with `fallback_ns_per_cycle=fallback`.
 3. Only if the entire launch has no valid measured segment does it fall back to the caller-supplied `sm_clock_mhz` (defaulting to `DEFAULT_SM_CLOCK_MHZ = 1800.0`).
 
-> Note: [aiket/clock_sync.py](../../aiket/clock_sync.py) (which calls `calibration.py:calibrate_decoded_results()`) is a separate entry point for offline calibration of decoded official IKET JSON traces: it prefers building a per-warp (`locIdx`) `AnchorCalibrator` and falls back to the same-SM calibrator when per-warp anchors are unavailable.
+> Note: [aiket/clock_sync.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/clock_sync.py) (which calls `calibration.py:calibrate_decoded_results()`) is a separate entry point for offline calibration of decoded official IKET JSON traces: it prefers building a per-warp (`locIdx`) `AnchorCalibrator` and falls back to the same-SM calibrator when per-warp anchors are unavailable.
 
 ### Step 3: Unwrap an Arbitrary 32-bit Sample (`unwrap_sample`, `L159-L169`)
 - If the caller supplies `hint_unwrapped_sm`, return `hint + s32_delta(hint & MASK32, raw)` directly.

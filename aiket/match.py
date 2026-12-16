@@ -1,9 +1,4 @@
-"""Deterministic U <-> M site matcher for AIKET standalone and legacy IKET images.
-
-Maps source marker sites from a marked cubin M (either lightweight AIKET
-pmevent.mask sentinels or legacy IKET instrumentation) onto exact original PCs,
-payload registers, and affine payload addends in an unmarked cubin U.
-"""
+"""Map AIKET sentinels in a marked cubin onto PCs and payload registers in the clean cubin."""
 from __future__ import annotations
 
 from collections import Counter
@@ -18,11 +13,10 @@ import re
 from .elf import Cubin, discover_single_kernel
 from .lineinfo import line_info_listing, parse_source_rows
 from .lines import audit_site_ranges
+from .markers import AIKET_SITE_META_RE
 
 AIKET_PMTRIG_BASE = 0x100
 AIKET_PAYLOAD_MAGIC_BASE = 0x5A1E7000
-AIKET_IKET_POP_SITE_ID = 63
-AIKET_SITE_META_RE = re.compile(rb'AIKET_SITE:(\d+)(_END)?:([a-zA-Z_]+):([^\x00]{1,128})\x00')
 GPR_RE = re.compile(r'\bR(\d+)\b')
 UR_RE = re.compile(r'\bUR(\d+)\b')
 PRED_RE = re.compile(r'\bP([0-6])\b')
@@ -49,7 +43,6 @@ class LineRow:
     structural_sig: str
     call_stack: tuple[tuple[str, int], ...]
     user_stack: tuple[tuple[str, int], ...]
-    is_iket_frame: bool
     const_offsets: tuple[str, ...]
     gpr_operands: tuple[int, ...]
 
@@ -121,8 +114,6 @@ def parse_line_info_listing(listing: str, kernel: str) -> list[LineRow]:
     rows: list[LineRow] = []
     for row in parse_source_rows(listing, kernel):
         opcode, operands = row.opcode, row.operands
-        current_iket = any('/iket/' in path or path.endswith(('iket.cuh', 'aiket_markers.cuh'))
-                           for path, _ in row.frames)
         frames: list[tuple[str, int]] = []
         for path, line_no in row.frames:
             frame = (Path(path).name, line_no)
@@ -135,7 +126,7 @@ def parse_line_info_listing(listing: str, kernel: str) -> list[LineRow]:
         call_stack = tuple(frames)
         user_stack = tuple(
             frame for frame in frames
-            if frame[0] not in ('iket.cuh', 'aiket_markers.cuh')
+            if frame[0] != 'aiket_markers.cuh'
         )
         const_offsets = tuple(CONST_RE.findall(operands))
         gpr_operands = tuple(int(m) for m in GPR_RE.findall(operands))
@@ -148,7 +139,6 @@ def parse_line_info_listing(listing: str, kernel: str) -> list[LineRow]:
             structural_sig=sig,
             call_stack=call_stack,
             user_stack=user_stack,
-            is_iket_frame=current_iket,
             const_offsets=const_offsets,
             gpr_operands=gpr_operands,
         ))
@@ -156,18 +146,13 @@ def parse_line_info_listing(listing: str, kernel: str) -> list[LineRow]:
 
 
 def extract_aiket_site_metadata(cubin_bytes: bytes) -> dict[int, tuple[str, str]]:
-    """Extract embedded AIKET_SITE:<id>[_END]:<phase>:<name> strings from M.cubin."""
+    """Extract embedded AIKET_SITE:<id>:<phase>:<name> strings from M.cubin."""
     meta: dict[int, tuple[str, str]] = {}
     for match in AIKET_SITE_META_RE.finditer(cubin_bytes):
-        base_id = int(match.group(1).decode('ascii'))
-        site_id = base_id + 1 if match.group(2) is not None else base_id
-        phase = match.group(3).decode('ascii').lower()
-        name = match.group(4).decode('utf-8', errors='replace')
+        site_id = int(match[1])
+        phase = match[2].decode('ascii').lower()
+        name = match[3].decode('utf-8', errors='replace')
         meta[site_id] = (phase, name)
-    if AIKET_IKET_POP_SITE_ID not in meta:
-        meta[AIKET_IKET_POP_SITE_ID] = ('pop', 'iket_pop')
-    else:
-        pass
     return meta
 
 
@@ -237,11 +222,11 @@ def detect_markers_in_m(
     rows_m: Sequence[LineRow],
     meta_by_id: dict[int, tuple[str, str]],
 ) -> tuple[list[DetectedMarker], set[int]]:
-    """Detect AIKET sentinel markers or legacy IKET marker spans in M."""
+    """Detect AIKET sentinel markers in M."""
     markers: list[DetectedMarker] = []
     marker_indices: set[int] = set()
 
-    # Pass 1: Lightweight AIKET pmevent.mask sentinels (PMTRIG 0x101..0x13f).
+    # Lightweight AIKET pmevent.mask sentinels (PMTRIG 0x101..0x13f).
     for idx, row in enumerate(rows_m):
         if row.family != 'PMTRIG':
             continue
@@ -306,88 +291,6 @@ def detect_markers_in_m(
             marker_user_stack=row.user_stack,
             source_kind='aiket_sentinel',
         ))
-
-    if markers:
-        return markers, marker_indices
-    else:
-        pass
-
-    # Pass 2: Legacy iket-cuda marker windows (CS2R.32 SR_GLOBALTIMERLO + STS [UR*] + PMTRIG).
-    next_id = 1
-    idx = 0
-    while idx < len(rows_m):
-        row = rows_m[idx]
-        if row.family == 'CS2R' and 'SR_GLOBALTIMERLO' in row.operands:
-            # Verify an STS [UR...] + PMTRIG follows within 10 instructions (classic IKET record).
-            pmtrig_idx: int | None = None
-            sts_payload_reg: int | None = None
-            has_sts_ur = False
-            event_code: int | None = None
-            for fwd in range(idx + 1, min(len(rows_m), idx + 12)):
-                cand = rows_m[fwd]
-                if cand.family == 'STS' and ('[UR' in cand.operands or '[R' in cand.operands):
-                    has_sts_ur = True
-                    if '+0x4]' in cand.operands:
-                        parts = [p.strip() for p in cand.operands.split(',')]
-                        if len(parts) >= 2:
-                            m_reg = GPR_RE.fullmatch(parts[1].replace('.reuse', ''))
-                            if m_reg is not None:
-                                sts_payload_reg = int(m_reg.group(1))
-                            else:
-                                pass
-                        else:
-                            pass
-                    else:
-                        pass
-                elif cand.family == 'PMTRIG':
-                    pmtrig_idx = fwd
-                    event_code = _parse_int_literal(cand.operands)
-                    break
-                else:
-                    pass
-            if has_sts_ur and pmtrig_idx is not None:
-                start_idx = idx
-                if start_idx > 0 and rows_m[start_idx - 1].family == 'ELECT' and rows_m[start_idx - 1].is_iket_frame:
-                    start_idx -= 1
-                else:
-                    pass
-                for k in range(start_idx, pmtrig_idx + 1):
-                    marker_indices.add(k)
-                payload_base_reg_m: int | None = None
-                payload_addend = 0
-                if sts_payload_reg is not None:
-                    base_r, addend, _ = _trace_affine_payload(rows_m, sts_payload_reg, start_idx)
-                    payload_base_reg_m = base_r
-                    payload_addend = addend
-                else:
-                    pass
-                user_stack = row.user_stack
-                if not user_stack and start_idx > 0:
-                    user_stack = rows_m[start_idx - 1].user_stack
-                else:
-                    pass
-                markers.append(DetectedMarker(
-                    marker_id=next_id,
-                    name=f'iket_site_{next_id}' if event_code is None else f'iket_evt_{event_code}_{next_id}',
-                    phase='point',
-                    start_index=start_idx,
-                    end_index=pmtrig_idx,
-                    anchor_after_index=pmtrig_idx + 1,
-                    marker_pc_m=rows_m[start_idx].pc,
-                    payload_reg_m=sts_payload_reg,
-                    payload_base_reg_m=payload_base_reg_m,
-                    payload_addend=payload_addend,
-                    marker_user_stack=user_stack,
-                    source_kind='iket_marker',
-                ))
-                next_id += 1
-                idx = pmtrig_idx + 1
-                continue
-            else:
-                pass
-        else:
-            pass
-        idx += 1
 
     return markers, marker_indices
 
@@ -564,11 +467,7 @@ def match_sites_between_cubins(
     meta_by_id = extract_aiket_site_metadata(m_cubin_bytes)
     markers, marker_indices = detect_markers_in_m(m_rows, meta_by_id)
     if not markers:
-        raise ValueError(
-            'No AIKET sentinel markers (PMTRIG 0x101..0x13f) or legacy IKET markers found in M'
-        )
-    else:
-        pass
+        raise ValueError('No AIKET sentinel markers (PMTRIG 0x101..0x13f) found in M')
 
     m_clean: list[LineRow] = []
     m_to_clean: dict[int, int] = {}
@@ -709,6 +608,7 @@ def match_sites_between_cubins(
                 'meaning': f'{s.name} {s.phase}',
                 'payload_register': s.payload_register,
                 'payload_addend': s.payload_addend,
+                'has_payload': s.payload_register is not None,
                 'matching': {
                     'marker_pc_m': s.marker_pc_m,
                     'source_kind': s.source_kind,

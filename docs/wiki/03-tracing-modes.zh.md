@@ -1,9 +1,11 @@
 # 03 三种接入方式如何选
 
+> 本章涉及的旧版兼容接口已归档至 `archive/official-iket-compat`。当前用法见[入门指南](../../GETTING_STARTED.md)。
+
 > 语言：**中文** | [English](03-tracing-modes.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：清晰掌握 AIKET 的三种观测点接入方式（源码行号、零侵入 CUDA 宏、兼容 `iket-cuda` 宏），明确每种方式如何指定起止点、如何捕获 payload、以及在什么工程场景下该选哪一种。
-> **对应源码**：[aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh)、[aiket/include/aiket_iket_compat.cuh](../../aiket/include/aiket_iket_compat.cuh)、[aiket/lines.py](../../aiket/lines.py)、[aiket/match.py](../../aiket/match.py)
+> **对应源码**：[aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh)、[aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh)、[aiket/lines.py](../../aiket/lines.py)、[aiket/match.py](../../aiket/match.py)
 
 ---
 
@@ -101,7 +103,7 @@ __global__ void attention_kernel(/* ... */) {
 
 ## 3.4 方式 3：兼容 `iket-cuda` 宏（`aiket_iket_compat.cuh`）
 
-如果你的代码库已经写好了 [`iket-cuda`](https://github.com/revollllt/iket-cuda) 宏（我们基于官方 IKET Profiler 协议实现的 CUDA 宏封装，包含 `IKET_DECLARE_RANGE`、`IKET_RANGE_START/END`、`IKET_RANGE_PUSH/POP`），不需要逐行改写，只要把头文件替换成 [aiket/include/aiket_iket_compat.cuh](../../aiket/include/aiket_iket_compat.cuh)：
+如果你的代码库已经写好了 [`iket-cuda`](https://github.com/revollllt/iket-cuda) 宏（我们基于官方 IKET Profiler 协议实现的 CUDA 宏封装，包含 `IKET_DECLARE_RANGE`、`IKET_RANGE_START/END`、`IKET_RANGE_PUSH/POP`），不需要逐行改写，只要把头文件替换成 [aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh)：
 
 ```cpp
 #include "aiket_iket_compat.cuh"
@@ -164,7 +166,7 @@ __global__ void attention_kernel(/* ... */) {
 | **CUDA C++** | 方式 2（或方式 1） | 编译加 `-lineinfo`；离线 cubin 用 `--cubin`，内嵌在可执行文件/`.so` 里用 `--kernel` |
 | **CUTLASS / CuTe C++** | 方式 2 / 方式 1（已有宏用方式 3） | 本质仍是 `nvcc` 编译的 CUDA C++；模板深层内联或循环展开易产生多份 `@OCC` 区域，先用 `--dry-run` 核对落点；已在 `U` 中算好的 `cute` 坐标寄存器（或单层仿射偏移）可用 `--payload` 或方式 3 双编译补绑 |
 | **Triton（Python）** | 方式 1（`--kernel` + `--range`/`--mark`） | Triton 默认带 `-lineinfo`，直接按 `.py` 行号追踪，CUPTI 自动拦截 JIT cubin |
-| **CuTe DSL（Python）** | 方式 1（`--kernel` + `--range`/`--mark`） | Python JIT 走 CUPTI 自动拦截；若需在 Python 侧显式替换（例如对接官方 IKET 后端），编译加 `--keep-cubin` 后用 [aiket/cute.py](../../aiket/cute.py) 的 `bind_transformed_cute()`（见 [第 18 章](18-jit-cuda-graph-and-cute.zh.md)） |
+| **CuTe DSL（Python）** | 方式 1（`--kernel` + `--range`/`--mark`） | Python JIT 走 CUPTI 自动拦截；若需在 Python 侧显式替换（例如对接官方 IKET 后端），编译加 `--keep-cubin` 后用 [aiket/cute.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/cute.py) 的 `bind_transformed_cute()`（见 [第 18 章](18-jit-cuda-graph-and-cute.zh.md)） |
 | **TileLang（Python → CUDA）** | 方式 1（`--kernel` + `--range`/`--mark`） | 编译参数需确保开启 `-lineinfo`；先检查目标 cubin 的 `-lineinfo` 指向生成后的 CUDA 文件还是源码行，再用 `--dry-run` 确认起止 PC 后上卡采集 |
 
 ---

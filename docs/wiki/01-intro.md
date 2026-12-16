@@ -3,7 +3,7 @@
 > Language: **English** | [中文](01-intro.zh.md) | [Handbook Home](README.md)
 >
 > **Chapter Goal**: Even if you have never read SASS assembly before, build a complete mental model of GPU execution and in-kernel observation in 10 minutes—why `nsys` and `ncu` leave blind spots, why source-level instrumentation slows down and distorts kernels, and why AIKET splices probes directly into clean machine code.
-> **Source**: [README.md](../../README.md), [aiket/pipeline.py](../../aiket/pipeline.py)
+> **Source**: [README.md](../../README.md), [aiket/standalone.py](../../aiket/standalone.py)
 
 ---
 

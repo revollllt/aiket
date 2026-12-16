@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from pathlib import Path
 import struct
+import tempfile
 import unittest
-from typing import cast
 from unittest.mock import patch
+from typing import cast
 
 from aiket.decode import decode_standalone_buffer
 from aiket.flow import control_flow
 from aiket.operands import decode_register_instruction
 from aiket.elf import Cubin, NvAttribute, Section, encode_attributes
-from aiket.hw.static import ArchWorkModel, TmaKernelAnalysis
 from aiket.isa.sm90 import Control, branch_target, encode_nop, relocate_branch
 from aiket.isa.emit import (
     SR_CTAID_X,
@@ -21,14 +23,17 @@ from aiket.isa.emit import (
     SR_TID_Y,
     SR_TID_Z,
     SR_VIRTUALSMID,
+    SR_VIRTID,
     encode_bra,
     encode_cs2r_clock32,
     encode_cs2r_globaltimer64,
     encode_elect,
     encode_exit,
     encode_imad_ru,
-    encode_isetp_restore_pred,
+    encode_isetp_pred_from_gpr,
     encode_lea_imm,
+    encode_lea_rr,
+    encode_lop3_and_imm,
     encode_mov_r_ur,
     encode_r2ur,
     encode_s2r,
@@ -43,7 +48,8 @@ from aiket.isa.emit import (
     encode_uldc_u64,
 )
 from aiket.standalone import (
-    _unbarriered_async_reads, C0_DIM_OFFSETS, SITE_ID_BITS, WARP_HEADER_BYTES, WARP_RECORD_BYTES, StandaloneSite, splice_standalone_sm_clock,
+    _build_init_words, _unbarriered_async_reads, C0_DIM_OFFSETS, SITE_ID_BITS, WARP_HEADER_BYTES, WARP_RECORD_BYTES,
+    StandaloneSite, optimize_standalone, splice_standalone_sm_clock,
 )
 
 
@@ -95,22 +101,58 @@ class StandaloneTests(unittest.TestCase):
             pass
         return [int.from_bytes(emitted.text[i:i + 16], 'little') for i in range(0, len(emitted.text), 16)], report
 
-    def test_splice_compiles_original_pcs_once_for_all_profiles(self) -> None:
-        control = Control(stall=1, yield_flag=False)
-        body = [('NOP', encode_nop(control)), ('NOP', encode_nop(control)), ('EXIT', encode_exit(7, False, control))]
-        sites = [StandaloneSite(0, 'phase start', 'phase', 'start'), StandaloneSite(32, 'phase end', 'phase', 'end')]
-        with (patch.object(ArchWorkModel, 'decode', autospec=True, side_effect=ArchWorkModel.decode) as decode,
-              patch.object(TmaKernelAnalysis, 'build', wraps=TmaKernelAnalysis.build) as tma):
-            _, report = self.splice_kernel(90, body, sites)
-        self.assertEqual([call.args[1].pc for call in decode.call_args_list], [0, 16, 32])
-        tma.assert_called_once()
-        self.assertIn('phase', cast(dict[str, object], report['span_profiles']))
-        self.assertIn('1:2', cast(dict[str, object], report['span_profiles_by_site']))
-        self.assertIn('2:exit', cast(dict[str, object], report['transition_profiles']))
+    def test_plan_distinguishes_unbound_zero_from_literal_zero(self) -> None:
+        from dataclasses import replace
+        from test_injector_sha256 import identity_fixture
+
+        image = Cubin.parse(identity_fixture(0x47, 'sibling'), 'kernel')
+        image.sections[image.text_index] = replace(
+            image.sections[image.text_index], data=encode_exit(7, False, Control()).to_bytes(16, 'little'))
+        image.changed = True
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original, sites = root / 'u.cubin', root / 'sites.json'
+            original.write_bytes(image.to_bytes())
+            for fields, expected in [({}, False), ({'has_payload': True}, True), ({'payload_addend': 3}, True)]:
+                entry = {'original_pc': 0, 'meaning': 'slot', 'payload_addend': 0, **fields}
+                sites.write_text(json.dumps({'kernel': 'kernel', 'sites': [entry]}))
+                with (self.subTest(fields=fields), patch('aiket.standalone.shutil.which', return_value='nvdisasm'),
+                      patch('aiket.standalone.subprocess.run') as run):
+                    run.return_value.stdout = '.text.kernel:\n/*0000*/ EXIT ;'
+                    report = optimize_standalone(original, sites, root / 'patched.cubin')
+                    site, = cast(list[dict[str, object]], report['sites'])
+                    self.assertIs(site['has_payload'], expected)
+
+    def test_sm90_warpid_encoders_and_init_packing(self) -> None:
+        # Exact bit-level match against observed CUDA 13.1 H100 nvdisasm output.
+        s2r_word = encode_s2r(2, SR_VIRTID, Control(stall=1, yield_flag=False))
+        self.assertEqual(s2r_word & ((1 << 64) - 1), 0x0000000000027919)
+        self.assertEqual((s2r_word >> 64) & 0xFFFFFFFF, 0x00000300)
+
+        lop3_word = encode_lop3_and_imm(2, 2, 0xFF, Control(stall=1, yield_flag=False))
+        self.assertEqual(lop3_word & ((1 << 64) - 1), 0x000000FF02027812)
+        self.assertEqual((lop3_word >> 64) & 0xFFFFFFFF, 0x078EC0FF)
+
+        lea_word = encode_lea_rr(3, 4, 3, 0x18, Control(stall=1, yield_flag=False))
+        self.assertEqual(lea_word & ((1 << 64) - 1), 0x0000000304037211)
+        self.assertEqual((lea_word >> 64) & 0xFFFFFFFF, 0x078EC0FF)
+
+        base_init = _build_init_words(0x160, 544, 4, 6, 8, 0, 2, 3, 0, arch=90, pack_entry_warpid=False)
+        packed_init = _build_init_words(0x160, 544, 4, 6, 8, 0, 2, 3, 0, arch=90, pack_entry_warpid=True)
+        self.assertEqual(len(packed_init), len(base_init) + 3)
+        # Verify the 3 inserted instructions reuse R0 (r_gt_pair) and update R3 (r_tmp).
+        low64 = [w & ((1 << 64) - 1) for w in packed_init]
+        self.assertIn(0x0000000000007919, low64)          # S2R R0, SR_VIRTID
+        self.assertIn(0x00007F0000007812, low64)          # LOP3.LUT R0, R0, 0x7F00, RZ, 0xC0, !PT
+        self.assertIn(0x0000000300037211, low64)          # LEA R3, R0, R3, 0x8
+
+        # SM120 must fail closed until SR_VIRTID encoding is silicon-verified there.
+        with self.assertRaises(ValueError):
+            _build_init_words(0x160, 544, 4, 6, 8, 0, 2, 3, 0, arch=120, pack_entry_warpid=True)
 
     def test_native_record_preserves_predicate_until_masked_bank_read(self) -> None:
         ctrl = Control(stall=1)
-        body = [('ISETP.NE.AND P0, PT, R0, RZ, PT', encode_isetp_restore_pred(0, 0, ctrl)),
+        body = [('ISETP.NE.AND P0, PT, R0, RZ, PT', encode_isetp_pred_from_gpr(0, 0, ctrl)),
                 ('NOP', encode_nop(ctrl)), ('P2R R1, PR, RZ, 0x1', ctrl.apply(0)),
                 ('EXIT', encode_exit(7, False, ctrl))]
         # Native table gives the ISETP definition but omits P2R's implicit P0 read.
@@ -167,7 +209,6 @@ class StandaloneTests(unittest.TestCase):
         _, report = self.splice_kernel(90, body, [StandaloneSite(0, 'entry')], attributes=attrs)
         self.assertEqual(report['static_cluster'], [2, 3, 1])
         self.assertIs(report['explicit_cluster'], True)
-        self.assertIn('tma_read_summary', report)
         for invalid in ((NvAttribute(4, 0x3d, bytes(4)),), (NvAttribute(1, 0x3e, 1),), (attrs[0], attrs[0])):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'EIATTR'):
                 self.splice_kernel(90, body, [StandaloneSite(0, 'entry')], attributes=invalid)
@@ -239,7 +280,7 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(w_sel, 0x000FC8000580000000000001FF0B7807)
 
         # ISETP.NE.AND P1, PT, R0, RZ, PT (observed @ 0x000a0 with wait_mask=2)
-        w_isetp = encode_isetp_restore_pred(1, 0, Control(stall=1, yield_flag=False, wait_mask=2))
+        w_isetp = encode_isetp_pred_from_gpr(1, 0, Control(stall=1, yield_flag=False, wait_mask=2))
         self.assertEqual(w_isetp, 0x002FE20003F25270000000FF0000720C)
 
         # @P0 EXIT (observed @ 0x00590)
@@ -947,7 +988,7 @@ class StandaloneTests(unittest.TestCase):
                         else:
                             pass
                         self.assertEqual(probe[0], encode_sel_save_pred(saved, guard, Control(stall=2, yield_flag=False)))
-                        self.assertEqual(probe[-1], encode_isetp_restore_pred(guard, saved, Control()))
+                        self.assertEqual(probe[-1], encode_isetp_pred_from_gpr(guard, saved, Control()))
                         probe = probe[1:-1]
                     else:
                         self.assertIsNone(site_report['predicate_save_gpr'])
@@ -1045,7 +1086,7 @@ class StandaloneTests(unittest.TestCase):
                                                      reclaim_entry_wait=2, stop_clamp=(2, 62, 6, limit_bytes), arch=arch)
                     self.assertEqual(len(probe), 11 if saved is None else 13)
                     prefix = [] if saved is None else [encode_sel_save_pred(saved, 2, Control(stall=2, yield_flag=False, wait_mask=2))]
-                    suffix = [] if saved is None else [encode_isetp_restore_pred(2, saved, Control())]
+                    suffix = [] if saved is None else [encode_isetp_pred_from_gpr(2, saved, Control())]
                     self.assertEqual(probe, [
                         *prefix,
                         encode_elect(2, Control(stall=2, yield_flag=False, wait_mask=2 if saved is None else 0), arch=arch),

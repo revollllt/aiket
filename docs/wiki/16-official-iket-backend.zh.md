@@ -1,10 +1,12 @@
 # 16 官方 IKET 兼容后端：`restore_original_compute()` 如何把 `U` 的计算流装回 `M` 的躯壳
 
+> 本章涉及的旧版兼容接口已归档至 `archive/official-iket-compat`。当前用法见[入门指南](../../GETTING_STARTED.md)。
+
 > 语言：**中文** | [English](16-official-iket-backend.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：理解官方 IKET 兼容后端与 Standalone 后端的本质分工，掌握 `restore_original_compute()` 如何把未插桩生产内核 `U` 的原生计算流装回普通 IKET 产物 `M` 的 ELF 躯壳，精读占位地址复用（`UR` 缓存 vs `R` 簇地址搬运）、观测态 `ELECT` 13 周期守卫间隔、`store_retirement_frontier()` 延迟退休前沿，以及 `iket.Context` 元数据守恒验收。
 >
-> **对应源码**：[aiket/restore.py](../../aiket/restore.py)、[aiket/native.py](../../aiket/native.py)、[aiket/flow.py](../../aiket/flow.py)、[aiket/pipeline.py](../../aiket/pipeline.py)
+> **对应源码**：[aiket/restore.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py)、[aiket/native.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/native.py)、[aiket/flow.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/flow.py)、[aiket/pipeline.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/pipeline.py)
 
 ---
 
@@ -28,17 +30,17 @@
 
 ## 16.2 严格 ABI 校验与「借壳还原」四步流程
 
-打开 [aiket/restore.py](../../aiket/restore.py#L78-L168)，`restore_original_compute()` 的第一步不是急着拼指令，而是对 `U` 和 `M` 做严格的 ABI 匹配校验：
+打开 [aiket/restore.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L78-L168)，`restore_original_compute()` 的第一步不是急着拼指令，而是对 `U` 和 `M` 做严格的 ABI 匹配校验：
 - 两者必须都是 **`arch == 90`**（官方 IKET 后端当前仅限定并校验 SM90 观测形态）；
 - 内核符号名、`parameter_base`、`parameter_size`、`shared_size` 以及整个 `.nv.constant0.<kernel>` 常量段必须**逐字节完全一致**；
 - `U` 中任何包含间接目标（`indirect_targets`）、`BRX` 或 `c[0x4]` 访问的内核一律直接拒绝；
 - `U` 中不能占用官方 IKET 辅助游标保留的 **`UR0`、`UR1`**（`{'UR0', 'UR1'} & used` 直接拒绝）。
 
-随后把 `U` 的计算流和 `M` 的探针模板按 4 步组装进 `M` 的躯壳（见 [restore.py:721-793](../../aiket/restore.py#L721-L793) 与 [L929-L995](../../aiket/restore.py#L929-L995)）：
+随后把 `U` 的计算流和 `M` 的探针模板按 4 步组装进 `M` 的躯壳（见 [restore.py:721-793](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L721-L793) 与 [L929-L995](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L929-L995)）：
 1. **重映射每个站点的原生模板**：把 `M` 里 `[template_start..template_end]` 的 `CS2R` / `LOP3.LUT` / `STS` / `PMTRIG` 寄存器、守卫谓词和 OPEX 控制字重映射到 `U` 上经物理可用性分析挑出的全局未触碰 GPR（`unused_gprs`）、谓词和记分牌槽位；若缓存了 `UR` 占位地址并移除原模板中的 `ULEA`，会把原 `ULEA` 的 stall 周期累加到前一条指令以保守保留发射间距；
 2. **还原 `U` 的资源属性**：在 `M` 的 `.nv.info.<kernel>` 里保留 `M` 的 `0x0A` 参数段索引前缀、其余恢复为 `U` 的属性；在全局 `.nv.info` 里把本内核的全部资源项恢复为 `U` 的值（并将 `EIATTR_REGCOUNT 0x2F` 设为 `U.register_count + extra_registers`）；
 3. **重定位 `U` 的分支并替换 `M` 的 `.text`**：用 `container.replace_text(..., pc_map, entry_map=entry_map)` 写入最终 `.text`；
-4. **`metadata_snapshot()` 静态元数据对比与反汇编验收**（[pipeline.py:94-160](../../aiket/pipeline.py#L94-L160)）：调用官方 `iket.Context` 分别解析改造前的 `M` 和改造后的 `A`，断言 `ranges`、`events`、以及每个内核的 `(event_id, payload_type)` 多重集完全一致，再过一遍 `nvdisasm --print-line-info-inline` 才落盘 `A.cubin` + `A.json`（注：这属于文件级静态验收；实际加载、数值正确性、动态记录完整性与匹配计时仍需在应用侧真卡验证）。
+4. **`metadata_snapshot()` 静态元数据对比与反汇编验收**（[pipeline.py:94-160](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/pipeline.py#L94-L160)）：调用官方 `iket.Context` 分别解析改造前的 `M` 和改造后的 `A`，断言 `ranges`、`events`、以及每个内核的 `(event_id, payload_type)` 多重集完全一致，再过一遍 `nvdisasm --print-line-info-inline` 才落盘 `A.cubin` + `A.json`（注：这属于文件级静态验收；实际加载、数值正确性、动态记录完整性与匹配计时仍需在应用侧真卡验证）。
 
 ---
 
@@ -48,9 +50,9 @@
 
 1. **`UR` 占位地址（主流）**：
    在 `M` 的首个模板里找到 `ULEA URx, URr, off, 0x18` 及其前置的 `S2UR URr, SR_CgaCtaId`。AIKET 在全内核未使用的 `UR2..UR61` 里挑 1 个空闲 `address_register`，在内核入口（`initialization`）只发 **2 条初始化指令**把占位地址算好缓存起来，后续站点省去原模板的 `ULEA`（并把该 `ULEA` 的 stall 周期转加到前一条指令）；
-   - 注意 [restore.py:918-921](../../aiket/restore.py#L918-L921) 的实证硬件细节：`S2UR` 到 `ULEA` 之间必须保留 **8 周期 stall**（`Control(stall=8, yield_flag=False, write_barrier=0)`）加 `wait_mask=1`——单靠 scoreboard 等待在集群原生校验中曾失败过。
+   - 注意 [restore.py:918-921](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L918-L921) 的实证硬件细节：`S2UR` 到 `ULEA` 之间必须保留 **8 周期 stall**（`Control(stall=8, yield_flag=False, write_barrier=0)`）加 `wait_mask=1`——单靠 scoreboard 等待在集群原生校验中曾失败过。
 2. **`R`（GPR）簇地址配对搬运（如 `PUSH`/`POP` 配对，需 `native_effects=True`）**：
-   当 `M` 用的是 `LEA Raddr, Rrank, 0x20, 0x18` + `STS [Raddr]` 形态时，AIKET 要求调用方在 `sites.json` 里提供 `address_source_pc`（配对的 `PUSH` 站点）、`address_rank_register` 以及 `SR_CgaCtaId` 的原始定义/消费见证（`address_rank_definition_pc` / `address_rank_consumer_pc`），核验配对站点属于同一源码证明角色且 `M` 中所有 `STS` 共享唯一到达的 `LEA` 定值（带谓词守卫的站点还需显式声明 `full_warp_election=True`），并由 [aiket/native.py](../../aiket/native.py#L50-L93) 的 **`carried_address_lifetime()`** 严格证明：
+   当 `M` 用的是 `LEA Raddr, Rrank, 0x20, 0x18` + `STS [Raddr]` 形态时，AIKET 要求调用方在 `sites.json` 里提供 `address_source_pc`（配对的 `PUSH` 站点）、`address_rank_register` 以及 `SR_CgaCtaId` 的原始定义/消费见证（`address_rank_definition_pc` / `address_rank_consumer_pc`），核验配对站点属于同一源码证明角色且 `M` 中所有 `STS` 共享唯一到达的 `LEA` 定值（带谓词守卫的站点还需显式声明 `full_warp_election=True`），并由 [aiket/native.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/native.py#L50-L93) 的 **`carried_address_lifetime()`** 严格证明：
    - 不存在绕过 `PUSH` 直接到达 `POP` 的路径；
    - `PUSH` 到 `POP` 之间**绝不跨越 `USETMAXREG` 配额变更**、绝不撞上其他站点、绝不被任何原指令读写 `Raddr`，且沿途每一条 PC 都满足 `Raddr < guaranteed_cap - 2`！
 
@@ -58,12 +60,12 @@
 
 ## 16.4 三大核心安全机制：13 周期选主间隔、延迟退休前沿与时钟策略
 
-### 1. 观测态 `ELECT` 形式与 13 周期首守卫间隔（[aiket/native.py](../../aiket/native.py#L96-L141)）
+### 1. 观测态 `ELECT` 形式与 13 周期首守卫间隔（[aiket/native.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/native.py#L96-L141)）
 
 - `native_election_form()` 按文本匹配筛选 `M` 中全部 `ELECT P[0-6], URZ, PT` 指令，断言它们屏蔽控制字与目的谓词位后的编码集合恰好等于 `{0x380000000000000003f782f}`，遇到其他形态直接拒绝；
 - `preserve_guard_readiness()` 从 `ELECT` 往后找到第一条低 3 位守卫编号 `(word >> 12) & 7 == predicate` 的指令，累计中间 `stall` 周期 `elapsed`，若不足 **`minimum_age = 13`**（面向该已观测 SM90 形态的保守规则），则把差额补进 `ELECT` 自身的 `stall` 字段（且 `> 11` 时同步打开 `yield_flag=True`；若补完超过 15 则 fail-closed 报错）。
 
-### 2. 延迟退休前沿：`store_retirement_frontier()`（[aiket/flow.py](../../aiket/flow.py#L151-L184) & [restore.py:576-603](../../aiket/restore.py#L576-L603)）
+### 2. 延迟退休前沿：`store_retirement_frontier()`（[aiket/flow.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/flow.py#L151-L184) & [restore.py:576-603](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L576-L603)）
 
 相比 Standalone 每次都在探针末尾当场等 `STG` 源捕获退休，官方 IKET 后端更进一步：**把 `STS` 的 `read_barrier = slot` 放飞出去，沿原内核 CFG 向下游推进，直到碰上必须回收 `read_barrier`（等待 store 源操作数捕获完毕）的前沿（frontier）才插等待！**
 
@@ -78,14 +80,14 @@
 - 无谓词原指令：直接把 `1 << slot` OR 进该指令原有的 `Control.wait_mask`（**零额外指令**）；
 - 带谓词原指令（如 `@P1 FADD`）：**绝不把 `wait_mask` 塞进带谓词指令里**，而是通过 `prefix_waits` 在它前面插 1 条无条件 `NOP (wait_mask = 1 << slot)`！
 
-### 3. 时钟策略与三类时钟域（[aiket/restore.py](../../aiket/restore.py#L22-L29) & [L317-L368](../../aiket/restore.py#L317-L368)）
+### 3. 时钟策略与三类时钟域（[aiket/restore.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L22-L29) & [L317-L368](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L317-L368)）
 
 `restore_original_compute()` 自动识别模板属于哪一种时钟域：
 - **`sm`**：仅 `SR_CLOCKLO`（周期级低开销）；
 - **`sync`**：`SR_CLOCKLO` + 64-bit `SR_GLOBALTIMER`（合并 `CS2R` 或拆分 `LO`/`HI`，通过 `STS.64 [...+0x8]` 写出）；
 - **`global`**：直接读 `SR_GLOBALTIMERLO`。
 
-并通过 `clock_policy` 实施静态策略把关（[restore.py:890-904](../../aiket/restore.py#L890-L904)）：
+并通过 `clock_policy` 实施静态策略把关（[restore.py:890-904](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L890-L904)）：
 - **`sm_first`（默认）**：允许 `sm` 站点，但一旦存在 `sm` 站点就强制要求计划中至少包含 1 个静态 `sync` 站点（注意这是静态站点检查，并不自动保证运行期每个 SM 都命中足够锚点或达到特定纳秒精度）；
 - **`sm_uncalibrated`**：允许纯 `sm` 周期追踪而不要求 `sync` 站点；
 - **`global_only`**：只接受 `global` 模板，拒绝一切 `sm` / `sync` 模板。

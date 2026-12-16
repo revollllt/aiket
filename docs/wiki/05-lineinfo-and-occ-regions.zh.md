@@ -178,14 +178,14 @@ for idx in indices[1:]:
 - 凡满足 `target <= row.pc` 的向后跳转，就记录闭区间 `(target, row.pc)`；只要 `start_pc` 和 `end_pc` 落入的闭区间列表不相等，就发出 `loop_mismatch` 告警。
 
 3. **静态区间 SASS 指令核对与异步无等待提示（`audit_site_ranges()`，[aiket/lines.py](../../aiket/lines.py#L627-L679)）**：
-   AIKET 按声明顺序配对区间（`start`/`end` 按名称 FIFO、`push`/`pop` 按 LIFO），扫描原 `U` 二进制在静态半开区间 `[start_pc, end_pc)` 内的原始 SASS，并在预览末尾渲染 `Static SASS ranges [start_pc, end_pc)`（[aiket/lines.py](../../aiket/lines.py#L1182-L1193)）：
+   AIKET 按声明顺序配对区间（`start`/`end` 按名称 FIFO、`push`/`pop` 按 LIFO），扫描原 `U` 二进制在静态半开区间 `[start_pc, end_pc)` 内的原始 SASS，并在预览末尾渲染 `Static SASS ranges [start_pc, end_pc)`（[aiket/lines.py](../../aiket/lines.py#L1109-L1120)）：
    - 统计区间总指令数 `instructions=<N>`（当 `end_pc <= start_pc` 时标为 `(non-increasing, empty) instructions=0`）；
    - 汇总区间内关键硬件操作码计数：
      - **异步发射族**：`HGMMA`、`QGMMA`、`UTMALDG`、`UTMASTG`、`UTMAREDG`、`UBLKCP`、`UBLKRED`、`LDGSTS`；
      - **同步/等待族**：`WARPGROUP.DEPBAR*`（保留完整操作码，如 `WARPGROUP.DEPBAR.LE`）、`BAR`、`BSYNC`、`WARPSYNC`、`SYNCS`、`DEPBAR`、`LDGDEPBAR`、`MEMBAR`、`FENCE`、`UCGABAR_WAIT`、`ACQBULK`；
      - **其他关键算子**：`MUFU.<op>`（如 `MUFU.EX2`、`MUFU.RCP`）、`QMMA`、`HMMA`；
    - **异步发射无同步告警**：若区间内出现了任意异步发射族指令、却**不含任何同步/等待指令**，立刻输出提示 `Static range contains async issue instructions with no synchronization or wait. Timing may capture only issue latency, before the operations complete.`，防止把「发射耗时」误当成「计算/搬运完成耗时」。
-   - **全前端共用**：除 `--range` / `--source` 外，`--marked --dry-run`（[aiket/match.py](../../aiket/match.py#L753-L754)）与 `--sites --dry-run`（[aiket/__main__.py](../../aiket/__main__.py#L438-L442)）均复用同一套 `audit_site_ranges()` 静态核对。
+   - **全前端共用**：除 `--range` / `--source` 外，`--marked --dry-run`（[aiket/match.py](../../aiket/match.py#L653-L654)）与 `--sites --dry-run`（[aiket/__main__.py](../../aiket/__main__.py#L527-L531)）均复用同一套 `audit_site_ranges()` 静态核对。
 
 > **重要提醒（必须知晓的处理边界）**：
 > 1. 这里的循环包围判定是基于 `head <= pc <= tail` 闭区间的快速近似，静态指令核对同样按线性 PC 区间 `[start_pc, end_pc)` 统计，均未做完整 CFG 支配树或动态分支频次分析（完整 CFG 与控制流分析在第 09 章展开）；其中异步无等待检查属于操作码存在性启发式——只要区间内出现任意已识别同步族操作码（含无关或带谓词的 `FENCE`）就不会报警，不验证指令先后顺序或特定异步操作是否真正等待完成，纯单点计划也不输出 `Static SASS ranges` 段；
