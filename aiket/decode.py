@@ -1,7 +1,7 @@
 """Read standalone warp slabs, calibrate clocks, pair ranges and export traces."""
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,13 +18,12 @@ from typing import cast
 
 from .calibration import (
     AnchorCalibrator, ClockAnchor, DEFAULT_SM_CLOCK_MHZ,
-    MAX_NS_PER_CYCLE, MIN_NS_PER_CYCLE,
+    MAX_NS_PER_CYCLE, MIN_NS_PER_CYCLE, u32_delta,
 )
 from .diagnostics import (
     VisitDynamics, WarpLifetime, resolve_cluster, summarize_clock_coverage, summarize_launch_tail,
-    summarize_visit_dynamics,
+    TraceWork, summarize_cta_work, summarize_fidelity, summarize_visit_dynamics,
 )
-from .markers import source_report
 from .sites import SITE_ID_BITS, SITE_ID_MASK, WARP_HEADER_BYTES, WARP_RECORD_BYTES, infer_phase_and_name
 from .trace_format import Dimensions, Event, Interval, Site, Warp
 
@@ -50,7 +49,8 @@ class StandaloneScan:
         self.block = block
         self.cluster, self.cluster_source = resolve_cluster(grid, cluster, launch_cluster,
                                                            cast(Sequence[int] | None, report.get('static_cluster')))
-        self.kernel = report['kernel']
+        self.report = report
+        self.kernel = str(report['kernel'])
         self.capacity = int(report['capacity_per_warp'])
         self.slab = int(report['warp_slab_bytes'])
         self.mode = str(report.get('overflow_mode', 'stop'))
@@ -108,26 +108,41 @@ class StandaloneScan:
             self.entry_hw_warp_ids = [None] * self.num_warps
         self.sync_count = 0
         self.truncated_sync_warps: set[int] = set()
+        self.missing_headers = 0
+        self.ambiguous_clock_warps: set[int] = set()
+        self.mixed_sm_ctas: set[Dimensions] = set()
+        first_sm: dict[int, int] = {}
+        gx, gy, _ = grid
         for i, (entry, clock, sm, exit_ns, exit_clock, head) in enumerate(self.headers):
-            if entry:
-                anchors[sm].append(ClockAnchor(clock, entry))
-                if self.sync_ids:
-                    spans, wrapped = self.slot_spans(i, head)
-                    for word, payload, sync_clock, sync_hi in self.records(i, spans):
-                        global_ns = (sync_hi << 32) | payload
-                        if sync_clock is not None and global_ns:
-                            anchors[sm].append(ClockAnchor(sync_clock, global_ns))
-                            self.sync_count += 1
-                        else:
-                            continue
-                else:
-                    pass
-            else:
-                pass
+            self.missing_headers += entry == 0 or exit_ns < entry
             if exit_ns:
                 anchors[sm].append(ClockAnchor(exit_clock, exit_ns))
-            else:
+            if not entry:
                 continue
+            cta = i // self.warps_per_cta
+            if first_sm.setdefault(cta, sm) != sm:
+                self.mixed_sm_ctas.add((cta % gx, cta // gx % gy, cta // (gx * gy)))
+            anchors[sm].append(ClockAnchor(clock, entry))
+            # Only this warp's full-width SYNC records disambiguate its 26-bit event epochs.
+            previous_clock, previous_ns = clock, entry
+            ambiguous = False
+            if self.sync_ids or exit_ns < entry:
+                spans, wrapped = self.slot_spans(i, head)
+                for word, payload, sync_clock, sync_hi in self.records(i, spans):
+                    global_ns = (sync_hi << 32) | payload
+                    if sync_clock is None:
+                        ambiguous |= exit_ns < entry
+                        continue
+                    if not global_ns:
+                        continue
+                    anchors[sm].append(ClockAnchor(sync_clock, global_ns))
+                    self.sync_count += 1
+                    ambiguous |= (u32_delta(previous_clock, sync_clock) > MASK26
+                                  or global_ns - previous_ns >= MASK26 * MIN_NS_PER_CYCLE)
+                    previous_clock, previous_ns = sync_clock, global_ns
+            if ambiguous or (exit_ns >= entry and (u32_delta(previous_clock, exit_clock) > MASK26
+                                                   or exit_ns - previous_ns >= MASK26 * MIN_NS_PER_CYCLE)):
+                self.ambiguous_clock_warps.add(i)
         nominal = 1000.0 / sm_clock_mhz
         self.calibrators = {sm: AnchorCalibrator(samples, fallback_ns_per_cycle=nominal)
                             for sm, samples in anchors.items()}
@@ -143,9 +158,33 @@ class StandaloneScan:
         else:
             pass
 
-    @property
-    def missing_headers(self) -> int:
-        return sum(not entry or end < entry for entry, _, _, end, _, _ in self.headers)
+    def sm_max_concurrent_ctas(self, work: TraceWork) -> dict[int, int]:
+        """Sweep the half-open CTA windows already reduced from complete lifetimes."""
+        changes: dict[int, Counter[int]] = defaultdict(Counter)
+        for start, end, sm in work.windows.values():
+            changes[sm][start] += 1
+            changes[sm][end] -= 1
+        peaks = {}
+        for sm, deltas in changes.items():
+            live = peak = 0
+            for time in sorted(deltas):
+                live += deltas[time]
+                peak = max(peak, live)
+            peaks[sm] = peak
+        return peaks
+
+    def diagnostics(self, work: TraceWork, *, filtered: bool = False) -> dict[str, object]:
+        mixed_sm_ctas = len(self.mixed_sm_ctas)
+        peaks = None if filtered or self.missing_headers or mixed_sm_ctas else self.sm_max_concurrent_ctas(work)
+        fidelity = summarize_fidelity(
+            self.report, missing_warp_lifetimes=self.missing_headers, overflow_warps=work.overflow,
+            ring_wrapped_warps=work.wrapped, unmatched_events=work.unmatched,
+            truncated_sync_warps=len(self.truncated_sync_warps), mixed_sm_ctas=mixed_sm_ctas,
+            ambiguous_clock_warps=len(self.ambiguous_clock_warps),
+            fallback_calibration_segments=sum(cal.fallback_segments for cal in self.calibrators.values()),
+            fallback_sms=sum(cal.measured_ns_per_cycle is None for cal in self.calibrators.values()),
+        )
+        return dict(fidelity=fidelity, cta_work=summarize_cta_work(work, self.grid, peaks, self.mixed_sm_ctas, filtered=filtered))
 
     def slot_spans(self, index: int, head: int) -> tuple[tuple[range, ...], bool]:
         head_slot = (head - HEADER.size) // RECORD.size
@@ -211,7 +250,7 @@ class StandaloneScan:
             else:
                 cta = (cta_index % gx, cta_index // gx % gy, cta_index // (gx * gy))
             cal = self.calibrators[sm]
-            previous = cal.unwrap_sample(clock)
+            previous = cal.unwrap_entry(clock, entry)
             seg_idx, seg_start, seg_end, gt_start, gt_cap, rate = cal.monotonic_segment(previous)
             named: dict[str, deque[tuple[int, int, int, int, int]]] = defaultdict(deque)
             stack: list[tuple[str, int, int, int, int, int]] = []
@@ -325,7 +364,7 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
     cycles: dict[str, list[int]] = defaultdict(list)
     slowest: list[tuple[int, int, Interval, int, Dimensions, int]] = []
     payloads: set[int] = set()
-    cta_windows: dict[Dimensions, tuple[int, int, int]] = {}
+    work = TraceWork()
     lifetimes: list[int] = []
     lifetime_rows: list[dict[str, object]] = []
     event_rows: list[dict[str, object]] = []
@@ -335,7 +374,7 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
     site_table = scan.site_table
     earliest: int | None = None
     latest: int | None = None
-    active = events = ranges = unmatched = overflow = wrapped = 0
+    active = events = ranges = 0
     for warp in scan.warps(cta_filter, sm_filter, warp_filter, include_events=include_events, visit_order=True):
         truncated = bool(warp.overflow or warp.wrapped or warp.unmatched or warp.exit < warp.entry)
         if truncated:
@@ -351,40 +390,26 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
         visits.observe(warp.local, (interval for _, interval in ordered_visits), truncated)
         active += 1
         events += warp.event_count
-        unmatched += warp.unmatched
-        overflow += warp.overflow
-        wrapped += warp.wrapped
+        work.observe(warp)
         if warp.first_ns is not None and warp.last_ns is not None:
             earliest = warp.first_ns if earliest is None else min(earliest, warp.first_ns)
             latest = warp.last_ns if latest is None else max(latest, warp.last_ns)
-        else:
-            pass
         if warp.exit >= warp.entry:
-            start, end, sm = cta_windows.get(warp.cta, (warp.entry, warp.exit, warp.sm))
-            cta_windows[warp.cta] = min(start, warp.entry), max(end, warp.exit), sm
             lifetimes.append(warp.exit - warp.entry)
-        else:
-            pass
         if detailed:
             location: dict[str, object] = dict(
                 warp_index=warp.index, cta_id=list(warp.cta), warp_in_cta=warp.local, sm_id=warp.sm
             )
             if warp.entry_hw_warp_id is not None:
                 location['entry_hw_warp_id'] = warp.entry_hw_warp_id
-            else:
-                pass
             if warp.exit:
                 lifetime_rows.append(dict(location, start_ns=warp.entry, end_ns=warp.exit,
                                           duration_ns=warp.exit - warp.entry))
-            else:
-                pass
             for event in warp.events:
                 site = cast(Site, site_table[event.site_id])
                 event_rows.append(dict(location, site_id=event.site_id, name=site.name, phase=site.phase,
                                        ts_ns=event.timestamp, sm_cycles=event.clock, payload=event.payload,
                                        raw_payload=event.raw_payload))
-        else:
-            pass
         for interval in warp.ranges:
             duration = interval.end - interval.start
             ranges += 1
@@ -397,14 +422,11 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
                     heapq.heappush(slowest, item)
                 else:
                     heapq.heapreplace(slowest, item)
-            else:
-                pass
             if detailed:
                 range_rows.append(dict(location, name=interval.name, start_ns=interval.start, end_ns=interval.end,
                                        duration_ns=duration, duration_sm_cycles=interval.cycles, payload=interval.payload))
-            else:
-                continue
 
+    unmatched, overflow, wrapped = work.unmatched, work.overflow, work.wrapped
     phase_stats: dict[str, dict[str, int]] = {}
     for name, times in sorted(durations.items()):
         times.sort()
@@ -416,16 +438,16 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
                                  p95_ns=times[int(n * .95)], p50_cycles=median_cycles, median_sm_cycles=median_cycles)
         if combined_durations is not None:
             combined_durations.setdefault(name, []).extend(times)
-        else:
-            continue
     span = latest - earliest if earliest is not None and latest is not None else 0
     lifetimes.sort()
-    windows = sorted((end - start, cta, sm) for cta, (start, end, sm) in cta_windows.items())
+    windows = sorted((end - start, cta, sm) for cta, (start, end, sm) in work.windows.items())
     n = len(windows)
     lifetime_stats = dict(min_ns=lifetimes[0] if lifetimes else 0, max_ns=lifetimes[-1] if lifetimes else 0,
                           p50_ns=lifetimes[len(lifetimes) // 2] if lifetimes else 0, kernel_span_ns=span)
     result: dict[str, object] = dict(
-        schema_version=1, kernel=scan.kernel, backend=scan.backend, clock_policy='standalone_sm_clock_with_globaltimer_anchors',
+        schema_version=2, kernel=scan.kernel, candidate_register_count=scan.report.get('candidate_register_count'),
+        original_register_count=scan.report.get('original_register_count'), backend=scan.backend,
+        clock_policy='standalone_sm_clock_with_globaltimer_anchors',
         grid=list(scan.grid), block=list(scan.block), num_warps=scan.num_warps, active_warps=active,
         anchored_sms=len(scan.calibrators), inline_sync_anchors=scan.sync_count, effective_sm_clock_mhz=scan.mhz,
         overflow_mode=scan.mode, capacity_per_warp=scan.capacity, total_events=events, total_ranges=ranges,
@@ -442,6 +464,7 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
                          median_sm=windows[n // 2][2] if n else None),
         warp_lifetime_summary=lifetime_stats,
     )
+    result.update(scan.diagnostics(work, filtered=any(f is not None for f in (cta_filter, sm_filter, warp_filter))))
     missing_headers = scan.missing_headers
     reasons = [reason for reason, applies in (
         ('cta_filtered', cta_filter is not None), ('sm_filtered', sm_filter is not None),
@@ -450,7 +473,7 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
         ('overflow', overflow > 0), ('unmatched_events', unmatched > 0),
     ) if applies]
     result['launch_tail'] = summarize_launch_tail(warp_lifetimes, scan.num_warps, missing_headers,
-                                                  cluster, scan.grid, reasons, min(5, top_k))
+                                                  cluster, scan.grid, reasons, min(5, top_k), windows=work.windows)
     result['visit_dynamics'] = summarize_visit_dynamics(visits)
     result['clock_summary'] = summarize_clock_coverage(
         scan.mhz, {sm: 1000 / rate for sm, cal in scan.calibrators.items()
@@ -462,10 +485,6 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
         result.update(ranges=range_rows, warp_lifetimes=lifetime_rows)
         if include_events:
             result['events'] = event_rows
-        else:
-            pass
-    else:
-        pass
     return result
 
 
@@ -512,6 +531,8 @@ class Capture:
 
     @contextmanager
     def scan(self, sm_clock_mhz: float = DEFAULT_SM_CLOCK_MHZ) -> Iterator[StandaloneScan]:
+        if not self.launch.get('grid') or not self.launch.get('block'):
+            raise ValueError('Raw trace decoding requires launch grid and block dimensions')
         with self.buffer() as raw:
             yield StandaloneScan(raw, self.report, dimensions(cast(Sequence[int], self.launch['grid'])),
                                  dimensions(cast(Sequence[int], self.launch['block'])), sm_clock_mhz,
@@ -532,6 +553,8 @@ class SourceTrace:
                  kernel: str | None = None) -> None:
         if len(grid) != 3 or len(block) != 3 or min(*grid, *block) <= 0 or prod(block) % 32:
             raise ValueError('Expected positive 3D dimensions and a whole number of warps per block')
+        from .markers import source_report
+
         image = Path(cubin).read_bytes()
         self.report = source_report(image, kernel)
         self.grid = grid
@@ -552,7 +575,7 @@ class SourceTrace:
         (output / 'trace.bin').write_bytes(raw)
         write_json(output / 'launch.json', launch)
         write_json(output / 'patched.json', self.report, readable=True)
-        write_json(output / 'summary.json', summary, readable=True)
+        write_json(output / 'summary.json', summary)
         return summary
 
 
@@ -748,7 +771,7 @@ def summarize_captures(
             summary = collect_trace(scan, launch_meta=capture.launch, combined_durations=pooled)
         summaries.append(summary)
     merged = align_trace_clocks(summaries, align=align)
-    merged['schema_version'] = 1
+    merged['schema_version'] = 2
     merged['combined_phase_stats'] = combined_phase_statistics(pooled, summaries)
     for rank, summary in zip(cast(list[dict[str, object]], merged['ranks']), summaries):
         rank.update(summary)

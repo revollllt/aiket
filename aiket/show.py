@@ -4,10 +4,13 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping
 import json
+from math import ceil
 from pathlib import Path
 from typing import cast
+import warnings
 
 from .decode import Capture, collect_trace, rank_captures, summarize_captures
+from .diagnostics import PipelineView, observation_filters
 
 
 def trace_int(value: object) -> int:
@@ -54,10 +57,6 @@ def format_range_summary(decoded: Mapping[str, object], top_slowest: int) -> lis
                     f'{trace_int(r.get("cycles", r.get("duration_sm_cycles"))):>8} {trace_int(r["sm_id"]):>4} '
                     f'{cta_str:<12} {trace_int(r["warp_in_cta"]):>4} {pay_str:>8}'
                 )
-        else:
-            pass
-    else:
-        pass
 
     payload = decoded.get('payload_summary')
     if isinstance(payload, Mapping):
@@ -70,8 +69,6 @@ def format_range_summary(decoded: Mapping[str, object], top_slowest: int) -> lis
     if stats['total']:
         lines.extend(['', f"Payload summary: {stats['unique_count']} unique values "
                       f"(min={stats['min']}, max={stats['max']}, total={stats['total']})"])
-    else:
-        pass
     return lines
 
 
@@ -111,16 +108,23 @@ def format_merged_summary(merged: Mapping[str, object], *, top_slowest: int = 5)
             ratio = stats['straggler_ratio']
             ratio_text = f'{ratio:.2f}x' if ratio is not None else '-'
             lines.append(f"{name:<22} {stats['count']:>7} {median:>10} {p95:>10} {low:>10} {high:>10} {ratio_text:>6}")
-    else:
-        pass
 
     for rank in ranks:
-        detail = format_launch_diagnostics(rank, top_slowest) + format_range_summary(rank, top_slowest)
-        if detail:
-            lines.extend(['', str(rank['label']), *detail])
-        else:
-            continue
+        detail = [*format_fidelity(rank), *format_launch_diagnostics(rank, top_slowest),
+                  *format_range_summary(rank, top_slowest)]
+        lines.extend(['', str(rank['label']), *detail])
     return '\n'.join(lines)
+
+
+def format_fidelity(decoded: Mapping[str, object]) -> list[str]:
+    health = decoded.get('fidelity')
+    if not isinstance(health, Mapping):
+        return ['Fidelity & Health  unknown (legacy summary)']
+    delta = health['register_delta']
+    change = 'unknown' if delta is None else f'{delta:+d}'
+    return [f"Fidelity & Health  {health['status']}  ·  {health['backend']}  ·  GPR Δ {change}  ·  "
+            f"shifted sites {health['window_shifted_sites']}",
+            *(f'  ! {message}' for message in health['issues'])]
 
 
 def format_launch_diagnostics(decoded: Mapping[str, object], top_slowest: int) -> list[str]:
@@ -134,15 +138,28 @@ def format_launch_diagnostics(decoded: Mapping[str, object], top_slowest: int) -
             coverage += ", insufficient span for MHz range"
         if clock['short_span_sms']:
             coverage += f" ({clock['short_span_sms']} short-span excluded)"
-        else:
-            pass
         if clock['resolved_sms']:
             coverage += f", median early-to-late change {clock['drift_pct']:+.2f}% ({clock['resolved_sms']} SMs)"
         else:
             coverage += ", insufficient anchor separation for drift"
         lines.append(coverage)
-    else:
-        pass
+    work = decoded.get('cta_work')
+    if isinstance(work, Mapping):
+        lines.extend(['', 'CTA & SM Work Distribution',
+                      f"CTAs  {work['launched_ctas']} launched · {work['observed_ctas']} observed · "
+                      f"{work['active_ctas']} active · {work['idle_ctas']} idle · {work['active_sms']} active SMs"])
+        for key, label in (('active_ctas_per_sm', 'Active CTAs / SM'), ('ranges_per_active_cta', 'Ranges / active CTA')):
+            if not work[key]:
+                continue
+            lines.append(label + '  ' + '  '.join(f'{k} {v:g}' for k, v in work[key].items()))
+        peaks = work['co_residency_peaks']
+        lines.append('Peak resident CTAs → SMs  ' + ('unknown' if peaks is None else
+                     '  '.join(f'{n} → {count}' for n, count in peaks.items())))
+        for row in work['equal_work_tail'][:top_slowest]:
+            comparison = (f"{row['peer_count']} peers · duration Δ {row['duration_vs_peer_p50_ns']:+g} ns · "
+                          f"entry lag {row['entry_lag_vs_peer_p50_ns']:+g} ns" if row['peer_count'] else 'no peers')
+            lines.append(f"CTA {row['cta_id']} · {row['range_count']} ranges · {format_ns(row['duration_ns'])} · "
+                         f"equal-work p50 · {comparison}")
     tail = decoded.get('launch_tail')
     if isinstance(tail, Mapping):
         lines.extend(('', 'Launch Tail & SM Balance',
@@ -153,20 +170,14 @@ def format_launch_diagnostics(decoded: Mapping[str, object], top_slowest: int) -
         header_limits = [r for r in tail['partial_observation_reasons'] if r not in history_reasons]
         if header_limits:
             lines.append('Lifetime coverage: ' + ', '.join(header_limits))
-        else:
-            pass
         history_limits = [r for r in tail['partial_observation_reasons'] if r in history_reasons]
         if history_limits:
             lines.append('Incomplete event histories: ' + ', '.join(history_limits))
-        else:
-            pass
         if tail['drain_tail_ns'] is not None:
             lines.append(f"CTA exits — first-to-last: {format_ns(tail['drain_tail_ns'])}, "
                          f"median-to-last: {format_ns(tail['median_to_last_exit_ns'])}, "
                          f"p90-to-last: {format_ns(tail['p90_to_last_exit_ns'])}")
             lines.append(f"Last-exiting warp counts: {tail['last_exiting_warp_counts']}")
-        else:
-            pass
         for cta in tail['tail_ctas'][:top_slowest]:
             winners = cta['last_warp_evidence']
             warps = '/'.join(f"W{w['warp_in_cta']}" for w in winners)
@@ -181,18 +192,12 @@ def format_launch_diagnostics(decoded: Mapping[str, object], top_slowest: int) -
             detail = f"CTA {cta['cta_id']} SM {cta['sm_id']}, {evidence}"
             if cta.get('cluster_partner_exit_skew_ns') is not None:
                 detail += f", cluster exit skew {format_ns(cta['cluster_partner_exit_skew_ns'])}"
-            else:
-                pass
             lines.append(detail)
-    else:
-        pass
     visits = decoded.get('visit_dynamics')
-    if isinstance(visits, Mapping):
+    if isinstance(visits, Mapping) and (visits['phases'] or visits['excluded_truncated_warps']):
         lines.extend(('', 'Repeated-Visit Cycles (First vs Steady vs Last)'))
         if visits['excluded_truncated_warps']:
             lines.append(f"Excluded truncated warps: {visits['excluded_truncated_warps']}")
-        else:
-            pass
         lines.append('Phase | warps | med first | med interior | med last | med paired first Δ | med paired last Δ')
         phases = sorted(visits['phases'].items(),
                         key=lambda item: -max(abs(item[1]['first_delta_p50_cycles']), abs(item[1]['last_delta_p50_cycles'])))
@@ -201,8 +206,6 @@ def format_launch_diagnostics(decoded: Mapping[str, object], top_slowest: int) -
             lines.append(f"{label}{roles} | {phase['contributing_warps']} | {phase['first_p50_cycles']:g} | "
                          f"{phase['steady_p50_cycles']:g} | {phase['last_p50_cycles']:g} | "
                          f"{phase['first_delta_p50_cycles']:+g} | {phase['last_delta_p50_cycles']:+g}")
-    else:
-        pass
     return lines
 
 
@@ -210,8 +213,6 @@ def format_trace_summary(decoded: Mapping[str, object], *, top_slowest: int = 5)
     """Render a compact, scannable report from a decoded standalone or merged trace dict."""
     if decoded.get('kind') == 'merged_multi_gpu_trace':
         return format_merged_summary(decoded, top_slowest=top_slowest)
-    else:
-        pass
     kernel = str(decoded.get('kernel', '<unknown>'))
     short_kernel = kernel if len(kernel) <= 78 else f'{kernel[:75]}...'
     active_warps = trace_int(decoded['active_warps'])
@@ -225,6 +226,7 @@ def format_trace_summary(decoded: Mapping[str, object], *, top_slowest: int = 5)
     lines: list[str] = [
         f"AIKET Standalone Trace Summary [{decoded.get('backend', 'unknown')}]",
         '=' * 78,
+        *format_fidelity(decoded),
         f'Kernel         : {short_kernel}',
         f'Active warps   : {active_warps}   Anchored SMs : {anchored_sms}   '
         f'Effective SM clock : {eff_mhz:.2f} MHz',
@@ -249,8 +251,6 @@ def format_trace_summary(decoded: Mapping[str, object], *, top_slowest: int = 5)
             f'WARNING: {overflow_warps} warp(s) hit slab capacity ({cap} slots); '
             f're-run with --capacity {recommended} to avoid truncation.'
         )
-    else:
-        pass
 
     phase_stats_obj = decoded.get('phase_stats')
     if isinstance(phase_stats_obj, Mapping) and phase_stats_obj:
@@ -266,8 +266,6 @@ def format_trace_summary(decoded: Mapping[str, object], *, top_slowest: int = 5)
         for name, stats in phase_stats_obj.items():
             if isinstance(stats, Mapping):
                 items.append((str(name), stats))
-            else:
-                pass
         items.sort(key=lambda pair: trace_int(pair[1].get('p50_ns', pair[1].get('median_ns'))), reverse=True)
         for name, stats in items:
             cnt = trace_int(stats['count'])
@@ -298,10 +296,16 @@ def load_decoded_or_raw(
     cluster: tuple[int, int, int] | None = None,
 ) -> dict[str, object]:
     """Load a pre-decoded JSON file, or decode a raw .bin/.bin.gz trace on the fly."""
+    saved = None
     if primary.is_dir():
         summary = primary / 'summary.json'
         if summary.is_file() and cluster is None:
-            return json.loads(summary.read_text())
+            saved = json.loads(summary.read_text())
+            if not isinstance(saved, dict):
+                raise ValueError(f'{summary} must be a JSON summary object')
+            if ('fidelity' in saved or 'ranks' in saved or observation_filters(saved)
+                    or not (primary / 'trace.bin').is_file()):
+                return saved
         if (primary / 'ranks').is_dir():
             report = json.loads((meta or primary / 'patched.json').read_text())
             captures = rank_captures(primary / 'ranks', report)
@@ -309,27 +313,67 @@ def load_decoded_or_raw(
                 capture.cluster_override = cluster
             if captures:
                 return summarize_captures(captures)
-            else:
-                pass
-        else:
-            pass
         primary = primary / 'trace.bin'
-    else:
-        pass
     if primary.suffix == '.json' and cluster is not None:
         raise ValueError('A cluster override requires a raw capture')
     elif primary.suffix == '.json':
         return json.loads(primary.read_text())
-    report = json.loads((meta or primary.with_name('patched.json')).read_text())
     launch_path = primary.with_name('launch.json')
-    launch = json.loads(launch_path.read_text()) if launch_path.exists() else {}
+    try:
+        launch = json.loads(launch_path.read_text()) if launch_path.exists() else {}
+    except json.JSONDecodeError as error:
+        if saved is None:
+            raise
+        warnings.warn(f'Using saved summary because {launch_path} is invalid: {error}', stacklevel=2)
+        return saved
+    if saved is not None and (not isinstance(launch, dict) or any(
+            not isinstance(shape, list) or len(shape) != 3 or any(type(n) is not int or n <= 0 for n in shape)
+            for shape in (launch.get('grid'), launch.get('block')))):
+        return saved
+    report = json.loads((meta or primary.with_name('patched.json')).read_text())
     if grid is not None:
         launch['grid'] = grid
-    else:
-        pass
     if block is not None:
         launch['block'] = block
-    else:
-        pass
     with Capture(primary, report, launch, cluster).scan() as scan:
         return collect_trace(scan, launch_meta=launch)
+
+
+def format_pipeline_ascii(view: PipelineView) -> str:
+    begin, end = view.window
+    step = view.cycles_per_col
+    columns = ceil((end - begin) / step)
+    kernel = view.kernel if len(view.kernel) <= 56 else view.kernel[:53] + '...'
+    lines = [f'Kernel {kernel}', f'SM {view.sm_id} / CTA {view.cta} / +{step} SM cycles per col / [{begin}, {end})']
+    axis = [' '] * columns
+    ticks = ['─'] * columns
+    spacing = max(len(str(end)) + 2, columns // 4)
+    for column in range(0, columns, spacing):
+        label = str(begin + column * step)
+        if column + len(label) > columns:
+            break
+        axis[column:column + len(label)] = label
+        ticks[column] = '┬'
+    lines.extend(['     ' + ''.join(axis).rstrip(), '     ' + ''.join(ticks) + '┐'])
+    for warp, spans in view.lanes.items():
+        strip = [' '] * columns
+        # Later openings take precedence inside nested ranges. Clip the final bin to the window.
+        for span in spans:
+            first = max(0, (span.start_cycle - begin) // step)
+            last = min(columns, ceil((span.end_cycle - begin) / step))
+            for column in range(first, last):
+                left = begin + column * step
+                twice_midpoint = left + min(left + step, end)
+                if not 2 * span.start_cycle <= twice_midpoint < 2 * span.end_cycle:
+                    continue
+                strip[column] = view.glyphs[span.name]
+        lines.append(f'W{warp:<3} ' + ''.join(strip) + '│')
+    legend = ''
+    for name, glyph in view.glyphs.items():
+        item = f'{glyph} {name}'
+        if legend and len(legend) + len(item) + 3 > 86:
+            lines.append(legend)
+            legend = item
+        else:
+            legend = f'{legend}   {item}' if legend else item
+    return '\n'.join([*lines, legend, 'Midpoint samples of instrumented SM-cycle intervals. Blank = unmarked.'])

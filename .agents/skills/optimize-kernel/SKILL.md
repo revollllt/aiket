@@ -37,6 +37,8 @@ Keep the original production binary (`U.cubin`) for correctness and timing.
 aiket trace --cubin U.cubin --source kernel.cu --out-dir OUT --dry-run
 aiket trace --cubin U.cubin --source kernel.cu --out-dir OUT -- ./workload
 aiket show OUT
+aiket show OUT --pipeline
+aiket compare BASELINE_OUT CANDIDATE_OUT
 aiket report OUT -o OUT/report.html
 aiket export OUT -o OUT/trace.pftrace
 ```
@@ -46,13 +48,15 @@ aiket export OUT -o OUT/trace.pftrace
    Inspect ambiguous occurrences, branch arms, shifted probes and warnings for
    async work without a wait. Static opcode counts cannot tell which path ran.
 2. Preserve `trace.bin`, `launch.json`, `patched.json` and `summary.json`.
-   Check the backend in `patched.json`, missing lifetimes, unmatched events,
-   overflow, ring wrap and clock coverage. Increase `--capacity` for a complete
-   history. Sync records use two slots each.
-3. Use `launch_tail` for CTA drain and last-warp evidence, `visit_dynamics`
-   for first, interior and last visits, and `clock_summary` for calibration.
-   Compare equal work and roles. A repeated tile ID can belong to several
-   tasks. Confirm task identity before pairing visits.
+   Read the `fidelity` banner first (backend, GPR delta, shifted sites, missing
+   lifetimes, unmatched events, overflow, ring wrap, ambiguous 26-bit clocks,
+   mixed-SM CTAs and fallback calibration segments). Increase `--capacity` for
+   a complete history. Sync records use two slots each.
+3. Read `cta_work` for active vs. idle CTAs, SM distribution, co-residency and
+   equal-work tail peers; use `launch_tail` for CTA drain, `visit_dynamics` for
+   first/interior/last visits, `show --pipeline` for measured SM-cycle overlap,
+   and `aiket compare` to diff two versions or a reference. Confirm task
+   identity before pairing repeated tile IDs.
 4. Click an interval in the report and run `aiket show OUT --select "$TOKEN" --peers 4`
    for a selection on warp 4. Check site pairs, payload or temporal alignment,
    and partial histories. Use `aiket.load_trace("OUT", cta=(0, 0, 0))` for raw rows.

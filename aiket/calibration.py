@@ -39,6 +39,7 @@ class CalibratedSegment:
     gt_start: int
     gt_end: int
     ns_per_cycle: float
+    fallback: bool = False
 
 
 def u32_delta(start: int, end: int) -> int:
@@ -116,11 +117,12 @@ class AnchorCalibrator:
             sm1, gt1 = end
             delta_sm = sm1 - sm0
             delta_gt = gt1 - gt0
-            if delta_sm > 0 and valid_rate(rate := delta_gt / delta_sm):
+            fitted = delta_sm > 0 and valid_rate(rate := delta_gt / delta_sm)
+            if fitted:
                 self.measured_rates.append(rate)
             else:
                 rate = fallback_ns_per_cycle
-            segments.append(CalibratedSegment(sm0, sm1, gt0, gt1, rate))
+            segments.append(CalibratedSegment(sm0, sm1, gt0, gt1, rate, fallback=not fitted))
 
             # Measure a long gap directly so nearby warp headers cannot bias it.
             # Else accumulate adjacent gaps until timer quantization is small.
@@ -140,16 +142,23 @@ class AnchorCalibrator:
         # Only lower its slope: a steeper replacement would reach the end early.
         body_rate = self.measured_ns_per_cycle
         self.segments = [
-            replace(segment, ns_per_cycle=body_rate)
+            replace(segment, ns_per_cycle=body_rate, fallback=True)
             if body_rate is not None and segment.gt_end - segment.gt_start == GLOBALTIMER_TICK_NS
             and body_rate < segment.ns_per_cycle else segment
             for segment in segments
         ]
+        self.fallback_segments = sum(segment.fallback for segment in self.segments)
 
     @property
     def effective_ns_per_cycle(self) -> float:
         measured = self.measured_ns_per_cycle
         return measured if measured is not None else self.fallback_rate
+
+    def unwrap_entry(self, clock: int, entry_ns: int) -> int:
+        index = bisect_left(self.anchors, entry_ns, key=lambda anchor: anchor[1])
+        nearby = self.anchors[max(0, index - 1):index + 1]
+        hint, _ = min(nearby, key=lambda anchor: abs(anchor[1] - entry_ns))
+        return self.unwrap_sample(clock, hint)
 
     def unwrap_sample(self, sm_sample: int, hint_unwrapped_sm: int | None = None) -> int:
         raw = sm_sample & MASK32

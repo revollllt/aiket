@@ -5,7 +5,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from math import ceil, prod
 from statistics import median
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, Protocol, cast
 
 from .trace_format import Dimensions, Interval, Site, Warp
 
@@ -36,6 +36,108 @@ def cluster_location(cta: Dimensions, cluster: Dimensions) -> tuple[Dimensions, 
     return (x // cx, y // cy, z // cz), x % cx + cx * (y % cy + cy * (z % cz))
 
 
+def observation_filters(summary: Mapping[str, object]) -> list[str]:
+    tail = cast(Mapping[str, object], summary.get('launch_tail', {}))
+    reasons = cast(Sequence[str], tail.get('partial_observation_reasons', ()))
+    return [r for r in reasons if r in ('cta_filtered', 'sm_filtered', 'warp_filtered')]
+
+
+def summarize_fidelity(report: Mapping[str, object], *, missing_warp_lifetimes: int,
+                       overflow_warps: int, ring_wrapped_warps: int, unmatched_events: int,
+                       truncated_sync_warps: int, fallback_sms: int, ambiguous_clock_warps: int = 0,
+                       fallback_calibration_segments: int = 0, mixed_sm_ctas: int = 0) -> dict[str, object]:
+    recorded = report.get('backend')
+    backend = recorded if recorded in ('standalone_sm_clock', 'source_sm_clock') else 'unknown'
+    original, candidate = report.get('original_register_count'), report.get('candidate_register_count')
+    delta = candidate - original if type(original) is int and type(candidate) is int else None
+    sites = cast(Sequence[Mapping[str, object]], report.get('sites', ()))
+    shifts = [site['window_shift_insns'] for site in sites if 'window_shift_insns' in site]
+    shifted = sum(map(bool, shifts)) if shifts else report.get('window_shifted_sites', 0)
+    issues = [f'{count} {message}' for count, message in (
+        (missing_warp_lifetimes, 'missing or inverted warp lifetimes'),
+        (overflow_warps, 'warps overflowed'),
+        (ring_wrapped_warps, 'warps lost earlier records to ring wrap'),
+        (unmatched_events, 'unmatched range endpoints'),
+        (truncated_sync_warps, 'warps with truncated sync records'),
+        (ambiguous_clock_warps, 'warps with ambiguous 26-bit clocks due to insufficient SYNC anchors'),
+        (mixed_sm_ctas, 'CTAs span multiple SMs and are excluded from per-SM load'),
+    ) if count]
+    incomplete = bool(issues)
+    issues.extend(message for applies, message in (
+        (backend != 'standalone_sm_clock', 'Source recording recompiles the kernel' if backend == 'source_sm_clock'
+         else 'Unknown recording backend'),
+        (fallback_sms, f'{fallback_sms} SMs use fallback clock rates'),
+        (fallback_calibration_segments, f'{fallback_calibration_segments} calibration segments used fallback or clamped rates'),
+        (shifted, f'{shifted} probe sites shifted from requested instructions'),
+        (delta, f'Register count changed from {original} to {candidate}'),
+    ) if applies)
+    return dict(status='incomplete' if incomplete else 'caution' if issues else 'ok', backend=backend,
+                register_delta=delta, window_shifted_sites=shifted, missing_warp_lifetimes=missing_warp_lifetimes,
+                overflow_warps=overflow_warps, ring_wrapped_warps=ring_wrapped_warps, unmatched_events=unmatched_events,
+                ambiguous_clock_warps=ambiguous_clock_warps, mixed_sm_ctas=mixed_sm_ctas,
+                fallback_calibration_segments=fallback_calibration_segments,
+                truncated_sync_warps=truncated_sync_warps, fallback_sms=fallback_sms, issues=issues)
+
+
+class TraceWork:
+    """Bounded per-CTA state shared by summary and streaming report readers."""
+
+    def __init__(self) -> None:
+        self.windows: dict[Dimensions, tuple[int, int, int]] = {}
+        self.ranges: Counter[Dimensions] = Counter()
+        self.overflow = self.wrapped = self.unmatched = 0
+        self.has_ranges = False
+
+    def observe(self, warp: Warp) -> None:
+        self.overflow += warp.overflow
+        self.wrapped += warp.wrapped
+        self.unmatched += warp.unmatched
+        self.has_ranges |= bool(warp.ranges)
+        if not warp.entry or warp.exit < warp.entry:
+            return
+        start, end, sm = self.windows.get(warp.cta, (warp.entry, warp.exit, warp.sm))
+        self.windows[warp.cta] = min(start, warp.entry), max(end, warp.exit), sm
+
+        # Zero records a non-sync event on a warp with a valid lifetime.
+        if not warp.event_count:
+            return
+        self.ranges[warp.cta] += len(warp.ranges)
+
+    def active(self, *, filtered: bool = False) -> list[Dimensions]:
+        mark_only = not filtered and not self.has_ranges
+        return sorted((cta for cta, count in self.ranges.items() if count or mark_only),
+                      key=lambda cta: (self.windows[cta][1] - self.windows[cta][0], cta))
+
+
+def summarize_cta_work(work: TraceWork, grid: Dimensions | None,
+                       peaks: Mapping[int, int] | None, mixed_sm_ctas: set[Dimensions], *,
+                       filtered: bool = False) -> dict[str, object]:
+    active = work.active(filtered=filtered)
+    windows = work.windows
+    loads = Counter(windows[cta][2] for cta in active if cta not in mixed_sm_ctas)
+    counts = sorted(work.ranges[cta] for cta in active)
+    tail = []
+    for cta in sorted(active, key=lambda c: (-windows[c][1], c))[:3]:
+        start, end, sm = windows[cta]
+        duration = end - start
+        peers = [windows[p] for p in active if p != cta and work.ranges[p] == work.ranges[cta]]
+        typical = median(b - a for a, b, _ in peers) if peers else None
+        # Subtract before taking the median to preserve 64-bit timer precision.
+        tail.append(dict(cta_id=list(cta), sm_id=sm if cta not in mixed_sm_ctas else None,
+                         range_count=work.ranges[cta], duration_ns=duration,
+                         peer_count=len(peers), peer_p50_duration_ns=typical,
+                         duration_vs_peer_p50_ns=duration - typical if typical is not None else None,
+                         entry_lag_vs_peer_p50_ns=median(start - peer[0] for peer in peers) if peers else None))
+    return dict(launched_ctas=prod(grid) if grid else None, observed_ctas=len(windows),
+                active_ctas=len(active), idle_ctas=len(windows) - len(active), active_sms=len(loads),
+                active_ctas_per_sm=dict(min=min(loads.values()), p50=median(loads.values()),
+                                        max=max(loads.values())) if loads else None,
+                co_residency_peaks=dict(Counter(str(n) for n in peaks.values())) if peaks is not None else None,
+                ranges_per_active_cta=dict(min=counts[0], p50=median(counts), p95=counts[ceil(.95 * len(counts)) - 1],
+                                           max=counts[-1]) if counts else None,
+                median_active_cta=list(active[len(active) // 2]) if active else None, equal_work_tail=tail)
+
+
 class WarpLifetime(NamedTuple):
     entry_ns: int
     exit_ns: int
@@ -54,6 +156,7 @@ def summarize_launch_tail(
     grid: Dimensions | None = None,
     partial_reasons: Sequence[str] = (),
     top_k: int = 5,
+    *, windows: Mapping[Dimensions, tuple[int, int, int]] | None = None,
 ) -> dict[str, object]:
     """Measure half-open warp lifetimes. Expected and missing header counts refer to the whole launch."""
     by_cta: dict[Dimensions, list[WarpLifetime]] = defaultdict(list)
@@ -78,8 +181,12 @@ def summarize_launch_tail(
         if live_sms >= peak:
             peak, peak_end = live_sms, end
 
-    entries = {cta: min(w.entry_ns for w in rows) for cta, rows in by_cta.items()}
-    exits = {cta: max(w.exit_ns for w in rows) for cta, rows in by_cta.items()}
+    if windows is None:
+        entries = {cta: min(w.entry_ns for w in rows) for cta, rows in by_cta.items()}
+        exits = {cta: max(w.exit_ns for w in rows) for cta, rows in by_cta.items()}
+    else:
+        entries = {cta: window[0] for cta, window in windows.items()}
+        exits = {cta: window[1] for cta, window in windows.items()}
     cluster_exits: dict[Dimensions, list[int]] = defaultdict(list)
     counts: Counter[str] = Counter()
     winners: dict[Dimensions, list[WarpLifetime]] = {}
@@ -447,3 +554,147 @@ def compare_warp_visit(sites: Mapping[int, Site], warps_per_cta: int, warps: Seq
     return dict(reference_warp=reference, phase=anchor.name, sm=members[reference].sm,
                 site_pair=[anchor.start_site_id, anchor.end_site_id], reference_start_sm_cycle=first_clock,
                 duration_cycles=anchor.cycles, alignment=mode, peers=peers)
+
+
+class PipelineScan(Protocol):
+    """The part of StandaloneScan needed here, without importing the decoder."""
+
+    kernel: str
+    ambiguous_clock_warps: set[int]
+
+    def warps(self, cta_filter: Dimensions | None = None, *, include_events: bool = False,
+              visit_order: bool = False) -> Iterable[Warp]: ...
+
+
+class CycleInterval(NamedTuple):
+    name: str
+    start_cycle: int
+    end_cycle: int
+    start_site_id: int
+    end_site_id: int
+
+
+class PipelineView(NamedTuple):
+    kernel: str
+    cta: Dimensions
+    sm_id: int
+    origin_clock: int
+    lanes: dict[int, list[CycleInterval]]
+    window: tuple[int, int]
+    cycles_per_col: int
+    glyphs: dict[str, str]
+
+
+def pipeline_scale(span: int, width: int, *, nearest: bool = False) -> int:
+    target = span / width
+    unit = 10 ** max(0, len(str(ceil(target))) - 2)
+    scales = (n * unit for n in (1, 2, 5, 10, 20, 25, 40, 50, 100))
+    if nearest:
+        return min(scales, key=lambda scale: abs(scale - target))
+    return next(scale for scale in scales if scale >= target)
+
+
+def pipeline_window(lanes: Mapping[int, Sequence[CycleInterval]], width: int) -> tuple[int, int]:
+    """Use recurrence only to choose a viewport. It never supplies interval endpoints."""
+    spans = [span for lane in lanes.values() for span in lane if span.end_cycle > span.start_cycle]
+    if not spans:
+        raise ValueError('Selected warps have no positive-duration ranges')
+    start = min(span.start_cycle for span in spans)
+    end = max(span.end_cycle for span in spans)
+    if sum(s.end_cycle - s.start_cycle for s in spans) >= pipeline_scale(end - start, width) * len(spans):
+        return start, end
+    periods = []
+    for lane in lanes.values():
+        previous: dict[str, int] = {}
+        for span in lane:
+            last = previous.get(span.name, span.start_cycle)
+            previous[span.name] = span.start_cycle
+            if span.start_cycle <= last:
+                continue
+            periods.append(span.start_cycle - last)
+    length = end - start
+    if periods:
+        # Aim for four recurrences, rounding to the nearest clean scale for a full strip.
+        period = median(periods)
+        length = min(length, round(6 * period), width * pipeline_scale(round(4 * period), width, nearest=True))
+    center = round(median((s.start_cycle + s.end_cycle) / 2 for s in spans))
+
+    def repetitions(left: int) -> int:
+        names = [s.name for s in spans if left <= s.start_cycle < left + length]
+        return len(names) - len(set(names)) if names else -1
+
+    # Prefer repeated work near the center. The median can fall in a long gap.
+    anchor = min(spans, key=lambda s: abs(s.start_cycle - center))
+    candidates = [max(start, min(center - length // 2 + shift * length, end - length))
+                  for shift in (0, -1, 1, -2, 2)]
+    candidates.append(min(anchor.start_cycle, end - length))
+    begin = max(candidates, key=repetitions)
+    step = pipeline_scale(length, width)
+    if any(begin <= s.start_cycle and s.end_cycle <= begin + length and s.end_cycle - s.start_cycle >= step
+           for s in spans):
+        return begin, begin + length
+    # Anchor column zero inside a measured range even for isolated, sub-column bursts.
+    length = min(length, width * (anchor.end_cycle - anchor.start_cycle))
+    return anchor.start_cycle, min(end, anchor.start_cycle + length)
+
+
+def build_pipeline_view(scan: PipelineScan, cta: Dimensions | Literal['tail'] | None = None,
+                        warps: Sequence[int] | None = None, window: tuple[int, int] | None = None,
+                        width: int = 72) -> PipelineView:
+    if width <= 0:
+        raise ValueError('Pipeline width must be positive')
+    if window is not None and not 0 <= window[0] < window[1]:
+        raise ValueError('Expected a nonnegative, increasing SM-cycle window START:END')
+    if cta is None or cta == 'tail':
+        work = TraceWork()
+        for warp in scan.warps():
+            work.observe(warp)
+        active = work.active()
+        if not active:
+            raise ValueError('No active CTA with recorded ranges and valid lifetimes')
+        cta = (min(active, key=lambda c: (-work.windows[c][1], c)) if cta == 'tail'
+               else active[len(active) // 2])
+
+    records = {w.local: w for w in scan.warps(cta, include_events=True, visit_order=True)}
+    if len({w.sm for w in records.values()}) > 1:
+        raise ValueError(f'CTA {cta} spans multiple SMs, cannot compare SM clocks')
+    if any(w.index in scan.ambiguous_clock_warps for w in records.values()):
+        raise ValueError(f'CTA {cta} has ambiguous 26-bit SM clocks. Record more frequent SYNC anchors.')
+    starts = [w.events[i - 1].clock for w in records.values() for i in w.range_start_order]
+    if not starts:
+        raise ValueError(f'CTA {cta} has no recorded ranges')
+    origin = min(starts)
+    if warps is None:
+        roles: dict[tuple[int, tuple[str, ...]], int] = {}
+        for local, warp in records.items():
+            sequence = tuple(r.name for order, r in sorted(zip(warp.range_start_order, warp.ranges, strict=True)))
+            if not sequence:
+                continue
+            roles.setdefault((local // 4, sequence), local)
+        warps = list(roles.values())[:8]
+    elif not warps or len(set(warps)) != len(warps) or set(warps) - records.keys():
+        raise ValueError(f'Expected distinct recorded warp IDs for CTA {cta}, available: {sorted(records)}')
+
+    lanes: dict[int, list[CycleInterval]] = {}
+    for local in warps:
+        warp = records[local]
+        lane = []
+        for order, interval in sorted(zip(warp.range_start_order, warp.ranges, strict=True)):
+            start = warp.events[order - 1].clock - origin
+            lane.append(CycleInterval(interval.name, start, start + interval.cycles,
+                                      interval.start_site_id, interval.end_site_id))
+        lanes[local] = lane
+    begin, end = window or pipeline_window(lanes, width)
+    step = pipeline_scale(end - begin, width)
+    names = sorted({s.name for lane in lanes.values() for s in lane
+                    if s.start_cycle < end and s.end_cycle > begin})
+    glyphs: dict[str, str] = {}
+    alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz'
+    for name in names:
+        initials = ''.join(part[0] for part in name.upper().replace('-', '_').split('_') if part)
+        choices = initials + name.upper() + alphabet
+        glyph = next((c for c in choices if c in alphabet and c not in glyphs.values()), None)
+        if glyph is None:
+            raise ValueError('Too many phases for distinct glyphs, narrow --window or --warps')
+        glyphs[name] = glyph
+    return PipelineView(scan.kernel, cta, next(iter(records.values())).sm, origin, lanes, (begin, end), step, glyphs)

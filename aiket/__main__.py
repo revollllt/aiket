@@ -1,4 +1,4 @@
-"""AIKET CLI: match, splice, profile, decode, and show GPU kernel traces."""
+"""AIKET CLI for capturing, inspecting and comparing GPU kernel traces."""
 from __future__ import annotations
 
 import argparse
@@ -9,11 +9,13 @@ from pathlib import Path
 import sys
 from typing import cast
 
-from .async_trace import Plan, select_cta
+from .async_trace import Plan, select_cta, summarize_async_waits
 from .calibration import DEFAULT_SM_CLOCK_MHZ
+from .compare import compare_traces, format_comparison
 from .decode import (
     Capture, Dimensions, captures_from_dir, collect_trace, dimensions, load_trace, summarize_captures, write_json,
 )
+from .diagnostics import build_pipeline_view, observation_filters
 from .lineinfo import line_info_listing, parse_source_rows
 from .lines import (
     audit_site_ranges,
@@ -27,7 +29,7 @@ from .match import match_cubin_files
 from .pftrace import TrackWriter, packet_stream, write_aligned_captures
 from .profile import SpliceConfig, execute_runtime_splice, run_runtime_trace, run_standalone_profile
 from .report import export_report, read_selection
-from .show import format_merged_summary, format_trace_summary, load_decoded_or_raw
+from .show import format_merged_summary, format_pipeline_ascii, format_trace_summary, load_decoded_or_raw
 from .standalone import optimize_standalone
 
 
@@ -58,7 +60,7 @@ def collect_and_write_outputs(out_dir: Path, *, emit_pftrace: bool = False) -> d
             if emit_pftrace:
                 with packet_stream(out_dir / 'trace.pftrace') as stream:
                     TrackWriter(stream).scan(scan, None, None, None, 0, None)
-    write_json(out_dir / 'summary.json', summary, readable=True)
+    write_json(out_dir / 'summary.json', summary)
     print(format_trace_summary(summary))
     return summary
 
@@ -76,7 +78,7 @@ def merge_outputs(captures: list[Capture], align: str, pftrace: Path | None, sum
     if pftrace is not None:
         write_aligned_captures(captures, summary, pftrace, cta, sms)
     if summary_path is not None:
-        write_json(summary_path, summary, readable=True)
+        write_json(summary_path, summary)
     print(format_merged_summary(summary))
 
 
@@ -129,8 +131,7 @@ def export_capture(options: argparse.Namespace) -> None:
     if options.json is not None and trace is not None:
         write_json(options.json, trace)
     if options.summary is not None and trace is not None:
-        write_json(options.summary, {k: v for k, v in trace.items() if k not in ('events', 'ranges', 'warp_lifetimes')},
-                   readable=True)
+        write_json(options.summary, {k: v for k, v in trace.items() if k not in ('events', 'ranges', 'warp_lifetimes')})
     if options.command != 'export' and trace is not None:
         print(format_trace_summary(trace))
 
@@ -146,7 +147,7 @@ def main(argv: list[str] | None = None) -> None:
         release = '0.0.1'
     parser.add_argument('-V', '--version', action='version', version=f'%(prog)s {release}')
     sub = parser.add_subparsers(dest='command', required=True,
-                                metavar='{trace,splice,match,profile,decode,show,merge,export,report}')
+                                metavar='{trace,splice,match,profile,decode,show,compare,merge,export,report}')
 
     p_splice = sub.add_parser('splice', allow_abbrev=False, help='Splice standalone SM-clock tracer into U.cubin')
     p_splice.add_argument('original', type=Path, help='Unmarked original cubin U')
@@ -194,8 +195,15 @@ def main(argv: list[str] | None = None) -> None:
     p_report.add_argument('trace', type=Path, help='Capture directory')
     p_report.add_argument('-o', '--output', type=Path, required=True, help='Output .html file')
 
+    p_compare = sub.add_parser('compare', help='Compare two capture directories or summary JSON files')
+    p_compare.add_argument('baseline', type=Path)
+    p_compare.add_argument('candidate', type=Path)
+    p_compare.add_argument('--label-a', default='baseline')
+    p_compare.add_argument('--label-b', default='candidate')
+    p_compare.add_argument('--json', action='store_true', help='Print structured comparison JSON')
+
     p_show = sub.add_parser('show', help='Render terminal latency summary for a decoded or raw trace')
-    p_show.add_argument('trace', type=Path, help='Decoded .json or raw .bin/.bin.gz trace')
+    p_show.add_argument('trace', type=Path, help='Capture directory, decoded .json or raw .bin/.bin.gz trace')
     p_show.add_argument('--meta', type=Path, default=None, help='Metadata JSON (required if trace is raw)')
     p_show.add_argument('--grid', type=int, nargs=3, default=None, metavar=('GX', 'GY', 'GZ'))
     p_show.add_argument('--cluster', type=int, nargs=3, metavar=('CX', 'CY', 'CZ'))
@@ -204,8 +212,13 @@ def main(argv: list[str] | None = None) -> None:
     p_show.add_argument('--select', help='Read the warp rows and time window copied from a report (capture directory)')
     for command in (p_show, p_report, p_export):
         command.add_argument('--async-plan', type=Path, help='Bind async sites for one CTA in a capture directory')
-    for command in (p_show, p_report):
-        command.add_argument('--cta', type=parse_cta, metavar='X,Y,Z', help='Select CTA for --async-plan')
+    p_report.add_argument('--cta', type=parse_cta, metavar='X,Y,Z', help='Select CTA for --async-plan')
+    p_show.add_argument('--cta', type=lambda value: value if value == 'tail' else parse_cta(value),
+                        metavar='X,Y,Z|tail', help='Select a CTA for --pipeline or --async-plan (tail for pipeline only)')
+    p_show.add_argument('--pipeline', action='store_true', help='Append measured SM-cycle lanes for one CTA')
+    p_show.add_argument('--warps', metavar='0,4,8', help='Pipeline warp IDs, in display order')
+    p_show.add_argument('--window', metavar='START:END', help='SM cycles relative to the first CTA range')
+    p_show.add_argument('--width', type=int, help='Maximum pipeline columns (default 72)')
     p_show.add_argument('--visit', type=int, help='Return one zero-based async visit with its producer context')
     p_show.add_argument('--top', type=int, default=5, help='Number of slowest range instances to display')
 
@@ -275,6 +288,57 @@ def main(argv: list[str] | None = None) -> None:
     p_rt.add_argument('--out-meta', type=Path, required=True)
 
     options = parser.parse_args(argv or ['--help'])
+    if options.command == 'compare':
+        try:
+            diff = compare_traces(load_decoded_or_raw(options.baseline), load_decoded_or_raw(options.candidate),
+                                  options.label_a, options.label_b)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(diff, indent=2) if options.json else format_comparison(diff))
+        return
+    if options.command == 'show' and options.pipeline:
+        if options.select or options.peers is not None or options.async_plan or options.visit is not None:
+            parser.error('--pipeline requires a standalone show query')
+        if options.meta is not None or options.grid is not None or options.block is not None:
+            parser.error('--pipeline cannot be combined with --meta, --grid or --block')
+        if not options.trace.is_dir():
+            parser.error('--pipeline requires a capture directory')
+        try:
+            warps = [int(w) for w in options.warps.split(',')] if options.warps is not None else None
+            if options.window is None:
+                window = None
+            else:
+                start, end = map(int, options.window.split(':'))
+                window = start, end
+        except ValueError:
+            parser.error('Expected --warps 0,4,8 and --window START:END in integer cycles')
+        try:
+            selected = captures_from_dir(options.trace)
+            if len(selected) != 1:
+                parser.error('--pipeline requires a single capture')
+            capture = selected[0]
+            capture.cluster_override = dimensions(options.cluster) if options.cluster else None
+            with capture.scan() as scan:
+                saved = options.trace / 'summary.json'
+                cached = json.loads(saved.read_text()) if saved.is_file() and not options.cluster else {}
+                reusable = 'cta_work' in cached and not observation_filters(cached)
+                summary = cached if reusable else collect_trace(scan, launch_meta=capture.launch)
+                work = summary['cta_work']
+                if options.cta == 'tail':
+                    selected_cta = work['equal_work_tail'][0]['cta_id'] if work['equal_work_tail'] else None
+                else:
+                    selected_cta = options.cta or work['median_active_cta']
+                if selected_cta is None:
+                    parser.error('No active CTA with recorded ranges')
+                view = build_pipeline_view(scan, dimensions(selected_cta), warps, window,
+                                           72 if options.width is None else options.width)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(format_trace_summary(summary, top_slowest=options.top), format_pipeline_ascii(view), sep='\n\n')
+        return
+    if options.command == 'show' and (options.cta == 'tail' or options.warps is not None or
+                                      options.window is not None or options.width is not None):
+        parser.error('--cta tail, --warps, --window and --width require --pipeline')
     if options.command in ('show', 'report', 'export') and options.async_plan is not None:
         if options.command == 'show' and (options.select or options.peers is not None):
             parser.error('Use --cta and --visit for async queries')
@@ -295,7 +359,7 @@ def main(argv: list[str] | None = None) -> None:
                     return
                 if options.command == 'show':
                     if options.visit is None:
-                        print(json.dumps(asdict(analysis)))
+                        print(json.dumps({'wait_summary': summarize_async_waits(analysis), **asdict(analysis)}, indent=2))
                     elif 0 <= options.visit < len(analysis.visits):
                         print(json.dumps({
                             'backend': analysis.backend, 'cta': analysis.cta, 'selection': analysis.selection, 'sites': analysis.sites,

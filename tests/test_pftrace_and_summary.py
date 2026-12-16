@@ -9,6 +9,7 @@ from io import BytesIO, RawIOBase, StringIO
 import json
 from mmap import mmap
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -21,7 +22,8 @@ from unittest.mock import patch
 from aiket import load_trace, summarize_standalone_buffer
 from aiket.report import export_report, read_selection
 from aiket.calibration import AnchorCalibrator, ClockAnchor
-from aiket.decode import StandaloneScan, decode_standalone_buffer
+from aiket.decode import MASK26, StandaloneScan, collect_trace, decode_standalone_buffer
+from aiket.diagnostics import build_pipeline_view
 from aiket.pftrace import TrackWriter, message, uint, varint, write_merged_pftrace, write_pftrace_from_buffer, write_pftrace_from_dir
 from aiket.__main__ import collect_and_write_outputs
 from aiket.profile import run_standalone_profile
@@ -154,6 +156,12 @@ class BinaryTraceTests(unittest.TestCase):
             export_report(root, html)
             capture = json.loads(html.read_text().split('type="application/json">')[1].split('</script>')[0])[0]
             self.assertEqual((capture['backend'], capture['missing_headers']), ('source_sm_clock', 2))
+            self.assertEqual(capture['fidelity']['ambiguous_clock_warps'], 2)
+            self.assertEqual(capture['fidelity'], decoded['fidelity'])
+            self.assertEqual(capture['cta_work'], decoded['cta_work'])
+            self.assertEqual(capture['rows'][0]['cycle_sites'], [[120, 3], [110, 4]])
+            self.assertIn('Real-Cycle Pipeline (SM Cycles)', html.read_text())
+            self.assertIsNone(capture['cta_work']['co_residency_peaks'])
             begin, end, _, _ = capture['rows'][0]['intervals'][1]
             token = f'aiket/0/1000/0,0,0/0,0/{begin},{end}'
             comparison = read_selection(root, token, peer_warp=0)['peer_comparison']
@@ -228,6 +236,85 @@ class BinaryTraceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'one complete interval'):
                 read_selection(root, token.replace('/20,100', '/21,100'), peer_warp=0)
 
+    def test_clock_epoch_requires_each_gap_to_fit_and_report_refuses_ambiguous_ctas(self) -> None:
+        # A single visit crosses both the 26-bit event clock and the 32-bit header clock.
+        clock = 0xfffffff0
+        duration = MASK26 + 100
+        report = dict(kernel='epochs', backend='standalone_sm_clock', capacity_per_warp=5,
+                      warp_header_bytes=32, warp_record_bytes=8, warp_slab_bytes=72,
+                      sites=[dict(site_id=1, phase='start', name='visit'), dict(site_id=2, phase='end', name='visit'),
+                             dict(site_id=3, phase='sync')])
+        raw = bytearray(4 * 72)
+        for index, sync in enumerate((0, 20, duration // 2, duration - 20)):
+            base = index * 72
+            struct.pack_into('<QIIQII', raw, base, 1000, clock, index, 1000 + duration // 6,
+                             (clock + duration) & 0xffffffff, 64 if sync else 48)
+            struct.pack_into('<II', raw, base + 32, ((clock + 2) & MASK26) << 6 | 1, 0)
+            if sync:
+                struct.pack_into('<IIII', raw, base + 40, ((clock + sync) & MASK26) << 6 | 3,
+                                 1000 + sync // 6, (clock + sync) & 0xffffffff, 0)
+            struct.pack_into('<II', raw, base + (56 if sync else 40), ((clock + duration - 2) & MASK26) << 6 | 2, 0)
+        scan = StandaloneScan(raw, report, (4, 1, 1), (32, 1, 1))
+        health = collect_trace(scan)['fidelity']
+        self.assertEqual(health['ambiguous_clock_warps'], 3)
+        self.assertEqual(health['status'], 'incomplete')
+        for index in (0, 1, 3):
+            with self.assertRaisesRegex(ValueError, 'ambiguous 26-bit'):
+                build_pipeline_view(scan, (index, 0, 0))
+        view = build_pipeline_view(scan, (2, 0, 0))
+        self.assertEqual(view.lanes[0][0].end_cycle, duration - 4)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'trace.bin').write_bytes(raw)
+            (root / 'patched.json').write_text(json.dumps(report))
+            (root / 'launch.json').write_text(json.dumps(dict(grid=scan.grid, block=scan.block)))
+            export_report(root, root / 'report.html')
+            html = (root / 'report.html').read_text()
+            capture = json.loads(html.split('type="application/json">')[1].split('</script>')[0])[0]
+            self.assertEqual(health, capture['fidelity'])
+            self.assertEqual([r['ambiguous_clock'] for r in capture['rows']], [True, True, False, True])
+
+    def test_hidden_full_wrap_and_unbounded_sync_history(self) -> None:
+        report = dict(kernel='wrap', capacity_per_warp=2, warp_header_bytes=32, warp_record_bytes=8,
+                      warp_slab_bytes=48, sites=[dict(site_id=1, phase='sync')])
+        raw = bytearray(3 * 48)
+        late = 1000 + (1 << 32) + 320
+        for index, (sync_ns, end_ns) in enumerate(((1160, late), (late, late + 160), (late, 0))):
+            struct.pack_into('<QIIQII', raw, index * 48, 1000, 100, index, end_ns, 420, 48)
+            struct.pack_into('<IIII', raw, index * 48 + 32, 260 << 6 | 1, sync_ns & 0xffffffff, 260, sync_ns >> 32)
+        scan = StandaloneScan(raw, report, (3, 1, 1), (32, 1, 1))
+        self.assertEqual(scan.ambiguous_clock_warps, {0, 1, 2})
+
+    @unittest.skipUnless(shutil.which('node'), 'Node required to exercise the HTML pipeline panel')
+    def test_html_pipeline_refuses_zero_length_and_ambiguous_rows(self) -> None:
+        html = (Path(__file__).parents[1] / 'aiket' / 'report.html').read_text()
+        function = html[html.index('function displayPipeline('):html.index('function setCycles(')]
+        script = """
+const assert = require('node:assert/strict');
+const ui = {cycleTip: {}, cyclePanel: {}, cycleInfo: {}};
+const row = {sm: 0, intervals: [[1,1,0,1],[2,2,0,1]], cycle_sites: [[100,2],[200,2]]};
+displayPipeline([row]);
+assert.equal(ui.cyclePanel.hidden, true);
+assert.match(ui.cycleInfo.textContent, /positive-duration/);
+displayPipeline([{...row, ambiguous_clock: true, intervals: [[1,2,1,1]]}]);
+assert.equal(ui.cyclePanel.hidden, true);
+assert.match(ui.cycleInfo.textContent, /26-bit/);
+"""
+        subprocess.run(['node', '-e', function + script], check=True)
+
+    def test_mixed_calibration_segments_warn_even_with_a_fitted_sm(self) -> None:
+        report = dict(kernel='mixed', backend='standalone_sm_clock', capacity_per_warp=1,
+                      warp_header_bytes=32, warp_record_bytes=8, warp_slab_bytes=40, sites=[])
+        raw = bytearray(80)
+        struct.pack_into('<QIIQII', raw, 0, 1000, 100, 0, 3000, 2100, 32)
+        struct.pack_into('<QIIQII', raw, 40, 3000, 2100, 0, 3064, 2101, 32)
+        scan = StandaloneScan(raw, report, (2, 1, 1), (32, 1, 1))
+        self.assertEqual(scan.calibrators[0].fallback_segments, 1)
+        health = collect_trace(scan)['fidelity']
+        self.assertEqual((health['fallback_sms'], health['fallback_calibration_segments']), (0, 1))
+        self.assertEqual(health['status'], 'caution')
+        self.assertIn('calibration segments', health['issues'][0])
+
     def test_quantized_warp_headers_use_kernel_body_clock(self) -> None:
         report = dict(kernel='clock', capacity_per_warp=1, warp_slab_bytes=40,
                       warp_header_bytes=32, warp_record_bytes=8, sites=[])
@@ -249,6 +336,7 @@ class BinaryTraceTests(unittest.TestCase):
         body_rate = body_ns / body_cycles
         cal = scan.calibrators[0]
         self.assertEqual(cal.measured_ns_per_cycle, body_rate)
+        self.assertEqual(cal.fallback_segments, 2)
         self.assertEqual(scan.mhz, round(1000 / body_rate, 3))
         self.assertEqual(cal.to_global_ns(entry_clock + 4), entry_ns + round(4 * body_rate))
         self.assertEqual(cal.to_global_ns(entry_clock + 8), entry_ns + 32)
@@ -391,6 +479,12 @@ class BinaryTraceTests(unittest.TestCase):
                     self.assertEqual(summary[key], full[key])
                 self.assertEqual((summary['total_events'], summary['total_ranges'], summary['unmatched_events']), (56, 20, 8))
                 self.assertEqual(summary['inline_sync_anchors'], 4)
+                self.assertEqual(summary['fidelity']['mixed_sm_ctas'], 1)
+                self.assertEqual(summary['cta_work']['active_sms'], 1)
+                self.assertEqual(summary['cta_work']['active_ctas_per_sm'], dict(min=1, p50=1, max=1))
+                self.assertIsNone(summary['cta_work']['co_residency_peaks'])
+                self.assertEqual(summary['fidelity']['unmatched_events'], 8)
+                self.assertEqual(summary['fidelity']['ring_wrapped_warps'], 4 if mode == 'ring' else 0)
                 self.assertEqual(summary['visit_dynamics']['excluded_truncated_warps'], 4)
                 self.assertEqual(summary['overflow_warps'], 4 if mode == 'stop' else 0)
                 self.assertEqual(summary['ring_wrapped_warps'], 4 if mode == 'ring' else 0)
@@ -449,6 +543,31 @@ class BinaryTraceTests(unittest.TestCase):
         isolated = decode_standalone_buffer(raw[:64], report, grid=(1, 1, 1), block=(32, 1, 1))
         self.assertEqual(with_foreign['events'][0]['ts_ns'], 1073)
         self.assertEqual(isolated['events'][0]['ts_ns'], 1080)
+
+    def test_work_reduction_is_single_pass_and_sync_only_is_idle(self) -> None:
+        raw = bytearray(3 * 48)
+        for index, (entry, exit_ns) in enumerate([(1000, 3000), (3000, 5000), (4000, 6000)]):
+            struct.pack_into('<QIIQII', raw, index * 48, entry, entry, 0, exit_ns, exit_ns, 48)
+        struct.pack_into('<IIII', raw, 32, (1100 << 6) | 1, 1100, 1100, 0)
+        struct.pack_into('<II', raw, 80, (3200 << 6) | 2, 0)
+        struct.pack_into('<IIII', raw, 128, (4100 << 6) | 2, 0, (4200 << 6) | 1, 4200)
+        report = dict(kernel='anchors', capacity_per_warp=2, warp_slab_bytes=48, warp_header_bytes=32,
+                      warp_record_bytes=8, backend='standalone_sm_clock',
+                      sites=[dict(site_id=1, phase='sync'), dict(site_id=2, phase='mark')])
+        scan = StandaloneScan(raw, report, (3, 1, 1), (32, 1, 1))
+        headers = scan.headers
+        with patch.object(scan, 'warps', wraps=scan.warps) as read, patch.object(scan, 'headers') as indexed:
+            indexed.__getitem__.side_effect = headers.__getitem__
+            summary = collect_trace(scan)
+        read.assert_called_once()
+        indexed.__iter__.assert_not_called()
+        self.assertEqual(indexed.__getitem__.call_count, scan.num_warps)
+        self.assertEqual(summary['schema_version'], 2)
+        self.assertEqual(summary['fidelity']['truncated_sync_warps'], 1)
+        self.assertEqual(summary['fidelity']['status'], 'incomplete')
+        self.assertEqual(summary['cta_work']['idle_ctas'], 1)
+        self.assertEqual(summary['cta_work']['co_residency_peaks'], {'2': 1})
+        self.assertIsNone(collect_trace(scan, cta_filter=(0, 0, 0))['cta_work']['co_residency_peaks'])
 
     def test_guard_slot_sync_and_empty_summary(self) -> None:
         report = dict(kernel='guard', capacity_per_warp=4, warp_slab_bytes=72, warp_header_bytes=32,

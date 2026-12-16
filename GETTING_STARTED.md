@@ -397,6 +397,49 @@ Open `trace.pftrace` in [Perfetto UI](https://ui.perfetto.dev). Use
 `-o trace.pftrace.gz` for compressed output. To write `trace.pftrace` during
 capture, add `--pftrace` to `trace` or `profile` before the target command.
 
+### Reading a pipeline and comparing captures
+
+```bash
+aiket show trace_out --pipeline
+aiket show trace_out --pipeline --cta tail
+aiket show trace_out --pipeline --cta 0,0,0 --warps 0,4,8 --window 2000:9200 --width 72
+aiket compare trace_out candidate_out --label-a stock --label-b tuned
+aiket compare trace_out/summary.json candidate_out/summary.json --json
+```
+
+Summary schema 2 adds `fidelity`, `cta_work` and register counts. Check
+`incomplete` records for lost events or lifetimes and `caution` for backend,
+clock, site or register changes. Even `ok` cannot establish probe overhead.
+A CTA is active when a warp with a valid lifetime recorded a range. Only
+an unfiltered capture with zero paired ranges uses non-sync events as
+evidence of activity. A filtered subset with no ranges cannot establish
+mark-only mode. Tail peers exclude the selected CTA and match its exact
+valid range count. Equal counts need not mean equal work. CTAs spanning
+multiple SMs are excluded from per-SM loads and invalidate co-residency
+peaks. Check fallback calibration segments even when every SM has a fit.
+
+The pipeline needs a single capture directory. It selects the upper median
+active CTA by duration, or the latest active exit with `--cta tail`. The
+default lanes represent distinct phase sequences within each four-warp
+group, up to eight lanes. Cycle zero is the first recorded range start
+across the CTA. The window is half-open. Long loops zoom to repeated work
+near the middle. Each column samples its midpoint, so short intervals may
+disappear. Blank cells indicate unmarked time. The HTML **Real-Cycle
+Pipeline** shows exact intervals, with pan, zoom, site IDs on hover and
+click-through to the existing selection token. Both views refuse a CTA
+with mixed SM clocks or ambiguous 26-bit event clocks. Record SYNC anchors
+on each warp so every gap from entry through exit is below 2²⁶ cycles.
+Automatic CTA selection always uses the full capture.
+
+`aiket compare` accepts single captures or individual rank summaries.
+For a merged multi-GPU summary, extract the desired object from `ranks`
+first. A filtered summary triggers a warning and omits subset-derived
+launch and tail measurements. Its phase statistics describe the selection.
+Comparison uses B − A and matches phase names, ordered by absolute change
+in p50 cycles. Percent changes are undefined for a zero baseline. Check
+visit counts, instrumentation and effective clocks before interpreting
+changes. Use uninstrumented benchmarks to measure performance.
+
 To browse a capture offline, run `aiket report trace_out -o report.html` and
 open the file in a browser. Choose a capture and CTA, or choose a phase and
 warp number and use **Find longest in capture**. The search ranks complete
@@ -467,13 +510,21 @@ active CTA with complete depth evidence, falling back to the CTA with the
 most resolved visits. Specify `--cta X,Y,Z` to inspect a particular path.
 
 ```bash
+aiket show trace_out --async-plan plan.json
 aiket show trace_out --async-plan plan.json --visit 0
 aiket report trace_out --async-plan plan.json -o async.html
 aiket export trace_out --async-plan plan.json --json async.json -o async.pftrace
 ```
 
 Omit `--visit` for all visits, role evidence, record health, coverage findings
-and depth samples. Visit and event ordinals start at zero. The HTML visit
+and depth samples. The leading `wait_summary` gives visits, p50 and max
+cycles per track, warp and component. The marker is the producer issue or
+the last confirmed group's latest commit. Without a marker the wait is
+uncovered. Verified prior releases and the next acquire allow the pre-issue
+portion to be split into overlap with the acquire, acquire return to issue,
+and uncovered cycles. Otherwise it is reported as `before_marker`. Component
+sample counts can differ and medians need not add to the total.
+Visit and event ordinals start at zero. The HTML visit
 selector links a wait to the recorded boundaries. **Select related warps**
 includes the corresponding producer, consumer and reuse observations in the
 selection token, even if the main timeline is filtered.

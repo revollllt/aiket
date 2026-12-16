@@ -10,7 +10,7 @@ from tempfile import NamedTemporaryFile
 
 from .async_trace import Analysis
 from .decode import StandaloneScan, Warp, captures_from_dir
-from .diagnostics import compare_warp_visit
+from .diagnostics import TraceWork, compare_warp_visit
 
 
 def time_origin(scan: StandaloneScan) -> int:
@@ -36,16 +36,24 @@ def export_report(directory: Path, output: Path, *, analysis: Analysis | None = 
                     metadata['async'] = asdict(analysis) if analysis else None
                     encoded = json.dumps(metadata, ensure_ascii=True, separators=(',', ':')).replace('<', r'\u003c')
                     stream.write((',' if index else '') + encoded[:-1] + ',"rows":[')
-                    for row, warp in enumerate(scan.warps(analysis.cta if analysis else None, include_events=True)):
+                    work = TraceWork()
+                    for row, warp in enumerate(scan.warps(analysis.cta if analysis else None,
+                                                          include_events=True, visit_order=True)):
+                        work.observe(warp)
+                        # Keep the original ns tuple and its selection token intact.
+                        cycle_sites = [(warp.events[order - 1].clock, span.end_site_id)
+                                       for span, order in zip(warp.ranges, warp.range_start_order, strict=True)]
                         intervals = [(span.start - origin, span.end - origin, span.cycles, span.start_site_id)
                                      for span in warp.ranges]
                         events = [(event.timestamp - origin, event.site_id) for event in warp.events]
                         packed = dict(cta=warp.cta, warp=warp.local, sm=warp.sm,
                                       entry=warp.entry - origin, exit=warp.exit - origin,
                                       unmatched=warp.unmatched, overflow=warp.overflow, wrapped=warp.wrapped,
-                                      intervals=intervals, events=events)
+                                      ambiguous_clock=warp.index in scan.ambiguous_clock_warps,
+                                      intervals=intervals, cycle_sites=cycle_sites, events=events)
                         stream.write((',' if row else '') + json.dumps(packed, separators=(',', ':')))
-                    stream.write(']}')
+                    diagnostics = scan.diagnostics(work, filtered=analysis is not None)
+                    stream.write('],' + json.dumps(diagnostics, separators=(',', ':')).replace('<', r'\u003c')[1:])
             stream.write(']' + after)
             stream.close()
             temporary.replace(output)

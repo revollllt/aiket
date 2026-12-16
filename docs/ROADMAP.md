@@ -5,7 +5,7 @@ profiler for Coding Agents and GPU kernel engineers.
 
 ---
 
-## Milestone 1: Architecture Reset & Codebase Cleanup
+## Milestone 1: Architecture Reset & Codebase Cleanup (done)
 
 **Goal**: Align repository structure, docs, and code with the v2 5-layer
 architecture and remove unused research/legacy weight.
@@ -35,25 +35,26 @@ unit tests pass; clean independent code review.
 **Goal**: Make every capture immediately actionable in one command without
 custom glue scripts.
 
-- Extend `aiket/diagnostics.py` with:
-  - **Fidelity & Health Banner** (backend mode, unmatched/overflow counts, clock
-    fit health, site audit warnings, perturbation notices).
-  - **CTA & SM Work Distribution** (launched vs. active/productive CTAs, SM load
-    skew, co-residency, equal-work tail comparison).
-  - **Real-Cycle Pipeline Quantization** (measured SM cycles -> compact ASCII
-    strip for agents + interactive HTML swimlane in `aiket report`).
-  - **Cross-Warp Wait Attribution** (slot/generation producer-consumer-release
-    wait chains surfaced directly in summaries when present).
-- Add `aiket compare <trace_a> <trace_b>` for side-by-side comparison of two
-  versions or a candidate vs. reference implementation.
-- Keep `summary.json` compact (~2–4 KB) and additively versioned.
+**Delivered in M2**
+
+- Summary schema 2 adds fidelity warnings, CTA activity, SM load,
+  peak co-residency and equal-range-count tail peers. The new diagnostics
+  add about 1 KB on the FA3 example. Total `summary.json` size varies with
+  existing phase statistics and per-warp `visit_dynamics` evidence.
+- `aiket show CAPTURE --pipeline` renders a representative CTA in measured
+  cycles. The offline HTML report adds interactive cycle windows and site
+  inspection alongside its calibrated timeline.
+- `aiket show CAPTURE --async-plan plan.json` summarizes wait components by
+  track and warp, including observed slot reuse.
+- `aiket compare BASELINE CANDIDATE` reports signed launch, tail and phase
+  differences with fidelity warnings. Use `--json` for structured output.
 
 **Exit gate**: Verified offline against real H100/H20 captures (FA3, cuDNN,
 FlashMLA, dual-slot async kernels) plus full CPU regression tests.
 
 ---
 
-## Milestone 3: Frictionless Tracing UX (Auto-Profile & Structural Anchoring)
+## Milestone 3: Frictionless Tracing UX (Auto-Profile & Structural Anchoring, planned)
 
 **Goal**: Eliminate line-number guessing failures and silent probe misplacement.
 

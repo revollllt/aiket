@@ -6,8 +6,9 @@ import json
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
+from statistics import median
 
-from .decode import MASK26, Dimensions, StandaloneScan
+from .decode import Dimensions, StandaloneScan
 
 
 @dataclass(frozen=True)
@@ -138,6 +139,10 @@ class Plan:
 
         if 'wgmma' not in spec:
             return
+        group_names = {f'WG{base // 4}' for base in range(0, scan.warps_per_cta, 4)}
+        for transfer in self.transfers:
+            if transfer.name in group_names:
+                raise ValueError(f'TMA transfer name {transfer.name} conflicts with a WGMMA track')
         group = spec['wgmma']
         if not group['commits'] or not group['waits']:
             raise ValueError('Bind WGMMA commits and successful waits')
@@ -413,10 +418,10 @@ def analyze_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions) -> Analysis:
         observed.update(sites)
         entry, clock, sm, end, exit_clock = scan.headers[record.index][:5]
         role.lifetime_cycles = (exit_clock - clock) & 0xffffffff
-        start = scan.calibrators[sm].unwrap_sample(clock)
+        start = scan.calibrators[sm].unwrap_entry(clock, entry)
         faults = [label for label, flag in (
             ('overflow', record.overflow), ('wrapped', record.wrapped), ('unmatched', record.unmatched),
-            ('ambiguous clock', end < entry or role.lifetime_cycles > MASK26 or
+            ('ambiguous clock', end < entry or record.index in scan.ambiguous_clock_warps or
              (points and points[-1].cycle > start + role.lifetime_cycles))) if flag]
         if faults:
             invalid.add(w)
@@ -505,3 +510,36 @@ def select_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions | None) -> Anal
         raise ValueError('No recorded CTAs')
     best.selection = 'partial coverage, most resolved visits'
     return best
+
+
+def summarize_async_waits(analysis: Analysis) -> list[dict[str, object]]:
+    """Partition each resolved consumer wait at observed issue/commit and slot boundaries."""
+    reuse = {(v.track, v.slot, v.generation + 1): v.next_acquire for v in analysis.visits
+             if v.generation is not None and v.releases and v.next_acquire is not None}
+    samples: dict[tuple[str, int], dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
+    for visit in analysis.visits:
+        acquire = reuse.get((visit.track, visit.slot, visit.generation))
+        # The last confirmed group can have four different commit clocks.
+        marker = max(p.cycle for p in visit.confirmed[-1]) if visit.confirmed else None
+        for wait in visit.waits:
+            parts = samples[visit.track, wait.begin.warp]
+            parts['wait_cycles'].append(wait.cycles)
+            if marker is None:
+                parts['uncovered'].append(wait.cycles)
+                continue
+            begin, end = wait.begin.cycle, wait.end.cycle
+            cap = min(marker, end)
+            before = max(0, cap - begin)
+            parts['after_marker'].append(wait.cycles - before)
+            if acquire is None or not acquire.begin.cycle <= acquire.end.cycle <= marker:
+                parts['before_marker'].append(before)
+            else:
+                waiting = max(0, min(cap, acquire.end.cycle) - max(begin, acquire.begin.cycle))
+                gap = max(0, cap - max(begin, acquire.end.cycle))
+                parts['waiting_slot'].append(waiting)
+                parts['slot_to_marker'].append(gap)
+                parts['uncovered'].append(before - waiting - gap)
+    return [dict(track=track, warp=warp, visits=len(parts['wait_cycles']),
+                 **{name: dict(visits=len(values), p50=median(values), max=max(values))
+                    for name, values in parts.items()})
+            for (track, warp), parts in sorted(samples.items())]

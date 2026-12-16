@@ -6,11 +6,12 @@ import tempfile
 import unittest
 from collections.abc import Mapping, Sequence
 from contextlib import redirect_stdout
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 
 from aiket.__main__ import main
-from aiket.async_trace import Analysis, Plan, select_cta
+from aiket.async_trace import Analysis, Plan, select_cta, summarize_async_waits
 from aiket.decode import Capture
 
 Row = list[tuple[int, int, int]]
@@ -153,6 +154,34 @@ class AsyncTests(unittest.TestCase):
         self.assertEqual(missing.roles[1].wait_cycles['all'], 38)
         self.assertFalse(missing.visits)
 
+    def test_wait_summary_separates_reuse_from_first_visits(self) -> None:
+        result = self.analyze([producer, consumer, consumer], {'tma': [transfer]})
+        first, second = summarize_async_waits(result)
+        self.assertEqual((first['track'], first['warp'], second['warp']), ('K', 1, 2))
+        self.assertEqual(first['wait_cycles'], dict(visits=3, p50=15, max=16))
+        self.assertEqual(first['before_marker'], dict(visits=2, p50=2.5, max=5))
+        self.assertEqual(first['after_marker'], dict(visits=3, p50=7, max=10))
+        self.assertEqual(first['waiting_slot'], dict(visits=1, p50=8, max=8))
+        self.assertEqual(first['slot_to_marker']['p50'], 1)
+        self.assertEqual(first['uncovered']['max'], 0)
+        raw = StringIO()
+        with redirect_stdout(raw):
+            main(['show', str(self.root), '--async-plan', str(self.plan)])
+        self.assertEqual(json.loads(raw.getvalue())['wait_summary'], [first, second])
+        later_acquire = [*producer[:2], (10, 38, 0), *producer[3:]]
+        partial = self.analyze([later_acquire, consumer, consumer], {'tma': [transfer]})
+        self.assertEqual(summarize_async_waits(partial)[0]['uncovered']['p50'], 4)
+        missing = self.analyze([producer, consumer, consumer[:6]], {'tma': [transfer]})
+        self.assertNotIn('waiting_slot', summarize_async_waits(missing)[0])
+
+    def test_collective_wait_without_new_confirmation(self) -> None:
+        epoch = [(1, 10, 0), (2, 15, 0), (3, 21, 0), (4, 26, 0), (5, 32, 0), (4, 35, 0), (5, 36, 0)]
+        result = self.analyze([epoch] * 4, {'wgmma': group})
+        waits = summarize_async_waits(result)
+        self.assertEqual([row['warp'] for row in waits], [0, 1, 2, 3])
+        self.assertEqual(waits[0]['after_marker'], dict(visits=2, p50=6, max=6))
+        self.assertEqual(waits[0]['uncovered'], dict(visits=1, p50=1, max=1))
+
     def test_packed_generation_prevents_shift(self) -> None:
         packed = {'tma': [dict(transfer, slot_bits=1, consumers=[1])]}
         issue = [(6, 10, 0), (6, 43, 2)]
@@ -199,6 +228,24 @@ class AsyncTests(unittest.TestCase):
         result = self.analyze([producer[:1], crossing], spec)
         self.assertEqual(result.roles[1].wait_cycles['all'], 25)
         self.assertIn('overlapping waits', ' '.join(result.findings))
+
+    def test_tma_cannot_shadow_a_wgmma_track(self) -> None:
+        with self.assertRaisesRegex(ValueError, 'WG0.*WGMMA'):
+            self.analyze([producer, consumer, consumer, []], {'tma': [dict(transfer, name='WG0')], 'wgmma': group})
+
+    def test_wait_components_stop_at_the_consumer_return(self) -> None:
+        result = self.analyze([producer, consumer, consumer], {'tma': [transfer]})
+        first, other, reuse = result.visits
+        wait = reuse.waits[0]
+        first.waits = []
+        result.visits = [first, reuse]
+        for stop, waiting, gap in ((139, 5, 0), (142, 8, 0), (143, 8, 1), (150, 8, 1)):
+            reuse.waits = [replace(wait, end=replace(wait.end, cycle=stop), cycles=stop - wait.begin.cycle)]
+            row, = summarize_async_waits(result)
+            parts = [row[k]['p50'] for k in ('waiting_slot', 'slot_to_marker', 'after_marker', 'uncovered')]
+            self.assertEqual(parts[:2], [waiting, gap])
+            self.assertGreaterEqual(min(parts), 0)
+            self.assertEqual(sum(parts), row['wait_cycles']['p50'])
 
     def test_cross_view_context(self) -> None:
         result = self.analyze(

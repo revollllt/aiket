@@ -158,6 +158,9 @@ aiket trace --cubin mla_decode.cubin --source examples/mla_decode/mla_decode.cu 
 
 ```bash
 aiket show mla_trace_out                              # Instant terminal summary from summary.json
+aiket show mla_trace_out --pipeline                  # Median-duration active CTA
+aiket show mla_trace_out --pipeline --cta tail       # Latest active CTA to exit
+aiket compare mla_trace_out candidate_out --json     # Capture directories or summary files
 aiket report mla_trace_out -o mla_trace_out/report.html
 aiket export mla_trace_out -o trace.pftrace           # Stream binary Perfetto trace (or .pftrace.gz)
 aiket export mla_trace_out -o cta0.pftrace --cta 0,0,0
@@ -170,6 +173,11 @@ import aiket
 # Selective single-CTA decode with full-GPU SM clock calibration
 trace = aiket.load_trace("mla_trace_out", cta=(0, 0, 0), include_events=False)
 ```
+
+Check the fidelity banner before interpreting a phase delta. The pipeline
+samples measured SM-cycle ranges within one CTA. Blank cells are unmarked.
+Use the HTML cycle window to inspect short ranges and their site IDs.
+See [Inspecting captures](GETTING_STARTED.md#reading-a-pipeline-and-comparing-captures).
 
 For a reviewed plan, `aiket splice U.cubin sites.json -o patched.cubin`
 writes the image and `patched.json`. The Python equivalent is

@@ -19,7 +19,7 @@ exposing low-level binary plumbing to everyday workflows.
 | :--- | :--- | :--- |
 | **Macro** | Roofline, occupancy, spills, L2/HBM bandwidth, coalescing, bank conflicts | **NCU / benchmark** (do not duplicate) |
 | **Meso** | Which CTAs do useful work? SM load balance and tail skew? Warp roles? Does TMA/WGMMA async overlap happen? Who waits on whom? | **AIKET** |
-| **Diff & Fidelity** | What changed between two kernel versions or vs. a reference (e.g., cuDNN/FA3)? Did probes distort the measurement? | **Planned for M2** (`aiket compare` and fidelity diagnostics) |
+| **Diff & Fidelity** | What changed between two kernel versions or vs. a reference (e.g., cuDNN/FA3)? Did probes distort the measurement? | **AIKET** (`aiket compare` and fidelity diagnostics, shipped in M2) |
 | **Micro** | Exact SASS PC boundaries or closed-source cubin inspection | **AIKET** (`sites.json` expert mode) |
 
 ### Explicit Non-Goals
@@ -51,7 +51,9 @@ The `backend` field distinguishes `standalone_sm_clock` from `source_sm_clock`.
    The opt-in `--backend source` compiles a temporary CUDA file to evaluate
    32-bit expressions. Recompilation can change scheduling and register use.
 3. **Level 2 — Expert sites and comparison.** Explicit SASS plans (`--sites`)
-   and register bindings are available today. `aiket compare` is planned for M2.
+   and register bindings are available today. M2 ships `aiket compare` for named phases, work distribution and launch
+   tails. Use `aiket show CAPTURE --pipeline` for measured single-SM intervals
+   and `aiket compare BASELINE CANDIDATE` for signed changes.
 
 ---
 
@@ -59,7 +61,7 @@ The `backend` field distinguishes `standalone_sm_clock` from `source_sm_clock`.
 
 The Layer 5 CLI (`__main__.py`) orchestrates L2 site resolution, L3
 instrumentation and L4 decoding. The presentation views (`show.py`,
-`report.py` and `pftrace.py`) depend only on L4. Instrumentation and
+`compare.py`, `report.py` and `pftrace.py`) depend only on L4. Instrumentation and
 decoding share site and binary contracts without importing one another.
 
 ```text
@@ -85,8 +87,11 @@ L2       ──► L1 binary and ISA core
   CUPTI injector (`libaiket_inject.so`).
 - **Layer 4 (`trace_format.py`, `calibration.py`, `decode.py`, `async_trace.py`, `diagnostics.py`)**:
   Owns decoded records, clock calibration, launch tails, repeated visits,
-  warp-peer comparison and explicit async wait analysis.
-- **Layer 5 (`__main__.py`, `show.py`, `report.py`, `pftrace.py`)**
+  warp-peer comparison and explicit async wait analysis. Summary schema 2
+  adds `fidelity`, `cta_work` and register counts. The pipeline uses unwrapped
+  SM clocks and recorded cycle lengths. Cross-SM comparisons use launch time
+  in nanoseconds.
+- **Layer 5 (`__main__.py`, `show.py`, `compare.py`, `report.py`, `pftrace.py`)**
   Coordinates commands and renders terminal, HTML and Perfetto output from
   the shared decode and diagnostic results.
 

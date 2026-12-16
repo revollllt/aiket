@@ -16,6 +16,7 @@ from aiket.__main__ import main
 from aiket.standalone import optimize_standalone
 from aiket.profile import run_standalone_profile
 from test_injector_sha256 import spliced_fixture
+from test_pftrace_and_summary import save_capture
 
 
 class CliTests(unittest.TestCase):
@@ -46,12 +47,94 @@ class CliTests(unittest.TestCase):
                     self.assertEqual(env.get('AIKET_TARGET_KERNEL_SHA256'), expected_kernel)
                     self.assertEqual(env.get('AIKET_TARGET_CUBIN_SHA256'), expected_source)
 
+    def test_pipeline_and_compare(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_capture(root)
+            for cta in ('tail', '1,0,0'):
+                with redirect_stdout(StringIO()) as output:
+                    main(['show', directory, '--pipeline', '--cta', cta, '--warps', '1,0',
+                          '--window', '0:100', '--width', '50'])
+                report = output.getvalue()
+                self.assertIn('Fidelity & Health  incomplete', report)
+                self.assertIn('CTA & SM Work Distribution', report)
+                self.assertIn('CTA (1, 0, 0) / +2 SM cycles per col', report)
+                self.assertLess(report.index('W1   '), report.index('W0   '))
+            summary = root / 'saved.json'
+            with redirect_stdout(StringIO()) as output:
+                main(['decode', directory, '--summary', str(summary)])
+            with redirect_stdout(StringIO()) as output:
+                main(['compare', directory, str(summary), '--json', '--label-a', 'first', '--label-b', 'second'])
+            diff = json.loads(output.getvalue())
+            self.assertEqual((diff['label_a'], diff['label_b']), ('first', 'second'))
+            self.assertEqual(diff['overview']['active_ctas']['delta'], 0)
+            self.assertEqual([row['delta_cycles'] for row in diff['phases']], [0, 0])
+            for flags in (['--warps', '0'], ['--pipeline', '--cta', '0,0,0'],
+                          ['--pipeline', '--window', '1:1'], ['--pipeline', '--width', '0'],
+                          ['--pipeline', '--select', 'token'], ['--cta', 'tail']):
+                with self.subTest(flags=flags), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:
+                    main(['show', directory, *flags])
+                self.assertEqual(error.exception.code, 2)
+
+    def test_pipeline_recomputes_filtered_cache_and_rejects_raw_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_capture(root)
+            saved = root / 'summary.json'
+            with redirect_stdout(StringIO()):
+                main(['decode', directory, '--cta', '0,0,0', '--summary', str(saved)])
+            self.assertEqual(json.loads(saved.read_text())['cta_work']['median_active_cta'], [0, 0, 0])
+            for selector in ([], ['--cta', 'tail']):
+                with redirect_stdout(StringIO()) as output:
+                    main(['show', directory, '--pipeline', *selector])
+                self.assertIn('CTA (1, 0, 0)', output.getvalue())
+            for flag in (['--meta', 'meta.json'], ['--grid', '2', '1', '1'], ['--block', '64', '1', '1']):
+                with redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit) as status:
+                    main(['show', directory, '--pipeline', *flag])
+                self.assertEqual(status.exception.code, 2)
+                self.assertIn('cannot be combined', errors.getvalue())
+
+    def test_legacy_summary_without_launch_dimensions(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_capture(root)
+            saved = root / 'summary.json'
+            with redirect_stdout(StringIO()):
+                main(['decode', directory, '--summary', str(saved)])
+            legacy = json.loads(saved.read_text())
+            del legacy['fidelity'], legacy['cta_work']
+            saved.write_text(json.dumps(legacy))
+            (root / 'launch.json').unlink()
+            for launch in (None, dict(block=[64, 1, 1]), dict(grid=[1], block=[64, 1, 1])):
+                if launch is not None:
+                    (root / 'launch.json').write_text(json.dumps(launch))
+                with redirect_stdout(StringIO()) as output:
+                    main(['show', directory])
+                self.assertIn('unknown (legacy summary)', output.getvalue())
+                self.assertIn('56 / 20', output.getvalue())
+            (root / 'launch.json').write_text('{')
+            with self.assertWarnsRegex(UserWarning, 'invalid'), redirect_stdout(StringIO()) as output:
+                main(['show', directory])
+            self.assertIn('unknown (legacy summary)', output.getvalue())
+
+    def test_compare_malformed_json_has_clean_stdout(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'summary.json'
+            for bad in ([], {'phase_stats': {'copy': {'count': 'one'}}}):
+                path.write_text(json.dumps(bad))
+                with redirect_stderr(StringIO()) as errors, redirect_stdout(StringIO()) as output, self.assertRaises(SystemExit) as status:
+                    main(['compare', str(path), str(path), '--json'])
+                self.assertEqual(status.exception.code, 2)
+                self.assertEqual(output.getvalue(), '')
+                self.assertNotIn('Traceback', errors.getvalue())
+                self.assertIn('baseline', errors.getvalue())
+
     def test_root_help(self) -> None:
         for args in ([], ['--help'], ['-h']):
             with self.subTest(args=args):
                 result = subprocess.run([sys.executable, '-m', 'aiket', *args], check=True,
                                         text=True, capture_output=True)
-                for command in ('trace', 'splice', 'match', 'profile', 'decode', 'show', 'merge', 'export', 'report'):
+                for command in ('trace', 'splice', 'match', 'profile', 'decode', 'show', 'compare', 'merge', 'export', 'report'):
                     self.assertRegex(result.stdout, rf'(?m)^\s+{command}\s')
                 self.assertNotIn('M.cubin sites.json', result.stdout)
                 self.assertNotIn('_runtime_splice', result.stdout)
@@ -59,7 +142,10 @@ class CliTests(unittest.TestCase):
     def test_decode_import_is_lightweight(self) -> None:
         script = """import sys
 import aiket.decode
-assert not {'aiket.standalone', 'aiket.isa', 'aiket.flow', 'aiket.hazards', 'aiket.roles'} & sys.modules.keys()
+assert 'aiket.show' not in sys.modules
+assert 'format_pipeline_ascii' not in vars(aiket.diagnostics)
+assert not {'aiket.standalone', 'aiket.source', 'aiket.profile', 'aiket.elf', 'aiket.isa',
+            'aiket.operands', 'aiket.flow', 'aiket.hazards', 'aiket.roles'} & sys.modules.keys()
 """
         subprocess.run([sys.executable, '-c', script], check=True)
         result = subprocess.run([sys.executable, '-m', 'aiket.decode'], capture_output=True, text=True)

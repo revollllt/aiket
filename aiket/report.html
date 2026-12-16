@@ -143,6 +143,20 @@
       display: flex;
       gap: 8px;
     }
+    #cycleForm input { width: 10em; }
+    #cycleTip {
+      position: fixed;
+      max-width: 95vw;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      padding: 8px 12px;
+      border-radius: 5px;
+      background: #172e34;
+      color: white;
+      font: 13px/1.6 ui-monospace, monospace;
+      pointer-events: none;
+    }
+    #work { font-variant-numeric: tabular-nums; }
     #health {
       color: #854516;
     }
@@ -166,6 +180,7 @@
     </details>
   </div>
   <p id="health"></p>
+  <p id="work"></p>
   <section class="scroll">
     <table>
       <thead>
@@ -224,6 +239,27 @@
       <button id="reset">Show whole CTA</button>
     </div>
   </section>
+  <h2>Real-Cycle Pipeline (SM Cycles)</h2>
+  <section>
+    <p id="cycleInfo"></p>
+    <div id="cyclePanel">
+      <form class="tools" id="cycleForm">
+        <label>From <input type="number" id="cycleStart" min="0" required /></label>
+        <label>To <input type="number" id="cycleEnd" min="1" required /></label>
+        <button>Apply window</button>
+        <button type="button" id="earlier">← Earlier</button>
+        <button type="button" id="later">Later →</button>
+        <button type="button" id="closer">Zoom in</button>
+        <button type="button" id="wider">Zoom out</button>
+        <button type="button" id="fullSpan">Full span</button>
+      </form>
+      <div class="plot"><canvas id="pipeline" aria-label="Measured intervals by CTA warp in SM cycles"></canvas></div>
+      <div id="cycleLegend" class="legend"></div>
+      <p>Zero is the first recorded range start in this CTA. Blank space is unmarked.
+        Hover for boundaries or click an interval to select it on the timeline.</p>
+      <div id="cycleTip" role="tooltip" hidden></div>
+    </div>
+  </section>
   <h2>Selected events</h2>
   <section>
     <p id="selected">Select a region in the timeline.</p>
@@ -253,7 +289,8 @@
       return capture.sites[interval[3]][2];
     }
     function color(name) {
-      return colors[names.indexOf(name) % colors.length];
+      const i = names.indexOf(name);
+      return colors[i] ?? 'hsl(' + ((i * 137.508) % 360) + ' 50% 38%)';
     }
     function clearSelection() {
       selection = null;
@@ -292,18 +329,12 @@
       blocks = new Map();
       const distributions = new Map(),
         warps = new Set();
-      let unmatched = 0,
-        overflow = 0,
-        wrapped = 0;
       for (const row of capture.rows) {
         const key = row.cta.join(',');
         const ctaRows = blocks.get(key) ?? [];
         ctaRows.push(row);
         blocks.set(key, ctaRows);
         warps.add(row.warp);
-        unmatched += row.unmatched;
-        overflow += Number(row.overflow);
-        wrapped += Number(row.wrapped);
         for (const interval of row.intervals) {
           const name = phaseName(interval);
           const cycles = distributions.get(name) ?? [];
@@ -334,8 +365,14 @@
         swatch.style.setProperty('--ink', color(name));
         ui.legend.append(swatch);
       }
-      ui.health.textContent =
-        'Missing or inverted warp headers: ' + capture.missing_headers + ' · Unmatched endpoints: ' + unmatched + ' · Overflowed warps: ' + overflow + ' · Wrapped warps: ' + wrapped;
+      const health = capture.fidelity, work = capture.cta_work;
+      ui.health.style.color = health.status === 'ok' ? '#15635c' : '#854516';
+      ui.health.textContent = ['Fidelity ' + health.status, health.backend,
+        'GPR Δ ' + (health.register_delta ?? 'unknown'), health.window_shifted_sites + ' shifted sites',
+        ...health.issues].join(' · ');
+      ui.work.textContent = [work.launched_ctas + ' CTAs launched', capture.async ? 'Selected CTA only' : 'Full capture',
+        work.observed_ctas + ' observed', work.active_ctas + ' active', work.idle_ctas + ' idle',
+        work.active_sms + ' active SMs', 'Ranges / active CTA p50 ' + (work.ranges_per_active_cta?.p50 ?? '—')].join(' · ');
       ui.longest.disabled = !names.length;
       displayCTA();
     }
@@ -361,8 +398,130 @@
       ui.where.textContent = rows.length
         ? 'SM ' + rows[0].sm + ' · ' + rows.length + ' recorded warp rows'
         : 'No recorded warp rows.';
+      displayPipeline(rows);
       draw();
     }
+    let cycleRows, cycleLimit, cycleBegin, cycleEnd;
+    function displayPipeline(rows) {
+      ui.cycleTip.hidden = ui.cyclePanel.hidden = true;
+      if (new Set(rows.map(row => row.sm)).size > 1) {
+        ui.cycleInfo.textContent = 'CTA spans multiple SMs. Its clocks cannot be combined.';
+        return;
+      }
+      if (rows.some(row => row.ambiguous_clock)) {
+        ui.cycleInfo.textContent = 'Ambiguous 26-bit SM clocks. Capture more frequent SYNC anchors.';
+        return;
+      }
+      if (!rows.some(row => row.intervals.some(interval => interval[2] > 0))) {
+        ui.cycleInfo.textContent = 'No positive-duration ranges in this CTA.';
+        return;
+      }
+      let first = Infinity, last = -Infinity;
+      const phases = new Set();
+      cycleRows = rows.map(row => {
+        const ranges = row.intervals.map((interval, i) => {
+          const [clock, endSite] = row.cycle_sites[i];
+          first = Math.min(first, clock);
+          last = Math.max(last, clock + interval[2]);
+          phases.add(phaseName(interval));
+          return {clock, endSite, interval};
+        });
+        ranges.sort((a, b) => a.clock - b.clock || b.interval[2] - a.interval[2]);
+        return {warp: row.warp, ranges};
+      });
+      for (const row of cycleRows) for (const range of row.ranges) range.clock -= first;
+      cycleLimit = last - first;
+      ui.cyclePanel.hidden = false;
+      ui.cycleInfo.textContent = 'CTA ' + ui.cta.value + ' · SM ' + rows[0].sm + ' · ' + cycleLimit.toLocaleString() +
+        ' cycles from first start to last end';
+      ui.cycleLegend.replaceChildren(...[...ui.legend.children].filter(s => phases.has(s.textContent)).map(s => s.cloneNode(true)));
+      ui.cycleStart.max = cycleLimit - 1;
+      ui.cycleEnd.max = cycleLimit;
+      setCycles(0, cycleLimit);
+    }
+    function setCycles(start, length) {
+      const span = Math.max(1, Math.min(cycleLimit, Math.round(length)));
+      cycleBegin = Math.max(0, Math.min(cycleLimit - span, Math.round(start)));
+      cycleEnd = cycleBegin + span;
+      ui.cycleEnd.min = cycleBegin + 1;
+      ui.cycleStart.value = cycleBegin;
+      ui.cycleEnd.value = cycleEnd;
+      ui.earlier.disabled = cycleBegin === 0;
+      ui.later.disabled = cycleEnd === cycleLimit;
+      ui.closer.disabled = span <= 1;
+      ui.wider.disabled = ui.fullSpan.disabled = span === cycleLimit;
+      drawPipeline();
+    }
+    function drawPipeline() {
+      if (ui.cyclePanel.hidden) return;
+      const canvas = ui.pipeline, width = canvas.clientWidth, height = topPad + rowHeight * cycleRows.length;
+      const ratio = window.devicePixelRatio || 1;
+      canvas.width = width * ratio;
+      canvas.height = height * ratio;
+      canvas.style.height = height + 'px';
+      const ctx = canvas.getContext('2d');
+      ctx.scale(ratio, ratio);
+      ctx.font = '12px system-ui';
+      const span = cycleEnd - cycleBegin, plotWidth = width - left - right;
+      const x = t => left + (t - cycleBegin) * plotWidth / span;
+      const ticks = Math.max(1, Math.min(span, 8, Math.floor(plotWidth / 95)));
+      for (let i = 0; i <= ticks; i++) {
+        const time = cycleBegin + Math.round(span * i / ticks);
+        ctx.fillStyle = '#46635f';
+        ctx.textAlign = i === ticks ? 'right' : i === 0 ? 'left' : 'center';
+        ctx.fillText(time.toLocaleString(), x(time), 16);
+      }
+      ctx.textAlign = 'left';
+      cycleRows.forEach((row, i) => {
+        const y = topPad + i * rowHeight;
+        ctx.fillStyle = '#edf2f1';
+        ctx.fillRect(left, y, plotWidth, rowHeight - 3);
+        ctx.fillStyle = '#24433e';
+        ctx.fillText('W' + row.warp, 6, y + 15);
+        for (const {clock, interval} of row.ranges) {
+          const begin = Math.max(cycleBegin, clock), end = Math.min(cycleEnd, clock + interval[2]);
+          if (end <= begin) continue;
+          const name = phaseName(interval), length = x(end) - x(begin);
+          ctx.fillStyle = color(name);
+          ctx.fillRect(x(begin), y + 2, length, rowHeight - 7);
+          if (length > ctx.measureText(name).width + 10) {
+            ctx.fillStyle = 'white';
+            ctx.fillText(name, x(begin) + 5, y + 15);
+          }
+        }
+      });
+    }
+    ui.cycleForm.onsubmit = event => {
+      event.preventDefault();
+      const begin = ui.cycleStart.valueAsNumber, end = ui.cycleEnd.valueAsNumber;
+      if (end > begin) setCycles(begin, end - begin);
+      else ui.cycleEnd.reportValidity();
+    };
+    ui.cycleStart.oninput = () => { ui.cycleEnd.min = Number(ui.cycleStart.value) + 1; };
+    ui.earlier.onclick = () => setCycles(cycleBegin - Math.ceil((cycleEnd-cycleBegin)/2), cycleEnd-cycleBegin);
+    ui.later.onclick = () => setCycles(cycleBegin + Math.ceil((cycleEnd-cycleBegin)/2), cycleEnd-cycleBegin);
+    ui.closer.onclick = () => setCycles(cycleBegin + (cycleEnd-cycleBegin)/4, (cycleEnd-cycleBegin)/2);
+    ui.wider.onclick = () => setCycles(cycleBegin - (cycleEnd-cycleBegin)/2, (cycleEnd-cycleBegin)*2);
+    ui.fullSpan.onclick = () => setCycles(0, cycleLimit);
+    ui.pipeline.onpointerleave = () => { ui.cycleTip.hidden = true; };
+    ui.pipeline.onpointermove = ui.pipeline.onclick = event => {
+      const row = cycleRows[Math.floor((event.offsetY - topPad) / rowHeight)];
+      const time = cycleBegin + (event.offsetX - left) * (cycleEnd-cycleBegin) / (ui.pipeline.clientWidth-left-right);
+      ui.cycleTip.hidden = true;
+      if (!row || time < cycleBegin || time >= cycleEnd) return;
+      const hit = row.ranges.findLast(r => r.clock <= time && time < r.clock + r.interval[2]);
+      if (!hit) return;
+      const {clock, interval, endSite} = hit;
+      if (event.type === 'click') {
+        select(row.warp, row.warp, interval[0], interval[1], phaseName(interval) + ' · ' + interval[2] + ' cycles', row.warp);
+        return;
+      }
+      ui.cycleTip.textContent = 'W' + row.warp + ' · ' + phaseName(interval) + ' · sites ' + interval[3] + ' → ' + endSite +
+        '\nSM cycles [' + clock + ', ' + (clock + interval[2]) + ') · duration ' + interval[2] + ' cycles';
+      ui.cycleTip.hidden = false;
+      ui.cycleTip.style.left = Math.min(event.clientX + 12, innerWidth - ui.cycleTip.offsetWidth - 8) + 'px';
+      ui.cycleTip.style.top = Math.min(event.clientY + 12, innerHeight - ui.cycleTip.offsetHeight - 8) + 'px';
+    };
     function setViewport(anchor, requestedSpan, fraction) {
       const span = Math.max(1, Math.min(bounds[1] - bounds[0], requestedSpan));
       const begin = Math.max(bounds[0], Math.min(bounds[1] - span, anchor - fraction * span));
@@ -618,6 +777,7 @@
     for (const [i, c] of captures.entries())
       ui.capture.add(option(c.rank === null ? 'Capture ' + i : 'Rank ' + c.rank + ' · capture ' + i, i));
     window.addEventListener('resize', draw);
+    window.addEventListener('resize', drawPipeline);
     displayCapture();
   </script>
 </html>
