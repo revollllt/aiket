@@ -114,6 +114,38 @@ class LinesAndTraceTests(unittest.TestCase):
                                                            ranges=[parse_range_spec('work=k.cu:20@1-21')])
                     self.assertEqual('barrier_line_leak' in format_line_site_preview(same), not guard)
 
+    def test_barrier_leak_considers_inline_caller(self) -> None:
+        listing = """.text.k:
+        //## File "kernel.cu", line 259
+        /*0000*/ LDG ;
+        //## File "kernel.cu", line 16 inlined at "kernel.cu", line 259
+        /*0010*/ BAR.SYNC ;
+        //## File "kernel.cu", line 17
+        /*0020*/ BAR.SYNC ;
+        //## File "kernel.cu", line 262
+        /*0030*/ HMMA ;
+        /*0040*/ EXIT ;"""
+        plan = resolve_line_sites_from_listing(listing, 'k', b'', ranges=[parse_range_spec('work=259-262')])
+        audit, = cast(list[RangeAudit], plan['range_audits'])
+        self.assertEqual(len(audit['warnings']), 1)
+        self.assertIn('barrier_line_leak: 0x20 BAR.SYNC at kernel.cu:L17', audit['warnings'][0])
+
+    def test_deferred_wait_depends_on_last_active_instruction(self) -> None:
+        listing = """.text.k:
+        //## File "kernel.cu", line 10
+        /*0000*/ BAR.SYNC.DEFER_BLOCKING 0x0 ;
+        /*0010*/ @!PT MOV R0, R1 ;
+        //## File "kernel.cu", line 11
+        /*0020*/ LDS R2, [R3] ;
+        /*0030*/ EXIT ;"""
+        plan = resolve_line_sites_from_listing(listing, 'k', b'', ranges=[
+            parse_range_spec('bar=10-10'), parse_range_spec('work=10-11')])
+        barrier, work = cast(list[RangeAudit], plan['range_audits'])
+        self.assertEqual(barrier['warnings'], [
+            'Static range ends on BAR.SYNC.DEFER_BLOCKING; actual barrier wait may occur at the next '
+            'dependent instruction outside this range.'])
+        self.assertEqual(work['warnings'], [])
+
     def test_same_basename_requires_disambiguation(self) -> None:
         listing = """.text.k:
         //## File "/a/kernel.cu", line 12 inlined at "/b/kernel.cu", line 12
@@ -300,6 +332,7 @@ class LinesAndTraceTests(unittest.TestCase):
                 self.assertTrue(start['source_resolution']['explicit_occ'])
                 self.assertEqual((start['original_pc'], point['original_pc']), (0, 0))
                 self.assertIn('explicit @1', format_line_site_preview(pinned))
+                self.assertNotIn('Use @OCC to pin a region', format_line_site_preview(pinned))
                 warnings = pinned['range_audits'][0]['warnings']
                 self.assertIn(f'barrier_line_leak: 0x10 {cuts[0][1]} at kernel.cu:L{cuts[0][0]}', warnings[0])
 
@@ -668,6 +701,14 @@ __global__ void k(float* x) {
             with self.assertRaises(subprocess.CalledProcessError):
                 build_injector_library(cache)
             self.assertEqual(list(cache.iterdir()), [])
+
+    def test_missing_runtime_trace_points_to_injector_and_kernel(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (mock.patch('aiket.profile.build_injector_library', return_value=root / 'inject.so'),
+                  mock.patch('aiket.profile.subprocess.run'),
+                  self.assertRaisesRegex(RuntimeError, "Check stderr for splicer or injector errors.*matching 'demo'")):
+                run_runtime_trace('demo', ['target'], splice_config={}, out_dir=root / 'out', cache_dir=root)
 
     def test_runtime_auto_profile_contract_and_cli_validation(self) -> None:
         with self.assertRaises(SystemExit):

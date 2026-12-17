@@ -307,8 +307,8 @@ def run_runtime_trace(
         shutil.rmtree(ranks_dir)
     ranks_dir.mkdir(parents=True, exist_ok=True)
     config_path = out_dir / 'splice_config.json'
-    # Older cached reports can describe requested ranges that collapsed during placement.
-    config = {**splice_config, 'input_digests': input_digests, 'site_resolution_version': 3}
+    # Invalidate cached plans after changes to control flow, placement or range audits.
+    config = {**splice_config, 'input_digests': input_digests, 'site_resolution_version': 4}
     config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
     patched_meta = out_dir / 'patched.json'
     patched_cubin = out_dir / 'patched.cubin'
@@ -339,5 +339,5 @@ def run_runtime_trace(
     if (not has_ranks and (not trace_bin.is_file() or not launch_meta.is_file())) or not patched_meta.is_file():
         raise RuntimeError(
             f'Target kernel was not captured or runtime-spliced (missing trace/meta under {out_dir}). '
-            f'Verify the command launches a kernel matching {kernel!r}.'
+            f'Check stderr for splicer or injector errors, and verify the command launches a kernel matching {kernel!r}.'
         )

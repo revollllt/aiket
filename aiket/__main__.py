@@ -568,31 +568,25 @@ def main(argv: list[str] | None = None) -> None:
             return
         options.out_dir.mkdir(parents=True, exist_ok=True)
         sites_path = options.out_dir / 'sites.json'
-        if has_sources or explicit_modes == 0:
+        if has_sources or has_line_specs or explicit_modes == 0:
             try:
                 if options.auto:
                     plan = discover_auto_sites(options.cubin, mode=options.auto, max_ranges=options.max_auto_ranges,
                                                kernel=options.kernel)
+                elif has_line_specs:
+                    plan = resolve_line_sites(
+                        options.cubin,
+                        ranges=[parse_range_spec(spec) for spec in options.ranges],
+                        points=([parse_point_spec(spec, 'mark') for spec in options.marks]
+                                + [parse_point_spec(spec, 'sync') for spec in options.syncs]),
+                        payload_overrides=options.payloads,
+                        kernel=options.kernel,
+                    )
                 else:
                     plan = resolve_source_marker_sites(options.cubin, sources=options.sources,
                                                         payload_overrides=options.payloads, kernel=options.kernel)
             except ValueError as error:
                 raise SystemExit(str(error)) from error
-            sites_path.write_text(json.dumps(plan, indent=2) + '\n')
-            print(format_line_site_preview(plan))
-        elif has_line_specs:
-            range_specs = [parse_range_spec(spec) for spec in options.ranges]
-            point_specs = (
-                [parse_point_spec(spec, 'mark') for spec in options.marks]
-                + [parse_point_spec(spec, 'sync') for spec in options.syncs]
-            )
-            plan = resolve_line_sites(
-                options.cubin,
-                ranges=range_specs,
-                points=point_specs,
-                payload_overrides=options.payloads,
-                kernel=options.kernel,
-            )
             sites_path.write_text(json.dumps(plan, indent=2) + '\n')
             print(format_line_site_preview(plan))
         elif options.marked is not None:

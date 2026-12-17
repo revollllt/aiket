@@ -10,6 +10,15 @@ from aiket.operands import decode_register_instruction, parse_life_listing
 
 
 class ConstantGuardTests(unittest.TestCase):
+    def test_signed_sgxt_static_effects(self) -> None:
+        for opcode, guard, bank in [('SGXT', 'P0', 'R'), ('USGXT', 'UP0', 'UR')]:
+            with self.subTest(opcode=opcode):
+                assembly = f'@{guard} {opcode} {bank}2, {bank}3, 0x7'
+                predicates = decode_predicate_instruction(0, 0, assembly)
+                self.assertEqual((predicates.reads, predicates.writes), ({guard}, set()))
+                registers = decode_register_instruction(0, 0, assembly)
+                self.assertEqual((registers.reads, registers.writes), ({guard, f'{bank}3'}, {f'{bank}2'}))
+
     def test_static_and_native_guard_agreement(self) -> None:
         image = Mock(spec=Cubin, arch=90, text=bytes(16), kernel='kernel')
         image.indirect_targets.return_value = {}

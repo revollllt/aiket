@@ -386,10 +386,10 @@ def _resolve_single_anchor(
                 notes.append(f'Skipped hoisted pre-barrier setup at {first_pc:#x} before {cuts}; '
                              f'anchored post-barrier at {rows[runs[occ - 1][0]].pc:#x}')
         all_pcs = ', '.join(f'@{i + 1}={rows[r[0]].pc:#x}..{rows[r[1]].pc:#x}' for i, r in enumerate(runs))
-        warnings.append(
+        warnings += [] if explicit_occ else [
             f'line {matched_line} appears in {len(runs)} code regions (using @{occ}; candidates: {all_pcs}). '
             'Use @OCC to pin a region.'
-        )
+        ]
     target_row = rows[target_idx]
     prev_row = rows[target_idx - 1] if target_idx > 0 else None
     enc = _enclosing_loops(target_row.pc, loops)
@@ -769,19 +769,23 @@ def audit_site_ranges(plan: dict[str, object], rows: Sequence[SourceRow]) -> Non
                     if not start_pc <= row.pc < pc or not sync_family(row.opcode, row.predicate):
                         continue
                     lines = [line for file, line in row.frames if file == path]
-                    if row.frames and not lines:
+                    if not row.frames or any(lo <= line <= hi for line in lines):
+                        continue
+                    if not lines:
                         warnings.append(f'barrier_line_unresolved: {row.pc:#x} {row.opcode} attributed to '
                                         f'{row.frames[0][0]}, no frame in {path}')
                     else:
                         warnings.extend(
                             f'barrier_line_leak: {row.pc:#x} {row.opcode} at {Path(path).name}:L{line} outside L{lo}–L{hi}'
-                            for line in lines if not lo <= line <= hi
+                            for line in lines
                         )
         opcodes: Counter[str] = Counter()
+        last_opcode: str | None = None
         open_copies = committed_copies = copies_crossed_control_flow = False
         for row in rows:
             if not start_pc <= row.pc < pc or row.predicate in DISABLED_PREDICATES:
                 continue
+            last_opcode = row.opcode
             opcodes[row.opcode] += 1
             if row.opcode.partition('.')[0] == 'LDGSTS':
                 open_copies = True
@@ -813,6 +817,10 @@ def audit_site_ranges(plan: dict[str, object], rows: Sequence[SourceRow]) -> Non
         elif (async_families - {'LDGSTS'}).intersection(counts) and not has_wait:
             warnings.append('Static range contains async issue instructions with no synchronization or wait. '
                             'Timing may capture only issue latency, before the operations complete.')
+        warnings += [
+            'Static range ends on BAR.SYNC.DEFER_BLOCKING; actual barrier wait may occur at the next '
+            'dependent instruction outside this range.'
+        ] if last_opcode == 'BAR.SYNC.DEFER_BLOCKING' else []
         audits.append(RangeAudit(name=name, start_pc=start_pc, end_pc=pc, non_increasing=pc <= start_pc,
                                  instruction_count=opcodes.total(), opcode_counts=dict(counts), warnings=warnings))
         warning_count += len(warnings)

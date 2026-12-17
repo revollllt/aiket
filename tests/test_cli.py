@@ -111,6 +111,17 @@ class CliTests(unittest.TestCase):
             self.assertEqual(stderr.getvalue().splitlines(), [
                 'WARNING: plan warning', 'WARNING: copy: issue without wait', 'WARNING: compute: barrier_line_leak'])
 
+    def test_offline_empty_sass_line_exits_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            original = Path(directory) / 'u.cubin'
+            original.write_bytes(self.auto_cubin())
+            listing = '.text.kernel:\n//## File "kernel.cu", line 10\n/*0000*/ NOP ;\n/*0010*/ EXIT ;'
+            with (patch('aiket.lines.line_info_listing', return_value=listing), redirect_stdout(StringIO()),
+                  self.assertRaisesRegex(SystemExit, 'No SASS instructions found.*kernel.cu:20') as failure):
+                main(['trace', '--cubin', str(original), '--kernel', 'kernel', '--range', 'work=kernel.cu:20-21',
+                      '--dry-run', '--out-dir', directory])
+            self.assertIsInstance(failure.exception.__cause__, ValueError)
+
     def test_auto_offline_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -334,7 +345,9 @@ assert not {'aiket.auto_sites', 'aiket.lines', 'aiket.lineinfo', 'aiket.sites', 
                             ):
                                 main()
                             config = (root / 'splice_config.json').read_text()
-                            self.assertEqual(json.loads(config)['input_digests'],
+                            parsed = json.loads(config)
+                            self.assertEqual(parsed['site_resolution_version'], 4)
+                            self.assertEqual(parsed['input_digests'],
                                              {str(input_path.resolve()): hashlib.sha256(contents).hexdigest()})
                             configs.append(config)
                     self.assertEqual(configs[0], configs[1])

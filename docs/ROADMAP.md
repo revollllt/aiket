@@ -73,17 +73,25 @@ NCU, auto-profile, named markers and `compare`.
 
 ---
 
-## Milestone 4: Real-World Validation & Hardening
+## Milestone 4: Real-World Validation & Hardening (done)
 
 **Delivered in M4**
 
 - Live validation covered MLA decode across all tracing modes on SM120
   (RTX 5090) and SM90 (H100), plus CUDA Graph stress, FlashAttention-3 D=128
   BF16, and vLLM Triton Fused MoE on SM90 (H100).
-- Two issues surfaced on H100. The injector now links `libstdc++` statically
-  when available to avoid host ABI conflicts. It uses CUPTI library records
-  to identify `CUkernel` handles and resolves their context-bound `CUfunction`
-  for attribute and argument queries.
+- Controlled blind Coding-Agent dogfooding ran on three targets (SM120 Causal
+  FlashAttention: `889.09 us -> 299.38 us`, `77.29 -> 229.54 TFLOPS`, 2.97x;
+  SM120 Warp-Specialized GEMM: `770.45 us -> 575.15 us`,
+  `178.39 -> 238.96 TFLOPS`, 1.34x; SM90 H100 Triton Fused MoE baseline
+  `182.46 us / 188.31 TFLOPS` diagnosed from `--auto` with optimized kernel
+  passing reference checks on H100).
+- Hardened from real silicon and dogfooding edge cases: static `libstdc++`
+  ABI isolation and atomic injector caching, proven `CUkernel` handle
+  resolution, signed `SGXT`/`USGXT` static decode, per-barrier `BSSY`/`BSYNC`
+  isolation across shared compiler math helpers, procedure-aware multi-caller
+  loop discovery, inlined `barrier_line_leak` and `BAR.SYNC.DEFER_BLOCKING`
+  audits, clean CLI errors, and updated agent skill guidance.
 
 **Goal**: Validate end-to-end value on complex async/warp-specialized kernels
 where NCU alone falls short, and harden splicer/UX edge cases found in practice.

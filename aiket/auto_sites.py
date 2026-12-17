@@ -29,11 +29,53 @@ class Span:
     count: int
 
 
-def natural_loop_bodies(
-    rows: list[SourceRow], text_bytes: bytes, cfg: dict[int, set[int]],
-) -> tuple[dict[int, set[int]], dict[int, set[int]], dict[int, int]]:
-    """Return reachable predecessors, natural loop members and last latches by header."""
-    entry = rows[0].pc
+def loop_control_flow(instructions: list[PredicateInstruction], full_cfg: dict[int, set[int]]) -> dict[int, set[int]]:
+    """Summarize shared non-recursive helpers only for loop discovery."""
+    calls = {ins.pc: ins.target for ins in instructions
+             if ins.flow == 'call_rel' and ins.predicate not in DISABLED_GUARDS and ins.target is not None}
+    if not calls:
+        return full_cfg
+
+    # Check the reachable call graph separately, stopping at procedure returns.
+    by_pc = {ins.pc: ins for ins in instructions}
+    returns = {ins.pc: full_cfg[ins.pc] for ins in instructions if ins.flow == 'ret_rel'}
+    return_pcs = {dst for targets in returns.values() for dst in targets}
+    continuations = {pc: {pc + 16} if by_pc[pc].predicate is not None or pc + 16 in return_pcs else set()
+                     for pc in calls}
+    callees: dict[int, set[int]] = {}
+    reachable_calls: set[int] = set()
+    entries = {instructions[0].pc}
+    while entries:
+        entry = entries.pop()
+        visited: set[int] = set()
+        pending = [entry]
+        while pending:
+            pc = pending.pop()
+            if pc in visited:
+                continue
+            visited.add(pc)
+            instruction = by_pc[pc]
+            if pc in calls:
+                reachable_calls.add(pc)
+                pending.extend(continuations[pc])
+            elif instruction.flow == 'ret_rel':
+                if instruction.predicate is None or pc + 16 not in by_pc:
+                    continue
+                pending.append(pc + 16)
+            else:
+                pending.extend(full_cfg[pc])
+        callees[entry] = {calls[pc] for pc in calls.keys() & visited}
+        entries.update(callees[entry] - callees.keys())
+    TopologicalSorter(callees).prepare()
+    # A return to a dead call's continuation can itself enter another dead call.
+    dead_returns = {pc + 16 for pc in calls.keys() - reachable_calls}
+    overrides = {pc: targets - dead_returns for pc, targets in returns.items() if targets & dead_returns}
+    callers = Counter(calls[pc] for pc in reachable_calls)
+    overrides.update({pc: continuations[pc] for pc in reachable_calls if callers[calls[pc]] > 1})
+    return full_cfg | overrides if overrides else full_cfg
+
+
+def reachable_predecessors(cfg: dict[int, set[int]], entry: int) -> dict[int, set[int]]:
     predecessors: dict[int, set[int]] = {entry: set()}
     pending = [entry]
     while pending:
@@ -43,7 +85,15 @@ def natural_loop_bodies(
                 predecessors[target] = set()
                 pending.append(target)
             predecessors[target].add(pc)
+    return predecessors
 
+
+def natural_loop_bodies(
+    rows: list[SourceRow], text_bytes: bytes, cfg: dict[int, set[int]],
+) -> tuple[dict[int, set[int]], dict[int, set[int]], dict[int, int]]:
+    """Return reachable predecessors, natural loop members and last latches by header."""
+    entry = rows[0].pc
+    predecessors = reachable_predecessors(cfg, entry)
     # A backwards BRA can also be an acyclic jump to an earlier block. A
     # natural loop's header dominates its latch: walking predecessors from
     # the latch must stop at the header without reaching kernel entry.
@@ -111,9 +161,10 @@ def discover_auto_sites_from_listing(
             elif family == 'BSYNC':
                 convergence.add(row.pc)
 
-    cfg = build_cfg(instructions)
+    full_cfg = build_cfg(instructions)
     try:
-        predecessors, bodies, tails = natural_loop_bodies(rows, text_bytes, cfg)
+        loop_cfg = loop_control_flow(instructions, full_cfg)
+        predecessors, bodies, tails = natural_loop_bodies(rows, text_bytes, loop_cfg)
     except CycleError:
         warnings.append('No proven loop structure (irreducible or unresolved CFG). CTA lifetimes only.')
         audit_site_ranges(plan, rows)
@@ -122,13 +173,14 @@ def discover_auto_sites_from_listing(
     # Admit an edge only when execution of either endpoint implies the
     # other, including at the end probe. A predicated EXIT may fall through
     # but can also leave the kernel, so testing successor count alone fails.
+    full_predecessors = predecessors if loop_cfg is full_cfg else reachable_predecessors(full_cfg, rows[0].pc)
     spans: list[Span] = []
     block_start = rows[0].pc
     for instruction in instructions:
         pc = instruction.pc
         end = pc + 16
-        if (pc not in predecessors or pc in convergence or end in convergence
-                or instruction.flow != 'fallthrough' or cfg[pc] != {end} or predecessors[end] != {pc}
+        if (pc not in predecessors or pc not in full_predecessors or pc in convergence or end in convergence
+                or instruction.flow != 'fallthrough' or full_cfg[pc] != {end} or full_predecessors[end] != {pc}
                 or instruction.predicate in DISABLED_GUARDS):
             block_start = end
             continue

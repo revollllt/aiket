@@ -12,20 +12,63 @@ from .isa.sm90 import DISABLED_GUARDS
 from .isa import Control, Instruction, PredicateInstruction
 
 
+def callee_effects(
+    successors: dict[int, set[int]], calls: dict[int, int], ret_pcs: set[int], barriers: dict[int, int],
+) -> tuple[dict[int, set[int]], dict[int, set[int]]]:
+    """Find each helper's own returns and the barriers touched anywhere below it."""
+    returns: dict[int, set[int]] = {target: set() for target in calls.values()}
+    touched: dict[int, set[int]] = {target: set() for target in returns}
+    parents: dict[int, set[int]] = {target: set() for target in returns}
+    pending = set(returns)
+    while pending:
+        entry = pending.pop()
+        seen: set[int] = set()
+        work = [entry]
+        while work:
+            pc = work.pop()
+            if pc in seen:
+                continue
+            seen.add(pc)
+            work.extend(successors[pc])
+            if pc not in calls:
+                continue
+            nested = calls[pc]
+            parents[nested].add(entry)
+            if not returns[nested]:
+                continue
+            work.append(pc + 16)
+
+        # Revisit callers only when they can reach new code or inherit a barrier.
+        previous = bool(returns[entry]), len(touched[entry])
+        returns[entry] = seen & ret_pcs
+        touched[entry].update(barriers[pc] for pc in seen & barriers.keys())
+        for pc in seen & calls.keys():
+            touched[entry].update(touched[calls[pc]])
+        if previous == (bool(returns[entry]), len(touched[entry])):
+            continue
+        pending.update(parents[entry])
+    return returns, touched
+
+
 def control_flow(instructions: Sequence[Instruction | PredicateInstruction]) -> dict[int, set[int]]:
     """Shared conservative successors, including divergence and reconvergence."""
     by_pc = {instruction.pc: instruction for instruction in instructions}
     known_pcs = set(by_pc)
     successors: dict[int, set[int]] = {}
-    call_sites_by_callee: dict[int, set[int]] = {}
+    # Keep CALL/RET transfers separate until reconvergence edges are resolved.
+    calls: dict[int, int] = {}
     ret_pcs: set[int] = set()
+    barriers: dict[int, int] = {}
     for instruction in instructions:
         next_pc = instruction.pc + 16
         fallthrough = {next_pc} if next_pc in by_pc else set()
         opcode = instruction.opcode.split('.')[0]
         if instruction.predicate in DISABLED_GUARDS:
             targets = fallthrough
-        elif opcode == 'BSYNC':
+        elif opcode in {'BSSY', 'BSYNC'}:
+            if instruction.barrier is None:
+                raise ValueError(f'Unresolved {opcode} at {instruction.pc:#x}')
+            barriers[instruction.pc] = instruction.barrier
             targets = fallthrough
         elif instruction.flow == 'branch':
             if instruction.indirect_targets:
@@ -41,12 +84,10 @@ def control_flow(instructions: Sequence[Instruction | PredicateInstruction]) -> 
         elif instruction.flow == 'call_rel':
             if instruction.target is None or next_pc not in by_pc:
                 raise ValueError(f'Unsupported CALL.REL at {instruction.pc:#x}')
-            targets = {instruction.target}
-            if instruction.predicate is not None:
-                targets |= fallthrough
-            else:
-                pass
-            call_sites_by_callee.setdefault(instruction.target, set()).add(next_pc)
+            if instruction.target not in by_pc:
+                raise ValueError(f'Control flow leaves selected text at {instruction.pc:#x}')
+            calls[instruction.pc] = instruction.target
+            targets = fallthrough if instruction.predicate is not None else set()
         elif instruction.flow == 'ret_rel':
             targets = fallthrough if instruction.predicate is not None else set()
             ret_pcs.add(instruction.pc)
@@ -61,83 +102,79 @@ def control_flow(instructions: Sequence[Instruction | PredicateInstruction]) -> 
         if not targets.issubset(known_pcs):
             raise ValueError(f'Control flow leaves selected text at {instruction.pc:#x}')
         successors[instruction.pc] = targets
-    if call_sites_by_callee or ret_pcs:
-        resolved_rets: set[int] = set()
-        for callee_pc, return_pcs in call_sites_by_callee.items():
-            seen: set[int] = set()
-            work = deque([callee_pc])
-            while work:
-                cur = work.popleft()
-                if cur in seen:
-                    continue
-                seen.add(cur)
-                if cur in ret_pcs:
-                    successors[cur].update(return_pcs)
-                    resolved_rets.add(cur)
-                    continue
+
+    initial = frozenset((barrier, -1) for barrier in barriers.values())
+    bsync_fallthroughs = {pc: successors[pc] for pc in barriers if by_pc[pc].opcode.partition('.')[0] == 'BSYNC'}
+    returns, callee_barriers = callee_effects(successors, calls, ret_pcs, barriers)
+    while True:
+        # A newly reachable RET can change which bindings cross a call.
+        # Rebuild BSYNC targets from fallthrough alone under the new summaries.
+        successors.update(bsync_fallthroughs)
+        # Helpers sharing a RET can touch different barriers on each return edge.
+        continuations: dict[int, dict[int, set[int]]] = {pc: {} for pc in ret_pcs}
+        for call, target in calls.items():
+            for pc in returns[target]:
+                continuations[pc][call + 16] = callee_barriers[target]
+
+        bindings: dict[int, frozenset[tuple[int, int]]] = {}
+        queue = deque([(instructions[0].pc, initial)])
+        while queue:
+            pc, incoming = queue.popleft()
+            if pc in bindings and incoming <= bindings[pc]:
+                continue
+            outgoing = bindings.get(pc, frozenset()) | incoming
+            bindings[pc] = outgoing
+            instruction = by_pc[pc]
+            if pc in barriers and instruction.opcode.partition('.')[0] == 'BSSY':
+                if instruction.target is None:
+                    raise ValueError('BSSY requires an explicit barrier and direct target')
+                retained = outgoing if instruction.predicate is not None else frozenset(
+                    pair for pair in outgoing if pair[0] != barriers[pc])
+                outgoing = retained | {(barriers[pc], instruction.target)}
+                queue.extend((target, outgoing) for target in successors[pc])
+                continue
+            # Ordinary edges include predicated CALL/RET fallthrough.
+            queue.extend((target, outgoing) for target in successors[pc])
+            if pc in calls:
+                target = calls[pc]
+                if returns[target]:
+                    # Untouched bindings stay with this call's continuation.
+                    preserved = frozenset(pair for pair in outgoing if pair[0] not in callee_barriers[target])
+                    queue.append((pc + 16, preserved))
+                    queue.append((target, outgoing - preserved))
                 else:
-                    pass
-                for nxt in successors[cur]:
-                    if nxt not in seen:
-                        work.append(nxt)
-                    else:
-                        pass
-        unresolved = sorted(ret_pcs - resolved_rets)
-        if unresolved:
-            raise ValueError(f'Unresolved RET.REL at {[hex(pc) for pc in unresolved]}')
-        else:
-            pass
-    else:
-        pass
-    # B0..B15 are reused throughout a function. Only reaching BSSY bindings
-    # can supply a BSYNC target; joining all textual uses creates false loops.
-    bindings: dict[int, frozenset[tuple[int, int]]] = {pc: frozenset() for pc in by_pc}
-    barriers = {instruction.barrier for instruction in instructions if instruction.barrier is not None}
-    bindings[instructions[0].pc] = frozenset((barrier, -1) for barrier in barriers)
-    visited: set[int] = set()
-    queue = deque([instructions[0].pc])
-    queued = {instructions[0].pc}
-    while queue:
-        pc = queue.popleft()
-        queued.remove(pc)
-        instruction = by_pc[pc]
-        outgoing = bindings[pc]
-        if instruction.predicate in DISABLED_GUARDS:
-            pass
-        elif instruction.opcode.split('.')[0] == 'BSSY':
-            if instruction.barrier is None or instruction.target is None:
-                raise ValueError('BSSY requires an explicit barrier and direct target')
-            retained = outgoing if instruction.predicate is not None else frozenset(
-                binding for binding in outgoing if binding[0] != instruction.barrier)
-            outgoing = retained | {(instruction.barrier, instruction.target)}
-        elif instruction.opcode.split('.')[0] == 'BSYNC':
-            successors[pc].update(target for barrier, target in outgoing if barrier == instruction.barrier and target >= 0)
-        else:
-            pass
-        visited.add(pc)
-        if not successors[pc].issubset(known_pcs):
-            raise ValueError(f'Control flow leaves selected text at {pc:#x}')
-        for target in successors[pc]:
-            merged = bindings[target] | outgoing
-            if target not in visited or merged != bindings[target]:
-                bindings[target] = merged
-                if target not in queued:
-                    queue.append(target)
-                    queued.add(target)
-                else:
-                    pass
-            else:
-                pass
-    for instruction in instructions:
-        if instruction.predicate in DISABLED_GUARDS:
-            continue
-        if instruction.opcode.split('.')[0] == 'BSYNC' and (not any(
-                barrier == instruction.barrier for barrier, target in bindings[instruction.pc])
-                or (instruction.barrier, -1) in bindings[instruction.pc]):
-            raise ValueError(f'Unresolved BSYNC at {instruction.pc:#x}')
-        else:
-            continue
+                    queue.append((target, outgoing))
+            elif pc in ret_pcs:
+                for target, touched in continuations[pc].items():
+                    queue.append((target, frozenset(pair for pair in outgoing if pair[0] in touched)))
+            elif pc in bsync_fallthroughs:
+                new_targets = {target for barrier, target in outgoing
+                               if barrier == barriers[pc] and target >= 0} - successors[pc]
+                if not new_targets.issubset(known_pcs):
+                    raise ValueError(f'Control flow leaves selected text at {pc:#x}')
+                successors[pc] = successors[pc] | new_targets
+                queue.extend((target, outgoing) for target in new_targets)
+        if not calls or not bsync_fallthroughs:
+            break
+        resolved = callee_effects(successors, calls, ret_pcs, barriers)
+        if resolved == (returns, callee_barriers):
+            break
+        returns, callee_barriers = resolved
+
+    unresolved = sorted(pc for pc in ret_pcs if not continuations[pc])
+    if unresolved:
+        raise ValueError(f'Unresolved RET.REL at {[hex(pc) for pc in unresolved]}')
+    for pc in bsync_fallthroughs:
+        barrier = barriers[pc]
+        incoming = bindings.get(pc, frozenset())
+        if (barrier, -1) in incoming or not any(bound == barrier for bound, target in incoming):
+            raise ValueError(f'Unresolved BSYNC at {pc:#x}')
+    for pc, target in calls.items():
+        successors[pc].add(target)
+    for pc, return_edges in continuations.items():
+        successors[pc].update(return_edges.keys())
     return successors
+
 
 def register_liveness(
     instructions: Sequence[Instruction | PredicateInstruction],

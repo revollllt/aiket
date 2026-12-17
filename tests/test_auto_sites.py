@@ -5,15 +5,18 @@ import struct
 import unittest
 from typing import cast
 
-from aiket.auto_sites import discover_auto_sites_from_listing
+from aiket.auto_sites import discover_auto_sites_from_listing, loop_control_flow
 from aiket.decode import decode_standalone_buffer
-from aiket.isa import Control, encode_nop, relocate_branch
+from aiket.flow import control_flow, register_liveness
+from aiket.isa import (Control, decode_predicate_instruction, encode_nop, relocate_branch, relocate_call_rel,
+                       relocate_ret_rel)
 from aiket.isa.emit import encode_bra
 from aiket.lines import format_line_site_preview
+from aiket.operands import decode_register_instruction
 from aiket.sites import SITE_ID_BITS
 
 
-def discover(body: list[str], *, max_ranges: int = 8, arch: int = 90) -> dict[str, object]:
+def assemble(body: list[str]) -> tuple[str, bytes]:
     """Assemble control transfers with targets given as instruction indices."""
     listing = ['.text.test:']
     text = bytearray()
@@ -25,13 +28,156 @@ def discover(body: list[str], *, max_ranges: int = 8, arch: int = 90) -> dict[st
                               int(instruction.split()[-1]) * 16, Control())
         elif instruction.startswith('BSSY'):
             word = relocate_branch(0x945, pc, pc, int(instruction.split()[-1]) * 16)
+        elif 'CALL.REL.NOINC' in instruction:
+            word = relocate_call_rel(0x7944, pc, pc, int(instruction.split()[-1]) * 16)
+        elif 'RET.REL.NODEC' in instruction:
+            word = relocate_ret_rel(0x7950, pc, pc, 0)
         else:
             word = encode_nop(Control())
         text.extend(word.to_bytes(16, 'little'))
-    return discover_auto_sites_from_listing('\n'.join(listing), 'test', bytes(text), max_ranges=max_ranges, arch=arch)
+    return '\n'.join(listing), bytes(text)
+
+
+def predicate_cfg(body: list[str], text: bytes) -> dict[int, set[int]]:
+    return control_flow([decode_predicate_instruction(pc, int.from_bytes(text[pc:pc + 16], 'little'), asm)
+                         for pc, asm in zip(range(0, len(text), 16), body)])
+
+
+def discover(body: list[str], *, max_ranges: int = 8, arch: int = 90) -> dict[str, object]:
+    listing, text = assemble(body)
+    return discover_auto_sites_from_listing(listing, 'test', text, max_ranges=max_ranges, arch=arch)
 
 
 class AutoSiteTests(unittest.TestCase):
+    def test_shared_exit_only_helper_falls_through_only_if_predicated(self) -> None:
+        body = ['@P0 BRA 3', 'CALL.REL.NOINC 5', 'NOP', '@P0 CALL.REL.NOINC 5', 'EXIT', 'EXIT']
+        text = assemble(body)[1]
+        instructions = [decode_predicate_instruction(pc, int.from_bytes(text[pc:pc + 16], 'little'), asm)
+                        for pc, asm in zip(range(0, len(text), 16), body)]
+        cfg = loop_control_flow(instructions, control_flow(instructions))
+        self.assertEqual((cfg[0x10], cfg[0x30]), (set(), {0x40}))
+
+    def test_dead_second_call_preserves_helper_loop(self) -> None:
+        for second in ('NOP', 'CALL.REL.NOINC 5'):
+            with self.subTest(second=second):
+                plan = discover(['CALL.REL.NOINC 5', 'EXIT', 'CALL.REL.NOINC 5', second, 'EXIT',
+                                 'LDG', '@P0 BRA 5', 'RET.REL.NODEC R10 `(test)'])
+                sites = cast(list[dict[str, object]], plan['sites'])
+                self.assertEqual([site['original_pc'] for site in sites], [0x50, 0x60])
+                self.assertEqual(sites[0]['name'], 'L0_mem_0')
+
+    def test_bsync_exposing_shared_ret_drops_stale_backedge(self) -> None:
+        body = ['BSSY B0, 2', 'CALL.REL.NOINC 5', 'CALL.REL.NOINC 8', 'BSYNC B0', 'EXIT',
+                'BSSY B1, 9', 'BSYNC B1', 'EXIT', 'BSSY B0, 4', 'RET.REL.NODEC R10 `(test)']
+        cfg = predicate_cfg(body, assemble(body)[1])
+        self.assertEqual(cfg[0x60], {0x70, 0x90})
+        self.assertEqual(cfg[0x90], {0x20, 0x30})
+        self.assertEqual(cfg[0x30], {0x40})
+
+    def test_shared_ret_filters_barriers_per_continuation(self) -> None:
+        body = ['BSSY B0, 3', 'CALL.REL.NOINC 7', 'BSYNC B0',
+                'BSSY B1, 6', 'CALL.REL.NOINC 9', 'BSYNC B1', 'EXIT',
+                'BSSY B1, 3', 'BRA 10', 'BSSY B0, 6', 'RET.REL.NODEC R10 `(test)']
+        cfg = predicate_cfg(body, assemble(body)[1])
+        self.assertEqual(cfg[0xa0], {0x20, 0x50})
+        self.assertEqual((cfg[0x20], cfg[0x50]), ({0x30}, {0x60}))
+
+    def test_bsync_reaches_shared_return_for_liveness(self) -> None:
+        body = ['CALL.REL.NOINC 5', 'MOV R2, R7', 'CALL.REL.NOINC 8', 'MOV R4, R9', 'EXIT',
+                'BSSY B1, 8', 'BSYNC B1', 'EXIT', 'RET.REL.NODEC R10 `(test)']
+        text = assemble(body)[1]
+        instructions = [decode_register_instruction(pc, int.from_bytes(text[pc:pc + 16], 'little'), asm)
+                        for pc, asm in zip(range(0, len(text), 16), body)]
+        cfg = control_flow(instructions)
+        self.assertEqual(cfg[0x60], {0x70, 0x80})
+        self.assertEqual(cfg[0x80], {0x10, 0x30})
+        self.assertIn('R7', register_liveness(instructions, successors=cfg)[0])
+
+    def test_helper_side_entry_skips_unbalanced_end_probe(self) -> None:
+        plan = discover(['CALL.REL.NOINC 4', 'CALL.REL.NOINC 4', 'LDG', 'EXIT',
+                         '@P0 RET.REL.NODEC R10 `(test)', 'BRA 3'])
+        self.assertEqual(plan['sites'], [])
+        self.assertIn('No safe substantive SASS ranges', format_line_site_preview(plan))
+
+    def test_exit_only_helper_does_not_reach_call_continuation(self) -> None:
+        body = ['@P0 BRA 3', 'BSSY B0, 6', 'BRA 4', 'CALL.REL.NOINC 7',
+                'BSYNC B0', 'NOP', 'EXIT', 'EXIT']
+        cfg = predicate_cfg(body, assemble(body)[1])
+        self.assertEqual(cfg[0x30], {0x70})
+        self.assertEqual(cfg[0x40], {0x50, 0x60})
+
+    def test_single_caller_helper_loop_is_discovered(self) -> None:
+        plan = discover(['CALL.REL.NOINC 2', 'EXIT', 'LDG', '@P0 BRA 2', 'RET.REL.NODEC R10 `(test)'])
+        sites = cast(list[dict[str, object]], plan['sites'])
+        self.assertEqual([site['original_pc'] for site in sites], [0x20, 0x30])
+        self.assertEqual(sites[0]['name'], 'L0_mem_0')
+
+    def test_shared_b1_helper_keeps_callers_b0_separate(self) -> None:
+        for fallthrough in ('NOP', 'EXIT'):
+            with self.subTest(fallthrough=fallthrough):
+                body = ['BSSY B0, 3', 'CALL.REL.NOINC 10', 'BSYNC B0',
+                        'BSSY B0, 6', 'CALL.REL.NOINC 10', 'BSYNC B0',
+                        'NOP', 'LDG', '@P0 BRA 7', 'EXIT',
+                        'BSSY B1, 13', 'BSYNC B1', fallthrough, 'RET.REL.NODEC R10 `(test)']
+                listing, text = assemble(body)
+                cfg = predicate_cfg(body, text)
+                self.assertEqual(cfg[0xb0], {0xc0, 0xd0})
+                self.assertEqual(cfg[0xd0], {0x20, 0x50})
+                self.assertEqual((cfg[0x20], cfg[0x50]), ({0x30}, {0x60}))
+                plan = discover_auto_sites_from_listing(listing, 'test', text, arch=120)
+                self.assertEqual(plan['warnings'], [])
+                self.assertIn('L0_mem_0', format_line_site_preview(plan))
+
+    def test_shared_helper_preserves_each_callers_barrier_binding(self) -> None:
+        caller = ['BSSY B0, 3', 'CALL.REL.NOINC 10', 'BSYNC B0',
+                  'BSSY B0, 6', 'CALL.REL.NOINC 10', 'BSYNC B0',
+                  'NOP', 'LDG', '@P0 BRA 7', 'EXIT']
+        for helper in (['MUFU.RCP', 'RET.REL.NODEC R10 `(test)'],
+                       ['CALL.REL.NOINC 12', 'RET.REL.NODEC R10 `(test)',
+                        '@!PT BSYNC B1', 'RET.REL.NODEC R12 `(test)']):
+            with self.subTest(helper=helper):
+                body = caller + helper
+                listing, text = assemble(body)
+                cfg = predicate_cfg(body, text)
+                self.assertEqual((cfg[0x10], cfg[0x40]), ({0xa0}, {0xa0}))
+                self.assertEqual(cfg[0xb0], {0x20, 0x50})
+                self.assertEqual((cfg[0x20], cfg[0x50]), ({0x30}, {0x60}))
+                plan = discover_auto_sites_from_listing(listing, 'test', text, arch=120)
+                self.assertEqual(plan['warnings'], [])
+                sites = cast(list[dict[str, object]], plan['sites'])
+                self.assertEqual([site['name'] for site in sites], ['L0_mem_0', 'L0_mem_0'])
+
+    def test_nested_barrier_binding_reaches_caller(self) -> None:
+        plan = discover(['CALL.REL.NOINC 5', 'BSYNC B0', 'NOP', 'LDG', 'EXIT',
+                         'CALL.REL.NOINC 7', 'RET.REL.NODEC R10 `(test)',
+                         'BSSY B0, 2', 'RET.REL.NODEC R12 `(test)'])
+        self.assertEqual(plan['warnings'], [])
+
+    def test_shared_helper_does_not_join_caller_loops(self) -> None:
+        for latch, prefix, bounds in [('@P0 BRA 1', 'L0', [16, 80]), ('NOP', 'body', [])]:
+            with self.subTest(latch=latch):
+                plan = discover(['NOP', 'LDG', 'CALL.REL.NOINC 7', 'HMMA', 'CALL.REL.NOINC 7',
+                                 latch, 'EXIT', 'MUFU.RCP', 'RET.REL.NODEC R10 `(test)'])
+                self.assertEqual(plan['warnings'], [])
+                sites = cast(list[dict[str, object]], plan['sites'])
+                self.assertEqual([site['original_pc'] for site in sites], [16, 32, 48, 64])
+                self.assertEqual([site['name'] for site in sites[::2]], [f'{prefix}_mem_0', f'{prefix}_mma_0'])
+                resolution = cast(dict[str, object], sites[0]['auto_resolution'])
+                self.assertEqual(resolution['loop_bounds'], bounds)
+
+    def test_calls_preserve_cfg_validation_and_cycle_fallback(self) -> None:
+        with self.assertRaisesRegex(ValueError, 'Unresolved BSYNC'):
+            discover(['CALL.REL.NOINC 2', 'EXIT', 'BSYNC B0', 'RET.REL.NODEC R10 `(test)'])
+        with self.assertRaisesRegex(ValueError, 'Unresolved RET.REL'):
+            discover(['LDG', 'EXIT', 'RET.REL.NODEC R10 `(test)'])
+        for body in (['CALL.REL.NOINC 7', '@P0 BRA 4', 'LDG', 'BRA 4', 'HMMA', '@P0 BRA 2',
+                      'EXIT', 'RET.REL.NODEC R10 `(test)'],
+                     ['LDG', 'CALL.REL.NOINC 3', 'EXIT', '@P0 CALL.REL.NOINC 3', 'RET.REL.NODEC R10 `(test)']):
+            with self.subTest(body=body):
+                plan = discover(body)
+                self.assertEqual(plan['sites'], [])
+                self.assertIn('No proven loop structure', format_line_site_preview(plan))
+
     def test_budget_keeps_pc_identity_of_later_heavy_span(self) -> None:
         for suffix, prefix in [(['EXIT'], 'body'), (['@P0 BRA 0', 'EXIT'], 'L0')]:
             body = ['HMMA', 'BAR.SYNC', 'HMMA', 'HMMA', *suffix]

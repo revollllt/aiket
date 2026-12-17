@@ -23,7 +23,7 @@ Start at the lowest-friction level that answers your question:
   aiket trace --kernel NAME --auto --out-dir OUT -- ./workload        # auto main-loop skeleton (default)
   aiket trace --kernel NAME --auto cta --out-dir OUT -- ./workload    # CTA lifetimes only (0 interior probes)
   ```
-  Offline preview before touching GPU: `aiket trace --cubin U.cubin --auto --dry-run --out-dir OUT`.
+  Offline preview before touching GPU: `aiket trace --cubin U.cubin --auto --dry-run --out-dir OUT`. If a static-allocation kernel has 0 free GPRs for splicing, opt into `--extra-registers N` (e.g. `2`) and check `fidelity` for the resulting `GPR Δ`.
 - **Level 1 — Write markers once** (your own CUDA C++ kernel with `AIKET_START("phase", iter)` / `AIKET_END("phase")` / `AIKET_POINT("pt")`):
   ```bash
   aiket trace --cubin U.cubin --source kernel.cu --out-dir OUT --dry-run
@@ -45,7 +45,7 @@ aiket export OUT -o OUT/trace.pftrace            # Perfetto binary timeline
 
 1. **Trust `fidelity` first**: check line 1 (`ok` / `caution` / `incomplete`), backend (`standalone_sm_clock` vs `source_sm_clock`), GPR delta, shifted sites, unmatched/overflow/wrap counts, ambiguous 26/32-bit clocks, mixed-SM CTAs, and fallback calibration segments. Increase `--capacity` if truncated (`--sync` uses 2 slots each).
 2. **Diagnose top-down**: check `cta_work` (active vs. idle CTAs, SM balance, co-residency, equal-work tail peers) → `launch_tail` & `visit_dynamics` → `show --pipeline` (overlap & gaps) → `aiket compare` against baseline or reference.
-3. **Drill down when needed**: click a report interval and run `aiket show OUT --select "$TOKEN" --peers W`; for cross-warp producer/consumer waits and slot reuse, pass `--async-plan plan.json` to `show`/`report`/`export` (see [GETTING_STARTED.md](../../../GETTING_STARTED.md#async-waits-and-slot-reuse)); use `aiket.load_trace("OUT", cta=(0, 0, 0))` for raw Python rows.
+3. **Drill down when needed**: click a report interval and run `aiket show OUT --select "$TOKEN" --peers W`; for cross-warp producer/consumer waits and slot reuse, pass `--async-plan plan.json` to `show`/`report`/`export` (see [GETTING_STARTED.md](../../../GETTING_STARTED.md#async-waits-and-slot-reuse)); use `aiket.load_trace("OUT", cta=(0, 0, 0))["ranges"]` (fields: `name`, `warp_in_cta`, `duration_sm_cycles`) for raw Python interval rows.
 
 ## 4. Validate & Harden
 
