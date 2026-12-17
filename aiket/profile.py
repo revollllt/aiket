@@ -55,35 +55,62 @@ def _locate_cupti_paths(cuda_home: Path) -> tuple[Path, Path]:
 
 
 def build_injector_library(cache_dir: Path | None = None) -> Path:
-    """Compile libaiket_inject.so once and cache it by source content hash."""
-    source = Path(__file__).resolve().parent / 'runtime' / 'aiket_inject.cpp'
-    if not source.is_file():
-        raise FileNotFoundError(f'Injector source missing: {source}')
-    digest = hashlib.sha256(b''.join(path.read_bytes() for path in (source, *sorted(source.parent.glob('*.h'))))).hexdigest()[:12]
-    target_dir = cache_dir if cache_dir is not None else Path.home() / '.cache' / 'aiket'
-    target_dir.mkdir(parents=True, exist_ok=True)
-    lib_path = target_dir / f'libaiket_inject_{digest}.so'
-    if lib_path.is_file():
-        return lib_path
+    """Cache the injector by source, toolchain and link mode."""
+    runtime = Path(__file__).resolve().parent / 'runtime'
+    source = runtime / 'aiket_inject.cpp'
+    version_script = runtime / 'aiket_inject.map'
+    for path in (source, version_script):
+        if not path.is_file():
+            raise FileNotFoundError(f'Injector build input missing: {path}')
+
     cuda_home = _locate_cuda_home()
     cupti_inc, cupti_lib = _locate_cupti_paths(cuda_home)
     cxx = shutil.which('g++') or shutil.which('c++')
     if cxx is None:
         raise FileNotFoundError('g++ or c++ compiler required to build libaiket_inject.so')
-    cuda_inc = cuda_home / 'include'
-    cuda_lib = cuda_home / 'lib64'
+    cxx_path = Path(cxx).resolve()
+    cuda_inc = (cuda_home / 'include').resolve()
+    cuda_lib = (cuda_home / 'lib64').resolve()
+    cupti_inc = cupti_inc.resolve()
+    cupti_lib = cupti_lib.resolve()
+    archive = subprocess.run([cxx, '-print-file-name=libstdc++.a'], capture_output=True, text=True, check=True)
+    archive_path = Path(archive.stdout.strip()).resolve()
+    static_libstdcxx = archive_path.is_file()
+
+    digest = hashlib.sha256()
+    for path in (source, *sorted(runtime.glob('*.h')), version_script):
+        digest.update(path.read_bytes())
+    digest.update(json.dumps([
+        cxx, str(cxx_path), str(cuda_inc), str(cuda_lib), str(cupti_inc), str(cupti_lib),
+        str(archive_path) if static_libstdcxx else '',
+    ]).encode())
+    target_dir = cache_dir if cache_dir is not None else Path.home() / '.cache' / 'aiket'
+    lib_path = target_dir / f'libaiket_inject_{digest.hexdigest()[:12]}.so'
+    if lib_path.is_file():
+        return lib_path
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    # Keep the injector independent of an older libstdc++ already loaded by the host.
+    static_flags = ['-static-libstdc++', '-static-libgcc', '-Wl,--exclude-libs,ALL'] if static_libstdcxx else []
     cuda_stubs = cuda_lib / 'stubs'
     cmd = [
         cxx, '-O2', '-std=c++17', '-shared', '-fPIC',
+        f'-Wl,--version-script={version_script}', *static_flags,
         f'-I{cuda_inc}', f'-I{cupti_inc}',
         str(source),
         f'-L{cupti_lib}', f'-Wl,-rpath,{cupti_lib}', '-lcupti',
         f'-L{cuda_lib}',
+        *([f'-L{cuda_stubs}'] if cuda_stubs.is_dir() else []),
+        '-lcuda',
     ]
-    if cuda_stubs.is_dir():
-        cmd.append(f'-L{cuda_stubs}')
-    cmd.extend(['-lcuda', '-o', str(lib_path)])
-    subprocess.run(cmd, check=True)
+    with tempfile.NamedTemporaryFile(prefix=f'.{lib_path.name}.', suffix='.tmp', dir=target_dir, delete=False) as output:
+        tmp_path = Path(output.name)
+    try:
+        subprocess.run([*cmd, '-o', str(tmp_path)], check=True)
+        os.replace(tmp_path, lib_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return lib_path
 
 

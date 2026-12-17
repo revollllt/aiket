@@ -54,7 +54,7 @@ FlashMLA, dual-slot async kernels) plus full CPU regression tests.
 
 ---
 
-## Milestone 3: Frictionless Tracing UX (Auto-Profile & Structural Anchoring)
+## Milestone 3: Frictionless Tracing UX (Auto-Profile & Structural Anchoring) (done)
 
 **Delivered in M3**
 
@@ -74,6 +74,16 @@ NCU, auto-profile, named markers and `compare`.
 ---
 
 ## Milestone 4: Real-World Validation & Hardening
+
+**Delivered in M4**
+
+- Live validation covered MLA decode across all tracing modes on SM120
+  (RTX 5090) and SM90 (H100), plus CUDA Graph stress, FlashAttention-3 D=128
+  BF16, and vLLM Triton Fused MoE on SM90 (H100).
+- Two issues surfaced on H100. The injector now links `libstdc++` statically
+  when available to avoid host ABI conflicts. It uses CUPTI library records
+  to identify `CUkernel` handles and resolves their context-bound `CUfunction`
+  for attribute and argument queries.
 
 **Goal**: Validate end-to-end value on complex async/warp-specialized kernels
 where NCU alone falls short, and harden splicer/UX edge cases found in practice.

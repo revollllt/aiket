@@ -11,22 +11,46 @@ bool is_target_function(CUcontext ctx, CUfunction function, const char* symbol,
 }
 
 unsigned subscriptions = 0;
+std::unordered_set<CUpti_CallbackId> driver_callbacks;
 CUptiResult CUPTIAPI cuptiSubscribe(CUpti_SubscriberHandle*, CUpti_CallbackFunc, void*) {
     ++subscriptions;
     return CUPTI_SUCCESS;
 }
-CUptiResult CUPTIAPI cuptiEnableCallback(uint32_t, CUpti_SubscriberHandle, CUpti_CallbackDomain, CUpti_CallbackId) {
+CUptiResult CUPTIAPI cuptiEnableCallback(uint32_t, CUpti_SubscriberHandle, CUpti_CallbackDomain domain,
+                                        CUpti_CallbackId id) {
+    if (domain == CUPTI_CB_DOMAIN_DRIVER_API) assert(driver_callbacks.insert(id).second);
     return CUPTI_SUCCESS;
 }
 CUptiResult CUPTIAPI cuptiUnsubscribe(CUpti_SubscriberHandle) {
     std::abort();
 }
 
+#if CUDA_VERSION >= 12000
+const auto lazy_kernel = reinterpret_cast<CUkernel>(23);
+const auto cast_kernel = reinterpret_cast<CUfunction>(lazy_kernel);
+unsigned kernel_name_lookups = 0, invalid_function_queries = 0;
+#endif
+const auto unknown_func = reinterpret_cast<CUfunction>(44);
 const char* current_function_name = "same_symbol";
-CUresult CUDAAPI cuFuncGetName(const char** name, CUfunction) {
+CUresult CUDAAPI cuFuncGetName(const char** name, CUfunction func) {
+    if (func == unknown_func) return CUDA_ERROR_INVALID_HANDLE;
+#if CUDA_VERSION >= 12000
+    if (func == cast_kernel) {
+        ++invalid_function_queries;
+        return CUDA_ERROR_INVALID_HANDLE;
+    }
+#endif
     *name = current_function_name;
     return CUDA_SUCCESS;
 }
+#if CUDA_VERSION >= 12030
+CUresult CUDAAPI cuKernelGetName(const char** name, CUkernel kernel) {
+    ++kernel_name_lookups;
+    if (kernel != lazy_kernel) return CUDA_ERROR_INVALID_HANDLE;
+    *name = "kernel";
+    return CUDA_SUCCESS;
+}
+#endif
 CUresult CUDAAPI cuFuncGetModule(CUmodule*, CUfunction) {
     return CUDA_ERROR_INVALID_HANDLE;
 }
@@ -34,7 +58,6 @@ CUresult CUDAAPI cuFuncGetModule(CUmodule*, CUfunction) {
 #if CUDA_VERSION >= 12000
 const auto lazy_ctx = reinterpret_cast<CUcontext>(21);
 const auto lazy_lib = reinterpret_cast<CUlibrary>(22);
-const auto lazy_kernel = reinterpret_cast<CUkernel>(23);
 const auto lazy_func = reinterpret_cast<CUfunction>(24);
 const auto lazy_mod = reinterpret_cast<CUmodule>(25);
 std::vector<uint8_t> lazy_bytes;
@@ -75,11 +98,13 @@ void driver_call(CUpti_CallbackId id, const void* params, std::initializer_list<
 
 CUresult CUDAAPI cuKernelGetFunction(CUfunction* out, CUkernel kernel) {
     ++kernel_lookups;
+    if (kernel != lazy_kernel) return CUDA_ERROR_INVALID_HANDLE;
+    *out = lookup_status == CUDA_SUCCESS ? lazy_func : nullptr;
+    if (g_in_internal_call) return lookup_status;
     if (g_materializing_owner) {
         std::string name, digest;
         assert(!is_target_function(lazy_ctx, lazy_func, "kernel", name, digest));
     }
-    *out = lookup_status == CUDA_SUCCESS ? lazy_func : nullptr;
     cuKernelGetFunction_params lookup{out, kernel};
     driver_call(CUPTI_DRIVER_TRACE_CBID_cuKernelGetFunction, &lookup, {{lazy_ctx, 31}}, lookup_status);
     return lookup_status;
@@ -91,6 +116,14 @@ CUresult CUDAAPI cuLibraryGetModule(CUmodule* out, CUlibrary library) {
     driver_call(CUPTI_DRIVER_TRACE_CBID_cuLibraryGetModule, &lookup, {{lazy_ctx, 31}});
     return CUDA_SUCCESS;
 }
+
+#if CUDA_VERSION >= 12040
+CUresult CUDAAPI cuLibraryGetKernelCount(unsigned* count, CUlibrary library) {
+    assert(g_in_internal_call && library == lazy_lib);
+    *count = 2;
+    return CUDA_SUCCESS;
+}
+#endif
 
 void test_lazy_materialization(const char* path) {
     assert(read_file_bytes(path, lazy_bytes));
@@ -112,10 +145,10 @@ void test_lazy_materialization(const char* path) {
 #if CUDA_VERSION >= 12040
     // DeepGEMM enumerates kernel handles before any context materializes its library.
     reset();
-    CUkernel kernels[] = {reinterpret_cast<CUkernel>(26), kernel, nullptr};
-    cuLibraryEnumerateKernels_params enumerate{kernels, 3, lazy_lib};
+    CUkernel kernels[] = {reinterpret_cast<CUkernel>(26), kernel, reinterpret_cast<CUkernel>(28), nullptr};
+    cuLibraryEnumerateKernels_params enumerate{kernels, 4, lazy_lib};
     driver_call(CUPTI_DRIVER_TRACE_CBID_cuLibraryEnumerateKernels, &enumerate, {});
-    assert(g_kernel_libraries.size() == 2 && !g_kernel_libraries.count(nullptr));
+    assert(g_kernel_libraries.size() == 2 && !g_kernel_libraries.count(kernels[2]));
     assert(cuKernelGetFunction(&func, kernel) == CUDA_SUCCESS);
     assert(is_target_function(lazy_ctx, func, "kernel", name, source));
 #endif
@@ -191,8 +224,10 @@ void test_lazy_materialization(const char* path) {
 
 // Exercise driver callback entry/exit pairs with host-owned allocation IDs.
 const auto original_func = reinterpret_cast<CUfunction>(41);
+CUfunction graph_func = original_func;
 const auto patched_func = reinterpret_cast<CUfunction>(42);
 const auto target_node = reinterpret_cast<CUgraphNode>(43);
+std::vector<CUgraphNode> graph_nodes{target_node};
 CUcontext pushed_context = nullptr;
 CUcontext primary_owner = nullptr;
 int primary_refs = 0;
@@ -276,6 +311,12 @@ CUresult CUDAAPI cuCtxSynchronize() {
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuStreamQuery(CUstream) { return CUDA_SUCCESS; }
+CUcontext explicit_stream_context = nullptr;
+CUresult CUDAAPI cuStreamGetCtx(CUstream stream, CUcontext* ctx) {
+    assert(g_in_internal_call && stream != CU_STREAM_LEGACY && stream != CU_STREAM_PER_THREAD);
+    *ctx = explicit_stream_context;
+    return CUDA_SUCCESS;
+}
 CUresult CUDAAPI cuStreamIsCapturing(CUstream, CUstreamCaptureStatus* status) {
     *status = capture_status;
     return CUDA_SUCCESS;
@@ -286,13 +327,25 @@ CUresult CUDAAPI cuModuleGetFunction(CUfunction* func, CUmodule, const char*) {
     *func = patched_func;
     return CUDA_SUCCESS;
 }
-CUresult CUDAAPI cuFuncGetParamInfo(CUfunction, size_t index, size_t* offset, size_t* size) {
-    if (index > 1) return CUDA_ERROR_INVALID_VALUE;
+CUresult CUDAAPI cuFuncGetParamInfo(CUfunction func, size_t index, size_t* offset, size_t* size) {
+#if CUDA_VERSION >= 12000
+    if (func == cast_kernel) {
+        ++invalid_function_queries;
+        return CUDA_ERROR_INVALID_HANDLE;
+    }
+#endif
+    if (index >= (func == patched_func ? 2u : 1u)) return CUDA_ERROR_INVALID_VALUE;
     *offset = index ? 8 : 0;
     *size = index ? sizeof(CUdeviceptr) : sizeof(graph_argument);
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuFuncGetAttribute(int* value, CUfunction_attribute attr, CUfunction func) {
+#if CUDA_VERSION >= 12000
+    if (func == cast_kernel) {
+        ++invalid_function_queries;
+        return CUDA_ERROR_INVALID_HANDLE;
+    }
+#endif
     *value = attributes[func][attr];
     return CUDA_SUCCESS;
 }
@@ -323,8 +376,8 @@ CUresult CUDAAPI cuMemcpyDtoH(void* out, CUdeviceptr address, size_t bytes) {
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuGraphGetNodes(CUgraph, CUgraphNode* nodes, size_t* count) {
-    *count = 1;
-    if (nodes) nodes[0] = target_node;
+    *count = graph_nodes.size();
+    if (nodes) std::copy(graph_nodes.begin(), graph_nodes.end(), nodes);
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuGraphNodeGetType(CUgraphNode, CUgraphNodeType* type) {
@@ -338,8 +391,8 @@ CUresult CUDAAPI cuGraphKernelNodeGetAttribute(CUgraphNode node, CUkernelNodeAtt
     return CUDA_SUCCESS;
 }
 #endif
-CUresult CUDAAPI cuGraphKernelNodeGetParams(CUgraphNode, CUDA_KERNEL_NODE_PARAMS* params) {
-    params->func = original_func;
+CUresult CUDAAPI cuGraphKernelNodeGetParams(CUgraphNode node, CUDA_KERNEL_NODE_PARAMS* params) {
+    params->func = node == target_node ? graph_func : unknown_func;
     if (packed_graph) params->extra = packed_params;
     else params->kernelParams = graph_params;
     params->blockDimX = 32;
@@ -349,7 +402,7 @@ CUresult CUDAAPI cuGraphKernelNodeGetParams(CUgraphNode, CUDA_KERNEL_NODE_PARAMS
 }
 CUresult CUDAAPI cuGraphExecKernelNodeSetParams(CUgraphExec, CUgraphNode node, const CUDA_KERNEL_NODE_PARAMS* params) {
     assert(node == target_node);
-    if (params->func == original_func) {
+    if (params->func == graph_func) {
         assert(params->gridDimX == 2 && params->blockDimX == 32);
         assert(packed_graph ? !params->kernelParams && params->extra : params->kernelParams && !params->extra);
         if (packed_graph) assert(*static_cast<size_t*>(params->extra[3]) == sizeof(graph_argument));
@@ -383,12 +436,31 @@ void test_capture_callbacks(const std::string& path) {
     cb.correlationData = &sync_generation;
     cb.symbolName = "kernel";
     auto callback = [&](CUpti_CallbackId id, const void* args, CUpti_ApiCallbackSite site, CUresult result = CUDA_SUCCESS) {
+        cb.correlationId = id;
         cb.callbackSite = site;
         cb.functionParams = args;
         cb.functionReturnValue = &result;
         cupti_callback(nullptr, CUPTI_CB_DOMAIN_DRIVER_API, id, &cb);
     };
     cuGraphInstantiateWithFlags_params instantiate{&exec, reinterpret_cast<CUgraph>(54), 0};
+#if CUDA_VERSION >= 12000
+    assert(driver_callbacks.count(CUPTI_DRIVER_TRACE_CBID_cuLibraryGetKernel));
+    assert(driver_callbacks.count(CUPTI_DRIVER_TRACE_CBID_cuLibraryUnload));
+#if CUDA_VERSION >= 12040
+    assert(driver_callbacks.count(CUPTI_DRIVER_TRACE_CBID_cuLibraryEnumerateKernels));
+#endif
+    g_kernel_libraries.clear();
+    CUkernel kernel = lazy_kernel;
+    cuLibraryGetKernel_params get_kernel{&kernel, lazy_lib, "kernel"};
+    callback(CUPTI_DRIVER_TRACE_CBID_cuLibraryGetKernel, &get_kernel, CUPTI_API_ENTER);
+    callback(CUPTI_DRIVER_TRACE_CBID_cuLibraryGetKernel, &get_kernel, CUPTI_API_EXIT);
+    assert(g_kernel_libraries.at(lazy_kernel) == lazy_lib);
+    kernel_lookups = kernel_name_lookups = 0;
+    graph_nodes.push_back(reinterpret_cast<CUgraphNode>(45));  // A second unresolved node prevents proving uniqueness.
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithFlags, &instantiate, CUPTI_API_EXIT);
+    assert(!graph_address && !kernel_name_lookups);
+    graph_nodes.pop_back();
+#endif
 #ifdef CU_KERNEL_NODE_ATTRIBUTE_DEVICE_UPDATABLE_KERNEL_NODE
     device_updatable = true;
     callback(CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithFlags, &instantiate, CUPTI_API_EXIT);
@@ -415,7 +487,36 @@ void test_capture_callbacks(const std::string& path) {
     g_trace_dir.clear();
     g_trace_out = path + ".trace";
     g_meta_out = path + ".launch";
+#if CUDA_VERSION >= 12000
+    assert(!kernel_lookups && !kernel_name_lookups);
+    // cudart can pass a CUkernel to cuLaunchKernelEx. Force argument discovery via the driver.
+    g_patched_images.at("").param_count.reset();
+    attributes[lazy_func][CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] = 65536;
+    CUlaunchConfig config{};
+    config.gridDimX = 4;
+    config.blockDimX = 32;
+    config.gridDimY = config.gridDimZ = config.blockDimY = config.blockDimZ = 1;
+    cuLaunchKernelEx_params extended{&config, cast_kernel, graph_params, nullptr};
+    config.hStream = reinterpret_cast<CUstream>(57);
+    explicit_stream_context = caller;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz, &extended, CUPTI_API_ENTER);
+    assert(!pending_launch && extended.f == cast_kernel && !kernel_lookups);
+    explicit_stream_context = owner;
+    lookup_status = CUDA_ERROR_CONTEXT_IS_DESTROYED;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz, &extended, CUPTI_API_ENTER);
+    assert(!pending_launch && extended.f == cast_kernel && extended.kernelParams == graph_params && kernel_lookups == 1);
+    lookup_status = CUDA_SUCCESS;
+    config.hStream = nullptr;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz, &extended, CUPTI_API_ENTER);
+    assert(extended.f == patched_func && pending_launch);
+    assert(attributes[patched_func] == attributes[lazy_func]);
+    assert(state.functions.at("").layout_owner == lazy_func);
+    assert(g_tl_params.size() == 2 && extended.kernelParams[0] == &graph_argument);
+    assert(*static_cast<CUdeviceptr*>(extended.kernelParams[1]) == pending_launch->launch.trace_buf);
+    callback(CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz, &extended, CUPTI_API_EXIT);
+#else
     submit(4, CUDA_SUCCESS);
+#endif
     auto first = state.last.trace_buf;
     submit(6, CUDA_ERROR_INVALID_VALUE);
     assert(state.dirty && state.last.trace_buf == first && state.launch_generation == 1);
@@ -481,6 +582,57 @@ void test_capture_callbacks(const std::string& path) {
     assert(!context_syncs && event_queries == 1 && !recorded_stream);
     assert(std::ifstream(g_meta_out));
     cb.context = owner;
+#if CUDA_VERSION >= 12030
+    // Graph nodes have no callback symbol. Resolve the name and keep the cast handle for rollback.
+    std::string name, source;
+    assert(is_target_function(owner, cast_kernel, nullptr, name, source) && name == "kernel");
+    graph_func = cast_kernel;
+    graph_argument = 123;
+    graph_reverted = false;
+    kernel_lookups = 0;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithFlags, &instantiate, CUPTI_API_EXIT);
+    assert(state.graphs.at(exec).original.func == cast_kernel && kernel_lookups == 1);
+    graph_argument = 999;
+    attributes[lazy_func][CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT] = 50;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_ENTER);
+    assert(pending_launch && cleared == graph_address && attributes[patched_func] == attributes[lazy_func]);
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_EXIT);
+    lookup_status = CUDA_ERROR_CONTEXT_IS_DESTROYED;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_ENTER);
+    assert(graph_reverted && !pending_launch && !state.graphs.at(exec).enabled);
+    lookup_status = CUDA_SUCCESS;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphExecDestroy, &destroy, CUPTI_API_EXIT);
+
+    // Unloading a library in another context must stop replay without querying the stale handle.
+    graph_argument = 123;
+    graph_reverted = false;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithFlags, &instantiate, CUPTI_API_EXIT);
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_ENTER);
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_EXIT);
+    assert(state.dirty && state.last.trace_buf == graph_address);
+    cuLibraryUnload_params unload{reinterpret_cast<CUlibrary>(58)};
+    cb.context = caller;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuLibraryUnload, &unload, CUPTI_API_EXIT);
+    assert(state.dirty && state.graphs.at(exec).enabled && !state.graphs.at(exec).defer_free);
+    cb.context = owner;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_ENTER);
+    assert(pending_launch);
+    cb.context = caller;
+    unload.library = lazy_lib;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuLibraryUnload, &unload, CUPTI_API_EXIT);
+    cb.context = owner;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_EXIT);
+    assert(!pending_launch && !state.dirty);
+    assert(!g_kernel_libraries.count(lazy_kernel) && !state.dirty);
+    assert(!state.graphs.at(exec).enabled && state.graphs.at(exec).defer_free);
+    kernel_lookups = kernel_name_lookups = 0;
+    cleared = 0;
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_ENTER);
+    assert(!pending_launch && !cleared && !graph_reverted && !kernel_lookups && !kernel_name_lookups);
+    callback(CUPTI_DRIVER_TRACE_CBID_cuGraphExecDestroy, &destroy, CUPTI_API_EXIT);
+    assert(allocations.count(graph_address));
+    graph_func = original_func;
+#endif
     // Packed arguments must also survive changes to both the template and staging storage.
     packed_graph = true;
     graph_reverted = false;
@@ -493,8 +645,9 @@ void test_capture_callbacks(const std::string& path) {
     callback(CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch, &replay, CUPTI_API_ENTER);
     assert(graph_reverted && !pending_launch);
     event_status = CUDA_ERROR_NOT_READY;
+    const auto queries_before_destroy = event_queries;
     callback(CUPTI_DRIVER_TRACE_CBID_cuGraphExecDestroy, &destroy, CUPTI_API_EXIT);
-    assert(event_queries == 2 && allocations.count(graph_address));
+    assert(event_queries == queries_before_destroy + 1 && allocations.count(graph_address));
     reject_attribute = false;
 
     callback(CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiateWithFlags, &instantiate, CUPTI_API_EXIT);
@@ -663,4 +816,7 @@ int main(int argc, char** argv) {
     assert(is_target_function(ctx, func, "kernel", name, source));
     assert(g_locked_kernel == "kernel");
     test_capture_callbacks(std::string(argv[1]) + "." + std::to_string(getpid()));
+#if CUDA_VERSION >= 12000
+    assert(!invalid_function_queries);
+#endif
 }

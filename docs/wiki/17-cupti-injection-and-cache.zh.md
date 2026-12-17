@@ -12,10 +12,9 @@
 
 NVIDIA CUDA 驱动内建了一个官方扩展入口：只要进程启动时环境变量 **`CUDA_INJECTION64_PATH`** 指向一个动态库，CUDA Driver 在初始化阶段就会自动 `dlopen` 该库并调用其导出的 `extern "C" int InitializeInjection(void)`。
 
-[aiket/profile.py](../../aiket/profile.py#L62-L100) 的 `build_injector_library()` 利用这一机制实现了按需编译：
-1. 读取 [aiket/runtime/aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp)，再依文件名排序读取同目录的头文件。拼接这些文件的字节，取 SHA-256 的前 **12 个十六进制字符**作为摘要；
-2. 检查 `~/.cache/aiket/libaiket_inject_<digest>.so` 是否已存在——命中则直接复用，未命中则定位 `CUDA_HOME` 与 CUPTI 头文件/库，用宿主 C++ 编译器（`g++` / `c++`）执行 `-O2 -std=c++17 -shared -fPIC` 编译到该路径（首次构建依赖本机安装 CUDA、CUPTI 与 C++ 编译器，且并发构建写同一路径）；
-3. 子进程启动时由 Python 注入 `CUDA_INJECTION64_PATH` 及 `AIKET_*` 环境变量，**完全无需修改目标程序、无需重编 PyTorch / Triton / C++ 应用**！
+[`build_injector_library()`](../../aiket/profile.py#L57-L114) 解析编译器、CUDA 和 CUPTI 头文件目录及库目录的实际路径，编译命令和缓存键使用同一组路径。缓存键还包含注入器源码、按文件名排序的运行时头文件、[链接器版本脚本](../../aiket/runtime/aiket_inject.map) 和 `libstdc++.a` 的实际路径（缺失时为空字符串）。SHA-256 摘要的前 12 个十六进制字符决定缓存文件名 `~/.cache/aiket/libaiket_inject_<digest>.so`。
+
+缓存未命中时，每次构建都在缓存目录中创建独立的临时文件。Python 在编译成功后用 `os.replace` 原子发布动态库，失败时清理临时文件。注入器仅导出 `InitializeInjection`。若编译器能找到 `libstdc++.a`，注入器会静态链接 C++ 运行库，避免与应用已加载的旧版运行库发生 ABI 冲突。否则使用动态链接。
 
 ---
 

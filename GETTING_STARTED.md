@@ -16,10 +16,12 @@ launch code stays unchanged.
 
 - **Platform:** Linux with an NVIDIA **SM90** (H20 / H100 / H200) or **SM120**
   (Blackwell / RTX PRO 6000D) GPU.
-- **Toolchain:** Python ≥ 3.10, a C++17 host compiler (`g++` or `clang++`, used
-  to build the CUPTI injector shared library on first run), the CUDA driver
-  (`libcuda.so.1`), and CUDA Toolkit (`nvdisasm`, `cuobjdump`, CUPTI headers and
-  `libcupti.so`).
+- **Toolchain:** Python ≥ 3.10, a C++17 compiler (`g++` or `c++`), the CUDA
+  driver (`libcuda.so.1`) and CUDA Toolkit (`nvdisasm`, `cuobjdump`, CUPTI
+  headers and `libcupti.so`). Each run checks the compiler and CUPTI paths
+  to select a cached injector. Builds are published atomically. Install
+  `libstdc++.a` for your compiler to isolate the injector from older C++
+  runtimes loaded by applications such as PyTorch.
 - **Install:**
 
 ```bash
