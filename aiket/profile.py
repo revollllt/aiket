@@ -13,6 +13,7 @@ import sys
 import tempfile
 from typing import TypedDict
 
+from .auto_sites import discover_auto_sites
 from .elf import Cubin
 from .lines import (
     format_line_site_preview,
@@ -201,17 +202,15 @@ def execute_runtime_splice(
             plan_kernel = json.loads(sites_path.read_text()).get('kernel')
             if plan_kernel != kernel:
                 raise ValueError(f'Sites plan kernel {plan_kernel!r} differs from launch symbol {kernel!r}')
-        elif ranges or marks or syncs:
-            plan = resolve_line_sites(
-                cubin, ranges=ranges, points=marks + syncs, payload_overrides=payloads, kernel=kernel
-            )
-            sites_path = tmp / 'sites.json'
-            sites_path.write_text(json.dumps(plan, indent=2) + '\n')
-            print(format_line_site_preview(plan), file=sys.stderr)
         else:
-            plan = resolve_source_marker_sites(
-                cubin, sources=sources, payload_overrides=payloads, kernel=kernel
-            )
+            if cfg.get('auto_mode'):
+                plan = discover_auto_sites(cubin, mode=cfg['auto_mode'], max_ranges=cfg.get('max_auto_ranges', 8),
+                                           kernel=kernel)
+            elif ranges or marks or syncs:
+                plan = resolve_line_sites(cubin, ranges=ranges, points=marks + syncs, payload_overrides=payloads,
+                                          kernel=kernel)
+            else:
+                plan = resolve_source_marker_sites(cubin, sources=sources, payload_overrides=payloads, kernel=kernel)
             sites_path = tmp / 'sites.json'
             sites_path.write_text(json.dumps(plan, indent=2) + '\n')
             print(format_line_site_preview(plan), file=sys.stderr)
@@ -236,6 +235,8 @@ def execute_runtime_splice(
 
 
 class SpliceConfig(TypedDict, total=False):
+    auto_mode: str | None
+    max_auto_ranges: int
     sources: list[str]
     sites: str | None
     marked: str | None
@@ -279,7 +280,8 @@ def run_runtime_trace(
         shutil.rmtree(ranks_dir)
     ranks_dir.mkdir(parents=True, exist_ok=True)
     config_path = out_dir / 'splice_config.json'
-    config = {**splice_config, 'input_digests': input_digests}
+    # Older cached reports can describe requested ranges that collapsed during placement.
+    config = {**splice_config, 'input_digests': input_digests, 'site_resolution_version': 3}
     config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
     patched_meta = out_dir / 'patched.json'
     patched_cubin = out_dir / 'patched.cubin'
@@ -310,5 +312,5 @@ def run_runtime_trace(
     if (not has_ranks and (not trace_bin.is_file() or not launch_meta.is_file())) or not patched_meta.is_file():
         raise RuntimeError(
             f'Target kernel was not captured or runtime-spliced (missing trace/meta under {out_dir}). '
-            f'Verify the command launches a kernel matching {kernel!r} compiled with -lineinfo.'
+            f'Verify the command launches a kernel matching {kernel!r}.'
         )

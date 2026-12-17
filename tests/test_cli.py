@@ -5,6 +5,7 @@ from importlib import metadata
 from io import StringIO
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -12,14 +13,124 @@ import unittest
 from unittest.mock import patch
 
 import aiket
-from aiket.__main__ import main
+from aiket.__main__ import collect_and_write_outputs, main
 from aiket.standalone import optimize_standalone
-from aiket.profile import run_standalone_profile
+from aiket.profile import execute_runtime_splice, run_standalone_profile
 from test_injector_sha256 import spliced_fixture
 from test_pftrace_and_summary import save_capture
 
 
 class CliTests(unittest.TestCase):
+    def test_auto_sources_and_budget_are_exclusive(self) -> None:
+        for flag in ('--source', '--range', '--mark', '--sync', '--marked', '--sites', '--backend', '--payload'):
+            with self.subTest(flag=flag), self.assertRaisesRegex(SystemExit, '--auto cannot be combined'):
+                main(['trace', '--auto', flag, 'source'])
+        with self.assertRaisesRegex(SystemExit, '--max-auto-ranges'):
+            main(['trace', '--auto', '--max-auto-ranges', '32'])
+        for mode in ([], ['--auto', 'cta']):
+            with self.subTest(mode=mode), self.assertRaisesRegex(SystemExit, 'requires --auto skeleton'):
+                main(['trace', *mode, '--max-auto-ranges', '8'])
+
+    def test_auto_runtime_selection_and_splice(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for flags, mode, budget in [(['--auto'], 'skeleton', 8), (['--auto', 'cta'], 'cta', 8),
+                                        (['--auto', 'skeleton', '--max-auto-ranges', '2'], 'skeleton', 2)]:
+                with (self.subTest(flags=flags), patch('aiket.__main__.run_runtime_trace') as trace,
+                      patch('aiket.__main__.collect_and_write_outputs'), redirect_stdout(StringIO())):
+                    main(['trace', '--kernel', 'symbol', *flags, '--', 'target'])
+                    self.assertEqual(trace.call_args.args, ('symbol', ['target']))
+                    config = trace.call_args.kwargs['splice_config']
+                    self.assertEqual((config['auto_mode'], config['max_auto_ranges']), (mode, budget))
+                config_path = root / 'splice_config.json'
+                config_path.write_text(json.dumps(config))
+                cubin = root / 'u.cubin'
+                with (patch('aiket.profile.discover_auto_sites', return_value={'kernel': 'symbol', 'sites': []}) as auto,
+                      patch('aiket.profile.optimize_standalone', return_value={'sites': []}), redirect_stderr(StringIO())):
+                    execute_runtime_splice(cubin, 'symbol', config_path, root / 'out.cubin', root / 'out.json')
+                    auto.assert_called_once_with(cubin, kernel='symbol', mode=mode, max_ranges=budget)
+
+    def auto_cubin(self) -> bytes:
+        from dataclasses import replace
+        from aiket.elf import Cubin
+        from aiket.isa import Control, encode_nop
+        from aiket.isa.emit import encode_exit
+        from test_injector_sha256 import identity_fixture
+
+        image = Cubin.parse(identity_fixture(0x47, 'sibling'), 'kernel')
+        words = [encode_nop(Control()), encode_exit(7, False, Control())]
+        image.sections[image.text_index] = replace(image.sections[image.text_index],
+                                                  data=b''.join(w.to_bytes(16, 'little') for w in words))
+        image.changed = True
+        return image.to_bytes()
+
+    def test_runtime_metadata_survives_cached_capture_finalization(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / 'splice_config.json'
+            config.write_text(json.dumps(dict(auto_mode='skeleton', max_auto_ranges=2)))
+            cubin, meta = root / 'u.cubin', root / 'patched.json'
+            cubin.write_bytes(self.auto_cubin())
+            for opcode in ('MUFU.EX2 R0, R1', 'NOP'):
+                with (self.subTest(opcode=opcode), patch('aiket.standalone.shutil.which', return_value='nvdisasm'),
+                      patch('aiket.standalone.subprocess.run') as run, redirect_stderr(StringIO())):
+                    run.return_value.stdout = ('.text.kernel:\n//## File "/src/sample.cu", line 17\n'
+                                               f'/*0000*/ {opcode} ;\n/*0010*/ EXIT ;')
+                    execute_runtime_splice(cubin, 'kernel', config, root / 'cached.cubin', meta)
+                report = json.loads(meta.read_text())
+                self.assertEqual(report['resolution_mode'], 'auto_skeleton')
+                if opcode != 'NOP':
+                    self.assertEqual(report['warnings'], [])
+                    self.assertEqual(report['range_audits'][0]['name'], 'body_sfu_0')
+                    self.assertEqual([site['auto_resolution']['source_hint'] for site in report['sites']],
+                                     ['/src/sample.cu:17'] * 2)
+                    continue
+                self.assertEqual(report['range_audits'], [])
+                self.assertIn('CTA lifetimes only', report['warnings'][0])
+                # Warm cache path only has patched.json, the launch and the buffer.
+                (root / 'launch.json').write_text(json.dumps(dict(grid=[1, 1, 1], block=[32, 1, 1])))
+                (root / 'trace.bin').write_bytes(struct.pack('<QIIQII', 1000, 100, 2, 3000, 4100, 0))
+                stderr = StringIO()
+                with redirect_stderr(stderr), redirect_stdout(StringIO()):
+                    summary = collect_and_write_outputs(root)
+                self.assertIn(report['warnings'][0], stderr.getvalue())
+                self.assertIsNone(summary['cta_work']['active_ctas'])
+
+    def test_cached_capture_surfaces_named_range_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_capture(root)
+            meta = root / 'patched.json'
+            report = json.loads(meta.read_text())
+            report.update(warnings=['plan warning'], range_audits=[
+                dict(name='copy', warnings=['issue without wait']), dict(name='compute', warnings=['barrier_line_leak'])])
+            meta.write_text(json.dumps(report))
+            stderr = StringIO()
+            with redirect_stderr(stderr), redirect_stdout(StringIO()):
+                collect_and_write_outputs(root)
+            self.assertEqual(stderr.getvalue().splitlines(), [
+                'WARNING: plan warning', 'WARNING: copy: issue without wait', 'WARNING: compute: barrier_line_leak'])
+
+    def test_auto_offline_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = root / 'u.cubin'
+            original.write_bytes(self.auto_cubin())
+            for flags, expected in [(['--auto'], 2), (['--auto', 'cta'], 0)]:
+                output = StringIO()
+                with (self.subTest(flags=flags), patch('aiket.standalone.shutil.which', return_value='nvdisasm'),
+                      patch('aiket.standalone.subprocess.run') as run, redirect_stdout(output)):
+                    run.return_value.stdout = '.text.kernel:\n/*0000*/ MUFU.EX2 R0, R1 ;\n/*0010*/ EXIT ;'
+                    main(['trace', '--cubin', str(original), '--kernel', 'kernel', *flags, '--dry-run',
+                          '--out-dir', str(root)])
+                report = json.loads((root / 'patched.json').read_text())
+                plan = json.loads((root / 'sites.json').read_text())
+                self.assertEqual(len(report['sites']), expected)
+                for key in ('resolution_mode', 'range_audits', 'warnings'):
+                    self.assertEqual(report[key], plan[key])
+                self.assertIn('body_sfu_0' if expected else 'CTA lifetimes only', output.getvalue())
+                self.assertIn('GPR=31->31', output.getvalue())
+
     def test_profile_selects_original_cubin_digest_from_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -144,7 +255,8 @@ class CliTests(unittest.TestCase):
 import aiket.decode
 assert 'aiket.show' not in sys.modules
 assert 'format_pipeline_ascii' not in vars(aiket.diagnostics)
-assert not {'aiket.standalone', 'aiket.source', 'aiket.profile', 'aiket.elf', 'aiket.isa',
+assert not {'aiket.auto_sites', 'aiket.lines', 'aiket.lineinfo', 'aiket.sites', 'aiket.markers', 'aiket.match',
+            'aiket.standalone', 'aiket.source', 'aiket.profile', 'aiket.elf', 'aiket.isa',
             'aiket.operands', 'aiket.flow', 'aiket.hazards', 'aiket.roles'} & sys.modules.keys()
 """
         subprocess.run([sys.executable, '-c', script], check=True)

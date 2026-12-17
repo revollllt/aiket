@@ -41,13 +41,20 @@ All SASS frontends resolve to `sites.json`. Both backends use the same
 capture files (`trace.bin`, `launch.json`, `patched.json`, `summary.json`).
 The `backend` field distinguishes `standalone_sm_clock` from `source_sm_clock`.
 
-1. **Level 0 — Auto-profile (`--auto`, planned for M3).** Automatic discovery
-   of loop, synchronization and async boundaries will complement CTA lifetimes.
-   Today, use `--range` and `--mark` with line information for zero-edit tracing.
+1. **Level 0 — Auto-profile (shipped in M3).** `aiket trace --auto` selects
+   `skeleton`. It uses the SASS CFG to find up to three loops by exclusive work
+   or straight-line work, then selects up to eight ranges by default.
+   Both endpoints must belong to one reachable basic block with unique
+   fallthrough edges through the end probe. Convergence targets are excluded.
+   `--auto cta` records only INIT and EXIT warp headers. Skeleton discovery
+   warns and uses this layout when it cannot prove a safe range.
 2. **Level 1 — Named markers.** `AIKET_START`, `AIKET_END` and `AIKET_POINT`
    work with both backends. The default `--backend sass` inserts probes after
    compilation. Inspect resolved PCs, snapped lines and static wait warnings
-   with `--dry-run`. Numbered sentinel matching via `--marked` is also available.
+   with `--dry-run`. Line resolution skips hoisted setup only along a
+   straight-line path within one loop. Default ends must follow the start.
+   Explicit `@OCC` wins. Audits flag out-of-range barrier lines.
+   Numbered sentinel matching via `--marked` is also available.
    The opt-in `--backend source` compiles a temporary CUDA file to evaluate
    32-bit expressions. Recompilation can change scheduling and register use.
 3. **Level 2 — Expert sites and comparison.** Explicit SASS plans (`--sites`)
@@ -62,12 +69,15 @@ The `backend` field distinguishes `standalone_sm_clock` from `source_sm_clock`.
 The Layer 5 CLI (`__main__.py`) orchestrates L2 site resolution, L3
 instrumentation and L4 decoding. The presentation views (`show.py`,
 `compare.py`, `report.py` and `pftrace.py`) depend only on L4. Instrumentation and
-decoding share site and binary contracts without importing one another.
+decoding share wire constants and site naming through the dependency-free
+`site_format.py`. Importing `aiket.decode` loads no site resolvers, binary
+analysis or splicer. The package-level `SourceTrace` reads source declarations
+only when constructed.
 
 ```text
 L5 CLI   ──► L2, L3, L4 and views
 L5 views ──► L4 decode and diagnostics
-L4       ──► L2 site and marker declarations
+L4       ──► shared record format
 L3       ──► L2 site resolution and L1 binary operations
 L2       ──► L1 binary and ISA core
 ```
@@ -78,9 +88,9 @@ L2       ──► L1 binary and ISA core
   Deterministic SM90/SM120 SASS decoding, CFG/liveness, `USETMAXREG` role
   register budgets, scoreboard & async WGMMA hazards, 128-bit encoding, and ELF
   relocation. Fail-closed on unsupported forms.
-- **Layer 2 (`sites.py`, `lineinfo.py`, `markers.py`, `lines.py`, `match.py`)**
-  Resolves marker, line and sentinel inputs into site plans. Includes static
-  SASS range audits. Automatic discovery is planned for M3.
+- **Layer 2 (`sites.py`, `lineinfo.py`, `markers.py`, `lines.py`, `auto_sites.py`, `match.py`)**
+  Resolves automatic, marker, line and sentinel inputs into site plans.
+  Includes static SASS range audits and placement previews.
 - **Layer 3 (`standalone.py`, `source.py`, `profile.py`, `runtime/`)**:
   Produces runnable instrumented binaries (`sass` zero-intrusion splicing or
   explicit `source` nvcc recording) and captures traces via the zero-trampoline

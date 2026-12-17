@@ -26,10 +26,13 @@ import shutil
 import struct
 import subprocess
 import tempfile
+from typing import cast
 
 from .elf import Cubin, decode_attributes, encode_attributes
 from .flow import control_flow, register_liveness
 from .hazards import pending_register_holds, pending_tensor_holds, tensor_fence_uses
+from .lineinfo import parse_source_rows
+from .lines import audit_site_ranges
 from .operands import parse_life_listing, parse_listing
 from .roles import register_budgets
 from .isa import (
@@ -85,6 +88,7 @@ from .sites import (
 )
 
 
+DEFAULT_WINDOW_SHIFT = 3
 SM90_RESERVED_TAIL_GPRS = 2  # SM90/SM120 reserve the top 2 registers of nominal allocation
 C0_DIM_OFFSETS = {arch: arch_spec(arch).c0_dim_offsets for arch in SUPPORTED_ARCHS}
 UNSUPPORTED_CONTROL_OPCODES = frozenset({'BRXU', 'JMX', 'JMXU', 'CAL'})
@@ -873,10 +877,11 @@ def splice_standalone_sm_clock(
     original_listing: str,
     sites: Sequence[StandaloneSite],
     *,
+    site_plan: Mapping[str, object] | None = None,
     capacity: int = 64,
     extra_registers: int = 0,
     native_effects: bool = False,
-    window_shift: int = 3,
+    window_shift: int = DEFAULT_WINDOW_SHIFT,
     overflow_mode: str = 'stop',
     pack_entry_warpid: bool = False,
 ) -> tuple[bytes, dict[str, object]]:
@@ -885,27 +890,14 @@ def splice_standalone_sm_clock(
     arch = spec.arch
     if pack_entry_warpid and arch != 90:
         raise ValueError(f'pack_entry_warpid is only verified on SM90; got sm_{arch}')
-    else:
-        pass
-    if not sites or len(sites) > MAX_STANDALONE_SITES:
-        raise ValueError(f'Expected 1..{MAX_STANDALONE_SITES} standalone sites; got {len(sites)}')
+    if len(sites) > MAX_STANDALONE_SITES:
+        raise ValueError(f'Expected 0..{MAX_STANDALONE_SITES} standalone sites; got {len(sites)}')
     if type(capacity) is not int or capacity < 1:
         raise ValueError('capacity must be a positive integer')
     if type(extra_registers) is not int or extra_registers < 0:
         raise ValueError('extra_registers must be a nonnegative integer')
     if overflow_mode not in {'stop', 'ring'}:
         raise ValueError(f'overflow_mode must be "stop" or "ring"; got {overflow_mode!r}')
-    limit_bytes = WARP_HEADER_BYTES + capacity * WARP_RECORD_BYTES
-    has_sync = any(site.phase == 'sync' for site in sites)
-    if overflow_mode == 'ring':
-        # Leave room for a retained sync's continuation past the logical capacity.
-        slab_bytes = limit_bytes + (WARP_RECORD_BYTES if has_sync else 0)
-    else:
-        # A retained sync can straddle the boundary, followed by a two-slot dropped sync.
-        slab_bytes = limit_bytes + (3 * WARP_RECORD_BYTES if has_sync else WARP_RECORD_BYTES)
-    if slab_bytes >= (1 << 31):
-        raise ValueError(f'{overflow_mode} mode warp slab size must be less than 2^31 bytes; got {slab_bytes}')
-
     reader = parse_life_listing if native_effects else parse_listing
     rows = reader(original, original_listing)
 
@@ -954,6 +946,30 @@ def splice_standalone_sm_clock(
             used_registers.add(f'UR{base_ur + 1}')
 
     budgets = register_budgets(rows, target_register_count, successors=successors)
+    # The listing CFG includes paths ruled out by correlated TRY_ALLOC
+    # results. Only here do we have the actual entry quota and full effects.
+    unavailable_pcs = site_pcs - budgets.guaranteed_caps.keys()
+    skipped: set[str] = set()
+    if unavailable_pcs:
+        if site_plan is None or site_plan.get('resolution_mode') != 'auto_skeleton':
+            raise ValueError(f'Site at {min(unavailable_pcs):#x} is unreachable under register-budget analysis')
+        skipped = {site.name for site in sites if site.original_pc in unavailable_pcs}
+        sites = [site for site in sites if site.name not in skipped]
+        site_pcs = {site.original_pc for site in sites}
+
+    limit_bytes = WARP_HEADER_BYTES + capacity * WARP_RECORD_BYTES
+    has_sync = any(site.phase == 'sync' for site in sites)
+    if not sites:
+        slab_bytes = WARP_HEADER_BYTES
+    elif overflow_mode == 'ring':
+        # Leave room for a retained sync's continuation past the logical capacity.
+        slab_bytes = limit_bytes + (WARP_RECORD_BYTES if has_sync else 0)
+    else:
+        # A retained sync can straddle the boundary, followed by a two-slot dropped sync.
+        slab_bytes = limit_bytes + (3 * WARP_RECORD_BYTES if has_sync else WARP_RECORD_BYTES)
+    if slab_bytes >= (1 << 31):
+        raise ValueError(f'{overflow_mode} mode warp slab size must be less than 2^31 bytes; got {slab_bytes}')
+
     holds = pending_register_holds(rows, successors=successors)
     tensors = pending_tensor_holds(rows, successors=successors)
     future = tensor_fence_uses(rows, successors=successors)
@@ -992,21 +1008,19 @@ def splice_standalone_sm_clock(
     elide_zero_payload = overflow_mode == 'stop' and not has_sync and all(
         site.payload_register is None and site.payload_ur is None for site in sites
     )
-    ur_tmp, up_tmp = select_bounds_temps(
-        used_registers,
-        {ur_base_pair, ur_base_pair + 1, ur_cursor_pair, ur_cursor_pair + 1},
-        overflow_mode,
-        max_scratch_ur=spec.max_scratch_ur,
-    )
-    bounds = (ur_base_pair, ur_tmp, up_tmp, limit_bytes)
-    if overflow_mode == 'ring':
-        ring_wrap = bounds
-        ring_head = (ur_cursor_pair, ur_tmp)
-        stop_clamp = None
+    if sites:
+        ur_tmp, up_tmp = select_bounds_temps(
+            used_registers,
+            {ur_base_pair, ur_base_pair + 1, ur_cursor_pair, ur_cursor_pair + 1},
+            overflow_mode,
+            max_scratch_ur=spec.max_scratch_ur,
+        )
+        bounds = (ur_base_pair, ur_tmp, up_tmp, limit_bytes)
+        ring_wrap = bounds if overflow_mode == 'ring' else None
+        ring_head = (ur_cursor_pair, ur_tmp) if ring_wrap else None
+        stop_clamp = bounds if overflow_mode == 'stop' else None
     else:
-        ring_wrap = None
-        ring_head = None
-        stop_clamp = bounds
+        ring_wrap = ring_head = stop_clamp = None
 
     # 1. Build INIT probe at entry PC 0. At hardware kernel entry (prior to any
     #    backedge targeting PC 0), no GPR or predicate carries live state yet.
@@ -1416,7 +1430,7 @@ def splice_standalone_sm_clock(
         'warp_header_bytes': WARP_HEADER_BYTES,
         'warp_record_bytes': WARP_RECORD_BYTES,
         'header_smid_encoding': 'smid16_warpid16' if pack_entry_warpid else 'smid32',
-        'capacity_per_warp': capacity,
+        'capacity_per_warp': capacity if sites else 0,
         'overflow_mode': overflow_mode,
         'warp_slab_bytes': slab_bytes,
         'site_id_bits': SITE_ID_BITS,
@@ -1435,6 +1449,22 @@ def splice_standalone_sm_clock(
         'sites': site_reports,
         'exits': exit_reports,
     }
+    if site_plan is not None:
+        report.update({key: site_plan[key] for key in ('resolution_mode', 'warnings', 'range_audits')
+                       if key in site_plan})
+        planned = cast(Sequence[Mapping[str, object]], site_plan['sites'])
+        kept = (entry for entry in planned if entry.get('name') not in skipped)
+        for entry, emitted_site in zip(kept, site_reports, strict=True):
+            emitted_site.update({key: entry[key] for key in ('auto_resolution', 'source_resolution') if key in entry})
+        if skipped:
+            audits = cast(Sequence[Mapping[str, object]], site_plan['range_audits'])
+            report['range_audits'] = [audit for audit in audits if audit['name'] not in skipped]
+            pcs = ', '.join(hex(pc) for pc in sorted(unavailable_pcs))
+            warning = f'Skipped unreachable ranges {", ".join(sorted(skipped))} (no register budget at {pcs}).'
+            report['warnings'] = [*cast(Sequence[str], site_plan.get('warnings', ())),
+                                  warning if sites else warning + ' CTA lifetimes only.']
+    if window_shifted_sites:
+        audit_site_ranges(report, parse_source_rows(original_listing, original.kernel))
     static_cluster = original.required_cluster_dims()
     if static_cluster is not None:
         report['static_cluster'] = list(static_cluster)
@@ -1552,9 +1582,12 @@ def optimize_standalone(
             original_image,
             listing,
             standalone_sites,
+            site_plan=plan,
             capacity=capacity,
             extra_registers=extra_registers,
             native_effects=native_mode,
+            # The CFG proof applies to the selected endpoints only.
+            window_shift=0 if plan.get('resolution_mode') == 'auto_skeleton' else DEFAULT_WINDOW_SHIFT,
             overflow_mode=overflow_mode,
             pack_entry_warpid=pack_entry_warpid,
         )

@@ -30,7 +30,7 @@ unit tests pass; clean independent code review.
 
 ---
 
-## Milestone 2: Agent-First Diagnostics, Real-Cycle Pipeline & Compare
+## Milestone 2: Agent-First Diagnostics, Real-Cycle Pipeline & Compare (done)
 
 **Goal**: Make every capture immediately actionable in one command without
 custom glue scripts.
@@ -54,21 +54,22 @@ FlashMLA, dual-slot async kernels) plus full CPU regression tests.
 
 ---
 
-## Milestone 3: Frictionless Tracing UX (Auto-Profile & Structural Anchoring, planned)
+## Milestone 3: Frictionless Tracing UX (Auto-Profile & Structural Anchoring)
 
-**Goal**: Eliminate line-number guessing failures and silent probe misplacement.
+**Delivered in M3**
 
-- Add `aiket/auto_sites.py` and `aiket trace --auto` (Level 0): zero source
-  edits; captures CTA lifetimes and automatically discovers SASS main-loop,
-  barrier (`BAR.SYNC`/`MBARRIER`), and async compute/memory boundaries.
-- Harden Level 1 (`AIKET_START`/`AIKET_END`) resolution with structural SASS
-  checks that flag or refuse probes that silently land across barriers or omit
-  async waits, while exposing clean candidate anchors.
-- Rewrite `.agents/skills/optimize-kernel/SKILL.md` into a concise 1-page agent
-  decision guide (when to use NCU vs. AIKET Level 0 / Level 1 / `compare`).
+- `aiket trace --auto` discovers balanced work and synchronization ranges
+  from SASS in offline cubins and intercepted modules. `--auto cta` captures
+  warp lifetimes, SM co-residency and launch tail with zero interior probes.
+- Line and macro anchors account for same-loop barriers. The preview explains
+  skipped setup, explicit occurrence overrides and `barrier_line_leak` warnings.
+  Missing-line diagnostics include nearby opcodes and region counts.
+- CPU checks cover path replay and lifetime-only exports. Offline validation
+  covers the two previously misplaced Attention anchors and binary splicing
+  on six Hopper cubins. Native perturbation measurements remain in M4.
 
-**Exit gate**: Accurate automatic site discovery and zero silent cross-barrier
-misplacements on previously failing Attention cubins and standard fixtures.
+**Follow-up after review** — Update the one-page agent guide for choosing
+NCU, auto-profile, named markers and `compare`.
 
 ---
 

@@ -370,9 +370,12 @@
       ui.health.textContent = ['Fidelity ' + health.status, health.backend,
         'GPR Δ ' + (health.register_delta ?? 'unknown'), health.window_shifted_sites + ' shifted sites',
         ...health.issues].join(' · ');
+      const activity = Object.keys(capture.sites).length
+        ? [work.active_ctas + ' active', work.idle_ctas + ' idle', work.active_sms + ' active SMs',
+           'Ranges / active CTA p50 ' + (work.ranges_per_active_cta?.p50 ?? '—')]
+        : ['Lifetimes only', 'No interior probes'];
       ui.work.textContent = [work.launched_ctas + ' CTAs launched', capture.async ? 'Selected CTA only' : 'Full capture',
-        work.observed_ctas + ' observed', work.active_ctas + ' active', work.idle_ctas + ' idle',
-        work.active_sms + ' active SMs', 'Ranges / active CTA p50 ' + (work.ranges_per_active_cta?.p50 ?? '—')].join(' · ');
+        work.observed_ctas + ' observed', ...activity].join(' · ');
       ui.longest.disabled = !names.length;
       displayCTA();
     }
@@ -552,12 +555,18 @@
         ctx.fillText(t + ' ns', x(t), 15);
       }
       ctx.textAlign = 'left';
+      const lifetimeOnly = Object.keys(capture.sites).length === 0;
       rows.forEach((row, i) => {
         const y = topPad + i * rowHeight;
         ctx.fillStyle = '#edf2f1';
         ctx.fillRect(left, y, plotWidth, rowHeight - 3);
         ctx.fillStyle = '#24433e';
         ctx.fillText('W' + row.warp, 6, y + 15);
+        if (lifetimeOnly) {
+          const begin = Math.max(left, x(row.entry)), end = Math.min(width - right, x(row.exit));
+          ctx.fillStyle = colors[0];
+          if (end > begin) ctx.fillRect(begin, y + 3, Math.max(1, end - begin), rowHeight - 9);
+        }
         for (const span of row.intervals) {
           if (span[1] < view[0] || span[0] > view[1]) continue;
           const begin = Math.max(left, x(span[0])),

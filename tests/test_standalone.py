@@ -57,7 +57,7 @@ class StandaloneTests(unittest.TestCase):
     def splice_kernel(
         self, arch: int, body: list[tuple[str, int]], sites: list[StandaloneSite], *,
         attributes: tuple[NvAttribute, ...] = (), register_count: int = 10, overflow_mode: str = 'stop', window_shift: int = 0,
-        native_listing: str | None = None, capacity: int = 64,
+        native_listing: str | None = None, capacity: int = 64, site_plan: dict[str, object] | None = None,
     ) -> tuple[list[int], dict[str, object]]:
         """Splice a small ELF with real parameter metadata and reparse its emitted text."""
         names = b'\0.strtab\0.symtab\0.text.k\0.nv.info.k\0.nv.constant0.k\0.nv.info\0k\0'
@@ -90,7 +90,7 @@ class StandaloneTests(unittest.TestCase):
         candidate, report = splice_standalone_sm_clock(
             original, listing if native_listing is None else native_listing, sites,
             window_shift=window_shift, overflow_mode=overflow_mode, native_effects=native_listing is not None,
-            capacity=capacity,
+            capacity=capacity, site_plan=site_plan,
         )
         self.assertEqual(report['original_cubin_sha256'], hashlib.sha256(original.original).hexdigest())
         emitted = Cubin.parse(candidate, 'k')
@@ -100,6 +100,82 @@ class StandaloneTests(unittest.TestCase):
         else:
             pass
         return [int.from_bytes(emitted.text[i:i + 16], 'little') for i in range(0, len(emitted.text), 16)], report
+
+    def test_unreachable_allocation_path_rejects_manual_and_drops_auto_pair(self) -> None:
+        from aiket.auto_sites import discover_auto_sites_from_listing
+
+        control = Control()
+        nop = encode_nop(control)
+        body = [('USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0xa0', nop),
+                ('PLOP3.LUT P0, PT, PT, PT, UP0, 0x80, 0x0', nop),
+                ('@!P0 BRA 0x0', encode_bra(0, True, 32, 0, control)),
+                ('@P0 BRA 0x60', encode_bra(0, False, 48, 96, control)),
+                ('MUFU.EX2 R0, R1', nop), ('NOP', nop),
+                ('EXIT', encode_exit(7, False, control))]
+        with self.assertRaisesRegex(ValueError, '0x40.*unreachable.*register-budget'):
+            self.splice_kernel(90, body, [StandaloneSite(64, 'probe')], register_count=128)
+        for with_work in (False, True):
+            if with_work:
+                body.insert(-1, ('LDG.E R4, desc[UR2][R2.64]', nop))
+            listing = '.text.k:\n' + '\n'.join(f'/*{i*16:04x}*/ {asm} ;' for i, (asm, _) in enumerate(body))
+            text = b''.join(word.to_bytes(16, 'little') for _, word in body)
+            plan = discover_auto_sites_from_listing(listing, 'k', text)
+            sites = [StandaloneSite(s['original_pc'], s['meaning'], s['name'], s['phase']) for s in plan['sites']]
+            _, report = self.splice_kernel(90, body, sites, site_plan=plan, register_count=128)
+            self.assertIn('unreachable', report['warnings'][0])
+            self.assertEqual([s['site_id'] for s in report['sites']], [1, 2] if with_work else [])
+            self.assertEqual([a['name'] for a in report['range_audits']], ['body_mem_0'] if with_work else [])
+            if with_work:
+                self.assertEqual(report['sites'][0]['auto_resolution']['family'], 'mem')
+            else:
+                self.assertEqual(report['warp_slab_bytes'], WARP_HEADER_BYTES)
+                self.assertIn('CTA lifetimes only', report['warnings'][0])
+
+    def test_cta_lifetimes_only_splice_and_views(self) -> None:
+        from aiket.__main__ import collect_and_write_outputs
+        from aiket.report import export_report
+        from aiket.show import format_trace_summary
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        body = [('@P0 EXIT', encode_exit(0, False, Control())), ('EXIT', encode_exit(7, False, Control()))]
+        for arch, mode in ((90, 'stop'), (120, 'ring')):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as directory:
+                emitted, report = self.splice_kernel(arch, body, [], overflow_mode=mode)
+                self.assertEqual(report['capacity_per_warp'], 0)
+                self.assertEqual(report['warp_slab_bytes'], WARP_HEADER_BYTES)
+                self.assertEqual(report['sites'], [])
+                self.assertEqual(len(report['exits']), 2)
+                self.assertEqual(report['cold_exit_stub_count'], 1)
+                self.assertGreater(len(emitted), report['init_instruction_count'])
+                slab = cast(int, report['warp_slab_bytes'])
+                raw = bytearray(3 * slab)
+                for index, (sm, start, end) in enumerate([(2, 1000, 21000), (2, 2000, 22000), (3, 1000, 40001000)]):
+                    struct.pack_into('<QIIQII', raw, index * slab, start, start * 2, sm, end, end * 2, 0)
+                root = Path(directory)
+                (root / 'trace.bin').write_bytes(raw)
+                (root / 'patched.json').write_text(json.dumps(report))
+                (root / 'launch.json').write_text(json.dumps(dict(grid=[3, 1, 1], block=[32, 1, 1])))
+                with redirect_stdout(StringIO()):
+                    summary = collect_and_write_outputs(root, emit_pftrace=True)
+                self.assertEqual(summary['total_events'], 0)
+                for metric in ('active_ctas', 'idle_ctas', 'active_sms', 'active_ctas_per_sm', 'ranges_per_active_cta'):
+                    self.assertIsNone(summary['cta_work'][metric])
+                self.assertEqual(summary['cta_work']['co_residency_peaks'], {'2': 1, '1': 1})
+                self.assertEqual(summary['launch_tail']['peak_active_sms'], 2)
+                self.assertEqual(summary['launch_tail']['drain_tail_ns'], 39980000)
+                self.assertEqual(summary['fidelity']['status'], 'ok')
+                terminal = format_trace_summary(summary)
+                self.assertIn('Observed warp lifetimes: 3/3', terminal)
+                self.assertEqual(terminal.count('Lifetimes only'), 1)
+                self.assertNotIn('point-only', terminal)
+                self.assertNotIn('3 idle', terminal)
+                self.assertIn(b'warp_lifetime', (root / 'trace.pftrace').read_bytes())
+                export_report(root, root / 'trace.html')
+                html = (root / 'trace.html').read_text()
+                self.assertIn('"sites":{}', html)
+                self.assertIn('"exit":40000000', html)
+                self.assertIn('"intervals":[]', html)
 
     def test_plan_distinguishes_unbound_zero_from_literal_zero(self) -> None:
         from dataclasses import replace
@@ -149,6 +225,13 @@ class StandaloneTests(unittest.TestCase):
         # SM120 must fail closed until SR_VIRTID encoding is silicon-verified there.
         with self.assertRaises(ValueError):
             _build_init_words(0x160, 544, 4, 6, 8, 0, 2, 3, 0, arch=120, pack_entry_warpid=True)
+
+    def test_native_warpsync_all_is_fallthrough(self) -> None:
+        body = [('WARPSYNC.ALL', encode_nop(Control())), ('EXIT', encode_exit(7, False, Control()))]
+        listing = ('\n.section .text.k,\n// | GPR | PRED |\n// | # 0| # 0|\n'
+                   '/*0000*/ WARPSYNC.ALL; // |    |    |\n/*0010*/ EXIT; // |    |    |')
+        _, report = self.splice_kernel(90, body, [], native_listing=listing)
+        self.assertEqual(report['exits'][0]['original_pc'], 16)
 
     def test_native_record_preserves_predicate_until_masked_bank_read(self) -> None:
         ctrl = Control(stall=1)
@@ -492,6 +575,24 @@ class StandaloneTests(unittest.TestCase):
                 self.assertEqual(site['guard_predicate'], 1)
                 anchor = cast(list[dict[str, object]], report['exits'])[0]
                 self.assertEqual((anchor['gt_pair'], anchor['clk_gpr'], anchor['guard_predicate']), ([2, 3], 1, 1))
+
+    def test_shift_rejects_collapsed_ranges_and_audits_actual_pcs(self) -> None:
+        ctrl = Control(stall=1)
+        moves = [(f'MOV R{r}, RZ', ctrl.apply(0)) for r in range(4)]
+        barrier = ('BAR.SYNC.DEFER_BLOCKING 0x0', ctrl.apply(0))
+        # R1:R3 remain held. R0 is free between the two MOVs at 0x80.
+        body = [*moves, ('STS.128 [RZ], R0', ctrl.apply(0)), barrier, ('MUFU.EX2 R0, RZ', ctrl.apply(0)),
+                moves[0], moves[0], ('STS [RZ], R0', ctrl.apply(0)), barrier, *moves, ('EXIT', encode_exit(7, False, ctrl))]
+        for begin, finish in (('start', 'end'), ('push', 'pop')):
+            sites = [StandaloneSite(96, 'work', 'work', begin), StandaloneSite(144, 'work', 'work', finish)]
+            with self.assertRaisesRegex(ValueError, 'collapsed or inverted range work.*0x80, 0x80'):
+                self.splice_kernel(90, body, sites, register_count=6, window_shift=2)
+        sites = [StandaloneSite(96, 'work', 'work', 'start'), StandaloneSite(192, 'work', 'work', 'end')]
+        plan = dict(sites=[dict(name='work')] * 2, range_audits=[dict(start_pc=96, opcode_counts={'MUFU.EX2': 1})])
+        _, report = self.splice_kernel(90, body, sites, site_plan=plan, register_count=6, window_shift=2)
+        audit, = report['range_audits']
+        self.assertEqual((audit['start_pc'], audit['end_pc'], audit['instruction_count']), (128, 192, 4))
+        self.assertEqual(audit['opcode_counts'], {'STS': 1, 'BAR': 1})
 
     def test_shift_uses_read_holds_at_candidate_pc(self) -> None:
         ctrl = Control(stall=1)

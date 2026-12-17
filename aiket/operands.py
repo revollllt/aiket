@@ -8,7 +8,7 @@ import re
 
 from .elf import Cubin
 from .isa import Instruction, UnsupportedStaticDecodeError, arch_spec, decode_predicate_instruction, operand_registers
-from .isa.sm90 import (COPY_OPCODES, DISABLED_GUARDS, GLOBAL_ADD_ATOMICS, GLOBAL_ADD_REDUCTIONS,
+from .isa.sm90 import (COPY_OPCODES, DISABLED_GUARDS, FALLTHROUGH_FAMILIES, GLOBAL_ADD_ATOMICS, GLOBAL_ADD_REDUCTIONS,
                        GPR, VALUE_GPR, split_instruction_guard)
 
 
@@ -53,7 +53,7 @@ def decode_register_instruction(pc: int, word: int, text: str) -> Instruction:
         widths[2] = 2 if mnemonic == 'QSPC.E.S' else 1
     elif mnemonic in COPY_OPCODES or mnemonic in GLOBAL_ADD_REDUCTIONS:
         pass  # All explicit registers are inputs, including both address components.
-    elif mnemonic == 'ATOMS.CAST.SPIN':
+    elif mnemonic in {'ATOMS.CAST.SPIN', 'MATCH.ANY', 'REDUX.OR'}:
         writes.update(operand_registers(operands[0]))
         source_start = 1
     elif opcode == 'HMMA':
@@ -257,26 +257,6 @@ def parse_life_listing(image: Cubin, listing: str) -> list[Instruction]:
     else:
         pass
     prefixes = tuple(bank_prefix[name] for name in bank_names)
-    ordinary_families = {
-        'ACQBULK', 'AL2P', 'ARRIVES', 'ATOM', 'ATOMG', 'ATOMS', 'BAR', 'BFE', 'BFI', 'BMOV', 'BPT', 'BREV',
-        'CCTL', 'CCTLL', 'CGAERRBAR', 'CS2R', 'CS2UR', 'DADD', 'DEPBAR', 'DFMA',
-        'DMMA', 'DMUL', 'DSETP', 'ELECT', 'ENDCOLLECTIVE', 'ERRBAR', 'F2F',
-        'F2FP', 'F2I', 'F2IP', 'FADD', 'FADD2', 'FCHK', 'FENCE', 'FFMA', 'FLO',
-        'FMNMX', 'FMUL', 'FSEL', 'FSETP', 'HADD2', 'HFMA2', 'HGMMA', 'HMMA',
-        'HMUL2', 'HSETP2', 'I2F', 'I2FP', 'IABS', 'IADD', 'IADD3', 'IDP', 'IMAD', 'IMMA',
-        'ISETP', 'LD', 'LDC', 'LDCU', 'LDG', 'LDGDEPBAR', 'LDGSTS', 'LDL', 'LDS',
-        'LDSM', 'LEA', 'LOP3', 'MATCH', 'MEMBAR', 'MOV', 'MOVM', 'MUFU',
-        'NANOSLEEP', 'NOP', 'P2R', 'PLOP3', 'PMTRIG', 'POPC', 'PREEXIT', 'PRMT', 'QGMMA', 'QMMA',
-        'QSPC', 'R2P', 'R2UR', 'RED', 'REDG', 'REDUX', 'REDUXU', 'RPCMOV', 'S2R', 'S2UR', 'SEL', 'SGXT',
-        'SHF', 'SHFL', 'ST', 'STAS', 'STG', 'STL', 'STS', 'STSM', 'SYNCS', 'UBLKCP',
-        'UBLKPF', 'UBLKRED', 'UBREV', 'UCGABAR_ARV', 'UCGABAR_WAIT', 'UF2I', 'UFLO', 'UFMUL',
-        'UFSEL', 'UFSETP', 'UGETNEXTWORKID', 'UI2F', 'UI2FP',
-        'UIADD3', 'UIMAD', 'UISETP', 'ULDC', 'ULEA', 'ULOP3', 'UMOV', 'UP2UR',
-        'UPLOP3', 'UPOPC', 'UPRMT', 'UR2P', 'USEL', 'USETMAXREG', 'USGXT', 'USHF',
-        'UTMACCTL', 'UTMACMDFLUSH', 'UTMALDG', 'UTMAPF', 'UTMAREDG', 'UTMASTG', 'UVIMNMX',
-        'VIADD', 'VIADDMNMX', 'VIMNMX', 'VOTE', 'VOTEU', 'WARPGROUP',
-        'WARPSYNC', 'YIELD',
-    }
     life_cap = arch_spec(image.arch).nvdisasm_ugpr_life_cap
     ugpr_max_col = max(
         (max(col) for name, col in zip(prefixes, columns, strict=True) if name == 'UR' and col),
@@ -350,7 +330,7 @@ def parse_life_listing(image: Cubin, listing: str) -> list[Instruction]:
             rows.append(Instruction(pc, word, assembly, frozenset(reads), frozenset(writes),
                                     control.predicate, control.target, control.flow, control.opcode,
                                     control.barrier, indirect))
-        elif family in ordinary_families or opcode == 'WARPSYNC.ALL':
+        elif family in FALLTHROUGH_FAMILIES:
             rows.append(Instruction(pc, word, assembly, frozenset(reads), frozenset(writes),
                                     predicate, None, 'fallthrough', opcode))
         else:

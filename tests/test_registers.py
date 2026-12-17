@@ -18,6 +18,9 @@ class RegisterEffectsTests(unittest.TestCase):
             ('HADD2.BF16_V2 R173, R2, -136, -136', 'R2', 'R173'),
             ('LDGSTS.E.BYPASS.128 [R17+0x4200], desc[UR18][R4.64]', 'R17 UR18 UR19 R4 R5', ''),
             ('LDGSTS.E.BYPASS.128 [R47], desc[UR14][R32.64], P0', 'R47 UR14 UR15 R32 R33 P0', ''),
+            ('LDGSTS.E.BYPASS.128 [R15], desc[UR10][R8.64], !P3', 'R15 UR10 UR11 R8 R9 P3', ''),
+            ('MATCH.ANY R3, R0', 'R0', 'R3'),
+            ('REDUX.OR UR4, R0', 'R0', 'UR4'),
             ('LDGSTS.E.BYPASS.128.ZFILL [R6], desc[UR0][R2.64], PT', 'R6 UR0 UR1 R2 R3', ''),
             ('LD.E R24, desc[UR18][R156.64]', 'UR18 UR19 R156 R157', 'R24'),
             ('@P2 ATOM.E.ADD.BF16x2.RN.STRONG.GPU P1, R0, desc[UR18][R156.64], R161',
@@ -48,6 +51,7 @@ class RegisterEffectsTests(unittest.TestCase):
 
     def test_unqualified_widths_and_layouts(self) -> None:
         for text in ('I2F.F64.U64 R0, R2', 'F2I.U64.F64 R0, R2', 'LD.E.64 R0, desc[UR2][R4.64]',
+                     'MATCH.ANY R1, R2, P3', 'REDUX.OR R4, R0',
                      'STL.128 [R1], R4', 'HMMA.1688.F32 R0, R8, R16, R0',
                      'ATOM.E.ADD.64 P1, R0, desc[UR18][R4.64], R8',
                      'QSPC.E.S P1, R0, [UR2]', 'HADD2.BF16_V2 R0, R1, R2, 4'):

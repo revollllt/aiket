@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from dataclasses import asdict
 from importlib import metadata
 import json
@@ -10,6 +11,7 @@ import sys
 from typing import cast
 
 from .async_trace import Plan, select_cta, summarize_async_waits
+from .auto_sites import discover_auto_sites
 from .calibration import DEFAULT_SM_CLOCK_MHZ
 from .compare import compare_traces, format_comparison
 from .decode import (
@@ -18,6 +20,7 @@ from .decode import (
 from .diagnostics import build_pipeline_view, observation_filters
 from .lineinfo import line_info_listing, parse_source_rows
 from .lines import (
+    RangeAudit,
     audit_site_ranges,
     format_line_site_preview,
     parse_point_spec,
@@ -30,6 +33,7 @@ from .pftrace import TrackWriter, packet_stream, write_aligned_captures
 from .profile import SpliceConfig, execute_runtime_splice, run_runtime_trace, run_standalone_profile
 from .report import export_report, read_selection
 from .show import format_merged_summary, format_pipeline_ascii, format_trace_summary, load_decoded_or_raw
+from .sites import MAX_STANDALONE_SITES
 from .standalone import optimize_standalone
 
 
@@ -39,6 +43,12 @@ def collect_and_write_outputs(out_dir: Path, *, emit_pftrace: bool = False) -> d
     launch_meta = out_dir / 'launch.json'
     ranks_dir = out_dir / 'ranks'
     captures = captures_from_dir(out_dir)
+    report = captures[0].report
+    for warning in cast(Sequence[str], report.get('warnings', ())):
+        print(f'WARNING: {warning}', file=sys.stderr)
+    for audit in cast(Sequence[RangeAudit], report.get('range_audits', ())):
+        for warning in audit['warnings']:
+            print(f"WARNING: {audit['name']}: {warning}", file=sys.stderr)
     if len(captures) > 1:
         # The injector also writes a shared root file. Alias a complete rank
         # there so the root pair is consistent and consumes no extra slabs.
@@ -237,7 +247,7 @@ def main(argv: list[str] | None = None) -> None:
 
     p_trace = sub.add_parser(
         'trace', allow_abbrev=False,
-        help='Unified one-command workflow: resolve sites (source macros, -lineinfo ranges, M.cubin, or sites.json) -> splice -> profile',
+        help='Unified one-command workflow: resolve automatic or explicit sites -> splice -> profile',
     )
     p_trace.add_argument('--cubin', type=Path, default=None,
                          help='Unmarked clean cubin U (omit to intercept and auto-splice JIT/loaded cubins at runtime)')
@@ -248,6 +258,10 @@ def main(argv: list[str] | None = None) -> None:
     build.add_argument('--compile-commands', type=Path, help='Path to compile_commands.json for the source backend')
     p_trace.add_argument('--kernel', type=str, default=None,
                          help='Kernel name (exact or substring in runtime auto-splice mode; auto-detected if single in --cubin)')
+    p_trace.add_argument('--auto', nargs='?', choices=('cta', 'skeleton'), const='skeleton', default=None,
+                         help='Trace CTA lifetimes plus automatic SASS ranges (skeleton), or lifetimes only (cta)')
+    p_trace.add_argument('--max-auto-ranges', type=int, metavar='N',
+                         help='Range budget for --auto skeleton (default 8)')
     p_trace.add_argument('--source', dest='sources', type=Path, action='append', default=[],
                          help='CUDA source file(s) containing stripped AIKET_* macros (auto-discovered from -lineinfo if omitted)')
     p_trace.add_argument('--range', dest='ranges', action='append', default=[],
@@ -469,6 +483,15 @@ def main(argv: list[str] | None = None) -> None:
         explicit_modes = (
             int(has_sources) + int(has_line_specs) + int(options.marked is not None) + int(options.sites is not None)
         )
+        if options.auto and (explicit_modes or options.backend == 'source' or options.payloads):
+            raise SystemExit('--auto cannot be combined with --source, --range, --mark, --sync, --marked, '
+                             '--sites, --payload or --backend source')
+        if options.max_auto_ranges is None:
+            options.max_auto_ranges = 8
+        elif options.auto != 'skeleton':
+            raise SystemExit('--max-auto-ranges requires --auto skeleton')
+        elif not 1 <= options.max_auto_ranges <= MAX_STANDALONE_SITES // 2:
+            raise SystemExit(f'--max-auto-ranges must be in 1..{MAX_STANDALONE_SITES // 2}')
         if explicit_modes > 1:
             raise SystemExit(
                 'Specify at most one site source: --source FILE, (--range/--mark/--sync), --marked M.cubin, or --sites sites.json'
@@ -520,6 +543,8 @@ def main(argv: list[str] | None = None) -> None:
             if not cmd:
                 raise SystemExit('Provide a target command after --')
             splice_config: SpliceConfig = {
+                'auto_mode': options.auto,
+                'max_auto_ranges': options.max_auto_ranges,
                 'sources': [str(p.resolve()) for p in options.sources],
                 'ranges': list(options.ranges),
                 'marks': list(options.marks),
@@ -545,12 +570,12 @@ def main(argv: list[str] | None = None) -> None:
         sites_path = options.out_dir / 'sites.json'
         if has_sources or explicit_modes == 0:
             try:
-                plan = resolve_source_marker_sites(
-                    options.cubin,
-                    sources=options.sources,
-                    payload_overrides=options.payloads,
-                    kernel=options.kernel,
-                )
+                if options.auto:
+                    plan = discover_auto_sites(options.cubin, mode=options.auto, max_ranges=options.max_auto_ranges,
+                                               kernel=options.kernel)
+                else:
+                    plan = resolve_source_marker_sites(options.cubin, sources=options.sources,
+                                                        payload_overrides=options.payloads, kernel=options.kernel)
             except ValueError as error:
                 raise SystemExit(str(error)) from error
             sites_path.write_text(json.dumps(plan, indent=2) + '\n')
@@ -613,6 +638,9 @@ def main(argv: list[str] | None = None) -> None:
             f'slab={report["warp_slab_bytes"]}B)'
         )
         if options.dry_run:
+            for warning in cast(Sequence[str], report.get('warnings', ())):
+                if warning not in plan.get('warnings', ()):
+                    print(f'WARNING: {warning}', file=sys.stderr)
             return
         cmd = list(options.target_cmd)
         if cmd and cmd[0] == '--':

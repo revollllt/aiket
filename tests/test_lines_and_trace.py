@@ -33,6 +33,95 @@ from aiket.isa.emit import encode_bra
 
 
 class LinesAndTraceTests(unittest.TestCase):
+    def test_default_end_follows_relocated_start_even_across_source_lines(self) -> None:
+        listing = """.text.k:
+        //## File "k.cu", line 20
+        /*0000*/ S2UR ;
+        //## File "k.cu", line 21
+        /*0010*/ UMOV ;
+        //## File "k.cu", line 10
+        /*0020*/ BAR.SYNC ;
+        //## File "k.cu", line 20
+        /*0030*/ LDSM ;
+        //## File "k.cu", line 21
+        /*0040*/ HMMA ;
+        //## File "k.cu", line 30
+        /*0050*/ MEMBAR ;
+        //## File "k.cu", line 21
+        /*0060*/ MOV ;
+        /*0070*/ EXIT ;"""
+        plan = resolve_line_sites_from_listing(listing, 'k', b'', ranges=[parse_range_spec('work=20-21')])
+        self.assertEqual([s['original_pc'] for s in plan['sites']], [48, 80])
+        self.assertEqual(plan['sites'][1]['source_resolution']['occurrence'], 2)
+        self.assertIn('before later-line barrier', format_line_site_preview(plan))
+        pinned = resolve_line_sites_from_listing(listing, 'k', b'', ranges=[parse_range_spec('work=20-21@1')])
+        self.assertEqual([s['original_pc'] for s in pinned['sites']], [48, 32])
+        self.assertTrue(pinned['range_audits'][0]['non_increasing'])
+        with self.assertRaisesRegex(ValueError, 'no target after start PC 0x30.*@OCC'):
+            resolve_line_sites_from_listing(listing.split('/*0030*/')[0] + '/*0030*/ EXIT ;', 'k', b'',
+                                            ranges=[parse_range_spec('work=20-21')])
+
+    def test_control_flow_and_side_entry_block_hoisting(self) -> None:
+        for before, middle, target in [('NOP', '@P0 BRA label', 80), ('NOP', '@P0 EXIT', None),
+                                       ('@P0 BRA label', 'NOP', 48), ('NOP', 'CALL.REL.NOINC label', None)]:
+            with self.subTest(before=before, middle=middle):
+                listing = f""".text.k:
+                /*0000*/ {before} ;
+                //## File "k.cu", line 20
+                /*0010*/ MOV ;
+                //## File "k.cu", line 10
+                /*0020*/ {middle} ;
+                /*0030*/ BAR.SYNC ;
+                //## File "k.cu", line 20
+                /*0040*/ LDSM ;
+                /*0050*/ EXIT ;"""
+                words = [encode_nop(Control())] * 6
+                if target is not None:
+                    pc = 0 if before.startswith('@') else 32
+                    words[pc // 16] = encode_bra(0, False, pc, target, Control())
+                text = b''.join(word.to_bytes(16, 'little') for word in words)
+                plan = resolve_line_sites_from_listing(listing, 'k', text, points=[parse_point_spec('p=20', 'mark')])
+                self.assertEqual(plan['sites'][0]['original_pc'], 16)
+                self.assertRegex(format_line_site_preview(plan), 'ambiguous control flow.*@OCC')
+
+    def test_barrier_classification_and_foreign_frames(self) -> None:
+        for opcode in ('BSYNC B0', 'FENCE.VIEW.ASYNC.S', 'BAR.SYNC'):
+            for guard in ('', '@!PT ', '@!UPT '):
+                with self.subTest(opcode=opcode, guard=guard):
+                    listing = f""".text.k:
+                    //## File "k.cu", line 20
+                    /*0000*/ MOV ;
+                    //## File "other.cuh", line 10
+                    /*0010*/ {guard}{opcode} ;
+                    //## File "k.cu", line 20
+                    /*0020*/ LDSM ;
+                    //## File "k.cu", line 21
+                    /*0030*/ HMMA ;
+                    /*0040*/ EXIT ;"""
+                    plan = resolve_line_sites_from_listing(listing, 'k', b'', ranges=[parse_range_spec('work=k.cu:20-21')])
+                    self.assertEqual(plan['sites'][0]['source_resolution']['total_occurrences'], 1 if guard else 2)
+                    warnings = plan['range_audits'][0]['warnings']
+                    if guard:
+                        self.assertEqual(warnings, [])
+                        self.assertNotIn(opcode.split('.')[0], plan['range_audits'][0]['opcode_counts'])
+                    else:
+                        self.assertEqual(len(warnings), 1)
+                        self.assertIn('barrier_line_unresolved: 0x10', warnings[0])
+                        self.assertNotIn('leak', warnings[0])
+                    same = resolve_line_sites_from_listing(listing.replace('other.cuh', 'k.cu'), 'k', b'',
+                                                           ranges=[parse_range_spec('work=k.cu:20@1-21')])
+                    self.assertEqual('barrier_line_leak' in format_line_site_preview(same), not guard)
+
+    def test_same_basename_requires_disambiguation(self) -> None:
+        listing = """.text.k:
+        //## File "/a/kernel.cu", line 12 inlined at "/b/kernel.cu", line 12
+        /*0000*/ MOV ;
+        /*0010*/ EXIT ;"""
+        with self.assertRaisesRegex(ValueError, '/a/kernel.cu.*?/b/kernel.cu'):
+            resolve_line_sites_from_listing(listing, 'k', b'', points=[parse_point_spec('p=kernel.cu:12', 'mark')])
+        plan = resolve_line_sites_from_listing(listing, 'k', b'', points=[parse_point_spec('p=b/kernel.cu:12', 'mark')])
+        self.assertEqual(plan['sites'][0]['source_resolution']['resolved_file'], '/b/kernel.cu')
+
     def test_range_audit_counts_static_instructions_at_half_open_pcs(self) -> None:
         listing = """
 .text.kernel:
@@ -177,6 +266,84 @@ class LinesAndTraceTests(unittest.TestCase):
                       redirect_stdout(StringIO()) as output):
                     main([*command, option, argument])
                     self.assertIn('Spliced', output.getvalue())
+
+    def test_hoisted_setup_and_explicit_occurrence(self) -> None:
+        for line, cuts in [(109, [(95, 'BAR.SYNC')]), (111, [(94, 'DEPBAR.LE'), (96, 'BAR.SYNC')])]:
+            body = [(line, 'S2UR')]
+            for cut in cuts:
+                body.extend([cut, (line, 'UMOV')])
+            body[-1] = (line, 'LDSM.16.M88.2')
+            body.extend([(line + 1, 'HMMA'), (line + 2, '@P0 BRA loop')])
+            listing = '.text.k:\n' + '\n'.join(
+                f'//## File "kernel.cu", line {number}\n/*{16*i:04x}*/ {opcode} ;'
+                for i, (number, opcode) in enumerate(body))
+            tail = (len(body) - 1) * 16
+            text = bytes(tail) + encode_bra(0, False, tail, 0, Control()).to_bytes(16, 'little')
+            with self.subTest(line=line):
+                plan = resolve_line_sites_from_listing(
+                    listing, 'k', text, ranges=[parse_range_spec(f'work=kernel.cu:{line}-{line}')],
+                    points=[parse_point_spec(f'point=kernel.cu:{line}', 'mark')])
+                start, end, point = plan['sites']
+                self.assertEqual((start['original_pc'], end['original_pc'], point['original_pc']),
+                                 (tail - 32, tail - 16, tail - 32))
+                resolution = start['source_resolution']
+                self.assertFalse(resolution['explicit_occ'])
+                self.assertEqual(resolution['barrier_hoisted_from_pc'], 0)
+                self.assertEqual([b['line'] for b in resolution['skipped_barriers']], [n for n, op in cuts])
+                self.assertIn('anchored post-barrier', format_line_site_preview(plan))
+                pinned = resolve_line_sites_from_listing(
+                    listing, 'k', text, ranges=[parse_range_spec(f'work=kernel.cu:{line}@1-{line+1}')],
+                    points=[parse_point_spec(f'point=kernel.cu:{line}@1', 'sync')])
+                start, end, point = pinned['sites']
+                self.assertTrue(start['source_resolution']['explicit_occ'])
+                self.assertEqual((start['original_pc'], point['original_pc']), (0, 0))
+                self.assertIn('explicit @1', format_line_site_preview(pinned))
+                warnings = pinned['range_audits'][0]['warnings']
+                self.assertIn(f'barrier_line_leak: 0x10 {cuts[0][1]} at kernel.cu:L{cuts[0][0]}', warnings[0])
+
+    def test_macro_snap_before_trailing_barrier_and_missing_line_hints(self) -> None:
+        listing = """.text.k:
+        //## File "kernel.cu", line 109
+        /*0000*/ S2UR ;
+        //## File "kernel.cu", line 95
+        /*0010*/ BAR.SYNC ;
+        //## File "kernel.cu", line 109
+        /*0020*/ LDSM.16.M88.2 ;
+        /*0030*/ LDSM.16.M88.2 ;
+        //## File "kernel.cu", line 112
+        /*0040*/ WARPGROUP.DEPBAR.LE ;
+        //## File "kernel.cu", line 109
+        /*0050*/ LDSM.16.M88.2 ;
+        //## File "kernel.cu", line 113
+        /*0060*/ EXIT ;"""
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'kernel.cu'
+            source.write_text('\n' * 107 + 'AIKET_START("work");\nwork();\nAIKET_END("work");\n')
+            ranges, points = scan_source_markers([source])
+            plan = resolve_line_sites_from_listing(listing, 'k', b'', ranges=ranges, points=points)
+        self.assertEqual([s['original_pc'] for s in plan['sites']], [32, 64])
+        self.assertIn('before later-line barrier 0x40 WARPGROUP.DEPBAR.LE', format_line_site_preview(plan))
+        self.assertFalse(plan['range_audits'][0]['warnings'])
+        forced = resolve_line_sites_from_listing(listing, 'k', b'', ranges=[parse_range_spec('work=109-109@3')])
+        self.assertEqual(forced['sites'][1]['original_pc'], 96)
+        self.assertIn('barrier_line_leak', forced['range_audits'][0]['warnings'][0])
+        with self.assertRaisesRegex(ValueError, r'L109: LDSM.16.M88.2 \(4 insns, 3 regions\)'):
+            resolve_line_sites_from_listing(listing, 'k', b'', points=[parse_point_spec('probe=kernel.cu:107', 'mark')])
+
+    def test_hoisting_never_crosses_files_or_loops(self) -> None:
+        listing = """.text.k:
+        //## File "kernel.cu", line 20
+        /*0000*/ MOV ;
+        //## File "other.cu", line 10
+        /*0010*/ MEMBAR.ALL.CTA ;
+        //## File "kernel.cu", line 20
+        /*0020*/ LDS ;
+        /*0030*/ @P0 BRA loop ;"""
+        for alternate, head in [(listing, 0), (listing.replace('other.cu', 'kernel.cu'), 32)]:
+            text = bytes(48) + encode_bra(0, False, 48, head, Control()).to_bytes(16, 'little')
+            plan = resolve_line_sites_from_listing(alternate, 'k', text, points=[parse_point_spec('p=20', 'mark')])
+            self.assertEqual(plan['sites'][0]['original_pc'], 0)
+            self.assertEqual(plan['sites'][0]['source_resolution']['total_occurrences'], 2)
 
     def test_parse_range_and_point_specs(self) -> None:
         r1 = parse_range_spec('softmax=tiled_softmax.cu:24-31')

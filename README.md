@@ -88,6 +88,7 @@ See [Getting Started](GETTING_STARTED.md#measured-production-kernel-showcases) a
 
 | Mode | Source Edits | Extra Build | Best For |
 | :--- | :---: | :---: | :--- |
+| **0. Automatic (`--auto` / `--auto cta`)** | None | None | First look at SASS work, waits and CTA lifetimes, even without line information |
 | **1. Source line ranges (`--range` / `--mark`)** | None | None | **Triton**, **CuTe DSL (Python)**, **TileLang**, third-party / prebuilt cubins |
 | **2. Zero-intrusion macros (`aiket_markers.cuh`)** | Light macros (expand to no-ops) | None (`U.cubin` only) | **CUDA C++** and **CUTLASS / CuTe C++** (auto-infers loop payloads) |
 | **Numbered sentinels (`--marked M.cubin`)** | Explicit marker IDs | One companion cubin | Offline matching to PCs and payloads in U |
@@ -125,6 +126,20 @@ aiket --help
 
 ### Quickstart
 
+**0. Start with an unmodified kernel**
+
+```bash
+aiket trace --cubin U.cubin --auto --dry-run
+aiket trace --kernel my_kernel_name --auto --out-dir trace_out -- python3 run_workload.py
+aiket trace --kernel my_kernel_name --auto cta --out-dir lifetimes -- python3 run_workload.py
+```
+
+`--auto` defaults to `skeleton`, with up to eight pairs of probes around
+work and waits. Set `--max-auto-ranges N` to adjust the budget. Use
+`--auto cta` for entry and exit timestamps alone. See the
+[automatic tracing guide](GETTING_STARTED.md#automatic-tracing) for how to
+read a lifetime-only capture.
+
 **1. Zero source edits — trace a JIT kernel (Triton / CuTe DSL / TileLang / PyTorch) by `-lineinfo`:**
 
 ```bash
@@ -136,6 +151,13 @@ aiket trace \
   --out-dir trace_out \
   -- python3 run_workload.py
 ```
+
+Use `--dry-run` for offline previews with `--cubin`. JIT interception with
+`--kernel` alone requires a live launch. For `--range` and CUDA markers,
+the preview identifies setup moved ahead of an earlier line's barrier.
+Default starts skip that setup only along a proven straight-line path.
+Use an explicit occurrence such as `kernel.py:25@1-33` to pin a region and
+inspect any barrier warnings.
 
 **2. Zero compiler intrusion — trace the built-in CUDA C++ example (`examples/mla_decode/`):**
 

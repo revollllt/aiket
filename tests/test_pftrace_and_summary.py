@@ -274,6 +274,42 @@ class BinaryTraceTests(unittest.TestCase):
             self.assertEqual(health, capture['fidelity'])
             self.assertEqual([r['ambiguous_clock'] for r in capture['rows']], [True, True, False, True])
 
+    def test_hidden_clocklo_wrap_rejects_plausible_rate(self) -> None:
+        report = dict(kernel='wrap', backend='standalone_sm_clock', capacity_per_warp=0, sites=[],
+                      warp_header_bytes=32, warp_record_bytes=8, warp_slab_bytes=32)
+        elapsed = 3_000_000_000
+        end_clock = (1000 + 2 * elapsed) & 0xffffffff
+        raw = struct.pack('<QIIQII', 500, 1000, 2, 500 + elapsed, end_clock, 0)
+        scan = StandaloneScan(raw, report, (1, 1, 1), (32, 1, 1))
+        summary = collect_trace(scan)
+        self.assertEqual(summary['fidelity']['status'], 'caution')
+        self.assertEqual(summary['fidelity']['fallback_calibration_segments'], 1)
+        self.assertEqual(summary['clock_summary']['fallback_sms'], 1)
+        self.assertEqual(summary['launch_tail']['kernel_span_ns'], elapsed)
+        self.assertIsNone(scan.calibrators[2].measured_ns_per_cycle)
+        mixed = AnchorCalibrator([ClockAnchor(1000, 500), ClockAnchor(end_clock, 500 + elapsed),
+                                  ClockAnchor(end_clock + 4000, 2500 + elapsed)])
+        self.assertEqual(mixed.measured_rates, [0.5])
+        self.assertEqual(mixed.measured_ns_per_cycle, 0.5)
+        self.assertEqual(mixed.fallback_segments, 1)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node required to exercise the HTML canvas')
+    def test_lifetime_report_draws_staggered_clipped_warp_bars(self) -> None:
+        html = (Path(__file__).parents[1] / 'aiket' / 'report.html').read_text()
+        draw = html[html.index('function draw()'):html.index('function drawAsync()')]
+        script = """
+const assert = require('node:assert/strict');
+const window = {}, view = [100, 300], bounds = [0, 400], left = 10, right = 10, topPad = 20, rowHeight = 25;
+const selection = null, capture = {sites: {}}, colors = ['teal'], bars = [];
+const ctx = {scale() {}, fillText() {}, fillRect(...args) { if (this.fillStyle === 'teal') bars.push(args); }};
+const ui = {plot: {clientWidth: 220, style: {}, getContext: () => ctx}, zoomIn: {}, zoomOut: {}};
+const activeRows = () => [[50,160], [150,350], [300,390]].map(([entry,exit],warp) =>
+    ({entry, exit, warp, intervals: [], events: []}));
+draw();
+assert.deepEqual(bars, [[10,23,60,16], [60,48,150,16]]);
+"""
+        subprocess.run(['node', '-e', draw + script], check=True)
+
     def test_hidden_full_wrap_and_unbounded_sync_history(self) -> None:
         report = dict(kernel='wrap', capacity_per_warp=2, warp_header_bytes=32, warp_record_bytes=8,
                       warp_slab_bytes=48, sites=[dict(site_id=1, phase='sync')])
@@ -352,10 +388,11 @@ assert.match(ui.cycleInfo.textContent, /26-bit/);
         self.assertEqual(cal.to_global_ns(1256), 1152)
         # A genuine unsigned advance of more than half a counter is possible over a long gap.
         cycles = (1 << 31) + 64
-        cal = AnchorCalibrator([ClockAnchor(0xffff_ff00, 1024),
-                                ClockAnchor(0x7fff_ff40, 1024 + cycles // 2)])
-        self.assertEqual(cal.anchors[-1][0], 0xffff_ff00 + cycles)
-        self.assertEqual(cal.measured_ns_per_cycle, 0.5)
+        for elapsed, expected in ((cycles // 8, 0.125), (cycles // 2, None)):
+            cal = AnchorCalibrator([ClockAnchor(0xffff_ff00, 1024),
+                                    ClockAnchor(0x7fff_ff40, 1024 + elapsed)])
+            self.assertEqual(cal.anchors[-1][0], 0xffff_ff00 + cycles)
+            self.assertEqual(cal.measured_ns_per_cycle, expected)
 
     def test_rate_median_weights_cycles_in_long_kernels_and_coalesces_short_kernels(self) -> None:
         # At scale 1 the whole trace is 448 ns (< MIN_RATE_SPAN_NS), so adjacent

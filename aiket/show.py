@@ -145,9 +145,12 @@ def format_launch_diagnostics(decoded: Mapping[str, object], top_slowest: int) -
         lines.append(coverage)
     work = decoded.get('cta_work')
     if isinstance(work, Mapping):
-        lines.extend(['', 'CTA & SM Work Distribution',
-                      f"CTAs  {work['launched_ctas']} launched · {work['observed_ctas']} observed · "
-                      f"{work['active_ctas']} active · {work['idle_ctas']} idle · {work['active_sms']} active SMs"])
+        counts = f"CTAs  {work['launched_ctas']} launched · {work['observed_ctas']} observed"
+        if decoded.get('capacity_per_warp') == 0:
+            lines.extend(['', 'CTA Lifetimes & SM Residency', counts])
+        else:
+            activity = f"{work['active_ctas']} active · {work['idle_ctas']} idle · {work['active_sms']} active SMs"
+            lines.extend(['', 'CTA & SM Work Distribution', f'{counts} · {activity}'])
         for key, label in (('active_ctas_per_sm', 'Active CTAs / SM'), ('ranges_per_active_cta', 'Ranges / active CTA')):
             if not work[key]:
                 continue
@@ -278,9 +281,10 @@ def format_trace_summary(decoded: Mapping[str, object], *, top_slowest: int = 5)
                 f'{name:<24} {cnt:>7} {format_ns(mn):>10} {format_ns(p50):>10} '
                 f'{format_ns(p95):>10} {format_ns(mx):>10} {cyc:>9}'
             )
+    elif decoded.get('capacity_per_warp') == 0:
+        lines.extend(('', 'Lifetimes only · no interior probes. CTA activity was not measured.'))
     else:
-        lines.append('')
-        lines.append('No paired phase ranges recorded (point-only trace).')
+        lines.extend(('', 'No paired phase ranges recorded (point-only trace).'))
 
     lines.extend(format_launch_diagnostics(decoded, top_slowest))
     lines.extend(format_range_summary(decoded, top_slowest))

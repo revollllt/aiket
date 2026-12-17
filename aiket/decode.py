@@ -9,7 +9,6 @@ import gzip
 import heapq
 from itertools import chain
 import json
-from math import prod
 from mmap import ACCESS_READ, mmap
 from pathlib import Path
 import statistics
@@ -24,7 +23,7 @@ from .diagnostics import (
     VisitDynamics, WarpLifetime, resolve_cluster, summarize_clock_coverage, summarize_launch_tail,
     TraceWork, summarize_cta_work, summarize_fidelity, summarize_visit_dynamics,
 )
-from .sites import SITE_ID_BITS, SITE_ID_MASK, WARP_HEADER_BYTES, WARP_RECORD_BYTES, infer_phase_and_name
+from .site_format import SITE_ID_BITS, SITE_ID_MASK, WARP_HEADER_BYTES, WARP_RECORD_BYTES, infer_phase_and_name
 from .trace_format import Dimensions, Event, Interval, Site, Warp
 
 MASK26 = (1 << (32 - SITE_ID_BITS)) - 1
@@ -123,6 +122,8 @@ class StandaloneScan:
             if first_sm.setdefault(cta, sm) != sm:
                 self.mixed_sm_ctas.add((cta % gx, cta // gx % gy, cta // (gx * gy)))
             anchors[sm].append(ClockAnchor(clock, entry))
+            if not self.sites:
+                continue
             # Only this warp's full-width SYNC records disambiguate its 26-bit event epochs.
             previous_clock, previous_ns = clock, entry
             ambiguous = False
@@ -184,7 +185,9 @@ class StandaloneScan:
             fallback_calibration_segments=sum(cal.fallback_segments for cal in self.calibrators.values()),
             fallback_sms=sum(cal.measured_ns_per_cycle is None for cal in self.calibrators.values()),
         )
-        return dict(fidelity=fidelity, cta_work=summarize_cta_work(work, self.grid, peaks, self.mixed_sm_ctas, filtered=filtered))
+        cta_work = summarize_cta_work(work, self.grid, peaks, self.mixed_sm_ctas, filtered=filtered,
+                                      lifetime_only=self.capacity == 0)
+        return dict(fidelity=fidelity, cta_work=cta_work)
 
     def slot_spans(self, index: int, head: int) -> tuple[tuple[range, ...], bool]:
         head_slot = (head - HEADER.size) // RECORD.size
@@ -336,7 +339,7 @@ class StandaloneScan:
                     else:
                         unmatched += site.phase in ('end', 'pop')
             unmatched += len(stack) + sum(map(len, named.values()))
-            if self.mode == 'stop':
+            if self.mode == 'stop' and self.capacity:
                 limit_bytes = HEADER.size + self.capacity * RECORD.size
                 # A retained sync can occupy one slot beyond the logical capacity.
                 sink_offset = HEADER.size + max(self.capacity, used) * RECORD.size
@@ -544,39 +547,6 @@ def write_json(path: Path, obj: dict[str, object], *, readable: bool = False) ->
     with path.open('w') as output:
         json.dump(obj, output, indent=2 if readable else None, separators=None if readable else (',', ':'))
         output.write('\n')
-
-
-class SourceTrace:
-    """Size a zeroed device buffer before launch, then save its host copy."""
-
-    def __init__(self, cubin: str | Path, *, grid: tuple[int, int, int], block: tuple[int, int, int],
-                 kernel: str | None = None) -> None:
-        if len(grid) != 3 or len(block) != 3 or min(*grid, *block) <= 0 or prod(block) % 32:
-            raise ValueError('Expected positive 3D dimensions and a whole number of warps per block')
-        from .markers import source_report
-
-        image = Path(cubin).read_bytes()
-        self.report = source_report(image, kernel)
-        self.grid = grid
-        self.block = block
-        self.nbytes = prod(grid) * (prod(block) // 32) * cast(int, self.report['warp_slab_bytes'])
-
-    def save(self, directory: str | Path, raw: bytes | bytearray) -> dict[str, object]:
-        """Decode one completed device-to-host copy into a new capture directory."""
-        if len(raw) != self.nbytes:
-            raise ValueError(f'Expected {self.nbytes} trace bytes, got {len(raw)}')
-        launch: dict[str, object] = dict(grid=list(self.grid), block=list(self.block))
-        scan = StandaloneScan(raw, self.report, self.grid, self.block)
-        if scan.missing_headers:
-            raise ValueError('Missing or inverted warp anchors. Check AIKET_TRACE_SCOPE and launch dimensions')
-        summary = collect_trace(scan, launch_meta=launch)
-        output = Path(directory)
-        output.mkdir(parents=True)
-        (output / 'trace.bin').write_bytes(raw)
-        write_json(output / 'launch.json', launch)
-        write_json(output / 'patched.json', self.report, readable=True)
-        write_json(output / 'summary.json', summary)
-        return summary
 
 
 def rank_captures(directory: Path, report: Mapping[str, object]) -> list[Capture]:

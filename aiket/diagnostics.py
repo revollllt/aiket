@@ -111,8 +111,8 @@ class TraceWork:
 
 def summarize_cta_work(work: TraceWork, grid: Dimensions | None,
                        peaks: Mapping[int, int] | None, mixed_sm_ctas: set[Dimensions], *,
-                       filtered: bool = False) -> dict[str, object]:
-    active = work.active(filtered=filtered)
+                       filtered: bool = False, lifetime_only: bool = False) -> dict[str, object]:
+    active = [] if lifetime_only else work.active(filtered=filtered)
     windows = work.windows
     loads = Counter(windows[cta][2] for cta in active if cta not in mixed_sm_ctas)
     counts = sorted(work.ranges[cta] for cta in active)
@@ -129,7 +129,9 @@ def summarize_cta_work(work: TraceWork, grid: Dimensions | None,
                          duration_vs_peer_p50_ns=duration - typical if typical is not None else None,
                          entry_lag_vs_peer_p50_ns=median(start - peer[0] for peer in peers) if peers else None))
     return dict(launched_ctas=prod(grid) if grid else None, observed_ctas=len(windows),
-                active_ctas=len(active), idle_ctas=len(windows) - len(active), active_sms=len(loads),
+                active_ctas=None if lifetime_only else len(active),
+                idle_ctas=None if lifetime_only else len(windows) - len(active),
+                active_sms=None if lifetime_only else len(loads),
                 active_ctas_per_sm=dict(min=min(loads.values()), p50=median(loads.values()),
                                         max=max(loads.values())) if loads else None,
                 co_residency_peaks=dict(Counter(str(n) for n in peaks.values())) if peaks is not None else None,

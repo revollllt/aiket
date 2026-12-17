@@ -39,13 +39,14 @@ The wheel installs the CUDA marker headers in the Python package at
 
 ---
 
-## Choose One of Three Ways to Trace
+## Choose a tracing mode
 
-These three options use the SASS splicer. To compile the recorder directly
+These options use the SASS splicer. To compile the recorder directly
 into CUDA C++, see the [nvcc source recorder](#nvcc-source-recorder).
 
 | Mode | Source edits? | Extra compile? | Best for |
 | :--- | :---: | :---: | :--- |
+| **Automatic tracing (`--auto`)** | None | None | Unmodified kernels with or without line information |
 | **Option 1: Source line ranges (`--range` / `--mark`)** | None | None | Triton Python kernels, third-party CUDA / FlashInfer cubins |
 | **Option 2: Zero-intrusion CUDA macros (`aiket_markers.cuh`)** | Lightweight macros | None (single `U.cubin`) | Your own CUDA C++ kernels (recommended) |
 | **Option 3. Numbered AIKET sentinels (`--marked`)** | Explicit marker IDs | Companion `M.cubin` | Offline site and payload matching against `U.cubin` |
@@ -59,11 +60,56 @@ between endpoints. Executed paths and completion depend on the workload.
 
 ---
 
+### Automatic tracing
+
+```bash
+# Inspect sites.json, the SASS preview and the verified splice without launching a kernel.
+aiket trace --cubin U.cubin --auto --dry-run --out-dir preview
+
+# Trace the same cubin with a smaller probe budget.
+aiket trace --cubin U.cubin --auto skeleton --max-auto-ranges 4 --out-dir work -- ./launcher
+
+# Intercept a JIT launch and record warp entry and exit only.
+aiket trace --kernel my_kernel --auto cta --out-dir lifetimes -- python3 run_workload.py
+aiket show lifetimes
+```
+
+Both modes use the SASS backend and require `nvdisasm`. Choose one site
+source per trace. Automatic discovery needs no markers or `-lineinfo`.
+
+- **`--auto` or `--auto skeleton`** picks up to three loops by exclusive
+  work, or straight-line work when no substantive loop is available. The
+  default budget is eight ranges (16 sites), adjustable from 1 to 31.
+  `L0_mma_0` labels a matrix work span, `body_wait_0` a wait outside loops.
+  The suffix counts all candidate spans in PC order, so lowering the budget
+  can leave gaps in the numbering. Read `auto_resolution` in `patched.json`
+  for loop bounds, opcode counts and the nearest source location when available.
+  A range around async issue can end before completion.
+  The splicer keeps the exact verified endpoints. If scratch registers are
+  unavailable, try `--auto cta`. Repeated visits consume capacity. Check
+  overflow and fidelity in the summary.
+- **`--auto cta`** uses just the 32-byte entry and exit header per warp.
+  Inspect `launch_tail` and `cta_work.co_residency_peaks`.
+  Interior activity metrics such as `active_ctas` are `null`. Comparisons
+  with interior traces retain launch and tail metrics and omit activity deltas.
+  Skeleton mode warns and falls back to lifetime capture if it finds no safe
+  ranges. Binary safety checks still apply.
+
 ### Option 1: Zero Source Edits — Trace by Source Line (`--range` / `--mark`)
 
 Works for both **Triton Python** and **CUDA C++** without editing kernel source
 code. AIKET uses `-lineinfo` to select candidate SASS regions
 ([aiket/lines.py](aiket/lines.py), [aiket/__main__.py](aiket/__main__.py)).
+
+For line specs and stripped `AIKET_START` / `AIKET_END` markers, AIKET splits
+regions at waits on other lines. Default starts and points skip setup hoisted
+above an earlier line's barrier only along a straight-line path in the same
+loop. With a branch or side entry, inspect the warning and select `@OCC`.
+A default end uses the first matching region whose end PC follows the start.
+If none qualifies, resolution fails. The preview shows both PCs. An explicit
+`@1` pins the first region even when it precedes a barrier. Check `barrier_line_leak` for waits outside the
+matched line interval. If a requested line has no SASS, use the nearby
+opcodes and region counts in the error to choose another line.
 
 #### Triton / PyTorch / JIT kernels (runtime auto-interception)
 

@@ -253,6 +253,29 @@ def operand_registers(operand: str, width: int = 1) -> set[str]:
 LEADING_GUARD = re.compile(r'@(!?(?:UP|P)(?:[0-6]|T))\s+')
 DISABLED_GUARDS = frozenset({'!PT', '!UPT'})
 
+# Shared by CFG discovery and the native life-table reader. WARPSYNC.COLLECTIVE
+# has a direct target and must be decoded separately.
+FALLTHROUGH_FAMILIES = frozenset({
+    'ACQBULK', 'AL2P', 'ARRIVES', 'ATOM', 'ATOMG', 'ATOMS', 'BAR', 'BFE', 'BFI', 'BMOV', 'BPT', 'BREV',
+    'CCTL', 'CCTLL', 'CGAERRBAR', 'CS2R', 'CS2UR', 'DADD', 'DEPBAR', 'DFMA',
+    'DMMA', 'DMUL', 'DSETP', 'ELECT', 'ENDCOLLECTIVE', 'ERRBAR', 'F2F',
+    'F2FP', 'F2I', 'F2IP', 'FADD', 'FADD2', 'FCHK', 'FENCE', 'FFMA', 'FLO',
+    'FMNMX', 'FMUL', 'FSEL', 'FSETP', 'HADD2', 'HFMA2', 'HGMMA', 'HMMA',
+    'HMUL2', 'HSETP2', 'I2F', 'I2FP', 'IABS', 'IADD', 'IADD3', 'IDP', 'IMAD', 'IMMA',
+    'ISETP', 'LD', 'LDC', 'LDCU', 'LDG', 'LDGDEPBAR', 'LDGSTS', 'LDL', 'LDS',
+    'LDSM', 'LEA', 'LOP3', 'MATCH', 'MEMBAR', 'MOV', 'MOVM', 'MUFU',
+    'NANOSLEEP', 'NOP', 'P2R', 'PLOP3', 'PMTRIG', 'POPC', 'PREEXIT', 'PRMT', 'QGMMA', 'QMMA',
+    'QSPC', 'R2P', 'R2UR', 'RED', 'REDG', 'REDUX', 'REDUXU', 'RPCMOV', 'S2R', 'S2UR', 'SEL', 'SGXT',
+    'SHF', 'SHFL', 'ST', 'STAS', 'STG', 'STL', 'STS', 'STSM', 'SYNCS', 'UBLKCP',
+    'UBLKPF', 'UBLKRED', 'UBREV', 'UCGABAR_ARV', 'UCGABAR_WAIT', 'UF2I', 'UFLO', 'UFMUL',
+    'UFSEL', 'UFSETP', 'UGETNEXTWORKID', 'UI2F', 'UI2FP',
+    'UIADD3', 'UIMAD', 'UISETP', 'ULDC', 'ULEA', 'ULOP3', 'UMOV', 'UP2UR',
+    'UPLOP3', 'UPOPC', 'UPRMT', 'UR2P', 'USEL', 'USETMAXREG', 'USGXT', 'USHF',
+    'UTMACCTL', 'UTMACMDFLUSH', 'UTMALDG', 'UTMAPF', 'UTMAREDG', 'UTMASTG', 'UVIMNMX',
+    'VIADD', 'VIADDMNMX', 'VIMNMX', 'VOTE', 'VOTEU', 'WARPGROUP',
+    'WARPSYNC', 'YIELD',
+})
+
 # Only these verified SM90 layouts have qualified register effects.
 GPR = r'R(?:\d+|Z)'
 VALUE_GPR = GPR + r'(?:\.reuse)?'
@@ -412,8 +435,12 @@ def decode_predicate_instruction(pc: int, word: int, text: str) -> PredicateInst
     elif mnemonic in COPY_OPCODES:
         if (len(operands) not in (2, 3) or not re.fullmatch(SMEM_ADDRESS, operands[0])
                 or not re.fullmatch(GLOBAL_ADDRESS, operands[1])
-                or (len(operands) == 3 and not re.fullmatch(PRED, operands[2]))):
+                or (len(operands) == 3 and not re.fullmatch('!?' + PRED, operands[2]))):
             raise UnsupportedStaticDecodeError(f'Unqualified async copy at {pc:#x}: {assembly}')
+    elif mnemonic in {'MATCH.ANY', 'REDUX.OR'}:
+        destination = GPR if mnemonic == 'MATCH.ANY' else 'U' + GPR
+        if len(operands) != 2 or not re.fullmatch(destination, operands[0]) or not re.fullmatch(VALUE_GPR, operands[1]):
+            raise UnsupportedStaticDecodeError(f'Unqualified warp operation at {pc:#x}: {assembly}')
     elif mnemonic in GLOBAL_ADD_REDUCTIONS or mnemonic in {'LD.E', 'ATOMS.CAST.SPIN'}:
         if mnemonic == 'LD.E':
             layout = (GPR, GLOBAL_ADDRESS)

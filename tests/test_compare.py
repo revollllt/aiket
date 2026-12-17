@@ -5,6 +5,26 @@ from aiket.compare import compare_traces, format_comparison
 
 
 class CompareTests(unittest.TestCase):
+    def test_lifetime_only_omits_activity_even_for_legacy_zero_counts(self) -> None:
+        launch = dict(kernel_span_ns=500, time_weighted_active_sm_pct=80, drain_tail_ns=30, median_to_last_exit_ns=60)
+        first = dict(fidelity=dict(status='ok', backend='standalone_sm_clock'), capacity_per_warp=0,
+                     cta_work=dict(launched_ctas=4, active_ctas=0, idle_ctas=4, active_sms=0),
+                     phase_stats={}, launch_tail=launch)
+        second = dict(first, capacity_per_warp=16, cta_work=dict(launched_ctas=6, active_ctas=5, idle_ctas=1, active_sms=2),
+                      launch_tail={name: value + 2 for name, value in launch.items()})
+        for left, right, sign in ((first, second, 1), (second, first, -1)):
+            diff = compare_traces(left, right)
+            self.assertIn('lifetime-only', format_comparison(diff))
+            for key in ('active_ctas', 'idle_ctas', 'active_sms'):
+                self.assertIsNone(diff['overview'][key]['a' if sign == 1 else 'b'])
+                self.assertIsNone(diff['overview'][key]['delta'])
+                self.assertIsNone(diff['overview'][key]['delta_pct'])
+            for key in ('launched_ctas', *launch):
+                self.assertEqual(diff['overview'][key]['delta'], sign * 2)
+        both = compare_traces(first, first)
+        self.assertFalse(both['fidelity_warnings'])
+        self.assertIsNone(both['overview']['active_ctas']['delta'])
+
     def test_overview_tail_and_phase_deltas(self) -> None:
         health = dict(status='ok', backend='standalone_sm_clock', issues=[])
         phase = dict(count=20, p50_cycles=40, p50_ns=21, p95_ns=80)

@@ -117,6 +117,11 @@ class AnchorCalibrator:
             sm1, gt1 = end
             delta_sm = sm1 - sm0
             delta_gt = gt1 - gt0
+            # Even a plausible slope can hide a complete CLOCKLO wrap.
+            if delta_gt >= (1 << 32) * MIN_NS_PER_CYCLE:
+                segments.append(CalibratedSegment(sm0, sm1, gt0, gt1, fallback_ns_per_cycle, fallback=True))
+                span_start = end
+                continue
             fitted = delta_sm > 0 and valid_rate(rate := delta_gt / delta_sm)
             if fitted:
                 self.measured_rates.append(rate)

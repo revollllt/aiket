@@ -1,83 +1,53 @@
 ---
 name: optimize-kernel
-description: Use AIKET to investigate per-warp GPU kernel timing, verify site placement and evaluate optimization changes.
+description: Use AIKET to investigate per-warp GPU kernel timing, CTA/SM balance, async pipelines, and version/reference diffs without compiler intrusion.
 ---
 
-# Optimize GPU kernels with AIKET
+# Optimize GPU Kernels with AIKET
 
-Use benchmarks and NCU for throughput, occupancy, spills and bandwidth.
-Use AIKET for warp lifetimes, phase durations, CTA tails, peer timing and
-producer/consumer waits. Start with one question and identify the exact
-kernel symbol, loaded module, build flags, input shape and launch geometry.
-Keep the original production binary (`U.cubin`) for correctness and timing.
+## 1. Choose the Right Tool First
 
-## Choose an observation
+| Question | Tool |
+| :--- | :--- |
+| Roofline, occupancy, register spills, L2/HBM bandwidth, coalescing, bank conflicts | **NCU / benchmark** (start here for macro bottlenecks) |
+| Active vs. idle CTAs, SM balance, co-residency, tail skew, warp roles, async overlap, cross-warp waits, diff vs. reference | **AIKET** |
 
-- With line information, select `--range NAME=[FILE:]START[@OCC]-END[@OCC]`,
-  `--mark` or `--sync`. For JIT capture, omit `--cubin` and supply
-  `--kernel NAME` and the target command.
-- For CUDA C++, use `--source kernel.cu` with `AIKET_START("gemm", tile)`,
-  `AIKET_END("gemm")` and `AIKET_POINT("ready")`. The default SASS backend
-  inserts probes after compilation. Check the inferred payload and register.
-- With explicit numbered markers, compile a companion image using
-  `-DAIKET_ENABLE=1 -lineinfo`. Use `--marked M.cubin` to locate sentinels
-  in the original image. Only the patched copy of U runs. Review ambiguous
-  matches in `sites.json`. Use `--sites sites.json` for explicit SASS PCs.
-- For CUDA expressions, use the [nvcc source recorder](../../../GETTING_STARTED.md#nvcc-source-recorder)
-  with `--backend source --source kernel.cu --cubin U.cubin` and
-  `--nvcc-command` or `--compile-commands`. Inspect the temporary build with
-  `--dry-run`. Verify lane 0 participation, register use, scheduling, FFMA
-  contraction and output accuracy. Adjacent END and START calls can share
-  one clock reading while consuming two records. A zero gap at that boundary
-  gives no evidence of async completion.
+Always keep the unmodified production binary (`U.cubin`) for correctness checks and final timing.
 
-## Audit, capture and inspect
+## 2. Three-Tier Capture Workflow
+
+Start at the lowest-friction level that answers your question:
+
+- **Level 0 — Zero-edit auto-profile** (any unmodified CUDA, CUTLASS, Triton, CuTe DSL, or closed-source cubin):
+  ```bash
+  aiket trace --kernel NAME --auto --out-dir OUT -- ./workload        # auto main-loop skeleton (default)
+  aiket trace --kernel NAME --auto cta --out-dir OUT -- ./workload    # CTA lifetimes only (0 interior probes)
+  ```
+  Offline preview before touching GPU: `aiket trace --cubin U.cubin --auto --dry-run --out-dir OUT`.
+- **Level 1 — Write markers once** (your own CUDA C++ kernel with `AIKET_START("phase", iter)` / `AIKET_END("phase")` / `AIKET_POINT("pt")`):
+  ```bash
+  aiket trace --cubin U.cubin --source kernel.cu --out-dir OUT --dry-run
+  aiket trace --cubin U.cubin --source kernel.cu --out-dir OUT -- ./workload
+  ```
+  Default `--backend sass` preserves unmodified `U.cubin` (`+0` GPR) and skips compiler-hoisted pre-barrier setup on straight-line paths. If you need complex C++ payload expressions or fast exploratory tracing, opt into `--backend source` (with `--nvcc-command` or `--compile-commands`) and note its recompiled-schedule perturbation. For template-heavy builds needing deterministic anchoring on clean `U.cubin`, compile a companion `M.cubin` with `-DAIKET_ENABLE=1 -lineinfo` and pass `--marked M.cubin`.
+- **Level 2 — Explicit sites & line ranges** (surgical inspection):
+  Use `--range NAME=[FILE:]START[@OCC]-END[@OCC]`, `--mark`, `--sync`, or a reviewed `--sites sites.json`.
+
+## 3. Read, Visualize, and Compare
 
 ```bash
-aiket trace --cubin U.cubin --source kernel.cu --out-dir OUT --dry-run
-aiket trace --cubin U.cubin --source kernel.cu --out-dir OUT -- ./workload
-aiket show OUT
-aiket show OUT --pipeline
-aiket compare BASELINE_OUT CANDIDATE_OUT
-aiket report OUT -o OUT/report.html
-aiket export OUT -o OUT/trace.pftrace
+aiket show OUT                                   # Fidelity banner + phase latencies + CTA work + tail
+aiket show OUT --pipeline                        # Measured SM-cycle ASCII pipeline (--cta X,Y,Z|tail)
+aiket compare BASELINE_OUT CANDIDATE_OUT         # Side-by-side diff (or --json for structured diff)
+aiket report OUT -o OUT/report.html              # Interactive timeline + SM-cycle swimlane
+aiket export OUT -o OUT/trace.pftrace            # Perfetto binary timeline
 ```
 
-1. Check the instructions around each PC and the static SASS opcode counts in
-   `[start_pc, end_pc)`. Verify the intended issue, barrier and wait boundaries.
-   Inspect ambiguous occurrences, branch arms, shifted probes and warnings for
-   async work without a wait. Static opcode counts cannot tell which path ran.
-2. Preserve `trace.bin`, `launch.json`, `patched.json` and `summary.json`.
-   Read the `fidelity` banner first (backend, GPR delta, shifted sites, missing
-   lifetimes, unmatched events, overflow, ring wrap, ambiguous 26-bit clocks,
-   mixed-SM CTAs and fallback calibration segments). Increase `--capacity` for
-   a complete history. Sync records use two slots each.
-3. Read `cta_work` for active vs. idle CTAs, SM distribution, co-residency and
-   equal-work tail peers; use `launch_tail` for CTA drain, `visit_dynamics` for
-   first/interior/last visits, `show --pipeline` for measured SM-cycle overlap,
-   and `aiket compare` to diff two versions or a reference. Confirm task
-   identity before pairing repeated tile IDs.
-4. Click an interval in the report and run `aiket show OUT --select "$TOKEN" --peers 4`
-   for a selection on warp 4. Check site pairs, payload or temporal alignment,
-   and partial histories. Use `aiket.load_trace("OUT", cta=(0, 0, 0))` for raw rows.
-5. For [async waits and slot reuse](../../../GETTING_STARTED.md#async-waits-and-slot-reuse),
-   bind audited sites in a separate plan. Run `aiket show OUT --async-plan plan.json --visit 0`.
-   Pass the same plan and optional `--cta X,Y,Z` to report or export. Check
-   commits, wait returns, participant sets, generation and slot payloads.
-   Unconfirmed groups can already have completed. Summed waits across warps
-   cannot establish recoverable kernel time.
+1. **Trust `fidelity` first**: check line 1 (`ok` / `caution` / `incomplete`), backend (`standalone_sm_clock` vs `source_sm_clock`), GPR delta, shifted sites, unmatched/overflow/wrap counts, ambiguous 26/32-bit clocks, mixed-SM CTAs, and fallback calibration segments. Increase `--capacity` if truncated (`--sync` uses 2 slots each).
+2. **Diagnose top-down**: check `cta_work` (active vs. idle CTAs, SM balance, co-residency, equal-work tail peers) → `launch_tail` & `visit_dynamics` → `show --pipeline` (overlap & gaps) → `aiket compare` against baseline or reference.
+3. **Drill down when needed**: click a report interval and run `aiket show OUT --select "$TOKEN" --peers W`; for cross-warp producer/consumer waits and slot reuse, pass `--async-plan plan.json` to `show`/`report`/`export` (see [GETTING_STARTED.md](../../../GETTING_STARTED.md#async-waits-and-slot-reuse)); use `aiket.load_trace("OUT", cta=(0, 0, 0))` for raw Python rows.
 
-## Validate the change
+## 4. Validate & Harden
 
-Change one variable. Check numerical output, resource use, record completeness
-and perturbation separately. Compare warmed, paired uninstrumented runs in
-both orders against run-to-run noise. Report latency in µs, TFLOPS and MFU
-with the measurement scope. Retain negative and inconclusive results outside
-the product tree.
-
-If AIKET refuses a site, inspect the [ISA notes](../../../docs/isa_notes/README.md)
-and isolate the smallest reproducer. Preserve CFG liveness, per-role
-`USETMAXREG` limits, predicate and scoreboard dependencies, outstanding tensor
-operands and relocations. Generalize by instruction semantics. Avoid rules
-keyed by kernel, PC, register or shape. Test the supported and rejected forms
-on CPU before checking loaded binaries, outputs, records and timing on GPU.
+- Change one variable at a time. Verify numerical equivalence and warmed, order-swapped timing on **uninstrumented `U`**; report **latency (µs), TFLOPS, and MFU** with measurement scope.
+- If AIKET refuses a site, consult [docs/isa_notes/](../../../docs/isa_notes/README.md), isolate a minimal CPU reproducer, generalize by ISA/CFG invariant (never by kernel name, PC, register, or shape), and add CPU regression tests before GPU verification.

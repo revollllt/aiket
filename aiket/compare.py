@@ -76,18 +76,25 @@ def compare_traces(summary_a: Mapping[str, object], summary_b: Mapping[str, obje
             work = cast(Mapping[str, Number | None], summary.get('cta_work', {}))
             bounds = cast(Mapping[str, Number], summary.get('clock_bounds', {}))
         grid = cast(list[int], summary.get('grid', []))
+        # Older lifetime-only summaries encoded missing activity as zero.
+        activity = {} if summary.get('capacity_per_warp') == 0 else work
         overviews.append(dict(
             kernel_span_ns=launch.get('kernel_span_ns', bounds.get('kernel_span_ns')),
             launched_ctas=work.get('launched_ctas', prod(grid) if grid else None),
-            active_ctas=work.get('active_ctas'), idle_ctas=work.get('idle_ctas'), active_sms=work.get('active_sms'),
+            active_ctas=activity.get('active_ctas'), idle_ctas=activity.get('idle_ctas'),
+            active_sms=activity.get('active_sms'),
             time_weighted_active_sm_pct=launch.get('time_weighted_active_sm_pct'),
             drain_tail_ns=launch.get('drain_tail_ns'), median_to_last_exit_ns=launch.get('median_to_last_exit_ns'),
             effective_sm_clock_mhz=cast(Number | None, summary.get('effective_sm_clock_mhz')),
             candidate_register_count=cast(int | None, summary.get('candidate_register_count')),
         ))
-        latest = cast(list[dict[str, Number | None]], work.get('equal_work_tail', []))
+        latest = cast(list[dict[str, Number | None]], activity.get('equal_work_tail', []))
         tails.append(latest[0] if latest else {})
 
+    if (summary_a.get('capacity_per_warp') == 0) != (summary_b.get('capacity_per_warp') == 0):
+        lifetime, interior = (label_a, label_b) if summary_a.get('capacity_per_warp') == 0 else (label_b, label_a)
+        warnings.append(f'{lifetime} is lifetime-only and {interior} has interior probes. '
+                        'Interior activity deltas are unavailable.')
     if backends[0] != backends[1]:
         warnings.append(f'Backends differ — {backends[0]} vs {backends[1]}')
     overview = {key: metric(overviews[0][key], overviews[1][key]) for key in overviews[0]}

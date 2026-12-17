@@ -15,7 +15,7 @@ import re
 from typing import TypedDict, cast
 
 from .elf import Cubin, discover_single_kernel
-from .isa import arch_spec, branch_target
+from .isa import arch_spec, branch_target, call_rel_target
 from .isa.sm90 import breaks_copy_sequence, copy_wait_groups
 from .lineinfo import SourceRow, line_info_listing, parse_source_rows
 from .markers import cuda_text, named_markers
@@ -31,6 +31,7 @@ POINT_SPEC_RE = re.compile(
 PAYLOAD_OVERRIDE_RE = re.compile(
     r'^([^=]+)=(U?R)(\d+)(?:([+-](?:0x[0-9a-fA-F]+|\d+)))?$'
 )
+DISABLED_PREDICATES = ('@!PT', '@!UPT')
 RUN_MERGE_GAP = 3  # Tolerate up to 3 interleaved instructions under -O3
 
 
@@ -58,6 +59,8 @@ class LineRangeSpec:
     origin: str = 'cli_line'  # 'cli_line' | 'source_macro'
     start_payload_expr: str | None = None
     end_payload_expr: str | None = None
+    start_explicit_occ: bool = False
+    end_explicit_occ: bool = False
 
 
 @dataclass(frozen=True)
@@ -69,6 +72,7 @@ class LinePointSpec:
     occ: int = 1
     origin: str = 'cli_line'  # 'cli_line' | 'source_macro'
     payload_expr: str | None = None
+    explicit_occ: bool = False
 
 
 def parse_range_spec(spec: str) -> LineRangeSpec:
@@ -87,7 +91,8 @@ def parse_range_spec(spec: str) -> LineRangeSpec:
     end_occ = int(match.group(6)) if match.group(6) is not None else 1
     if not name or start_line < 1 or end_line < start_line or start_occ < 1 or end_occ < 1:
         raise ValueError(f'Invalid --range values in {spec!r}: require 1 <= start <= end and occ >= 1')
-    return LineRangeSpec(name, file_hint, start_line, end_line, start_occ, end_occ)
+    return LineRangeSpec(name, file_hint, start_line, end_line, start_occ, end_occ,
+                         start_explicit_occ=match[4] is not None, end_explicit_occ=match[6] is not None)
 
 
 def parse_point_spec(spec: str, phase: str) -> LinePointSpec:
@@ -106,7 +111,7 @@ def parse_point_spec(spec: str, phase: str) -> LinePointSpec:
     occ = int(match.group(4)) if match.group(4) is not None else 1
     if not name or line_no < 1 or occ < 1:
         raise ValueError(f'Invalid --{phase} values in {spec!r}: require line >= 1 and occ >= 1')
-    return LinePointSpec(name, phase, file_hint, line_no, occ)
+    return LinePointSpec(name, phase, file_hint, line_no, occ, explicit_occ=match[4] is not None)
 
 
 def parse_payload_override(spec: str, *, arch: int = 90) -> PayloadOverride:
@@ -132,7 +137,7 @@ def detect_natural_loops(rows: Sequence[SourceRow], text_bytes: bytes) -> list[t
     """Detect simple backward-branch loops `(header_pc, backedge_pc)` from SM90 text words."""
     loops: list[tuple[int, int]] = []
     for row in rows:
-        if row.opcode.split('.')[0] != 'BRA':
+        if row.predicate in DISABLED_PREDICATES or row.opcode.split('.')[0] != 'BRA':
             continue
         if row.pc + 16 > len(text_bytes):
             continue
@@ -143,8 +148,6 @@ def detect_natural_loops(rows: Sequence[SourceRow], text_bytes: bytes) -> list[t
         target = branch_target(word, row.pc)
         if target <= row.pc:
             loops.append((target, row.pc))
-        else:
-            pass
     loops.sort()
     return loops
 
@@ -161,58 +164,65 @@ def _frame_matches_file(full_path: str, file_hint: str) -> bool:
 def _matching_indices(rows: Sequence[SourceRow], file_hint: str | None, line_no: int) -> tuple[list[int], str | None]:
     """Return row indices referencing `(file_hint, line_no)` and the resolved full file path."""
     matched: list[int] = []
-    matched_files: list[str] = []
-    seen_files: set[str] = set()
-    for idx, row in enumerate(rows):
-        for full_path, frame_line in row.frames:
-            if frame_line != line_no:
+    paths: set[str] = set()
+    for index, row in enumerate(rows):
+        for path, line in row.frames:
+            if file_hint is not None and not _frame_matches_file(path, file_hint):
                 continue
-            if file_hint is not None and not _frame_matches_file(full_path, file_hint):
+            if line != line_no and file_hint is None:
                 continue
-            matched.append(idx)
-            if full_path not in seen_files:
-                seen_files.add(full_path)
-                matched_files.append(full_path)
-            else:
-                pass
-            break
-    if file_hint is None and len(matched_files) > 1:
-        names = ', '.join(sorted({Path(f).name for f in matched_files}))
-        raise ValueError(
-            f'Line {line_no} matches multiple source files ({names}); '
-            f'qualify as FILE:{line_no}'
-        )
-    resolved_file = matched_files[0] if matched_files else None
+            paths.add(path)
+            if line == line_no and (not matched or matched[-1] != index):
+                matched.append(index)
+    if len(paths) > 1:
+        raise ValueError(f'Line {line_no} matches multiple source files ({", ".join(sorted(paths))}). '
+                         f'Qualify with the full path as FILE:{line_no}')
+    resolved_file = next(iter(paths)) if matched else None
     return matched, resolved_file
 
 
-def _group_runs(indices: Sequence[int]) -> list[tuple[int, int]]:
-    """Group matching row indices into contiguous regions tolerating small -O3 interleaving."""
+def sync_family(opcode: str, predicate: str | None = None) -> str | None:
+    """Classify structural synchronization cuts, excluding async group commits."""
+    if predicate in DISABLED_PREDICATES:
+        return None
+    if opcode.startswith(('DEPBAR', 'WARPGROUP.DEPBAR', 'ACQBULK', 'UCGABAR_WAIT')):
+        return 'wait'
+    if opcode.startswith(('BAR', 'SYNCS', 'MEMBAR', 'WARPSYNC', 'BSYNC', 'FENCE')):
+        return 'bar'
+    return None
+
+
+def _group_runs(indices: Sequence[int], rows: Sequence[SourceRow]) -> list[tuple[int, int]]:
+    """Tolerate short interleavings, never a wait on a nonmatching line."""
     if not indices:
         return []
     runs: list[tuple[int, int]] = []
-    start = indices[0]
-    prev = indices[0]
+    start = prev = indices[0]
     for idx in indices[1:]:
-        if idx - prev <= RUN_MERGE_GAP + 1:
-            prev = idx
-        else:
+        if idx - prev > RUN_MERGE_GAP + 1 or any(
+                sync_family(row.opcode, row.predicate) for row in rows[prev + 1:idx]):
             runs.append((start, prev))
             start = idx
-            prev = idx
+        prev = idx
     runs.append((start, prev))
     return runs
 
 
-def _available_lines_for_file(rows: Sequence[SourceRow], file_hint: str | None) -> list[int]:
-    lines: set[int] = set()
-    for row in rows:
-        for full_path, frame_line in row.frames:
-            if file_hint is None or _frame_matches_file(full_path, file_hint):
-                lines.add(frame_line)
-            else:
-                pass
-    return sorted(lines)
+def nearby_line_hints(rows: Sequence[SourceRow], file_hint: str | None, requested: int) -> str:
+    locations: defaultdict[tuple[str, int], list[int]] = defaultdict(list)
+    for index, row in enumerate(rows):
+        for path, line in dict.fromkeys(row.frames):
+            if file_hint is None or _frame_matches_file(path, file_hint):
+                locations[path, line].append(index)
+    hints = []
+    for path, line in sorted(locations, key=lambda key: (abs(key[1] - requested), key))[:8]:
+        indices = locations[path, line]
+        opcode = Counter(rows[i].opcode for i in indices).most_common(1)[0][0]
+        regions = len(_group_runs(indices, rows))
+        insn_label = 'insn' if len(indices) == 1 else 'insns'
+        region_label = 'region' if regions == 1 else 'regions'
+        hints.append(f'{Path(path).name}:L{line}: {opcode} ({len(indices)} {insn_label}, {regions} {region_label})')
+    return ', '.join(hints) or 'none'
 
 
 def _read_source_snippet(full_path: str | None, line_no: int) -> str | None:
@@ -239,6 +249,28 @@ def _format_frames(frames: Sequence[tuple[str, int]]) -> list[str]:
     return [f'{Path(path).name}:{line_no}' for path, line_no in frames]
 
 
+def control_targets(rows: Sequence[SourceRow], text_bytes: bytes) -> set[int] | None:
+    """Collect possible side entries. Unknown targets preclude straight-line relocation."""
+    targets: set[int] = set()
+    for row in rows:
+        if row.predicate in DISABLED_PREDICATES:
+            continue
+        family = row.opcode.partition('.')[0]
+        if family in {'BRX', 'BRXU', 'JMX', 'JMXU', 'JMP', 'CAL', 'UBRA'}:
+            return None
+        if family not in {'BRA', 'BSSY', 'CALL'} and row.opcode != 'WARPSYNC.COLLECTIVE':
+            continue
+        word = int.from_bytes(text_bytes[row.pc:row.pc + 16], 'little')
+        if family == 'CALL' and word & 0xFFF == 0x944:
+            targets.add(call_rel_target(word, row.pc))
+            targets.add(row.pc + 16)
+        elif word & 0xFFF in (0x947, 0x547, 0x945, 0x348):
+            targets.add(branch_target(word, row.pc))
+        else:
+            return None
+    return targets
+
+
 def _resolve_single_anchor(
     rows: Sequence[SourceRow],
     loops: Sequence[tuple[int, int]],
@@ -248,9 +280,11 @@ def _resolve_single_anchor(
     file_hint: str | None,
     requested_line: int,
     occ: int,
+    explicit_occ: bool,
+    targets: set[int] | None,
+    start_pc: int | None = None,
     snap_bounds: tuple[int, int] | None = None,
     snap_direction: int = 1,
-    place_after: bool = False,
     origin: str = 'cli_line',
 ) -> dict[str, object]:
     """Resolve one source line anchor to a concrete SM90 PC plus full diagnostic metadata."""
@@ -276,45 +310,86 @@ def _resolve_single_anchor(
                     warnings.append(
                         f'requested line {requested_line} has no SASS instructions; snapped to line {matched_line}'
                     )
-                else:
-                    pass
                 break
-            else:
-                pass
-    else:
-        pass
     if not indices:
-        avail = _available_lines_for_file(rows, file_hint)
-        nearby = [ln for ln in avail if abs(ln - requested_line) <= 10][:8]
+        nearby = nearby_line_hints(rows, file_hint, requested_line)
         hint_str = f'{file_hint}:' if file_hint is not None else ''
         raise ValueError(
             f'No SASS instructions found for {name} {phase} at {hint_str}{requested_line} '
             f'(nearby lines with -lineinfo: {nearby}; verify cubin was compiled with -lineinfo)'
         )
-    runs = _group_runs(indices)
+    runs = _group_runs(indices, rows)
     if occ > len(runs):
         run_pcs = [f'{rows[r[0]].pc:#x}' for r in runs]
         raise ValueError(
             f'Requested occurrence @{occ} for {name} {phase} at line {matched_line}, '
             f'but only {len(runs)} region(s) exist ({run_pcs})'
         )
+    notes: list[str] = []
+    skipped: list[tuple[SourceRow, int]] = []
+    first_pc = rows[runs[occ - 1][0]].pc
+    if start_pc is None:
+        target_idx = runs[occ - 1][0]
+    else:
+        for index, (_, last) in enumerate(runs, 1):
+            at_exit = rows[last].opcode.partition('.')[0] == 'EXIT' or last + 1 == len(rows)
+            target_idx = last if at_exit else last + 1
+            selected = index == occ if explicit_occ else rows[target_idx].pc > start_pc
+            if selected:
+                occ = index
+                if at_exit:
+                    warnings.append('end line ends at kernel EXIT; probe placed immediately before EXIT')
+                break
+        else:
+            raise ValueError(f'{name} end at line {matched_line} has no target after start PC {start_pc:#x}. '
+                             'Check SASS placement or specify @OCC explicitly.')
     if len(runs) > 1:
+        # A gap can contain more than one wait, including inline frames.
+        gaps: dict[int, list[tuple[SourceRow, int]]] = {}
+        for index, ((_, left), (right, _)) in enumerate(zip(runs, runs[1:]), 1):
+            enclosing = _enclosing_loops(rows[left].pc, loops)
+            if enclosing != _enclosing_loops(rows[right].pc, loops):
+                continue
+            gaps[index] = [
+                (row, line) for row in rows[left + 1:right] if sync_family(row.opcode, row.predicate)
+                and _enclosing_loops(row.pc, loops) == enclosing
+                for path, line in row.frames if path == resolved_file
+            ]
+        if explicit_occ:
+            for barrier, line in gaps.get(occ, ()):
+                if line < matched_line:
+                    warnings.append(f'explicit @{occ} keeps a pre-barrier fragment before '
+                                    f'{barrier.pc:#x} {barrier.opcode} (L{line})')
+                    break
+        elif start_pc is not None:
+            skipped = [(row, line) for row, line in gaps.get(occ, ()) if line > matched_line]
+            if skipped:
+                barrier, line = skipped[0]
+                notes.append(f'Kept end before later-line barrier {barrier.pc:#x} {barrier.opcode} (L{line})')
+        else:
+            while occ in gaps:
+                earlier = [(row, line) for row, line in gaps[occ] if line < matched_line]
+                if not earlier:
+                    break
+                left, right = runs[occ - 1][0], runs[occ][0]
+                transfer = any((breaks_copy_sequence(row.opcode) or row.opcode.partition('.')[0] == 'UBRA')
+                               and row.predicate not in DISABLED_PREDICATES for row in rows[left:right])
+                if transfer or targets is None or any(rows[left].pc < pc <= rows[right].pc for pc in targets):
+                    warnings.append(f'ambiguous control flow or side entry between {rows[left].pc:#x} and '
+                                    f'{rows[right].pc:#x}. Kept @{occ}, specify @OCC to select a region.')
+                    break
+                skipped.extend(earlier)
+                occ += 1
+                target_idx = right
+            if skipped:
+                cuts = ', '.join(f'{row.pc:#x} {row.opcode} (L{line})' for row, line in skipped)
+                notes.append(f'Skipped hoisted pre-barrier setup at {first_pc:#x} before {cuts}; '
+                             f'anchored post-barrier at {rows[runs[occ - 1][0]].pc:#x}')
         all_pcs = ', '.join(f'@{i + 1}={rows[r[0]].pc:#x}..{rows[r[1]].pc:#x}' for i, r in enumerate(runs))
         warnings.append(
-            f'line {matched_line} appears in {len(runs)} code regions (using @{occ}; candidates: {all_pcs})'
+            f'line {matched_line} appears in {len(runs)} code regions (using @{occ}; candidates: {all_pcs}). '
+            'Use @OCC to pin a region.'
         )
-    else:
-        pass
-    run_first, run_last = runs[occ - 1]
-    if place_after:
-        if rows[run_last].opcode.split('.')[0] == 'EXIT' or run_last + 1 >= len(rows):
-            target_idx = run_last
-            warnings.append('end line ends at kernel EXIT; probe placed immediately before EXIT')
-        else:
-            target_idx = run_last + 1
-    else:
-        target_idx = run_first
-
     target_row = rows[target_idx]
     prev_row = rows[target_idx - 1] if target_idx > 0 else None
     enc = _enclosing_loops(target_row.pc, loops)
@@ -335,6 +410,10 @@ def _resolve_single_anchor(
             'requested_line': requested_line,
             'matched_line': matched_line,
             'occurrence': occ,
+            'explicit_occ': explicit_occ,
+            'notes': notes,
+            'skipped_barriers': [dict(pc=row.pc, opcode=row.opcode, line=line) for row, line in skipped],
+            **({'barrier_hoisted_from_pc': first_pc} if skipped and start_pc is None else {}),
             'total_occurrences': len(runs),
             'candidate_regions': [
                 {'occurrence': i + 1, 'start_pc': rows[r[0]].pc, 'end_pc': rows[r[1]].pc}
@@ -651,12 +730,10 @@ class RangeAudit(TypedDict):
 def audit_site_ranges(plan: dict[str, object], rows: Sequence[SourceRow]) -> None:
     """Pair sites in declaration order and audit the original SASS in [start_pc, end_pc)."""
     async_families = {'HGMMA', 'QGMMA', 'UTMALDG', 'UTMASTG', 'UTMAREDG', 'UBLKCP', 'UBLKRED', 'LDGSTS'}
-    sync_families = {'BAR', 'BSYNC', 'WARPSYNC', 'SYNCS', 'DEPBAR', 'MEMBAR', 'FENCE',
-                     'UCGABAR_WAIT', 'ACQBULK'}
-    named_starts: defaultdict[str, deque[int]] = defaultdict(deque)
-    push_stack: list[tuple[str, int]] = []
+    named_starts: defaultdict[str, deque[Mapping[str, object]]] = defaultdict(deque)
+    push_stack: list[tuple[str, Mapping[str, object]]] = []
     audits: list[RangeAudit] = []
-    warning_count = 0
+    warning_count = len(cast(Sequence[str], plan.get('warnings', ())))
     for site in cast(Sequence[Mapping[str, object]], plan['sites']):
         resolution = site.get('source_resolution')
         site_warnings = resolution.get('warnings', ()) if isinstance(resolution, Mapping) else ()
@@ -664,22 +741,46 @@ def audit_site_ranges(plan: dict[str, object], rows: Sequence[SourceRow]) -> Non
         name, phase = infer_phase_and_name(site)
         pc = int(cast(int | str, site['original_pc']))
         if phase == 'start':
-            named_starts[name].append(pc)
+            named_starts[name].append(site)
             continue
         elif phase == 'push':
-            push_stack.append((name, pc))
+            push_stack.append((name, site))
             continue
         elif phase == 'end' and named_starts[name]:
-            start_pc = named_starts[name].popleft()
+            start_site = named_starts[name].popleft()
         elif phase == 'pop' and push_stack:
-            name, start_pc = push_stack.pop()
+            name, start_site = push_stack.pop()
         else:
             continue
 
+        start_pc = int(cast(int | str, start_site['original_pc']))
+        requested_start = cast(int, start_site.get('requested_pc', start_pc))
+        requested_end = cast(int, site.get('requested_pc', pc))
+        if requested_start < requested_end and pc <= start_pc:
+            raise ValueError(f'Window shift collapsed or inverted range {name}: '
+                             f'[{requested_start:#x}, {requested_end:#x}) -> [{start_pc:#x}, {pc:#x})')
+        start = start_site.get('source_resolution')
+        warnings: list[str] = []
+        if isinstance(start, Mapping) and isinstance(resolution, Mapping):
+            path = start.get('resolved_file')
+            lo, hi = start.get('matched_line'), resolution.get('matched_line')
+            if path and path == resolution.get('resolved_file') and isinstance(lo, int) and isinstance(hi, int) and lo <= hi:
+                for row in rows:
+                    if not start_pc <= row.pc < pc or not sync_family(row.opcode, row.predicate):
+                        continue
+                    lines = [line for file, line in row.frames if file == path]
+                    if row.frames and not lines:
+                        warnings.append(f'barrier_line_unresolved: {row.pc:#x} {row.opcode} attributed to '
+                                        f'{row.frames[0][0]}, no frame in {path}')
+                    else:
+                        warnings.extend(
+                            f'barrier_line_leak: {row.pc:#x} {row.opcode} at {Path(path).name}:L{line} outside L{lo}–L{hi}'
+                            for line in lines if not lo <= line <= hi
+                        )
         opcodes: Counter[str] = Counter()
         open_copies = committed_copies = copies_crossed_control_flow = False
         for row in rows:
-            if not start_pc <= row.pc < pc or row.predicate in ('@!PT', '@!UPT'):
+            if not start_pc <= row.pc < pc or row.predicate in DISABLED_PREDICATES:
                 continue
             opcodes[row.opcode] += 1
             if row.opcode.partition('.')[0] == 'LDGSTS':
@@ -693,32 +794,25 @@ def audit_site_ranges(plan: dict[str, object], rows: Sequence[SourceRow]) -> Non
                 open_copies = False
             elif row.opcode == 'DEPBAR.LE' and copy_wait_groups(row.operands) == 0:
                 committed_copies = False
-            else:
-                continue
         counts: Counter[str] = Counter()
         has_wait = False
         for opcode, count in opcodes.items():
-            family, _, modifiers = opcode.partition('.')
+            family = opcode.partition('.')[0]
             if family == 'LDGDEPBAR':
                 counts[family] += count
-            elif family in sync_families or (family == 'WARPGROUP' and modifiers.partition('.')[0] == 'DEPBAR'):
+            elif sync_family(opcode):
                 has_wait = True
                 counts[opcode if family == 'WARPGROUP' else family] += count
             elif family == 'MUFU':
                 counts['.'.join(opcode.split('.')[:2])] += count
-            elif family in async_families or family in ('QMMA', 'HMMA'):
+            elif family in async_families or family in ('QMMA', 'HMMA', 'IMMA', 'DMMA', 'LDSM', 'LDG', 'STG', 'LDS', 'STS'):
                 counts[family] += count
-            else:
-                continue
-        warnings: list[str] = []
         if open_copies or committed_copies or copies_crossed_control_flow:
             warnings.append('Static range contains async copies without a proven group drain. '
                             'Timing may capture only issue latency, before the copies complete.')
         elif (async_families - {'LDGSTS'}).intersection(counts) and not has_wait:
             warnings.append('Static range contains async issue instructions with no synchronization or wait. '
                             'Timing may capture only issue latency, before the operations complete.')
-        else:
-            pass
         audits.append(RangeAudit(name=name, start_pc=start_pc, end_pc=pc, non_increasing=pc <= start_pc,
                                  instruction_count=opcodes.total(), opcode_counts=dict(counts), warnings=warnings))
         warning_count += len(warnings)
@@ -741,6 +835,7 @@ def resolve_line_sites_from_listing(
         raise ValueError('Provide at least one --range, --mark, or --sync line specification')
     rows = parse_source_rows(listing, kernel)
     loops = detect_natural_loops(rows, text_bytes)
+    targets = control_targets(rows, text_bytes)
     overrides_by_name: dict[str, PayloadOverride] = {}
     for value in payload_overrides:
         if isinstance(value, str):
@@ -759,9 +854,10 @@ def resolve_line_sites_from_listing(
             file_hint=rspec.file_hint,
             requested_line=rspec.start_line,
             occ=rspec.start_occ,
+            explicit_occ=rspec.start_explicit_occ or rspec.start_occ != 1,
             snap_bounds=(rspec.start_line, rspec.end_line),
             snap_direction=1,
-            place_after=False,
+            targets=targets,
             origin=rspec.origin,
         )
         end_site = _resolve_single_anchor(
@@ -772,9 +868,11 @@ def resolve_line_sites_from_listing(
             file_hint=rspec.file_hint,
             requested_line=rspec.end_line,
             occ=rspec.end_occ,
+            explicit_occ=rspec.end_explicit_occ or rspec.end_occ != 1,
+            start_pc=cast(int, start_site['original_pc']),
             snap_bounds=(rspec.start_line, rspec.end_line),
             snap_direction=-1,
-            place_after=True,
+            targets=targets,
             origin=rspec.origin,
         )
         _apply_payload_binding(
@@ -799,15 +897,11 @@ def resolve_line_sites_from_listing(
                 f'reordered under -O3: end PC ({end_pc:#x}) <= start PC ({start_pc:#x}); '
                 f'check SASS placement or pick @occ'
             )
-        else:
-            pass
         if start_res['enclosing_loops'] != end_res['enclosing_loops']:
             end_warnings.append(
                 f'loop_mismatch: start loops={start_res["enclosing_loops"]} != '
                 f'end loops={end_res["enclosing_loops"]}'
             )
-        else:
-            pass
         sites.append(start_site)
         sites.append(end_site)
     for pspec in points:
@@ -820,9 +914,10 @@ def resolve_line_sites_from_listing(
             file_hint=pspec.file_hint,
             requested_line=pspec.line,
             occ=pspec.occ,
+            explicit_occ=pspec.explicit_occ or pspec.occ != 1,
             snap_bounds=point_snap,
             snap_direction=0,
-            place_after=False,
+            targets=targets,
             origin=pspec.origin,
         )
         if pspec.phase != 'sync':
@@ -831,8 +926,6 @@ def resolve_line_sites_from_listing(
                 payload_expr=pspec.payload_expr,
                 override=overrides_by_name.get(pspec.name),
             )
-        else:
-            pass
         sites.append(psite)
     for idx, site in enumerate(sites, start=1):
         site['site_id'] = idx
@@ -1057,6 +1150,10 @@ def format_line_site_preview(plan: Mapping[str, object]) -> str:
         '=' * 78,
         f'Kernel : {short_kernel}   Sites : {len(sites_obj)}',
     ]
+    if plan.get('resolution_mode') in ('auto_cta', 'auto_skeleton'):
+        detail = 'CTA lifetimes only (INIT + EXIT)' if not sites_obj else 'CTA lifetimes + SASS ranges'
+        lines.append(f"Mode   : {plan['resolution_mode']} — {detail}")
+    lines.extend(f'WARNING : {warning}' for warning in cast(Sequence[str], plan.get('warnings', ())))
     for index, site in enumerate(sites_obj, start=1):
         if not isinstance(site, Mapping):
             continue
@@ -1065,7 +1162,14 @@ def format_line_site_preview(plan: Mapping[str, object]) -> str:
         pc = int(cast(int | str, site['original_pc']))
         res = site.get('source_resolution')
         lines.append('')
-        if isinstance(res, Mapping):
+        auto = site.get('auto_resolution')
+        if isinstance(auto, Mapping):
+            hint = Path(auto['source_hint']).name if auto['source_hint'] else 'no line info'
+            bounds = auto['loop_bounds']
+            loop = f'{bounds[0]:#x}..{bounds[1]:#x}' if bounds else 'outside loop'
+            lines.append(f'[{sid}] {name} {phase}  PC {pc:#06x}  ({loop}, {hint})')
+            lines.append(f'    Before  : {auto["target_sass"]}')
+        elif isinstance(res, Mapping):
             fname = str(res.get('file_name', '<unknown>'))
             req_line = res.get('requested_line')
             mat_line = res.get('matched_line')
@@ -1092,8 +1196,6 @@ def format_line_site_preview(plan: Mapping[str, object]) -> str:
             if prev_pc is not None and isinstance(prev_sass, str):
                 pstack_str = f'  [{" -> ".join(prev_stack)}]' if isinstance(prev_stack, list) and prev_stack else ''
                 lines.append(f'    Prev    : /*{int(prev_pc):04x}*/ {prev_sass}{pstack_str}')
-            else:
-                pass
             tgt_sass = str(res.get('target_sass', ''))
             tgt_stack = res.get('target_call_stack', [])
             tstack_str = f'  [{" -> ".join(tgt_stack)}]' if isinstance(tgt_stack, list) and tgt_stack else ''
@@ -1101,19 +1203,14 @@ def format_line_site_preview(plan: Mapping[str, object]) -> str:
             snippet = res.get('source_snippet')
             if isinstance(snippet, str) and snippet:
                 lines.append(f'    Source  : {mat_line} | {snippet}')
-            else:
-                pass
             payload_res = res.get('payload_resolution')
             if isinstance(payload_res, str) and payload_res:
                 lines.append(f'    Payload : {payload_res}')
-            else:
-                pass
+            lines.extend(f'    NOTE    : {note}' for note in res.get('notes', ()))
             warnings = res.get('warnings', [])
             if isinstance(warnings, list):
                 for warn in warnings:
                     lines.append(f'    WARNING : {warn}')
-            else:
-                pass
         else:
             lines.append(f'[{sid}] {name} {phase}  ->  PC {pc:#06x}')
     audits = cast(Sequence[RangeAudit], plan.get('range_audits', ()))
