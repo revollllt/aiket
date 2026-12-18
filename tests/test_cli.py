@@ -21,6 +21,45 @@ from test_pftrace_and_summary import save_capture
 
 
 class CliTests(unittest.TestCase):
+    def test_trace_site_source_and_target_errors(self) -> None:
+        with self.assertRaises(SystemExit) as conflict:
+            main(['trace', '--source', 'kernel.cu', '--range', 'work=10-20'])
+        self.assertEqual(str(conflict.exception),
+                         'Specify at most one site source: --source FILE (AIKET_* macros), '
+                         '--range/--mark/--sync (e.g. --range NAME=FILE:START-END or --mark NAME=FILE:LINE), '
+                         '--marked M.cubin, or --sites sites.json')
+        with redirect_stdout(StringIO()), self.assertRaises(SystemExit) as missing:
+            main(['trace', '--auto', '--', 'target'])
+        self.assertEqual(str(missing.exception), 'Specify --cubin U.cubin (offline splice) or --kernel NAME '
+                                                 '(exact or substring for runtime auto-splice)')
+
+    def test_trace_capacity_defaults_and_overrides(self) -> None:
+        for flags, default in [(['--auto'], 1024), (['--auto', 'cta'], 128),
+                               (['--range', 'work=10-20'], 128), (['--source', 'kernel.cu'], 128),
+                               (['--mark', 'work=10'], 128), (['--sync', 'anchor=20'], 128)]:
+            for override, expected in [([], default), (['--capacity', '256'], 256)]:
+                with (self.subTest(flags=flags, override=override), patch('aiket.__main__.run_runtime_trace') as trace,
+                      patch('aiket.__main__.collect_and_write_outputs'), redirect_stdout(StringIO())):
+                    main(['trace', '--kernel', 'demo', *flags, *override, '--', 'target'])
+                    self.assertEqual(trace.call_args.kwargs['splice_config']['capacity'], expected)
+
+    def test_invalid_capacity_stops_before_dispatch(self) -> None:
+        with (tempfile.TemporaryDirectory() as directory, patch('aiket.__main__.run_runtime_trace') as trace,
+              patch('aiket.__main__.optimize_standalone') as splice):
+            out = Path(directory) / 'out'
+            for capacity in ('0', '-1'):
+                for command in (
+                    ['trace', '--kernel', 'demo', '--auto', '-o', str(out), '--capacity', capacity, '--', 'target'],
+                    ['trace', '--cubin', 'U.cubin', '-o', str(out), '--capacity', capacity, '--dry-run'],
+                    ['splice', 'U.cubin', 'sites.json', '-o', str(out / 'patched.cubin'), '--capacity', capacity],
+                ):
+                    with (self.subTest(command=command),
+                          self.assertRaisesRegex(SystemExit, '^--capacity must be a positive integer$')):
+                        main(command)
+            self.assertFalse(out.exists())
+            trace.assert_not_called()
+            splice.assert_not_called()
+
     def test_auto_sources_and_budget_are_exclusive(self) -> None:
         for flag in ('--source', '--range', '--mark', '--sync', '--marked', '--sites', '--backend', '--payload'):
             with self.subTest(flag=flag), self.assertRaisesRegex(SystemExit, '--auto cannot be combined'):
@@ -80,6 +119,7 @@ class CliTests(unittest.TestCase):
                 report = json.loads(meta.read_text())
                 self.assertEqual(report['resolution_mode'], 'auto_skeleton')
                 if opcode != 'NOP':
+                    self.assertEqual(report['capacity_per_warp'], 1024)
                     self.assertEqual(report['warnings'], [])
                     self.assertEqual(report['range_audits'][0]['name'], 'body_sfu_0')
                     self.assertEqual([site['auto_resolution']['source_hint'] for site in report['sites']],
@@ -137,6 +177,10 @@ class CliTests(unittest.TestCase):
                 report = json.loads((root / 'patched.json').read_text())
                 plan = json.loads((root / 'sites.json').read_text())
                 self.assertEqual(len(report['sites']), expected)
+                if expected:
+                    self.assertEqual(report['capacity_per_warp'], 1024)
+                else:
+                    self.assertEqual((report['capacity_per_warp'], report['warp_slab_bytes']), (0, 32))
                 for key in ('resolution_mode', 'range_audits', 'warnings'):
                     self.assertEqual(report[key], plan[key])
                 self.assertIn('body_sfu_0' if expected else 'CTA lifetimes only', output.getvalue())
@@ -288,6 +332,16 @@ assert not {'aiket.auto_sites', 'aiket.lines', 'aiket.lineinfo', 'aiket.sites', 
                 main(['trace', '--kernel', 'demo', *flags, '--', 'target'])
                 trace.assert_called_once()
                 collect.assert_called_once_with(Path('aiket_trace_out'), emit_pftrace=enabled)
+
+    def test_capture_output_aliases(self) -> None:
+        for alias in ('--out', '-o'):
+            with (self.subTest(alias=alias), patch('aiket.__main__.run_standalone_profile') as profile,
+                  patch('aiket.__main__.run_runtime_trace') as trace, patch('aiket.__main__.collect_and_write_outputs'),
+                  redirect_stdout(StringIO())):
+                main(['profile', '--cubin', 'kernel.cubin', '--meta', 'patched.json', alias, 'out', '--', 'target'])
+                main(['trace', '--kernel', 'demo', alias, 'out', '--', 'target'])
+                self.assertEqual(profile.call_args.kwargs['out_dir'], Path('out'))
+                self.assertEqual(trace.call_args.kwargs['out_dir'], Path('out'))
 
     def test_root_version(self) -> None:
         for flag, installed in (('--version', True), ('-V', False)):

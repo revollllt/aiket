@@ -52,33 +52,36 @@ In Standalone mode ([aiket/decode.py](../../aiket/decode.py#L214-L234)), each ev
 
 Dozens of warps can execute on the same SM, and each warp contributes `(sm_clock, global_ns)` anchors at `INIT`, `SYNC`, and `EXIT`—together forming a dense trajectory spanning the kernel's lifetime.
 
-In [aiket/calibration.py](../../aiket/calibration.py#L61-L193), `AnchorCalibrator` builds the calibration model in four steps:
+In [aiket/calibration.py](../../aiket/calibration.py#L59-L232), `AnchorCalibrator` builds the calibration model in four steps.
 
-### Step 1: Sort, Guard Inter-Warp Skew, and Unwrap 32-bit Anchors (`L93-L112`)
+### Step 1: Sort, Guard Inter-Warp Skew, and Unwrap 32-bit Anchors (`L133-L152`)
 Sort all anchors for the SM by `(global_ns, sm_clock)`, discarding duplicates where `delta_gt <= 0` as well as skewed inter-warp anchors where `delta_gt < HALF32 * MIN_NS_PER_CYCLE` and `s32_delta(prev_sm, anchor.sm_clock) <= 0` (preventing tiny cross-warp clock skew from triggering a false `2^32` wraparound). Accumulate surviving consecutive anchors using `u32_delta(prev_sm, anchor.sm_clock)` into a strictly increasing absolute cycle axis `unwrapped = [(sm_abs, gt_ns), ...]` (consecutive anchors must remain `< 2^32` cycles apart). In parallel, use `setdefault` to record each raw 32-bit value's **first-seen** unwrapped cycle in `first_clock` and sort `raw_clocks` for binary search.
 
-### Step 2: Construct Piecewise Slopes, Coalesce Spans, and Cap Single-Tick Slopes (`L114-L152`)
+### Step 2: Construct Piecewise Slopes, Coalesce Spans, and Cap Single-Tick Slopes (`L154-L193`)
 Each adjacent pair of unwrapped anchors `(sm0, gt0)` and `(sm1, gt1)` forms a `CalibratedSegment`:
 
 $$\text{rate} = \frac{\text{gt}_1 - \text{gt}_0}{\text{sm}_1 - \text{sm}_0} \quad (\text{ns / cycle})$$
 
-To keep closely spaced entry/exit warp headers or dense `32 ns` ticks from biasing the SM frequency estimate, AIKET applies three safeguards:
-- **Physical plausibility guard**: `valid_rate(rate): 0.1 <= rate <= 5.0` (**200 MHz – 10 GHz**); valid adjacent slopes enter `measured_rates`, while out-of-range or zero-delta segments fall back to `fallback_ns_per_cycle`.
-- **Span coalescing and cycle-weighted median (`MIN_RATE_SPAN_NS = 1000`)**: Long gaps (`delta_gt >= 1000 ns`) are measured directly so nearby entry/exit headers cannot bias them; shorter adjacent gaps are accumulated forward until the span reaches `min_span_ns = min(1000, total_gt_span)` (coalescing sub-`1000 ns` kernels into a single full-SM span). `AnchorCalibrator` then computes `measured_ns_per_cycle` via **`cycle_weighted_median()`** over the valid `rate_spans`.
-- **Downward-only cap on single-tick segments (`GLOBALTIMER_TICK_NS = 32`)**: If a segment spans exactly one `32 ns` hardware tick and its slope exceeds `measured_ns_per_cycle`, its slope is lowered to `measured_ns_per_cycle` (never raised, and multi-tick valid segments are left untouched—preventing both single-tick inflation and flat-interval collapse on valid short segments).
+AIKET accepts rates from 0.1 to 5.0 ns/cycle. It measures gaps of at least 1000 ns directly and combines shorter gaps until they span `min(1000, total_gt_span)` ns. The cycle-weighted median of valid spans gives the SM's body rate, `measured_ns_per_cycle`. Gaps large enough to hide a full `CLOCKLO` wrap are excluded and use a fallback rate.
 
-`StandaloneScan.__init__()` ([decode.py:140-153](../../aiket/decode.py#L140-L153)) implements a **three-tier slope fallback**:
+Adjacent warp headers can straddle a 32 ns `GLOBALTIMER` tick only a few cycles apart. [`clamp_quantized_runs`](../../aiket/calibration.py#L80-L114) groups consecutive one-tick segments with positive cycle counts and raw rates of at least 0.1 ns/cycle, including segments at the body rate.
+
+Every contiguous subwindow must satisfy `(ticks - 1) × 32 ≤ total_cycles × min(5, 1.5 × body_rate)`. A running prefix minimum checks all subwindows in linear time using exact fractions. If all pass, only slopes above the body rate are lowered to it. A single violation preserves the entire block's original slopes and fallback flags.
+
+For example, at 0.5 ns/cycle, two ticks over 62 cycles qualify. Two ticks over four cycles require at least 8 ns/cycle, so two invalid two-cycle gaps retain their fallback flags. `clock_summary.quantized_calibration_segments` counts clamped segments for information only. Actual fallback segments contribute to `fidelity.fallback_calibration_segments` and trigger `caution` on an otherwise complete trace.
+
+`StandaloneScan.__init__()` ([decode.py:147-158](../../aiket/decode.py#L147-L158)) implements a **three-tier slope fallback**:
 1. Prefer each SM's own measured `measured_ns_per_cycle` and piecewise segment slopes.
-2. Compute the launch-wide `fallback` as the median across SMs with a valid `measured_ns_per_cycle`: when `fallback != nominal`, calibrators whose segments are all valid (including single-anchor SMs with zero segments) update `cal.fallback_rate = fallback` in place, while SMs with degenerate segments are rebuilt with `fallback_ns_per_cycle=fallback`.
+2. Compute the launch-wide `fallback` as the median across SMs with a valid `measured_ns_per_cycle`. When it differs from the nominal rate, update `cal.fallback_rate` in place for SMs with no remaining fallback segments and rebuild only those still using fallback slopes.
 3. Only if the entire launch has no valid measured segment does it fall back to the caller-supplied `sm_clock_mhz` (defaulting to `DEFAULT_SM_CLOCK_MHZ = 1800.0`).
 
 > Note: [aiket/clock_sync.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/clock_sync.py) (which calls `calibration.py:calibrate_decoded_results()`) is a separate entry point for offline calibration of decoded official IKET JSON traces: it prefers building a per-warp (`locIdx`) `AnchorCalibrator` and falls back to the same-SM calibrator when per-warp anchors are unavailable.
 
-### Step 3: Unwrap an Arbitrary 32-bit Sample (`unwrap_sample`, `L159-L169`)
+### Step 3: Unwrap an Arbitrary 32-bit Sample (`unwrap_sample`, `L206-L216`)
 - If the caller supplies `hint_unwrapped_sm`, return `hint + s32_delta(hint & MASK32, raw)` directly.
 - Otherwise, run `bisect_left` over the sorted circular `raw_clocks`, inspect only the two circularly adjacent anchor values, and choose the anchor minimizing **`abs(s32_delta(c, raw))`** (breaking ties toward the earlier `c`). Note that if the total capture spans more than one full 32-bit revolution and no `hint_unwrapped_sm` is passed, `first_clock` retains only the first occurrence, so a repeated raw clock maps to the earlier revolution.
 
-### Step 4: Piecewise-Linear Interpolation, Monotonic Clamping, and Extrapolation (`unwrapped_to_ns`, `L171-L185`)
+### Step 4: Piecewise-Linear Interpolation, Monotonic Clamping, and Extrapolation (`unwrapped_to_ns`, `L218-L232`)
 - If `unwrapped_sm` lies inside `[first.sm_start, last.sm_end)`, locate its enclosing `segment` in $O(\log M)$ via `bisect_right(self.segment_ends, unwrapped_sm)` and clamp the linear interpolation at `segment.gt_end` (preventing a fallback slope on an invalid anchor pair from overshooting `gt_end` and breaking monotonicity):
   $$\text{ns} = \min\!\Bigl(\text{gt}_{\text{end}},\; \text{gt}_{\text{start}} + \operatorname{round}\!\bigl((\text{sm} - \text{sm}_{\text{start}}) \cdot \text{rate}\bigr)\Bigr)$$
 - Before the first anchor, extrapolate using `first`'s slope anchored at `first.gt_start`; at or after `last.sm_end`, extrapolate using `last`'s slope anchored at **`last.gt_end`**.

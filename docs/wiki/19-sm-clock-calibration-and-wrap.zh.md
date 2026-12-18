@@ -64,8 +64,8 @@ $$\text{rate} = \frac{\text{gt}_1 - \text{gt}_0}{\text{sm}_1 - \text{sm}_0} \qua
 
 为了防止入口/出口紧挨着的 warp 锚点或密集 `32 ns` 刻度因 `SR_GLOBALTIMER` 硬件量化步长扭曲频率估计，AIKET 实施三层机制：
 - **物理边界过滤**：`valid_rate(rate): 0.1 <= rate <= 5.0`（对应 **200 MHz ~ 10 GHz** SM 频率）；合法相邻斜率记入 `measured_rates`，越界或零差分的退化段回退使用 `fallback_ns_per_cycle`；
-- **长跨度合并与周期加权中位数（`MIN_RATE_SPAN_NS = 1000`）**：对于 `delta_gt >= 1000 ns` 的长段直接独立采样（避免邻近入口/出口头锚点污染主体段）；较短的相邻段则向后累加合并，直到跨度达到 `min_span_ns = min(1000, total_gt_span)`（总跨度不足 `1000 ns` 的短内核合并为整条 SM 全跨度）。所有合法合并跨度 `rate_spans` 用 **`cycle_weighted_median()`**（按 SM 周期数加权的中位数）算出 `measured_ns_per_cycle`；
-- **单刻度量化段单向下调（`GLOBALTIMER_TICK_NS = 32`）**：若某段恰好只跨 1 个 `32 ns` 硬件刻度且其原始斜率高于 `measured_ns_per_cycle`，仅将其斜率**向下**替换为 `measured_ns_per_cycle`（绝不向上拉陡，也不改动多刻度有效段，从而既消除单刻度夸大、又不导致有效短区间塌缩为 `0 ns`）。
+- **长跨度合并与周期加权中位数（`MIN_RATE_SPAN_NS = 1000`）**：对于 `delta_gt >= 1000 ns` 的长段直接独立采样（避免邻近入口/出口头锚点污染主体段）；较短的相邻段则向后累加合并，直到跨度达到 `min_span_ns = min(1000, total_gt_span)`（总跨度不足 `1000 ns` 的短内核合并为整条 SM 全跨度）。所有合法合并跨度 `rate_spans` 用 **`cycle_weighted_median_exact()`**（精确 `Fraction` 按 SM 周期数加权的中位数）算出 `measured_ns_per_cycle`；
+- **单刻度量化段一致性限幅（`GLOBALTIMER_TICK_NS = 32`）**：对连续单刻度段块（`delta_gt == 32 ns`、`cycles > 0` 且不快于物理上限 `0.1 ns/cycle`），使用精确 `Fraction` 前缀势能在 $O(n)$ 内校验块内全部连续子窗口均符合 `min(5.0, 1.5 * body_rate)` 与单刻度量化不确定性。校验通过时，仅将斜率慢于 `body_rate` 的段向下替换为 `measured_ns_per_cycle` 并记为 `quantized=True`（清除 `fallback` 标记，计入 `clock_summary.quantized_calibration_segments`）；校验不通过（如连续异常 32 ns 段）或多刻度异常段保留 `fallback=True` 并触发 `fidelity: caution`。
 
 在 `StandaloneScan.__init__()`（[decode.py:140-153](../../aiket/decode.py#L140-L153)）里，实现了**三级斜率回退**：
 1. 优先用本 SM 自己测得的 `measured_ns_per_cycle` 与分段斜率；

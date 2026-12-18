@@ -999,12 +999,16 @@ the per-warp timeline in [Perfetto UI](https://ui.perfetto.dev).
 
 ### Choosing `--capacity` and `--overflow-mode`
 
+`aiket trace --auto skeleton` (also spelled `--auto`) defaults to 1024 records
+per warp. Other `trace` modes default to 128, and `aiket splice` defaults to 64.
+With no interior sites, `--auto cta` stores only the 32-byte warp header.
+
 - **`--overflow-mode stop` (default)** retains records that start below the
   logical capacity. The SASS writer clamps its cursor at a per-warp overflow
   sink. Later writes reuse that sink. A sync starting in the final slot can
   finish in the first padding slot. SASS reserves one extra slot without
-  syncs and three with syncs. Set `--capacity` (default `128` in `trace`, `64`
-  in `splice`) ≥ the maximum number of events a single warp will emit:
+  syncs and three with syncs. Set `--capacity` to at least the maximum number
+  of records a single warp will emit, counting all ranges together.
   `2 × (range iterations) + (mark/point count) + 2 × (sync anchor count)`.
 - **`--overflow-mode ring`:** Fixed-size circular buffer per warp (uses 1 extra
   UR and 1 extra UP, zero extra GPRs). Required for long or unbounded loops

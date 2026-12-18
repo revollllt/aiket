@@ -6,6 +6,7 @@ from contextlib import redirect_stdout
 from errno import EAGAIN
 import gzip
 from io import BytesIO, RawIOBase, StringIO
+from itertools import accumulate
 import json
 from mmap import mmap
 from pathlib import Path
@@ -372,14 +373,111 @@ assert.match(ui.cycleInfo.textContent, /26-bit/);
         body_rate = body_ns / body_cycles
         cal = scan.calibrators[0]
         self.assertEqual(cal.measured_ns_per_cycle, body_rate)
-        self.assertEqual(cal.fallback_segments, 2)
+        self.assertEqual(cal.fallback_segments, 0)
+        self.assertEqual(cal.quantized_segments, 2)
         self.assertEqual(scan.mhz, round(1000 / body_rate, 3))
         self.assertEqual(cal.to_global_ns(entry_clock + 4), entry_ns + round(4 * body_rate))
         self.assertEqual(cal.to_global_ns(entry_clock + 8), entry_ns + 32)
         self.assertEqual(cal.to_global_ns(first_exit_clock + 4), first_exit_ns + round(4 * body_rate))
         self.assertEqual(cal.to_global_ns(first_exit_clock + 8), first_exit_ns + 32)
         self.assertIsNone(scan.calibrators[1].measured_ns_per_cycle)
+        self.assertEqual(scan.calibrators[1].fallback_segments, 1)
         self.assertEqual(scan.calibrators[1].segments[0].ns_per_cycle, body_rate)
+
+    def test_consecutive_tick_quantization_requires_consistent_elapsed_time(self) -> None:
+        report = dict(kernel='clock', backend='standalone_sm_clock', capacity_per_warp=0, sites=[],
+                      warp_header_bytes=32, warp_record_bytes=8, warp_slab_bytes=32)
+        for entries, fallbacks, quantized, status in (
+            ([(100, 1024), (102, 1056), (104, 1088)], 2, 0, 'caution'),  # 8 ns/cycle minimum.
+            ([(100, 1024), (104, 1088)], 1, 0, 'caution'),  # Same endpoints, no intermediate anchor.
+            ([(100, 1024), (102, 1056), (132, 1088)], 1, 0, 'caution'),  # Twice the body rate.
+            ([(100, 1024), (104, 1056), (162, 1088)], 0, 2, 'ok'),
+        ):
+            with self.subTest(entries=entries):
+                exit_clock = entries[-1][0] + 6400
+                raw = b''.join(struct.pack('<QIIQII', ns, clock, 0, 4288, exit_clock, 0) for clock, ns in entries)
+                scan = StandaloneScan(raw, report, (len(entries), 1, 1), (32, 1, 1))
+                cal = scan.calibrators[0]
+                self.assertEqual(cal.measured_ns_per_cycle, 0.5)
+                self.assertEqual((cal.fallback_segments, cal.quantized_segments), (fallbacks, quantized))
+                summary = collect_trace(scan)
+                self.assertEqual(summary['clock_summary']['quantized_calibration_segments'], quantized)
+                self.assertEqual(summary['fidelity']['status'], status)
+
+    def test_tick_subwindows_and_exact_rate_limit(self) -> None:
+        report = dict(kernel='clock', backend='standalone_sm_clock', capacity_per_warp=0, sites=[],
+                      warp_header_bytes=32, warp_record_bytes=8, warp_slab_bytes=32)
+        for gaps, body_cycles, fallbacks, quantized, status in (
+            ([63, 2, 2, 63], 4096, 2, 0, 'caution'),
+            ([2, 64, 2], 4096, 2, 0, 'caution'),
+            ([32, 5, 32], 3312, 0, 3, 'ok'),  # Exactly 1.5 times the body rate.
+            ([32, 4, 32], 3312, 1, 0, 'caution'),
+        ):
+            with self.subTest(gaps=gaps):
+                clocks = list(accumulate(gaps, initial=100))
+                exit_ns = 1024 + 32 * len(gaps) + 2048
+                raw = b''.join(struct.pack('<QIIQII', 1024 + 32 * tick, clock, 0, exit_ns, clocks[-1] + body_cycles, 0)
+                               for tick, clock in enumerate(clocks))
+                scan = StandaloneScan(raw, report, (len(clocks), 1, 1), (32, 1, 1))
+                cal = scan.calibrators[0]
+                self.assertEqual(cal.measured_ns_per_cycle, 2048 / body_cycles)
+                self.assertEqual((cal.fallback_segments, cal.quantized_segments), (fallbacks, quantized))
+                self.assertEqual(collect_trace(scan)['fidelity']['status'], status)
+
+    def test_weighted_median_midpoint_equals_single_tick_rate(self) -> None:
+        # Equal weights give (1024/1760 + 1792/1760) / 2 = 32/40.
+        cal = AnchorCalibrator([ClockAnchor(0, 1024), ClockAnchor(1760, 2048),
+                                ClockAnchor(1800, 2080), ClockAnchor(3560, 3872)])
+        self.assertEqual(cal.measured_ns_per_cycle, 4 / 5)
+        self.assertEqual((cal.quantized_segments, cal.fallback_segments), (0, 0))
+
+    def test_quantized_run_crosses_clocklo_wrap(self) -> None:
+        report = dict(kernel='clock', backend='standalone_sm_clock', capacity_per_warp=0, sites=[],
+                      warp_header_bytes=32, warp_record_bytes=8, warp_slab_bytes=32)
+        raw = b''.join(struct.pack('<QIIQII', ns, clock, 0, 4288, 6458, 0)
+                       for clock, ns in [(0xfffffffc, 1024), (0, 1056), (58, 1088)])
+        scan = StandaloneScan(raw, report, (3, 1, 1), (32, 1, 1))
+        cal = scan.calibrators[0]
+        self.assertEqual((cal.quantized_segments, cal.fallback_segments), (2, 0))
+        self.assertEqual(collect_trace(scan)['fidelity']['status'], 'ok')
+        timestamps = [cal.to_global_ns(clock & 0xffffffff) for clock in range(-4, 59)]
+        self.assertEqual((timestamps[0], timestamps[4], timestamps[-1]), (1024, 1056, 1088))
+        self.assertEqual(timestamps, sorted(timestamps))
+
+    def test_single_tick_equal_rate_and_clocklo_wrap(self) -> None:
+        equal = AnchorCalibrator([ClockAnchor(100, 1024), ClockAnchor(149, 1056), ClockAnchor(1717, 2080)])
+        self.assertEqual(equal.measured_ns_per_cycle, 32 / 49)
+        self.assertEqual((equal.quantized_segments, equal.fallback_segments), (0, 0))
+        wrapped = AnchorCalibrator([ClockAnchor(0xffffffff, 1024), ClockAnchor(0, 1056), ClockAnchor(6400, 4256)])
+        self.assertEqual((wrapped.quantized_segments, wrapped.fallback_segments), (1, 0))
+        self.assertEqual(wrapped.segments[0].sm_end, 1 << 32)
+        self.assertEqual(wrapped.segments[0].ns_per_cycle, 0.5)
+
+    def test_single_tick_invalid_rates_on_a_calibrated_sm(self) -> None:
+        report = dict(kernel='clock', backend='standalone_sm_clock', capacity_per_warp=0, sites=[],
+                      warp_header_bytes=32, warp_record_bytes=8, warp_slab_bytes=32)
+        for gap_cycles, status in ((2, 'ok'), (400, 'caution')):
+            with self.subTest(gap_cycles=gap_cycles):
+                # SM 0 runs at 1400 MHz. SM 1 at 1800 MHz keeps the fallback below SM 0's rate.
+                second_clock = 100 + gap_cycles
+                raw = (struct.pack('<QIIQII', 1024, 100, 0, 4256, second_clock + 4480, 0)
+                       + struct.pack('<QIIQII', 1056, second_clock, 0, 4256, second_clock + 4480, 0)
+                       + struct.pack('<QIIQII', 1024, 92, 1, 4256, 5860, 0)
+                       + struct.pack('<QIIQII', 1056, 100, 1, 4256, 5860, 0))
+                scan = StandaloneScan(raw, report, (4, 1, 1), (32, 1, 1))
+                cal = scan.calibrators[0]
+                self.assertEqual(cal.measured_ns_per_cycle, 1000 / 1400)
+                self.assertLess(cal.fallback_rate, 1000 / 1400)
+                summary = collect_trace(scan)
+                self.assertEqual(summary['clock_summary']['quantized_calibration_segments'], 1 + cal.quantized_segments)
+                fidelity = summary['fidelity']
+                self.assertEqual(fidelity['status'], status)
+                if gap_cycles == 2:
+                    self.assertEqual((cal.fallback_segments, cal.quantized_segments), (0, 1))
+                    self.assertEqual(cal.segments[0].ns_per_cycle, cal.measured_ns_per_cycle)
+                else:
+                    self.assertEqual((cal.fallback_segments, cal.quantized_segments), (1, 0))
+                    self.assertEqual(fidelity['issues'], ['1 calibration segments used fallback rates'])
 
     def test_skewed_clock_does_not_advance_the_wrap_epoch(self) -> None:
         cal = AnchorCalibrator([ClockAnchor(1000, 1024), ClockAnchor(990, 1056),

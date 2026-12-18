@@ -11,9 +11,10 @@ wrap-around and SM boost / DVFS drift).
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from fractions import Fraction
+from itertools import groupby
 
 MASK32 = 0xFFFFFFFF
 HALF32 = 1 << 31
@@ -40,6 +41,7 @@ class CalibratedSegment:
     gt_end: int
     ns_per_cycle: float
     fallback: bool = False
+    quantized: bool = False
 
 
 def u32_delta(start: int, end: int) -> int:
@@ -54,20 +56,62 @@ def valid_rate(rate: float) -> bool:
     return MIN_NS_PER_CYCLE <= rate <= MAX_NS_PER_CYCLE
 
 
-def cycle_weighted_median(segments: Sequence[CalibratedSegment]) -> float | None:
+def cycle_weighted_median_exact(segments: Sequence[CalibratedSegment]) -> Fraction | None:
     """Take the median measured rate, counting each cycle once."""
-    ordered = sorted(segments, key=lambda segment: segment.ns_per_cycle)
-    total_cycles = sum(segment.sm_end - segment.sm_start for segment in ordered)
+    weighted_rates: list[tuple[Fraction, int]] = []
+    total_cycles = 0
+    for segment in segments:
+        cycles = segment.sm_end - segment.sm_start
+        weighted_rates.append((Fraction(segment.gt_end - segment.gt_start, cycles), cycles))
+        total_cycles += cycles
+    weighted_rates.sort()
     cumulative_cycles = 0
-    for index, segment in enumerate(ordered):
-        cumulative_cycles += segment.sm_end - segment.sm_start
+    for index, (rate, cycles) in enumerate(weighted_rates):
+        cumulative_cycles += cycles
         if 2 * cumulative_cycles > total_cycles:
-            return segment.ns_per_cycle
+            return rate
         elif 2 * cumulative_cycles == total_cycles:
-            return (segment.ns_per_cycle + ordered[index + 1].ns_per_cycle) / 2
+            return (rate + weighted_rates[index + 1][0]) / 2
         else:
             continue
     return None
+
+
+def clamp_quantized_runs(segments: list[CalibratedSegment], body_rate: Fraction) -> list[CalibratedSegment]:
+    min_rate = Fraction(1, 10)
+    max_rate = min(Fraction(5, 1), Fraction(3, 2) * body_rate)
+    body_slope = float(body_rate)
+
+    def _single_tick(segment: CalibratedSegment) -> bool:
+        cycles = segment.sm_end - segment.sm_start
+        return (segment.gt_end - segment.gt_start == GLOBALTIMER_TICK_NS
+                and cycles > 0 and Fraction(GLOBALTIMER_TICK_NS, cycles) >= min_rate)
+
+    calibrated: list[CalibratedSegment] = []
+    for single_tick, group in groupby(segments, _single_tick):
+        if not single_tick:
+            calibrated.extend(group)
+            continue
+        run = list(group)
+        # The minimum prefix gives the largest excess time of any window ending here.
+        phi = min_phi = Fraction(0)
+        consistent = True
+        for segment in run:
+            phi += GLOBALTIMER_TICK_NS - max_rate * (segment.sm_end - segment.sm_start)
+            if phi - min_phi > GLOBALTIMER_TICK_NS:
+                consistent = False
+                break
+            else:
+                min_phi = min(min_phi, phi)
+        if consistent:
+            calibrated.extend(
+                replace(segment, ns_per_cycle=body_slope, fallback=False, quantized=True)
+                if body_rate < Fraction(GLOBALTIMER_TICK_NS, segment.sm_end - segment.sm_start) else segment
+                for segment in run
+            )
+        else:
+            calibrated.extend(run)
+    return calibrated
 
 
 class AnchorCalibrator:
@@ -141,18 +185,12 @@ class AnchorCalibrator:
                 rate_spans.append(CalibratedSegment(span_sm, sm1, span_gt, gt1, span_rate))
             else:
                 continue
-        self.measured_ns_per_cycle = cycle_weighted_median(rate_spans)
+        body_rate_exact = cycle_weighted_median_exact(rate_spans)
+        self.measured_ns_per_cycle: float | None = None if body_rate_exact is None else float(body_rate_exact)
         self.segment_ends = [segment.sm_end for segment in segments]
-        # A single timer tick can exaggerate the time between warp headers.
-        # Only lower its slope: a steeper replacement would reach the end early.
-        body_rate = self.measured_ns_per_cycle
-        self.segments = [
-            replace(segment, ns_per_cycle=body_rate, fallback=True)
-            if body_rate is not None and segment.gt_end - segment.gt_start == GLOBALTIMER_TICK_NS
-            and body_rate < segment.ns_per_cycle else segment
-            for segment in segments
-        ]
+        self.segments = segments if body_rate_exact is None else clamp_quantized_runs(segments, body_rate_exact)
         self.fallback_segments = sum(segment.fallback for segment in self.segments)
+        self.quantized_segments = sum(segment.quantized for segment in self.segments)
 
     @property
     def effective_ns_per_cycle(self) -> float:

@@ -30,7 +30,9 @@ from .lines import (
 )
 from .match import match_cubin_files
 from .pftrace import TrackWriter, packet_stream, write_aligned_captures
-from .profile import SpliceConfig, execute_runtime_splice, run_runtime_trace, run_standalone_profile
+from .profile import (
+    SpliceConfig, default_trace_capacity, execute_runtime_splice, run_runtime_trace, run_standalone_profile,
+)
 from .report import export_report, read_selection
 from .show import format_merged_summary, format_pipeline_ascii, format_trace_summary, load_decoded_or_raw
 from .sites import MAX_STANDALONE_SITES
@@ -242,7 +244,8 @@ def main(argv: list[str] | None = None) -> None:
     p_prof = sub.add_parser('profile', help='Launch a CUDA command with zero-trampoline CUPTI cubin swap')
     p_prof.add_argument('--cubin', type=Path, required=True, help='Patched standalone cubin')
     p_prof.add_argument('--meta', type=Path, required=True, help='Metadata JSON from aiket splice')
-    p_prof.add_argument('--out-dir', type=Path, default=Path('aiket_profile_out'), help='Output directory')
+    p_prof.add_argument('--out-dir', '--out', '-o', dest='out_dir', type=Path,
+                        default=Path('aiket_profile_out'), help='Output directory')
     p_prof.add_argument('target_cmd', nargs=argparse.REMAINDER, help='Command to run after --')
 
     p_trace = sub.add_parser(
@@ -275,7 +278,8 @@ def main(argv: list[str] | None = None) -> None:
     p_trace.add_argument('--marked', type=Path, default=None, help='Optional marked cubin M for AIKET sentinel matching')
     p_trace.add_argument('--allow-review', action='store_true', help='Splice even if marked sites need review')
     p_trace.add_argument('--sites', type=Path, default=None, help='Existing sites.json plan')
-    p_trace.add_argument('--capacity', type=int, default=128, help='Records per warp (default: 128)')
+    p_trace.add_argument('--capacity', type=int, default=None,
+                         help='Records per warp (default: 1024 for --auto skeleton, 128 otherwise)')
     p_trace.add_argument('--overflow-mode', choices=('stop', 'ring'), default='stop',
                          help='Slab overflow policy: stop (linear) or ring (circular tail buffer)')
     p_trace.add_argument('--extra-registers', type=int, default=0, help='Optional static GPR increase')
@@ -287,7 +291,8 @@ def main(argv: list[str] | None = None) -> None:
     )
     p_trace.add_argument('--cache-dir', type=Path, default=None,
                          help='Optional cache directory for libaiket_inject.so and runtime auto-spliced cubins')
-    p_trace.add_argument('--out-dir', type=Path, default=Path('aiket_trace_out'), help='Output directory')
+    p_trace.add_argument('--out-dir', '--out', '-o', dest='out_dir', type=Path,
+                         default=Path('aiket_trace_out'), help='Output directory')
     p_trace.add_argument('--dry-run', action='store_true',
                          help='Resolve sites, print Source<->SASS preview, verify splice, and exit without running GPU')
     for command in (p_trace, p_prof):
@@ -400,6 +405,8 @@ def main(argv: list[str] | None = None) -> None:
                                                    options.command == 'show' and options.visit is not None):
         parser.error('--cta and --visit on show/report require --async-plan')
     elif options.command == 'splice':
+        if options.capacity < 1:
+            raise SystemExit('--capacity must be a positive integer')
         report = optimize_standalone(
             options.original,
             options.sites,
@@ -478,6 +485,9 @@ def main(argv: list[str] | None = None) -> None:
             options.out_meta,
         )
     elif options.command == 'trace':
+        options.capacity = default_trace_capacity(options.auto) if options.capacity is None else options.capacity
+        if options.capacity < 1:
+            raise SystemExit('--capacity must be a positive integer')
         has_line_specs = bool(options.ranges or options.marks or options.syncs)
         has_sources = bool(options.sources)
         explicit_modes = (
@@ -494,7 +504,9 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(f'--max-auto-ranges must be in 1..{MAX_STANDALONE_SITES // 2}')
         if explicit_modes > 1:
             raise SystemExit(
-                'Specify at most one site source: --source FILE, (--range/--mark/--sync), --marked M.cubin, or --sites sites.json'
+                'Specify at most one site source: --source FILE (AIKET_* macros), '
+                '--range/--mark/--sync (e.g. --range NAME=FILE:START-END or --mark NAME=FILE:LINE), '
+                '--marked M.cubin, or --sites sites.json'
             )
         if options.backend == 'source':
             from .source import build_source_trace
@@ -536,7 +548,8 @@ def main(argv: list[str] | None = None) -> None:
             elif options.marked is not None:
                 raise SystemExit('--marked M.cubin requires --cubin U.cubin')
             elif not options.kernel:
-                raise SystemExit('Specify --kernel NAME (exact or substring) when omitting --cubin for runtime auto-splice')
+                raise SystemExit('Specify --cubin U.cubin (offline splice) or --kernel NAME '
+                                 '(exact or substring for runtime auto-splice)')
             cmd = list(options.target_cmd)
             if cmd and cmd[0] == '--':
                 cmd = cmd[1:]

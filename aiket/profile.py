@@ -200,6 +200,10 @@ def run_standalone_profile(
         )
 
 
+def default_trace_capacity(auto_mode: str | None) -> int:
+    return 1024 if auto_mode == 'skeleton' else 128
+
+
 def execute_runtime_splice(
     cubin: Path,
     kernel: str,
@@ -215,7 +219,7 @@ def execute_runtime_splice(
     syncs = [parse_point_spec(spec, 'sync') for spec in cfg.get('syncs', [])]
     payloads = cfg.get('payloads', [])
     sites_file = cfg.get('sites')
-    capacity = int(cfg.get('capacity', 128))
+    capacity = int(cfg.get('capacity', default_trace_capacity(cfg.get('auto_mode'))))
     overflow_mode = str(cfg.get('overflow_mode', 'stop'))
     extra_registers = int(cfg.get('extra_registers', 0))
     native_effects_raw = cfg.get('native_effects')
@@ -309,6 +313,7 @@ def run_runtime_trace(
     config_path = out_dir / 'splice_config.json'
     # Invalidate cached plans after changes to control flow, placement or range audits.
     config = {**splice_config, 'input_digests': input_digests, 'site_resolution_version': 4}
+    config.setdefault('capacity', default_trace_capacity(splice_config.get('auto_mode')))
     config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
     patched_meta = out_dir / 'patched.json'
     patched_cubin = out_dir / 'patched.cubin'

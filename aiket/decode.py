@@ -152,7 +152,7 @@ class StandaloneScan:
         self.mhz = round(1000.0 / fallback, 3)
         if fallback != nominal:
             for sm, cal in self.calibrators.items():
-                if len(cal.measured_rates) == len(cal.segments):
+                if cal.fallback_segments == 0:
                     cal.fallback_rate = fallback
                 else:
                     self.calibrators[sm] = AnchorCalibrator(anchors[sm], fallback_ns_per_cycle=fallback)
@@ -478,12 +478,14 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
     result['launch_tail'] = summarize_launch_tail(warp_lifetimes, scan.num_warps, missing_headers,
                                                   cluster, scan.grid, reasons, min(5, top_k), windows=work.windows)
     result['visit_dynamics'] = summarize_visit_dynamics(visits)
-    result['clock_summary'] = summarize_clock_coverage(
+    clock_summary = summarize_clock_coverage(
         scan.mhz, {sm: 1000 / rate for sm, cal in scan.calibrators.items()
                    if (rate := cal.measured_ns_per_cycle) is not None},
         {sm: cal.anchors for sm, cal in scan.calibrators.items()}, scan.sync_count,
         (MIN_NS_PER_CYCLE, MAX_NS_PER_CYCLE),
     )
+    clock_summary['quantized_calibration_segments'] = sum(cal.quantized_segments for cal in scan.calibrators.values())
+    result['clock_summary'] = clock_summary
     if detailed:
         result.update(ranges=range_rows, warp_lifetimes=lifetime_rows)
         if include_events:

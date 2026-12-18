@@ -20,10 +20,11 @@ Start at the lowest-friction level that answers your question:
 
 - **Level 0 — Zero-edit auto-profile** (any unmodified CUDA, CUTLASS, Triton, CuTe DSL, or closed-source cubin):
   ```bash
-  aiket trace --kernel NAME --auto --out-dir OUT -- ./workload        # auto main-loop skeleton (default)
-  aiket trace --kernel NAME --auto cta --out-dir OUT -- ./workload    # CTA lifetimes only (0 interior probes)
+  aiket trace --kernel NAME --auto -o OUT -- ./workload      # runtime splice
+  aiket trace --cubin U.cubin --auto -o OUT -- ./workload    # offline splice
+  aiket trace --kernel NAME --auto cta -o OUT -- ./workload  # CTA lifetimes only (0 interior probes)
   ```
-  Offline preview before touching GPU: `aiket trace --cubin U.cubin --auto --dry-run --out-dir OUT`. If a static-allocation kernel has 0 free GPRs for splicing, opt into `--extra-registers N` (e.g. `2`) and check `fidelity` for the resulting `GPR Δ`.
+  `--auto` selects `skeleton` (main-loop ranges). `--capacity` defaults to 1024 records per warp for `--auto skeleton` and 128 otherwise. For an offline preview, run `aiket trace --cubin U.cubin --auto --dry-run -o OUT`. If a static-allocation kernel has 0 free GPRs, try `--extra-registers 2` and check `GPR Δ` in `fidelity`.
 - **Level 1 — Write markers once** (your own CUDA C++ kernel with `AIKET_START("phase", iter)` / `AIKET_END("phase")` / `AIKET_POINT("pt")`):
   ```bash
   aiket trace --cubin U.cubin --source kernel.cu --out-dir OUT --dry-run
@@ -31,7 +32,7 @@ Start at the lowest-friction level that answers your question:
   ```
   Default `--backend sass` preserves unmodified `U.cubin` (`+0` GPR) and skips compiler-hoisted pre-barrier setup on straight-line paths. If you need complex C++ payload expressions or fast exploratory tracing, opt into `--backend source` (with `--nvcc-command` or `--compile-commands`) and note its recompiled-schedule perturbation. For template-heavy builds needing deterministic anchoring on clean `U.cubin`, compile a companion `M.cubin` with `-DAIKET_ENABLE=1 -lineinfo` and pass `--marked M.cubin`.
 - **Level 2 — Explicit sites & line ranges** (surgical inspection):
-  Use `--range NAME=[FILE:]START[@OCC]-END[@OCC]`, `--mark`, `--sync`, or a reviewed `--sites sites.json`.
+  Use `--range NAME=[FILE:]START[@OCC]-END[@OCC]` on its own or with `--mark` and `--sync`. Do not combine these flags with `--source`. A reviewed `--sites sites.json` is also a standalone option.
 
 ## 3. Read, Visualize, and Compare
 

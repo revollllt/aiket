@@ -710,6 +710,22 @@ __global__ void k(float* x) {
                   self.assertRaisesRegex(RuntimeError, "Check stderr for splicer or injector errors.*matching 'demo'")):
                 run_runtime_trace('demo', ['target'], splice_config={}, out_dir=root / 'out', cache_dir=root)
 
+    def test_runtime_cache_config_materializes_skeleton_capacity(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path = root / 'out' / 'splice_config.json'
+            with (mock.patch('aiket.profile.build_injector_library', return_value=root / 'inject.so'),
+                  mock.patch('aiket.profile.subprocess.run', side_effect=subprocess.CalledProcessError(1, 'target'))):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    run_runtime_trace('demo', ['target'], splice_config={'auto_mode': 'skeleton'},
+                                      out_dir=root / 'out', cache_dir=root)
+                implicit = config_path.read_bytes()
+                self.assertEqual(json.loads(implicit)['capacity'], 1024)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    run_runtime_trace('demo', ['target'], splice_config={'auto_mode': 'skeleton', 'capacity': 1024},
+                                      out_dir=root / 'out', cache_dir=root)
+                self.assertEqual(config_path.read_bytes(), implicit)
+
     def test_runtime_auto_profile_contract_and_cli_validation(self) -> None:
         with self.assertRaises(SystemExit):
             main(['trace', '--out-dir', '/tmp/aiket_no_kernel', '--', 'echo', 'hi'])

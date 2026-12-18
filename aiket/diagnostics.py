@@ -67,7 +67,7 @@ def summarize_fidelity(report: Mapping[str, object], *, missing_warp_lifetimes: 
         (backend != 'standalone_sm_clock', 'Source recording recompiles the kernel' if backend == 'source_sm_clock'
          else 'Unknown recording backend'),
         (fallback_sms, f'{fallback_sms} SMs use fallback clock rates'),
-        (fallback_calibration_segments, f'{fallback_calibration_segments} calibration segments used fallback or clamped rates'),
+        (fallback_calibration_segments, f'{fallback_calibration_segments} calibration segments used fallback rates'),
         (shifted, f'{shifted} probe sites shifted from requested instructions'),
         (delta, f'Register count changed from {original} to {candidate}'),
     ) if applies)
