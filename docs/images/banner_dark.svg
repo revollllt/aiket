@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 364 108" width="364" height="108" role="img" aria-label="AIKET">
+  <defs>
+    <linearGradient id="iconBgDark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#161B22"/>
+      <stop offset="100%" stop-color="#0D1117"/>
+    </linearGradient>
+    <linearGradient id="tealDark" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#14B8A6"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+    <linearGradient id="blueDark" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#60A5FA"/>
+    </linearGradient>
+    <linearGradient id="amberDark" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+  </defs>
+
+  <g transform="translate(18, 12)">
+    <rect x="0" y="0" width="84" height="84" rx="18" fill="url(#iconBgDark)" stroke="#30363D" stroke-width="1.4"/>
+    <line x1="21" y1="13" x2="21" y2="71" stroke="#21262D" stroke-width="1" stroke-dasharray="2 2.5"/>
+    <line x1="42" y1="13" x2="42" y2="71" stroke="#21262D" stroke-width="1" stroke-dasharray="2 2.5"/>
+    <line x1="63" y1="13" x2="63" y2="71" stroke="#21262D" stroke-width="1" stroke-dasharray="2 2.5"/>
+
+    <rect x="12" y="17" width="27" height="8" rx="4" fill="url(#tealDark)"/>
+    <rect x="44" y="17" width="28" height="8" rx="4" fill="url(#tealDark)" opacity="0.82"/>
+
+    <rect x="18" y="31.5" width="34" height="8" rx="4" fill="url(#blueDark)"/>
+    <rect x="56" y="31.5" width="16" height="8" rx="4" fill="url(#amberDark)"/>
+
+    <rect x="12" y="46" width="17" height="8" rx="4" fill="url(#amberDark)"/>
+    <rect x="33" y="46" width="39" height="8" rx="4" fill="url(#blueDark)"/>
+
+    <rect x="22" y="60.5" width="31" height="8" rx="4" fill="url(#blueDark)" opacity="0.88"/>
+    <rect x="57" y="60.5" width="15" height="8" rx="4" fill="url(#tealDark)"/>
+
+    <line x1="33" y1="12" x2="33" y2="72" stroke="#E6EDF3" stroke-width="1.5" stroke-linecap="round" opacity="0.9"/>
+    <circle cx="33" cy="12" r="2.6" fill="#E6EDF3"/>
+  </g>
+
+  <text x="122" y="74" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="56" font-weight="800" letter-spacing="4.5">AIKET</text>
+</svg>
