@@ -124,6 +124,7 @@ def format_fidelity(decoded: Mapping[str, object]) -> list[str]:
     change = 'unknown' if delta is None else f'{delta:+d}'
     return [f"Fidelity & Health  {health['status']}  ·  {health['backend']}  ·  GPR Δ {change}  ·  "
             f"shifted sites {health['window_shifted_sites']}",
+            *([health['probe_schedule']] if 'probe_schedule' in health else []),
             *(f'  ! {message}' for message in health['issues'])]
 
 

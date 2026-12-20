@@ -25,7 +25,8 @@ SM90 = ArchSpec(
 )
 SM120 = ArchSpec(
     arch=120, c0_dim_offsets=(0x360, 0x364, 0x368, 0x370, 0x374),
-    max_encodable_ur=254, urz_encoding=255, use_ldcu=True, elect_uses_sm120_encoding=True,
+    # SM120 has 80 architectural URs (UR0..UR79); the 8-bit operand field encodes URZ as 255.
+    max_encodable_ur=79, urz_encoding=255, use_ldcu=True, elect_uses_sm120_encoding=True,
     dim_load_stall=2, pointer_load_stall=6, stg_wait_stall=4,
     nvdisasm_ugpr_life_cap=62, max_scratch_ur=62,
 )

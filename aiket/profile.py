@@ -201,7 +201,7 @@ def run_standalone_profile(
 
 
 def default_trace_capacity(auto_mode: str | None) -> int:
-    return 1024 if auto_mode == 'skeleton' else 128
+    return 1024 if auto_mode in ('skeleton', 'async') else 128
 
 
 def execute_runtime_splice(
@@ -257,6 +257,7 @@ def execute_runtime_splice(
             native_effects=native_effects,
             overflow_mode=overflow_mode,
             pack_entry_warpid=pack_entry_warpid,
+            probe_schedule=cfg.get('probe_schedule', 'immediate'),
         )
         auto_sidecar = out_cubin.with_suffix('.json')
         out_meta.write_text(json.dumps(report, indent=2) + '\n')
@@ -280,6 +281,7 @@ class SpliceConfig(TypedDict, total=False):
     extra_registers: int
     native_effects: bool | None
     pack_entry_warpid: bool
+    probe_schedule: str
 
 
 def run_runtime_trace(
@@ -312,7 +314,7 @@ def run_runtime_trace(
     ranks_dir.mkdir(parents=True, exist_ok=True)
     config_path = out_dir / 'splice_config.json'
     # Invalidate cached plans after changes to control flow, placement or range audits.
-    config = {**splice_config, 'input_digests': input_digests, 'site_resolution_version': 4}
+    config = {**splice_config, 'input_digests': input_digests, 'site_resolution_version': 6}
     config.setdefault('capacity', default_trace_capacity(splice_config.get('auto_mode')))
     config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
     patched_meta = out_dir / 'patched.json'

@@ -5,8 +5,24 @@ import unittest
 from unittest.mock import Mock, patch
 
 from aiket.elf import Cubin
+from aiket.hazards import pending_register_holds
 from aiket.operands import parse_life_listing
 from aiket.isa.arch import SUPPORTED_ARCHS, arch_spec
+from aiket.isa.opcodes import (
+    ASYNC_TENSOR_FAMILIES,
+    FALLTHROUGH_FAMILIES,
+    ORDINARY_ATOMIC_FAMILIES,
+    ORDINARY_LOAD_FAMILIES,
+    ORDINARY_MEM_LOAD_FAMILIES,
+    ORDINARY_RED_FAMILIES,
+    ORDINARY_STORE_FAMILIES,
+    ORDINARY_HAZARD_FAMILIES,
+    UNBARRIERED_ASYNC_LOAD_FAMILIES,
+    UNBARRIERED_MEM_FAMILIES,
+    UNSUPPORTED_CONTROL_OPCODES,
+)
+from aiket.isa.sm90 import (Control, branch_target, brx_base, call_rel_target, decode_predicate_instruction,
+                            relocate_branch, relocate_mov_imm32, ret_rel_base)
 from aiket.lines import parse_payload_override, parse_point_spec, resolve_line_sites
 
 
@@ -17,7 +33,7 @@ class ArchitectureTests(unittest.TestCase):
         self.assertEqual(sm90.c0_dim_offsets, (0, 4, 8, 12, 16))
         self.assertEqual(sm120.c0_dim_offsets, (0x360, 0x364, 0x368, 0x370, 0x374))
         for spec, limit, urz, life_cap, ldcu, elect in (
-            (sm90, 62, 63, None, False, False), (sm120, 254, 255, 62, True, True),
+            (sm90, 62, 63, None, False, False), (sm120, 79, 255, 62, True, True),
         ):
             with self.subTest(arch=spec.arch):
                 self.assertEqual((spec.max_encodable_ur, spec.urz_encoding), (limit, urz))
@@ -31,14 +47,14 @@ class ArchitectureTests(unittest.TestCase):
 
     def test_payload_register_limits(self) -> None:
         self.assertEqual(parse_payload_override('x=UR62', arch=90).reg_num, 62)
-        for number in range(63, 255):
+        for number in range(63, 80):
             payload = f'x=UR{number}-1'
             with self.subTest(number=number):
                 self.assertEqual(parse_payload_override(payload, arch=120).reg_num, number)
                 with self.assertRaisesRegex(ValueError, 'out of range'):
                     parse_payload_override(payload, arch=90)
         for arch in SUPPORTED_ARCHS:
-            for register in ('UR255', 'R255'):
+            for register in ('UR80', 'UR254', 'UR255', 'R255'):
                 with self.assertRaisesRegex(ValueError, 'out of range'):
                     parse_payload_override(f'x={register}', arch=arch)
 
@@ -46,15 +62,15 @@ class ArchitectureTests(unittest.TestCase):
         ugpr_header = ' # ' + ' '.join(str(index) for index in range(63))
         listing = ('\n.section .text.kernel,\n// | GPR | UGPR |\n'
                    f'// | # 0|{ugpr_header}|\n'
-                   f'/*0000*/ MOV R0, UR254; // |   ^|{" " * len(ugpr_header)}|\n')
+                   f'/*0000*/ MOV R0, UR79; // |   ^|{" " * len(ugpr_header)}|\n')
         image = Mock(spec=Cubin, arch=120, text=bytes(16), kernel='kernel')
         image.indirect_targets.return_value = {}
         instruction, = parse_life_listing(image, listing)
-        self.assertEqual(instruction.reads, {'UR254'})
-        self.assertEqual(instruction.writes, {'R0', 'UR254'})
+        self.assertEqual(instruction.reads, {'UR79'})
+        self.assertEqual(instruction.writes, {'R0', 'UR79'})
         # A missing effect for a displayed UR still fails validation.
         with self.assertRaisesRegex(ValueError, 'omits an explicit operand'):
-            parse_life_listing(image, listing.replace('UR254;', 'UR62;'))
+            parse_life_listing(image, listing.replace('UR79;', 'UR62;'))
         image.arch = 90
         with self.assertRaisesRegex(ValueError, 'omits an explicit operand'):
             parse_life_listing(image, listing)
@@ -73,10 +89,96 @@ class ArchitectureTests(unittest.TestCase):
                   patch('aiket.lines.line_info_listing', return_value=listing)):
                 parse.return_value.text = bytes(16)
                 parse.return_value.arch = 120
-                plan = resolve_line_sites(cubin, kernel='kernel', points=[point], payload_overrides=['tile=UR254-1'])
+                plan = resolve_line_sites(cubin, kernel='kernel', points=[point], payload_overrides=['tile=UR79-1'])
                 sites = plan['sites']
                 assert isinstance(sites, list)
-                self.assertEqual((sites[0]['payload_ur'], sites[0]['payload_addend']), (254, -1))
+                self.assertEqual((sites[0]['payload_ur'], sites[0]['payload_addend']), (79, -1))
+                with self.assertRaisesRegex(ValueError, 'SM120'):
+                    resolve_line_sites(cubin, kernel='kernel', points=[point], payload_overrides=['tile=UR80-1'])
                 parse.return_value.arch = 90
                 with self.assertRaisesRegex(ValueError, 'SM90'):
-                    resolve_line_sites(cubin, kernel='kernel', points=[point], payload_overrides=['tile=UR254-1'])
+                    resolve_line_sites(cubin, kernel='kernel', points=[point], payload_overrides=['tile=UR79-1'])
+
+    def test_13bit_control_opcodes_and_direct_relocation(self) -> None:
+        bit91 = 1 << 91
+        # Uniform-indirect CALL.REL (0x1944) and RET.REL (0x1950) share low 12 bits with 0x944/0x950.
+        with self.assertRaisesRegex(ValueError, '0x1944'):
+            call_rel_target(bit91 | 0x7944, 0x100)
+        with self.assertRaisesRegex(ValueError, '0x1950'):
+            ret_rel_base(bit91 | 0x7950, 0x100)
+        with self.assertRaisesRegex(ValueError, 'Unsupported plain BRX'):
+            brx_base(bit91 | (7 << 87) | 0x7949, 0x100)
+        with self.assertRaisesRegex(ValueError, '0x1802'):
+            relocate_mov_imm32(bit91 | (0x20 << 32) | 0x7802, 0x20, 0x40)
+        # BRA.U UPq requires bit 91 (0x1547); 0x547 without bit 91 is rejected.
+        with self.assertRaisesRegex(ValueError, '0x547'):
+            branch_target(0x7547, 0x100)
+        # BSSY displacement is 4-byte scaled in [63:34]; non-zero low bits [33:32] fail closed.
+        with self.assertRaisesRegex(ValueError, '4-byte aligned'):
+            branch_target((1 << 32) | 0x7945, 0x100)
+        # Qualified 13-bit direct branches (BRA.U 0x1947, BRA.U UPq 0x1547, WARPSYNC.COLLECTIVE imm 0x948) round-trip.
+        for opcode13, asm in (
+            (0x1947, 'BRA.U `(.L_0)'),
+            (0x1547, 'BRA.U !UP0, `(.L_0)'),
+            (0x948, 'WARPSYNC.COLLECTIVE 0x180'),
+        ):
+            base = (((opcode13 >> 12) & 1) << 91) | (7 << 12) | (opcode13 & 0xFFF)
+            word = relocate_branch(base, 0x100, 0x100, 0x180)
+            self.assertEqual(branch_target(word, 0x100), 0x180)
+            moved = relocate_branch(word, 0x100, 0x140, 0x200)
+            self.assertEqual(branch_target(moved, 0x140), 0x200)
+            proj = decode_predicate_instruction(0x140, moved, asm)
+            self.assertEqual(proj.target, 0x200)
+
+    def test_sm120_compute_and_tensor_families_in_native_life_and_hazards(self) -> None:
+        header = '\n.section .text.kernel,\n// | GPR | UGPR |\n// | # 0 1 2 3| # 0 1|\n'
+        asm_rows = [
+            ('OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.2X R0, R1, R2, R3, UPT, R1, R2, UR0', '   ^ v v v', '   v  '),
+            ('MXQMMA.SF.16832.F32.E4M3.E4M3.E8M0.1X R0, R1, R2, R3, UPT, R1, R2, UR0', '   ^ v v v', '   v  '),
+            ('UFFMA UR0, UR1, UR1, UR0', '          ', '   x v'),
+            ('BMSK R0, R1, R2', '   ^ v v  ', '      '),
+            ('FRND.F32 R0, R1', '   ^ v    ', '      '),
+            ('LDGMC.E.ADD.F32.STRONG.SYS R0, [R2.64]', '   ^   v  ', '      '),
+            ('REDS.ADD.U32 [R2], R1', '     v v  ', '      '),
+            ('EXIT', '          ', '      '),
+        ]
+        listing = header + ''.join(
+            f'/*{idx * 16:04x}*/ {asm}; // |{gpr}|{ugpr}|\n'
+            for idx, (asm, gpr, ugpr) in enumerate(asm_rows)
+        )
+        words = b''.join(Control(stall=1).apply(0).to_bytes(16, 'little') for _ in asm_rows)
+        image = Mock(spec=Cubin, arch=120, text=words, kernel='kernel')
+        image.indirect_targets.return_value = {}
+        rows = parse_life_listing(image, listing)
+        self.assertEqual(len(rows), len(asm_rows))
+        holds = pending_register_holds(rows)
+        self.assertIn(0x70, holds)
+        # Async/PC-reading/unqualified control families must remain fail-closed.
+        for rejected, gpr, ugpr in (
+            ('IGMMA.64x64x32.S32.S8.S8 R0, gdesc[UR0], R0, gsb0', '   x      ', '   v  '),
+            ('LEPC R0', '   ^      ', '      '),
+            ('BRXU UR0', '          ', '   v  '),
+        ):
+            with self.subTest(rejected=rejected), self.assertRaises(ValueError):
+                bad_image = Mock(spec=Cubin, arch=120, text=bytes(16), kernel='kernel')
+                bad_image.indirect_targets.return_value = {}
+                parse_life_listing(bad_image, header + f'/*0000*/ {rejected}; // |{gpr}|{ugpr}|\n')
+
+    def test_opcode_catalog_invariants_prevent_module_drift(self) -> None:
+        # Every ordinary memory family must stay protected across all three boundaries.
+        self.assertTrue(ORDINARY_LOAD_FAMILIES <= FALLTHROUGH_FAMILIES)
+        self.assertTrue(ORDINARY_LOAD_FAMILIES <= ORDINARY_HAZARD_FAMILIES)
+        self.assertTrue(ORDINARY_LOAD_FAMILIES <= UNBARRIERED_ASYNC_LOAD_FAMILIES)
+        self.assertTrue(ORDINARY_MEM_LOAD_FAMILIES <= UNBARRIERED_MEM_FAMILIES)
+        for mem_group in (ORDINARY_STORE_FAMILIES, ORDINARY_ATOMIC_FAMILIES, ORDINARY_RED_FAMILIES):
+            self.assertTrue(mem_group <= FALLTHROUGH_FAMILIES)
+            self.assertTrue(mem_group <= ORDINARY_HAZARD_FAMILIES)
+            self.assertTrue(mem_group <= UNBARRIERED_MEM_FAMILIES)
+        # LDGMC and REDS must both be covered consistently.
+        self.assertIn('LDGMC', UNBARRIERED_ASYNC_LOAD_FAMILIES)
+        self.assertIn('LDGMC', UNBARRIERED_MEM_FAMILIES)
+        self.assertIn('REDS', UNBARRIERED_MEM_FAMILIES)
+        # Async tensor and unsupported control families must never leak into ordinary sets.
+        self.assertTrue(ASYNC_TENSOR_FAMILIES.isdisjoint(ORDINARY_HAZARD_FAMILIES))
+        self.assertTrue(UNSUPPORTED_CONTROL_OPCODES.isdisjoint(FALLTHROUGH_FAMILIES))
+        self.assertTrue(UNSUPPORTED_CONTROL_OPCODES.isdisjoint(ORDINARY_HAZARD_FAMILIES))

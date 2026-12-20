@@ -12,6 +12,8 @@
 
 ## 阅读路线
 
+先看[执行模型图解](00-execution-model.zh.md)，从 GPU 分配线程块、SM 内指令调度，读到 H100 上一个 CTA 的 12 条 Warp 时间线，再了解 AIKET 各组件的职责。
+
 | 你当前的诉求 | 推荐阅读顺序 |
 | :--- | :--- |
 | **只想快速上手追踪自己的 CUDA / Triton 内核** | [01](01-intro.zh.md) → [02](02-setup-and-first-trace.zh.md) → [03](03-tracing-modes.zh.md) → [22](22-reading-production-traces.zh.md) |
@@ -82,7 +84,7 @@
 
 | 章节 | 核心内容 |
 | :--- | :--- |
-| [99 GPU 底层与 AIKET 术语速查表](99-glossary.zh.md) | SM、CTA、Warp、Warpgroup、Cluster、TMA、SASS、OPEX、GPR、UR、Predicate、Scoreboard、WGMMA、`USETMAXREG`、`BSSY`/`BSYNC`、`BRX`、`EIATTR`、`.pftrace` 与 `U`/`M`/`A`/`F(M)` 速查 |
+| [99 AIKET 术语表](99-glossary.zh.md) · [English](99-glossary.md) | GPU 执行、插桩与性能测量的中英术语对照，以及 AIKET 采集摘要字段的定义与解释范围 |
 
 ---
 

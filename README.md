@@ -13,6 +13,7 @@
 <p align="center">
   <a href="GETTING_STARTED.md"><b>Getting Started</b></a> ·
   <a href="docs/ARCHITECTURE.md"><b>Architecture</b></a> ·
+  <a href="docs/wiki/00-execution-model.zh.md"><b>执行模型图解</b></a> ·
   <a href="docs/wiki/README.md"><b>Handbook (EN)</b></a> ·
   <a href="docs/wiki/README.zh.md"><b>技术手册 (中文)</b></a> ·
   <a href="docs/isa_notes/README.md"><b>ISA Notes</b></a> ·
@@ -87,10 +88,15 @@ aiket show trace_out                              # Fidelity banner, phase laten
 aiket show trace_out --pipeline                   # Measured SM-cycle ASCII pipeline (median active CTA)
 aiket show trace_out --pipeline --cta tail        # Latest active CTA to exit
 aiket compare baseline_out candidate_out --json   # Side-by-side capture or summary diff
-aiket report trace_out -o trace_out/report.html   # Interactive warp + SM-cycle HTML report
+aiket report trace_out -o trace_out/report.html   # GPU → SM → CTA → warp → instruction
 aiket export trace_out -o trace.pftrace           # Stream binary Perfetto trace (or .pftrace.gz)
 aiket merge rank0 rank1 -o merged.pftrace         # Multi-GPU / multi-rank binary merge
 ```
+
+Open the [offline report](GETTING_STARTED.md#interactive-report) and select
+an SM, CTA and warp interval to inspect original SASS and confirmed async
+dependencies. Add [paired kernel timings](GETTING_STARTED.md#measurement-perturbation)
+to measure the impact of instrumentation on latency and candidate ranking.
 
 ```python
 import aiket
@@ -133,7 +139,7 @@ aiket trace --cubin mla_decode.cubin --source examples/mla_decode/mla_decode.cu 
   -- python3 examples/mla_decode/run.py mla_decode.cubin
 ```
 
-Keep `trace.bin`, `launch.json`, `patched.json`, and `summary.json` together as the capture record. For producer/consumer waits and slot reuse, pass an [async plan](GETTING_STARTED.md#async-waits-and-slot-reuse) (`--async-plan plan.json`) to `show`, `report`, or `export`. For a reviewed `sites.json`, run `aiket splice U.cubin sites.json -o patched.cubin` (or `aiket.optimize_standalone(original, sites, output)` in Python).
+Keep `trace.bin`, `launch.json`, `patched.json`, and `summary.json` together as the capture record. On SM90, use `aiket show trace_out --async` for [automatic WGMMA and TMA wait analysis](GETTING_STARTED.md#async-waits-and-slot-reuse). Capture with `--auto async` for a dedicated probe budget. Explicit `--async-plan` bindings remain available. For a reviewed `sites.json`, run `aiket splice U.cubin sites.json -o patched.cubin` (or `aiket.optimize_standalone(original, sites, output)` in Python).
 
 </details>
 
@@ -190,6 +196,7 @@ See [Getting Started](GETTING_STARTED.md#measured-production-kernel-showcases) a
 | :--- | :--- |
 | **[Getting Started](GETTING_STARTED.md)** | CLI reference, source recorder, capture format, and MLA decode walkthrough |
 | **[Architecture](docs/ARCHITECTURE.md)** & **[Roadmap](docs/ROADMAP.md)** | 5-layer module boundaries, contracts, and milestones |
+| **[AIKET glossary](docs/wiki/99-glossary.md)** · **[中文术语表](docs/wiki/99-glossary.zh.md)** | Preferred terms, measurement definitions and limits of interpretation for `summary.json` |
 | **[Technical Handbook (EN)](docs/wiki/README.md)** | 23-chapter deep dive with runnable CPU labs: ELF/`-lineinfo`, SASS CFG/liveness/OPEX/WGMMA, 128-bit encoding, CUPTI injection, `.pftrace`, and Agent loops |
 | **[中文技术手册](docs/wiki/README.zh.md)** | 23 章完整中文版原理教程（全章配纯 CPU 动手实验）、真实内核读图实战与术语速查表 |
 | **[ISA Notes](docs/isa_notes/README.md)** | Silicon-verified instruction encodings, ABI offsets, and hardware hazards |

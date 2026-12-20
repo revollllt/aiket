@@ -16,6 +16,13 @@ from typing import TypedDict, cast
 
 from .elf import Cubin, discover_single_kernel
 from .isa import arch_spec, branch_target, call_rel_target
+from .isa.opcodes import (
+    ASYNC_OBSERVATION_FAMILIES,
+    CALL_REL_OPCODE,
+    DIRECT_CONTROL_OPCODES,
+    UNSUPPORTED_LINE_CONTROL_FAMILIES,
+    opcode13,
+)
 from .isa.sm90 import breaks_copy_sequence, copy_wait_groups
 from .lineinfo import SourceRow, line_info_listing, parse_source_rows
 from .markers import cuda_text, named_markers
@@ -256,15 +263,16 @@ def control_targets(rows: Sequence[SourceRow], text_bytes: bytes) -> set[int] | 
         if row.predicate in DISABLED_PREDICATES:
             continue
         family = row.opcode.partition('.')[0]
-        if family in {'BRX', 'BRXU', 'JMX', 'JMXU', 'JMP', 'CAL', 'UBRA'}:
+        if family in UNSUPPORTED_LINE_CONTROL_FAMILIES:
             return None
         if family not in {'BRA', 'BSSY', 'CALL'} and row.opcode != 'WARPSYNC.COLLECTIVE':
             continue
         word = int.from_bytes(text_bytes[row.pc:row.pc + 16], 'little')
-        if family == 'CALL' and word & 0xFFF == 0x944:
+        op = opcode13(word)
+        if family == 'CALL' and op == CALL_REL_OPCODE:
             targets.add(call_rel_target(word, row.pc))
             targets.add(row.pc + 16)
-        elif word & 0xFFF in (0x947, 0x547, 0x945, 0x348):
+        elif op in DIRECT_CONTROL_OPCODES:
             targets.add(branch_target(word, row.pc))
         else:
             return None
@@ -729,7 +737,7 @@ class RangeAudit(TypedDict):
 
 def audit_site_ranges(plan: dict[str, object], rows: Sequence[SourceRow]) -> None:
     """Pair sites in declaration order and audit the original SASS in [start_pc, end_pc)."""
-    async_families = {'HGMMA', 'QGMMA', 'UTMALDG', 'UTMASTG', 'UTMAREDG', 'UBLKCP', 'UBLKRED', 'LDGSTS'}
+    async_families = ASYNC_OBSERVATION_FAMILIES
     named_starts: defaultdict[str, deque[Mapping[str, object]]] = defaultdict(deque)
     push_stack: list[tuple[str, Mapping[str, object]]] = []
     audits: list[RangeAudit] = []
@@ -800,6 +808,8 @@ def audit_site_ranges(plan: dict[str, object], rows: Sequence[SourceRow]) -> Non
                 committed_copies = False
         counts: Counter[str] = Counter()
         has_wait = False
+        auto = start_site.get('auto_resolution')
+        arithmetic_run = isinstance(auto, Mapping) and auto.get('family') == 'arith'
         for opcode, count in opcodes.items():
             family = opcode.partition('.')[0]
             if family == 'LDGDEPBAR':
@@ -811,6 +821,8 @@ def audit_site_ranges(plan: dict[str, object], rows: Sequence[SourceRow]) -> Non
                 counts['.'.join(opcode.split('.')[:2])] += count
             elif family in async_families or family in ('QMMA', 'HMMA', 'IMMA', 'DMMA', 'LDSM', 'LDG', 'STG', 'LDS', 'STS'):
                 counts[family] += count
+            elif arithmetic_run:
+                counts[opcode] += count
         if open_copies or committed_copies or copies_crossed_control_flow:
             warnings.append('Static range contains async copies without a proven group drain. '
                             'Timing may capture only issue latency, before the copies complete.')
@@ -1158,10 +1170,13 @@ def format_line_site_preview(plan: Mapping[str, object]) -> str:
         '=' * 78,
         f'Kernel : {short_kernel}   Sites : {len(sites_obj)}',
     ]
-    if plan.get('resolution_mode') in ('auto_cta', 'auto_skeleton'):
+    if plan.get('resolution_mode') in ('auto_cta', 'auto_skeleton', 'auto_async'):
         detail = 'CTA lifetimes only (INIT + EXIT)' if not sites_obj else 'CTA lifetimes + SASS ranges'
         lines.append(f"Mode   : {plan['resolution_mode']} — {detail}")
     lines.extend(f'WARNING : {warning}' for warning in cast(Sequence[str], plan.get('warnings', ())))
+    bindings = plan.get('async_bindings')
+    if isinstance(bindings, Mapping):
+        lines.extend(f'Async   : unknown — {reason}' for reason in bindings['unknown'])
     for index, site in enumerate(sites_obj, start=1):
         if not isinstance(site, Mapping):
             continue
@@ -1173,8 +1188,11 @@ def format_line_site_preview(plan: Mapping[str, object]) -> str:
         auto = site.get('auto_resolution')
         if isinstance(auto, Mapping):
             hint = Path(auto['source_hint']).name if auto['source_hint'] else 'no line info'
-            bounds = auto['loop_bounds']
-            loop = f'{bounds[0]:#x}..{bounds[1]:#x}' if bounds else 'outside loop'
+            bounds = auto.get('loop_bounds')
+            if bounds is None:
+                loop = 'async boundary'
+            else:
+                loop = f'{bounds[0]:#x}..{bounds[1]:#x}' if bounds else 'outside loop'
             lines.append(f'[{sid}] {name} {phase}  PC {pc:#06x}  ({loop}, {hint})')
             lines.append(f'    Before  : {auto["target_sass"]}')
         elif isinstance(res, Mapping):

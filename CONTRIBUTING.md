@@ -4,6 +4,11 @@ Read the [engineering rules](AGENTS.md) before making changes. For changes to
 SASS encodings, register use or the launch ABI, consult the [ISA notes](docs/isa_notes/).
 Include the affected architecture and the evidence for the change in your pull request.
 
+Use the [AIKET glossary](docs/wiki/99-glossary.md) ([中文](docs/wiki/99-glossary.zh.md))
+when naming metrics or describing results. Prefer established CUDA, PTX and
+profiling terminology. For a new measurement, describe what it counts and
+keep the English and Chinese entries consistent.
+
 Run the CPU suite from the repository root:
 
 ```sh

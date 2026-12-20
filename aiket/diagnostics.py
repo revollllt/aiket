@@ -42,6 +42,16 @@ def observation_filters(summary: Mapping[str, object]) -> list[str]:
     return [r for r in reasons if r in ('cta_filtered', 'sm_filtered', 'warp_filtered')]
 
 
+def describe_probe_schedule(report: Mapping[str, object]) -> str | None:
+    schedule = report.get('probe_schedule')
+    if schedule is None:
+        return None
+    if not isinstance(schedule, dict) or schedule.get('version') != 1:
+        return 'Probe schedule unknown'
+    return (f"Requested {schedule['requested']} · scheduled pairs {len(schedule['pairs'])} · "
+            f"immediate sites {len(schedule['fallback'])}")
+
+
 def summarize_fidelity(report: Mapping[str, object], *, missing_warp_lifetimes: int,
                        overflow_warps: int, ring_wrapped_warps: int, unmatched_events: int,
                        truncated_sync_warps: int, fallback_sms: int, ambiguous_clock_warps: int = 0,
@@ -71,7 +81,9 @@ def summarize_fidelity(report: Mapping[str, object], *, missing_warp_lifetimes: 
         (shifted, f'{shifted} probe sites shifted from requested instructions'),
         (delta, f'Register count changed from {original} to {candidate}'),
     ) if applies)
+    schedule = describe_probe_schedule(report)
     return dict(status='incomplete' if incomplete else 'caution' if issues else 'ok', backend=backend,
+                **({'probe_schedule': schedule} if schedule else {}),
                 register_delta=delta, window_shifted_sites=shifted, missing_warp_lifetimes=missing_warp_lifetimes,
                 overflow_warps=overflow_warps, ring_wrapped_warps=ring_wrapped_warps, unmatched_events=unmatched_events,
                 ambiguous_clock_warps=ambiguous_clock_warps, mixed_sm_ctas=mixed_sm_ctas,
@@ -107,6 +119,12 @@ class TraceWork:
         mark_only = not filtered and not self.has_ranges
         return sorted((cta for cta, count in self.ranges.items() if count or mark_only),
                       key=lambda cta: (self.windows[cta][1] - self.windows[cta][0], cta))
+
+    def partial_reasons(self, missing_headers: int) -> list[str]:
+        return [reason for reason, count in (
+            ('missing_warp_lifetimes', missing_headers), ('ring_wrapped', self.wrapped),
+            ('overflow', self.overflow), ('unmatched_events', self.unmatched),
+        ) if count]
 
 
 def summarize_cta_work(work: TraceWork, grid: Dimensions | None,
@@ -148,6 +166,16 @@ class WarpLifetime(NamedTuple):
     warp_in_cta: int
     last_phase: str | None
     last_phase_status: Literal['recorded', 'no_recorded_range', 'incomplete_history']
+
+    @classmethod
+    def from_warp(cls, warp: Warp) -> 'WarpLifetime':
+        if warp.overflow or warp.wrapped or warp.unmatched or warp.exit < warp.entry:
+            phase, status = None, 'incomplete_history'
+        elif warp.ranges:
+            phase, status = max(warp.ranges, key=lambda r: (r.end, r.start)).name, 'recorded'
+        else:
+            phase, status = None, 'no_recorded_range'
+        return cls(warp.entry, warp.exit, warp.sm, warp.cta, warp.local, phase, status)
 
 
 def summarize_launch_tail(

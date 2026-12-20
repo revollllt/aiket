@@ -76,13 +76,21 @@ aiket trace --kernel my_kernel --auto cta --out-dir lifetimes -- python3 run_wor
 aiket show lifetimes
 ```
 
-Both modes use the SASS backend and require `nvdisasm`. Choose one site
+All automatic modes use the SASS backend and require `nvdisasm`. Choose one site
 source per trace. Automatic discovery needs no markers or `-lineinfo`.
 
 - **`--auto` or `--auto skeleton`** picks up to three loops by exclusive
   work, or straight-line work when no substantive loop is available. The
   default budget is eight ranges (16 sites), adjustable from 1 to 31.
+  On SM90, complete sets of WGMMA commit/wait and TMA issue/wait sites
+  take priority within that site budget. The remaining sites cover work ranges.
   `L0_mma_0` labels a matrix work span, `body_wait_0` a wait outside loops.
+  For kernels without reachable MMA, TMA, LDGSTS or LDSM instructions,
+  contiguous arithmetic runs such as `FADD` followed by `FFMA` are also
+  candidates. A straight-line `LDG → FADD → FFMA → STG` can yield
+  `body_mem_0`, `body_arith_0` and `body_mem_1`. Integer operations such as
+  `IMAD` and `IADD3` may compute addresses. Check the instructions before
+  interpreting the interval as application math.
   The suffix counts all candidate spans in PC order, so lowering the budget
   can leave gaps in the numbering. Read `auto_resolution` in `patched.json`
   for loop bounds, opcode counts and the nearest source location when available.
@@ -90,12 +98,49 @@ source per trace. Automatic discovery needs no markers or `-lineinfo`.
   The splicer keeps the exact verified endpoints. If scratch registers are
   unavailable, try `--auto cta`. Repeated visits consume capacity. Check
   overflow and fidelity in the summary.
+- **`--auto async`** dedicates up to 63 sites to SM90 WGMMA and TMA
+  observations. See [Async waits and slot reuse](#async-waits-and-slot-reuse).
 - **`--auto cta`** uses just the 32-byte entry and exit header per warp.
   Inspect `launch_tail` and `cta_work.co_residency_peaks`.
   Interior activity metrics such as `active_ctas` are `null`. Comparisons
   with interior traces retain launch and tail metrics and omit activity deltas.
   Skeleton mode warns and falls back to lifetime capture if it finds no safe
   ranges. Binary safety checks still apply.
+
+### Experimental probe scheduling
+
+`trace` and `splice` default to `--probe-schedule immediate`. To compare
+writeback schedules on SM90, keep the original cubin and sites fixed.
+
+```bash
+aiket trace --cubin U.cubin --auto --dry-run -o preview
+aiket trace --cubin U.cubin --sites preview/sites.json --capacity 1024 \
+  --probe-schedule deferred -o deferred -- ./launcher
+aiket trace --cubin U.cubin --sites preview/sites.json --capacity 1024 \
+  --probe-schedule interleaved -o interleaved -- ./launcher
+```
+
+With `deferred`, AIKET keeps two clock reads at their resolved boundaries
+and writes both records in order after the second read. `interleaved`
+also packs the second timestamp between the first store and its source
+wait. This can shift work into the following region. Check the
+[enclosing interval](docs/LOW_PERTURBATION_PLAN.md#3-evaluate-local-perturbation)
+and [paired kernel timings](#measurement-perturbation) before drawing a
+performance conclusion.
+
+The splicer pairs adjacent sites in original PC order when it can carry
+two independent scratch registers and predicates across straight-line
+arithmetic. Pairs cannot cross branches, side entries, synchronization
+or memory operations. A payload register, SYNC, ring recording, a register
+increase or SM120 keeps the entire capture on immediate stores. The source
+backend does not accept these experimental schedules.
+
+Check the **actual** pair count in the dry run, `show` or the report.
+`patched.json` includes `probe_schedule.version = 1` for opt-in requests.
+Each pair lists `site_ids` in execution order and `clock_pcs` and `store_pcs`
+in the patched kernel. Each site retains its original observation PC and
+counts the probe instructions physically inserted there. `fallback` maps
+unpaired site IDs to reasons. Unsafe original sites still fail splicing.
 
 ### Option 1: Zero Source Edits — Trace by Source Line (`--range` / `--mark`)
 
@@ -472,8 +517,8 @@ default lanes represent distinct phase sequences within each four-warp
 group, up to eight lanes. Cycle zero is the first recorded range start
 across the CTA. The window is half-open. Long loops zoom to repeated work
 near the middle. Each column samples its midpoint, so short intervals may
-disappear. Blank cells indicate unmarked time. The HTML **Real-Cycle
-Pipeline** shows exact intervals, with pan, zoom, site IDs on hover and
+disappear. Blank cells indicate unmarked time. The HTML **SM cycles**
+view shows exact intervals, with pan, zoom, site IDs on hover and
 click-through to the existing selection token. Both views refuse a CTA
 with mixed SM clocks or ambiguous 26-bit event clocks. Record SYNC anchors
 on each warp so every gap from entry through exit is below 2²⁶ cycles.
@@ -488,12 +533,62 @@ in p50 cycles. Percent changes are undefined for a zero baseline. Check
 visit counts, instrumentation and effective clocks before interpreting
 changes. Use uninstrumented benchmarks to measure performance.
 
-To browse a capture offline, run `aiket report trace_out -o report.html` and
-open the file in a browser. Choose a capture and CTA, or choose a phase and
-warp number and use **Find longest in capture**. The search ranks complete
-decoded intervals by their measured SM cycles. Black ticks mark point events. Sync records calibrate the clock. Scroll vertically over the timeline to zoom at the pointer, or use the
-zoom buttons. Scroll horizontally (or Shift + wheel) to pan. Drag across rows
-and time to select a window, then copy the selection:
+### Interactive report
+
+Run `aiket report trace_out -o report.html` and open the file locally.
+The file contains the launch index, one block of events per recorded CTA
+and one shared instruction table. It needs no server.
+
+1. Choose a rank and GPU. Compare SM rows on a shared launch-relative ns
+   axis or jump directly to a late CTA. SM activity is relative to the
+   observed peak. Lifetime overlap cannot identify scheduler decisions.
+2. Open an SM. Sort its CTAs by entry, duration or exit to distinguish
+   starting late from running longer. An asterisk marks partial records.
+3. Open a CTA. Each local warp has its own lane. Gray shows the lifetime,
+   colored ranges show measured intervals and black ticks show point events.
+   Missing records and lifetimes without interior events have distinct labels.
+   Use **SM cycles** for a common cycle axis within a single SM. The path at
+   the top returns to the SM or launch. `--cta X,Y,Z` exports a subset only.
+4. Click an interval or point. If visits overlap, use **At cursor** to choose
+   one. Follow a register link to its local definition or a confirmed async
+   link to another warp. **Inspect wait** also works for waits bound to two
+   separate marks. The report uses automatic bindings when present.
+5. For SM90 dense BF16 WGMMA, select a hatched interval in **Tensor Core**
+   or use **Group** and **Focus group**. Follow the four first MMA markers,
+   commits and confirming returns. Clicking a wait highlights only the groups
+   it confirms. **At cursor** distinguishes overlapping occurrences.
+
+Hatching bounds the possible **end** of a group's computation. Its width
+expresses uncertainty. For example, eight `64×128×16` MMAs need 512
+peak-equivalent cycles at the assumed H100 rate of 4,096 FLOP/SM/cycle.
+The report counts each collective once. After a partial wait, it also shows
+how much work could remain after accounting for groups already due.
+Cycle zero is the CTA's first recorded event when these bounds are present.
+See [WGMMA execution](docs/WGMMA_EXECUTION_PLAN.md) for the assumptions.
+
+Use `--auto async` to capture these boundaries. A supported first MMA,
+original SASS and a confirming wait are required for a bound. Missing
+markers or inconsistent times leave the estimate unknown. Confirmed
+dependencies remain available. A subset or an SM with several CTAs shows
+local evidence only. The report makes no claim about shared SM activity
+in those cases.
+
+New SASS captures with interior sites save original instruction text and
+local register definitions in `patched.json` under `sass.version = 1`.
+The PC is the actual probe boundary in the original code. A shifted site
+also shows the requested PC. The static address span excludes the end
+instruction. Predication and branches can change which instructions ran.
+Register links stop at ambiguous writes and basic block boundaries. They
+do not establish memory dependencies or the cause of a stall.
+
+For an older SASS capture, use `aiket report trace_out --cubin U.cubin -o report.html`
+with `nvdisasm` and the original cubin matching the recorded
+`original_cubin_sha256`. Without that identity, omit `--cubin` to see
+the available site and PC evidence. Source recording lacks this mapping.
+
+Choose a phase and warp and use **Find longest in capture** to rank decoded
+intervals by SM cycles. Scroll vertically to zoom, horizontally or with
+Shift to pan. Drag across rows and time to select a window, then copy it.
 
 ```bash
 aiket show trace_out --select "$TOKEN"
@@ -501,14 +596,16 @@ aiket show trace_out --select "$TOKEN"
 
 Use the same capture directory that produced the HTML. The JSON includes each
 intersecting interval (its full cycle count and overlap in nanoseconds), plus
-the original events inside the window, including both endpoints. The time
+the original events inside the window, including both endpoints. Match the
+zero-based event `order` or interval `start_order` and `end_order` to the
+inspector when several occurrences share a timestamp. The time
 axis is calibrated nanoseconds relative to the selected capture's earliest
 warp entry. Ranks have separate axes. The event timestamps in SM cycles
 are meaningful on their own SM. Overflow, wrap and unmatched counts remain
 visible in the report so that partial observations can be identified.
 
-After clicking an interval or finding the longest visit, add the reference warp
-number to compare its four-warp group in the same CTA:
+For a unique named interval, add the reference warp number to compare its
+four-warp group in the same CTA.
 
 ```bash
 aiket show trace_out --select "$TOKEN" --peers 4
@@ -550,12 +647,99 @@ span the earliest entry through latest exit among warps with complete lifetime
 headers. Payload statistics count paired ranges using their start payload.
 The upper median selects the representative CTA, with coordinates breaking ties.
 
+### Measurement perturbation
+
+Measure whole-kernel device latency with and without instrumentation. Keep
+the GPU, input, kernel build, stream, launch configuration, warm-up and
+timing method fixed. Check outputs. Alternate execution order, pair rounds
+within a process and exclude setup, buffer copies and report generation.
+Repeat for different probe locations and densities. Compare marker counts
+and shifts alongside overhead. A trace alone leaves perturbation unknown.
+
+Pass one CSV row per matched round for a single capture. This illustrative
+example includes optional candidate columns. Omit both for overhead alone.
+
+```csv
+uninstrumented_us,instrumented_us,candidate_uninstrumented_us,candidate_instrumented_us
+10,11,11,10
+20,24,21,23
+30,32,31,30
+```
+
+```bash
+aiket report trace_out --timings pairs.csv -o report.html
+```
+
+The report and CLI JSON show medians of the two latency columns and of
+the paired differences `instrumented − uninstrumented` in µs and percent
+of each uninstrumented time. MAD is the median absolute deviation of the
+paired differences in µs. The CSV belongs to the supplied workload and
+probe layout by caller assertion. AIKET cannot verify this from the trace.
+
+For a candidate measured in the same rounds, keep the same observation
+strategy on both versions. The tool compares the median paired
+candidate-minus-reference delta with and without probes. Opposite signs
+indicate a median ranking reversal. A tie leaves the ranking unknown.
+Inspect the underlying noise before acting on small differences. Use the
+uninstrumented measurements for final performance.
+
 ### Async waits and slot reuse
 
-Use an optional JSON plan with one capture directory. The readers analyze one
-whole CTA, keeping producer rows visible. By default they choose the first
-active CTA with complete depth evidence, falling back to the CTA with the
-most resolved visits. Specify `--cta X,Y,Z` to inspect a particular path.
+On SM90, start with an existing `--auto` capture and run `aiket show trace_out --async`.
+If the default budget omitted a family, collect a dedicated trace. No plan file is required.
+
+```bash
+aiket trace --kernel my_kernel --auto async -o async_out -- python3 run_workload.py
+aiket show async_out --async
+aiket report async_out --async -o async.html
+aiket export async_out --async --json async.json -o async.pftrace
+```
+
+Read `inference` and `findings` before interpreting a visit. Automatic
+captures store versioned `async_bindings` in `patched.json`. The reader
+uses numeric site IDs and checks the selected CTA's execution history.
+Older captures without bindings return `unknown`. Recapture to record
+missing events or payloads.
+
+- **WGMMA.** AIKET identifies unconditional HGMMA/QGMMA commits and
+  `WARPGROUP.DEPBAR.LE` waits. All four warp histories must agree for
+  a complete depth curve. `wgmma_issue` stays `unknown` if the first MMA
+  cannot be identified or its probes do not fit. A wait return bounds
+  completion time even when the first MMA was recorded.
+- **TMA.** Automatic matching covers unpredicated, unicast SM90
+  `UTMALDG.2D` and `UTMALDG.4D` loads and supported phase checks with a
+  uniform barrier address. The wait spans the retry loop through success.
+  For a direct loop back to the check, the start probe includes the last
+  instruction of the loop preheader. Within a CTA, the reader groups
+  events by barrier address (`slot`) and orders issues at that address
+  by SM cycle. Each issue starts a new observed `generation`. A wait
+  may begin before issue. Its successful return must follow that issue
+  and precede the next one at the same address, if present.
+  The same site can serve multiple warps and addresses. Different warps
+  can wait at different sites or change tasks between fills. Tied boundaries,
+  a fill with no return, or repeated returns by one warp in a generation
+  leave that address unresolved. Other addresses retain their matches.
+  A track with incomplete coverage has no depth curve.
+  Automatic captures do not identify release and acquire, so `tma_reuse`
+  stays `unknown`.
+
+Use `aiket show async_out --async --visit 0` to inspect `dependencies`.
+Each entry links the recorded source events to the successful wait returns
+that confirm them. The pair `(warp, order)` identifies an event within the
+selected CTA. WGMMA commits retain all four warp events in one group.
+Timing alone cannot establish how much latency an optimization would save.
+
+Warp labels such as `scheduler` and `instruction fetch` are optional.
+The reader lists observed sites even for warps with no matched dependency.
+Use marker names to describe tasks. A site hit by itself cannot establish
+a queue handoff or the task identity of another warp.
+
+Use `--async-plan` instead of `--async` to supply explicit bindings,
+including release and acquire when those sites were recorded.
+The report analyzes each recorded CTA separately. The async `show` and
+`export` commands choose the first active CTA with complete depth evidence,
+falling back to the CTA with the most resolved visits. Specify `--cta X,Y,Z`
+to inspect a particular path.
 
 ```bash
 aiket show trace_out --async-plan plan.json
@@ -999,7 +1183,7 @@ the per-warp timeline in [Perfetto UI](https://ui.perfetto.dev).
 
 ### Choosing `--capacity` and `--overflow-mode`
 
-`aiket trace --auto skeleton` (also spelled `--auto`) defaults to 1024 records
+`aiket trace --auto skeleton` (also spelled `--auto`) and `--auto async` default to 1024 records
 per warp. Other `trace` modes default to 128, and `aiket splice` defaults to 64.
 With no interior sites, `--auto cta` stores only the 32-byte warp header.
 

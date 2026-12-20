@@ -1,18 +1,22 @@
-"""Offline collective waits and single-CTA slot reuse from explicitly bound observations."""
+"""Offline collective waits and single-CTA slot reuse from automatic or explicit bindings."""
 from __future__ import annotations
 
 import itertools
 import json
+from bisect import bisect_left
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
 
-from .decode import Dimensions, StandaloneScan
+from .decode import Dimensions, StandaloneScan, Warp
 
 
 @dataclass(frozen=True)
-class Point:
+class WarpEvent:
+    """A dynamic event identified by (warp, order) within the selected CTA."""
+
     warp: int
     order: int
     site: int
@@ -23,25 +27,42 @@ class Point:
 
 @dataclass
 class Wait:
-    begin: Point
-    end: Point
+    begin: WarpEvent
+    end: WarpEvent
     cycles: int
     entry_depth: int | None = None
+
+
+@dataclass(frozen=True)
+class Dependency:
+    """A group of events confirmed by one or more successful wait returns."""
+
+    sources: tuple[WarpEvent, ...]
+    targets: tuple[WarpEvent, ...]
 
 
 @dataclass
 class Visit:
     track: str
     waits: list[Wait]
-    confirmed: list[list[Point]]
-    pending: list[list[Point]] = field(default_factory=list)
+    confirmed: list[list[WarpEvent]]
+    pending: list[list[WarpEvent]] = field(default_factory=list)
     keep: int | None = None
     slot: int | None = None
     generation: int | None = None
-    releases: list[Point] = field(default_factory=list)
+    releases: list[WarpEvent] = field(default_factory=list)
     next_acquire: Wait | None = None
-    first_mma: list[list[Point]] = field(default_factory=list)
+    first_mma: list[list[WarpEvent]] = field(default_factory=list)
     missing_consumers: list[int] = field(default_factory=list)
+
+    def dependencies(self) -> Iterator[Dependency]:
+        """Keep collective groups intact and never link an unconfirmed operation."""
+        returns = tuple(wait.end for wait in self.waits)
+        for group in self.confirmed:
+            yield Dependency(tuple(group), returns)
+        if self.next_acquire is None:
+            return
+        yield Dependency(tuple(self.releases), (self.next_acquire.end,))
 
 
 @dataclass
@@ -69,12 +90,13 @@ class Analysis:
     sites: dict[int, str]
     roles: dict[int, Role]
     backend: str
+    inference: dict[str, str] = field(default_factory=dict)
     health: list[str] = field(default_factory=list)
     findings: list[str] = field(default_factory=list)
     unseen_sites: list[int] = field(default_factory=list)
     visits: list[Visit] = field(default_factory=list)
     depths: list[Depth] = field(default_factory=list)
-    outstanding: list[list[Point]] = field(default_factory=list)
+    outstanding: list[list[WarpEvent]] = field(default_factory=list)
     perturbation: str = 'Unknown from this trace. Compare paired uninstrumented runs before claiming a gain.'
 
     def depth(self, track: str, samples: list[tuple[int, int]]) -> None:
@@ -88,7 +110,9 @@ class Analysis:
 
 
 @dataclass
-class Transfer:
+class DeclaredTransfer:
+    """Participant constraints supplied by an explicit TMA plan only."""
+
     name: str
     producer: int
     consumers: list[int]
@@ -100,14 +124,17 @@ class Transfer:
 
 
 class Plan:
-    def __init__(self, scan: StandaloneScan, path: Path) -> None:
-        spec = json.loads(path.read_text())
-        if not isinstance(spec, dict) or set(spec) - {'roles', 'wgmma', 'tma'}:
-            raise ValueError('Expected wgmma, tma or roles')
+    """Static site bindings. Warp labels are optional annotations."""
+
+    def __init__(self, scan: StandaloneScan, path: Path | None = None) -> None:
+        self.automatic = path is None
         self.origin = min((h[0] for h in scan.headers if h[0]), default=0)
-        self.roles = {int(warp): role for warp, role in dict(spec.get('roles', {})).items()}
+        self.roles: dict[int, str] = {}
         self.actions: dict[int, list[tuple[str, int]]] = defaultdict(list)
-        self.transfers: list[Transfer] = []
+        self.transfers: list[DeclaredTransfer] = []
+        self.unknown: list[str] = []
+        self.issues: set[int] = set()
+        self.waits: dict[int, int] = {}
 
         def site(key: str | int, phase: str = '') -> int:
             matches = [i for i, s in scan.sites.items() if (i == key or s.name == key)
@@ -122,28 +149,57 @@ class Plan:
                 return site(begin), site(end)
             return site(key, 'start'), site(key, 'end')
 
-        for op in spec.get('tma', []):
-            members = [op['producer'], *op['consumers']]
-            bits = op.get('slot_bits', 32)
-            if (len(set(members)) != len(members) or len(members) < 2 or
-                    any(w not in range(scan.warps_per_cta) for w in members)):
-                raise ValueError('Specify one producer and distinct CTA consumers')
-            if type(bits) is not int or not 1 <= bits <= 32:
-                raise ValueError('slot_bits must be in 1..32')
-            if not isinstance(op['name'], str) or not op['name'] or any(t.name == op['name'] for t in self.transfers):
-                raise ValueError('Use distinct operation names')
-            self.transfers.append(Transfer(op['name'], members[0], members[1:], site(op['issue']),
-                                           interval(op['wait']) if 'wait' in op else None,
-                                           site(op['release']) if 'release' in op else None,
-                                           interval(op['acquire']) if 'acquire' in op else None, bits))
+        if path is None:
+            if 'async_bindings' not in scan.report:
+                self.unknown.append('No automatic bindings. Recapture with --auto async.')
+                return
+            bindings = scan.report['async_bindings']
+            if not isinstance(bindings, dict) or type(bindings.get('version')) is not int:
+                raise ValueError('Invalid async_bindings in patched.json')
+            if bindings['version'] != 1:
+                self.unknown.append(f"Unsupported async_bindings version {bindings['version']}")
+                return
+            self.unknown.extend(bindings.get('unknown', []))
+            if 'tma' in bindings:
+                tma = bindings['tma']
+                issues = {site(sid) for sid in tma['issues']}
+                waits = {site(begin, 'start'): site(end, 'end') for begin, end in tma['waits']}
+                if all(scan.sites[sid].has_payload for sid in issues | waits.keys()):
+                    self.issues, self.waits = issues, waits
+                else:
+                    self.unknown.append('TMA: missing barrier address payload')
+            if 'wgmma' not in bindings:
+                return
+            group = bindings['wgmma']
+        else:
+            spec = json.loads(path.read_text())
+            if not isinstance(spec, dict) or set(spec) - {'roles', 'wgmma', 'tma'}:
+                raise ValueError('Expected wgmma, tma or roles')
+            self.roles = {int(warp): role for warp, role in dict(spec.get('roles', {})).items()}
+            for op in spec.get('tma', []):
+                members = [op['producer'], *op['consumers']]
+                bits = op.get('slot_bits', 32)
+                if (len(set(members)) != len(members) or len(members) < 2 or
+                        any(w not in range(scan.warps_per_cta) for w in members)):
+                    raise ValueError('Specify one producer and distinct CTA consumers')
+                if type(bits) is not int or not 1 <= bits <= 32:
+                    raise ValueError('slot_bits must be in 1..32')
+                if not isinstance(op['name'], str) or not op['name'] or any(t.name == op['name'] for t in self.transfers):
+                    raise ValueError('Use distinct operation names')
+                self.transfers.append(DeclaredTransfer(
+                    op['name'], members[0], members[1:], site(op['issue']),
+                    interval(op['wait']) if 'wait' in op else None,
+                    site(op['release']) if 'release' in op else None,
+                    interval(op['acquire']) if 'acquire' in op else None, bits))
 
-        if 'wgmma' not in spec:
-            return
-        group_names = {f'WG{base // 4}' for base in range(0, scan.warps_per_cta, 4)}
-        for transfer in self.transfers:
-            if transfer.name in group_names:
-                raise ValueError(f'TMA transfer name {transfer.name} conflicts with a WGMMA track')
-        group = spec['wgmma']
+            if 'wgmma' not in spec:
+                return
+            group = spec['wgmma']
+            group_names = {f'WG{base // 4}' for base in range(0, scan.warps_per_cta, 4)}
+            for transfer in self.transfers:
+                if transfer.name in group_names:
+                    raise ValueError(f'TMA transfer name {transfer.name} conflicts with a WGMMA track')
+
         if not group['commits'] or not group['waits']:
             raise ValueError('Bind WGMMA commits and successful waits')
         for key in group.get('starts', []):
@@ -162,13 +218,13 @@ class Plan:
                 raise ValueError(f'Ambiguous WGMMA actions at site {sid}')
 
 
-def collective_epoch(track: str, epoch: tuple[list[Point], ...], actions: dict[int, list[tuple[str, int]]],
+def collective_epoch(track: str, epoch: tuple[list[WarpEvent], ...], actions: dict[int, list[tuple[str, int]]],
                      result: Analysis, samples: list[tuple[int, int]], has_starts: bool) -> bool:
     """Publish a drain-delimited epoch only after all four histories agree."""
-    pending: list[list[Point]] = []
-    starts: list[list[Point]] = []
-    waiting: list[Point] = []
-    first: list[Point] = []
+    pending: list[list[WarpEvent]] = []
+    starts: list[list[WarpEvent]] = []
+    waiting: list[WarpEvent] = []
+    first: list[WarpEvent] = []
     expected = 0
     visits = []
     changes = []
@@ -206,7 +262,7 @@ def collective_epoch(track: str, epoch: tuple[list[Point], ...], actions: dict[i
 
 
 def collectives(result: Analysis, actions: dict[int, list[tuple[str, int]]],
-                rows: dict[int, list[Point]], invalid: set[int]) -> None:
+                rows: dict[int, list[WarpEvent]], invalid: set[int]) -> None:
     if not actions:
         return
     has_starts = any(('start', 0) in kinds for kinds in actions.values())
@@ -215,7 +271,7 @@ def collectives(result: Analysis, actions: dict[int, list[tuple[str, int]]],
         members = range(base, base + 4)
         sequences = []
         for warp in members:
-            epochs: list[list[Point]] = [[]]
+            epochs: list[list[WarpEvent]] = [[]]
             for point in rows.get(warp, []):
                 if point.site not in actions:
                     continue
@@ -251,12 +307,79 @@ def collectives(result: Analysis, actions: dict[int, list[tuple[str, int]]],
             result.depth(track, samples)
 
 
-def transfers(result: Analysis, scan: StandaloneScan, op: Transfer, rows: dict[int, list[Point]],
-              invalid: set[int], intervals: dict[tuple[int, str], list[Wait]]) -> None:
+def infer_tma(result: Analysis, plan: Plan, rows: dict[int, list[WarpEvent]]) -> None:
+    """Resolve each CTA-local barrier independently, without assigning warp roles."""
+    if result.health:
+        result.findings.append('TMA unknown: incomplete CTA or inconsistent clocks.')
+        return
+    issues: dict[int, list[WarpEvent]] = defaultdict(list)
+    waits: dict[int, list[Wait]] = defaultdict(list)
+    for events in rows.values():
+        pending: dict[int, WarpEvent] = {}
+        for event in events:
+            if event.site in plan.issues:
+                issues[event.payload].append(event)
+            elif event.site in plan.waits:
+                end = plan.waits[event.site]
+                if end in pending:
+                    result.findings.append(f'TMA unknown: overlapping waits on W{event.warp}.')
+                    return
+                pending[end] = event
+            elif event.site in pending:
+                begin = pending.pop(event.site)
+                waits[begin.payload].append(Wait(begin, event, event.cycle - begin.cycle))
+            else:
+                continue
+    if not issues:
+        result.findings.append('TMA unknown: no issue observed in this CTA.')
+        return
+
+    # A wait can start before the issue. Its successful return must fall
+    # strictly between that issue and the next issue on the same address.
+    resolved: list[Visit] = []
+    incomplete: set[int] = set()
+    for address, fills in issues.items():
+        fills.sort(key=lambda event: event.cycle)
+        cycles = [event.cycle for event in fills]
+        generations: list[list[Wait]] = [[] for cycle in cycles]
+        for wait in waits[address]:
+            index = bisect_left(cycles, wait.end.cycle)
+            if index == 0 or (index < len(cycles) and wait.end.cycle == cycles[index]):
+                break
+            generations[index - 1].append(wait)
+        else:
+            if all(group and len({w.begin.warp for w in group}) == len(group) for group in generations):
+                for generation, (issue, group) in enumerate(zip(fills, generations)):
+                    resolved.append(Visit(f'TMA site {issue.site}', group, [[issue]],
+                                          slot=address, generation=generation))
+                continue
+        incomplete.update(event.site for event in fills)
+        result.findings.append(f'TMA barrier {address:#x} unknown: missing or ambiguous issue/wait association.')
+
+    by_track: dict[str, list[Visit]] = defaultdict(list)
+    for visit in sorted(resolved, key=lambda v: v.confirmed[0][0].cycle):
+        result.visits.append(visit)
+        by_track[visit.track].append(visit)
+    for track, visits in by_track.items():
+        if visits[0].confirmed[0][0].site in incomplete:
+            continue
+        tma_depth(result, track, visits)
+    unmatched = waits.keys() - issues.keys()
+    if unmatched:
+        result.findings.append(f'{len(unmatched)} barrier address(es) with waits but no observed issue. Source unknown.')
+        return
+    if incomplete or result.health:
+        return
+    result.inference['tma'] = 'inferred'
+    result.findings.append('TMA reuse unknown: release and next acquire were not recorded.')
+
+
+def declared_transfers(result: Analysis, scan: StandaloneScan, op: DeclaredTransfer, rows: dict[int, list[WarpEvent]],
+                       invalid: set[int], intervals: dict[tuple[int, str], list[Wait]]) -> None:
     track = op.name
     packed = op.slot_bits < 32
-    issues: dict[tuple[int, int], Point] = {}
-    releases: dict[tuple[int, int, int], Point] = {}
+    issues: dict[tuple[int, int], WarpEvent] = {}
+    releases: dict[tuple[int, int, int], WarpEvent] = {}
     acquired: dict[tuple[int, int], Wait] = {}
     consumed: dict[tuple[int, int, int], Wait] = {}
     counts: dict[tuple[int, str, int], int] = defaultdict(int)
@@ -324,8 +447,7 @@ def transfers(result: Analysis, scan: StandaloneScan, op: Transfer, rows: dict[i
         return
     candidates = []
     gaps = set()
-    changes = []
-    next_issue: dict[tuple[int, int], Point] = {}
+    next_issue: dict[tuple[int, int], WarpEvent] = {}
     previous: dict[int, int] = {}
     discontinuous = False
     for slot, generation in issues:
@@ -361,8 +483,6 @@ def transfers(result: Analysis, scan: StandaloneScan, op: Transfer, rows: dict[i
         if not visit.waits:
             continue
         candidates.append(visit)
-        changes.extend([(issue.cycle, issue.ns, 1), (max(w.end.cycle for w in visit.waits),
-                                                    max(w.end.ns for w in visit.waits), -1)])
         if not following:
             continue
         if packed and following.payload >> op.slot_bits != generation + 1:
@@ -386,6 +506,16 @@ def transfers(result: Analysis, scan: StandaloneScan, op: Transfer, rows: dict[i
             or len(consumed) != len(issues) * len(op.consumers)):
         result.findings.append(f'{track}: incomplete consumer set. No depth. Check rotation or add generation.')
         return
+    tma_depth(result, track, candidates)
+
+
+def tma_depth(result: Analysis, track: str, candidates: list[Visit]) -> None:
+    """Count observed fills through their last successful wait return."""
+    changes = []
+    for visit in candidates:
+        issue = visit.confirmed[0][0]
+        changes.append((issue.cycle, issue.ns, 1))
+        changes.append((max(w.end.cycle for w in visit.waits), max(w.end.ns for w in visit.waits), -1))
     depth = 0
     samples = []
     entries = sorted((w for v in candidates for w in v.waits), key=lambda w: w.begin.cycle, reverse=True)
@@ -398,20 +528,20 @@ def transfers(result: Analysis, scan: StandaloneScan, op: Transfer, rows: dict[i
     result.depth(track, samples)
 
 
-def analyze_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions) -> Analysis:
+def analyze_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions, *, records: Iterable[Warp] | None = None) -> Analysis:
     origin = plan.origin
     roles = {w: Role(plan.roles.get(w, ''), 'missing record', 0) for w in range(scan.warps_per_cta)}
     result = Analysis(cta, 'requested CTA', str(origin), {i: s.name for i, s in scan.sites.items()}, roles, scan.backend)
-    rows: dict[int, list[Point]] = {}
+    rows: dict[int, list[WarpEvent]] = {}
     invalid: set[int] = set()
     intervals: dict[tuple[int, str], list[Wait]] = defaultdict(list)
     observed = set()
     sms = set()
-    for record in scan.warps(cta, include_events=True):
+    for record in records if records is not None else scan.warps(cta, include_events=True):
         w = record.local
         sms.add(record.sm)
         role = roles[w]
-        points = [Point(w, i, e.site_id, e.clock, e.timestamp - origin, e.payload)
+        points = [WarpEvent(w, i, e.site_id, e.clock, e.timestamp - origin, e.payload)
                   for i, e in enumerate(record.events)]
         rows[w] = points
         sites = {p.site for p in points}
@@ -433,6 +563,10 @@ def analyze_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions) -> Analysis:
             role.state = 'no bound phase observed'
         collective = sorted(plan.actions.keys() & sites)
         role.evidence = {'WGMMA': collective} if collective else {}
+        for sid in sorted(plan.issues & sites):
+            role.evidence[f'TMA site {sid} issue'] = [sid]
+        for sid in sorted(plan.waits.keys() & sites):
+            role.evidence[f'TMA site {sid} wait'] = sorted(sites & {sid, plan.waits[sid]})
         for op in plan.transfers:
             phases: dict[str, tuple[int | None, ...]] = {
                 'issue': (op.issue,), 'ready': op.wait or (), 'release': (op.release,), 'acquire': op.acquire or (),
@@ -442,12 +576,15 @@ def analyze_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions) -> Analysis:
                 if not hits:
                     continue
                 role.evidence[f'{op.name} {label}'] = hits
-        role.state = 'observed' if role.evidence and not faults else role.state
         spans = sorted((v.start, v.end) for v in record.ranges)
         if any(end > start for (_, end), (start, _) in itertools.pairwise(spans)):
             result.findings.append(f'W{w}: overlapping ranges. Use the union before attributing time to phases.')
-        elif not role.evidence and len(spans) == 1 and len(points) == 2:
+        elif not plan.automatic and not role.evidence and len(spans) == 1 and len(points) == 2:
             result.findings.append(f'W{w}: only outer range visible. Bind or capture one critical wait.')
+        bound = {sid for ids in role.evidence.values() for sid in ids}
+        for sid in sorted(sites - bound):
+            role.evidence.setdefault(f'site {scan.sites[sid].name}', []).append(sid)
+        role.state = 'observed' if role.evidence and not faults else role.state
     if not rows:
         raise ValueError(f'No warp records for CTA {cta}')
     if len(sms) != 1:
@@ -460,12 +597,29 @@ def analyze_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions) -> Analysis:
     uncovered = [w for w, role in roles.items() if role.state == 'anchors only']
     result.findings.extend([f'W{uncovered}: anchors only. Check another active CTA before adding probes.']
                            if uncovered else [])
+    if plan.automatic:
+        result.inference = dict(wgmma='unknown', wgmma_issue='unknown', tma='unknown', tma_reuse='unknown')
+        result.findings.extend(f'Async unknown: {reason}' for reason in plan.unknown)
     collectives(result, plan.actions, rows, invalid)
+    if plan.issues:
+        infer_tma(result, plan, rows)
     for visit in result.visits:
+        label = visit.track if visit.keep is not None else f'{visit.track} ready'
         for wait in visit.waits:
-            intervals[wait.begin.warp, visit.track].append(wait)
+            intervals[wait.begin.warp, label].append(wait)
     for op in plan.transfers:
-        transfers(result, scan, op, rows, invalid, intervals)
+        declared_transfers(result, scan, op, rows, invalid, intervals)
+    if plan.automatic:
+        complete = {depth.track for depth in result.depths}
+        groups = {f'WG{w // 4}' for w, role in roles.items() if 'WGMMA' in role.evidence}
+        if groups and groups <= complete and groups <= {v.track for v in result.visits if v.keep is not None}:
+            result.inference['wgmma'] = 'inferred'
+            if groups <= {v.track for v in result.visits if v.first_mma}:
+                result.inference['wgmma_issue'] = 'inferred'
+            else:
+                result.findings.append('WGMMA first issue unknown: no confirmed first MMA boundary.')
+        elif plan.actions:
+            result.findings.append('WGMMA unknown: missing or inconsistent warpgroup histories.')
     intervals.update({(w, 'all'): [] for w in rows})
     for (warp, name), waits in list(intervals.items()):
         if not waits or warp in invalid:
@@ -484,7 +638,7 @@ def analyze_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions) -> Analysis:
             result.findings.append(f'W{warp}: overlapping waits. Use the union, check crossed boundaries.')
     if result.visits:
         return result
-    result.findings.append('No resolved waits. Check the selected phase and bind successful wait boundaries.')
+    result.findings.append('No resolved waits. Check site coverage and successful wait boundaries.')
     return result
 
 
@@ -498,10 +652,18 @@ def select_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions | None) -> Anal
         if not any(h[0] for h in scan.headers[start:start + scan.warps_per_cta]):
             continue
         candidate = analyze_cta(scan, plan, (index % gx, index // gx % gy, index // (gx * gy)))
-        complete = {d.track for d in candidate.depths}
-        groups = {f'WG{w // 4}' for w, role in candidate.roles.items() if 'WGMMA' in role.evidence}
-        if (candidate.visits and not candidate.health and all(op.name in complete for op in plan.transfers)
-                and (not plan.actions or groups and groups <= complete)):
+        if plan.automatic:
+            if not plan.actions and not plan.issues:
+                candidate.selection = 'first recorded CTA, async dependencies unknown'
+                return candidate
+            tma_complete = not plan.issues or candidate.inference['tma'] == 'inferred'
+            groups_complete = not plan.actions or candidate.inference['wgmma'] == 'inferred'
+        else:
+            complete = {d.track for d in candidate.depths}
+            groups = {f'WG{w // 4}' for w, role in candidate.roles.items() if 'WGMMA' in role.evidence}
+            tma_complete = all(op.name in complete for op in plan.transfers)
+            groups_complete = not plan.actions or bool(groups) and groups <= complete
+        if candidate.visits and not candidate.health and tma_complete and groups_complete:
             candidate.selection = 'first active CTA with complete depth evidence'
             return candidate
         if best is None or len(candidate.visits) > len(best.visits):

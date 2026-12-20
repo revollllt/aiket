@@ -21,7 +21,7 @@ from typing import BinaryIO, cast
 from unittest.mock import patch
 
 from aiket import load_trace, summarize_standalone_buffer
-from aiket.report import export_report, read_selection
+from aiket.report import export_report, paired_timings, read_selection
 from aiket.calibration import AnchorCalibrator, ClockAnchor
 from aiket.decode import MASK26, StandaloneScan, collect_trace, decode_standalone_buffer
 from aiket.diagnostics import build_pipeline_view
@@ -132,7 +132,51 @@ def cli(*args: str | Path) -> str:
     return subprocess.run([sys.executable, '-m', 'aiket', *args], check=True, text=True, capture_output=True).stdout
 
 
+def report_json(html: str, name: str) -> str:
+    return html.split(f'id="{name}" type="application/json">')[1].split('</script>')[0]
+
+
 class BinaryTraceTests(unittest.TestCase):
+    def test_paired_kernel_perturbation_and_reversed_ranking(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_capture(root)
+            pairs = root / 'pairs.csv'
+            pairs.write_text('uninstrumented_us,instrumented_us,candidate_uninstrumented_us,candidate_instrumented_us\n'
+                             '10,11,11,10\n20,24,21,23\n30,32,31,30\n')
+            report = root / 'view.html'
+            metrics = json.loads(cli('report', root, '--timings', pairs, '-o', report))['perturbation']
+            capture = json.loads(report_json(report.read_text(), 'capture-data'))[0]
+            self.assertEqual(capture['timings'], metrics)
+            self.assertEqual((metrics['rounds'], metrics['delta_us'], metrics['delta_pct'], metrics['delta_mad_us']),
+                             (3, 2, 10, 1))
+            self.assertEqual((metrics['candidate_delta_us'], metrics['instrumented_candidate_delta_us']), (1, -1))
+            self.assertTrue(metrics['ranking_reversed'])
+            pairs.write_text('uninstrumented_us,instrumented_us\n10,9\n')
+            self.assertEqual(paired_timings(pairs)['delta_pct'], -10)
+            pairs.write_text('uninstrumented_us,instrumented_us\n10,\n')
+            with self.assertRaisesRegex(ValueError, 'positive finite'):
+                paired_timings(pairs)
+
+    def test_report_subsets_and_coincident_events(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_capture(root)
+            html = root / 'detail.html'
+            cli('report', root, '--cta', '1,0,0', '-o', html)
+            capture = json.loads(report_json(html.read_text(), 'capture-data'))[0]
+            self.assertEqual([b['cta'] for b in capture['blocks']], [[1, 0, 0]])
+            self.assertIsNone(capture['launch_tail'])
+            self.assertEqual(capture['peaks'], {})
+            row = json.loads(report_json(html.read_text(), 'cta-0-0'))['rows'][0]
+            start, end = row['intervals'][-1]
+            self.assertNotEqual(start, end)
+            ns = row['events'][start][0]
+            self.assertEqual(ns, row['events'][end][0])
+            selected = read_selection(root, f"aiket/0/{capture['origin']}/1,0,0/0,0/{ns},{ns}")
+            orders = [point['order'] for point in selected['warps'][0]['events']]
+            self.assertTrue({start, end}.issubset(orders))
+
     def test_source_provenance_nested_names_and_incomplete_peer(self) -> None:
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
@@ -155,15 +199,18 @@ class BinaryTraceTests(unittest.TestCase):
             self.assertIn('source_sm_clock', cli('show', root).splitlines()[0])
             html = root / 'report.html'
             export_report(root, html)
-            capture = json.loads(html.read_text().split('type="application/json">')[1].split('</script>')[0])[0]
+            capture = json.loads(report_json(html.read_text(), 'capture-data'))[0]
             self.assertEqual((capture['backend'], capture['missing_headers']), ('source_sm_clock', 2))
             self.assertEqual(capture['fidelity']['ambiguous_clock_warps'], 2)
             self.assertEqual(capture['fidelity'], decoded['fidelity'])
             self.assertEqual(capture['cta_work'], decoded['cta_work'])
-            self.assertEqual(capture['rows'][0]['cycle_sites'], [[120, 3], [110, 4]])
+            row = json.loads(report_json(html.read_text(), 'cta-0-0'))['rows'][0]
+            self.assertEqual(row['intervals'], [[1, 2], [0, 3]])
+            self.assertEqual([(row['events'][a][2], row['events'][b][1])
+                              for a, b in row['intervals']], [(120, 3), (110, 4)])
             self.assertIn('Real-Cycle Pipeline (SM Cycles)', html.read_text())
             self.assertIsNone(capture['cta_work']['co_residency_peaks'])
-            begin, end, _, _ = capture['rows'][0]['intervals'][1]
+            begin, end = (row['events'][order][0] for order in row['intervals'][1])
             token = f'aiket/0/1000/0,0,0/0,0/{begin},{end}'
             comparison = read_selection(root, token, peer_warp=0)['peer_comparison']
             self.assertNotEqual(comparison['alignment'], 'shared_payload')
@@ -184,16 +231,22 @@ class BinaryTraceTests(unittest.TestCase):
             save_capture(root)
             html = root / 'report.html'
             export_report(root, html)
-            embedded = html.read_text().split('type="application/json">')[1].split('</script>')[0]
-            capture = json.loads(embedded)[0]
-            row = capture['rows'][0]
-            start, end, cycles, site = row['intervals'][0]
+            capture = json.loads(report_json(html.read_text(), 'capture-data'))[0]
+            self.assertNotIn('rows', capture)
+            self.assertEqual([(b['cta'][0], b['sm']) for b in capture['blocks']], [(0, None), (1, 7)])
+            self.assertEqual(capture['launch_tail'], load_trace(root)['launch_tail'])
+            self.assertIsNone(capture['timings'])
+            row = json.loads(report_json(html.read_text(), 'cta-0-0'))['rows'][0]
+            first, last = row['intervals'][0]
+            start, site, clock, payload = row['events'][first]
+            end, _, stop, _ = row['events'][last]
             token = f"aiket/0/{capture['origin']}/0,0,0/0,0/{start},{end}"
             selection = read_selection(root, token)
             (result,) = selection['warps']
-            expected = [(time, site_id) for time, site_id in row['events'] if start <= time <= end]
-            self.assertEqual([(event['time_ns'], event['site_id']) for event in result['events']], expected)
-            self.assertTrue(any(span['start_site_id'] == site and span['duration_sm_cycles'] == cycles
+            expected = [(i, e[0], e[1]) for i, e in enumerate(row['events']) if start <= e[0] <= end]
+            self.assertEqual([(event['order'], event['time_ns'], event['site_id']) for event in result['events']], expected)
+            self.assertTrue(any(span['start_site_id'] == site and span['duration_sm_cycles'] == stop - clock
+                                and (span['start_order'], span['end_order'], span['payload']) == (first, last, payload)
                                 and span['overlap_ns'] == end - start for span in result['ranges']))
             with self.assertRaisesRegex(ValueError, 'time origin'):
                 read_selection(root, token.replace('/' + capture['origin'] + '/', '/1/'))
@@ -271,9 +324,10 @@ class BinaryTraceTests(unittest.TestCase):
             (root / 'launch.json').write_text(json.dumps(dict(grid=scan.grid, block=scan.block)))
             export_report(root, root / 'report.html')
             html = (root / 'report.html').read_text()
-            capture = json.loads(html.split('type="application/json">')[1].split('</script>')[0])[0]
+            capture = json.loads(report_json(html, 'capture-data'))[0]
             self.assertEqual(health, capture['fidelity'])
-            self.assertEqual([r['ambiguous_clock'] for r in capture['rows']], [True, True, False, True])
+            rows = [json.loads(report_json(html, b['id']))['rows'][0] for b in capture['blocks']]
+            self.assertEqual([r['ambiguous_clock'] for r in rows], [True, True, False, True])
 
     def test_hidden_clocklo_wrap_rejects_plausible_rate(self) -> None:
         report = dict(kernel='wrap', backend='standalone_sm_clock', capacity_per_warp=0, sites=[],
@@ -328,7 +382,10 @@ assert.deepEqual(bars, [[10,23,60,16], [60,48,150,16]]);
         function = html[html.index('function displayPipeline('):html.index('function setCycles(')]
         script = """
 const assert = require('node:assert/strict');
-const ui = {cycleTip: {}, cyclePanel: {}, cycleInfo: {}};
+const ui = {cycleTip: {}, cyclePanel: {}, cycleInfo: {}, cycleNote: {}, cycleStart: {}, cycleEnd: {},
+            legend: {children: []}, cycleLegend: {replaceChildren() {}}};
+let cycleRows, cycleLimit, cycleOrigin;
+function setCycles(begin, span) { assert.deepEqual([begin, span], [0, 225]); }
 const row = {sm: 0, intervals: [[1,1,0,1],[2,2,0,1]], cycle_sites: [[100,2],[200,2]]};
 displayPipeline([row]);
 assert.equal(ui.cyclePanel.hidden, true);
@@ -336,6 +393,12 @@ assert.match(ui.cycleInfo.textContent, /positive-duration/);
 displayPipeline([{...row, ambiguous_clock: true, intervals: [[1,2,1,1]]}]);
 assert.equal(ui.cyclePanel.hidden, true);
 assert.match(ui.cycleInfo.textContent, /26-bit/);
+// Explicit WGMMA bindings may use only point markers, including across a clock wrap.
+const tick = 2**32-50;
+displayPipeline([{sm: 0, warp: 0, intervals: [], events: [[10,1,tick],[120,2,tick+225]]}], true);
+assert.equal(ui.cyclePanel.hidden, false);
+assert.equal(cycleOrigin, tick);
+assert.equal(cycleLimit, 225);
 """
         subprocess.run(['node', '-e', function + script], check=True)
 
@@ -1225,3 +1288,11 @@ assert.match(ui.cycleInfo.textContent, /26-bit/);
             self.assertEqual((out / 'all.pftrace').read_bytes(), timeline)
             self.assertEqual(write_merged_pftrace([out], out / 'api.pftrace'), summary)
             self.assertEqual((out / 'api.pftrace').read_bytes(), timeline)
+            export_report(out, out / 'multi.html')
+            html = (out / 'multi.html').read_text()
+            captures = json.loads(report_json(html, 'capture-data'))
+            self.assertEqual([c['rank'] for c in captures], [0, 1])
+            self.assertNotEqual(captures[0]['origin'], captures[1]['origin'])
+            self.assertEqual([c['blocks'][0]['id'] for c in captures], ['cta-0-0', 'cta-1-0'])
+            with self.assertRaisesRegex(ValueError, 'single capture'):
+                export_report(out, out / 'multi.html', timings={'rounds': 2})

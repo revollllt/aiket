@@ -17,7 +17,7 @@ from aiket.__main__ import collect_and_write_outputs, main
 from aiket.standalone import optimize_standalone
 from aiket.profile import execute_runtime_splice, run_standalone_profile
 from test_injector_sha256 import spliced_fixture
-from test_pftrace_and_summary import save_capture
+from test_pftrace_and_summary import report_json, save_capture
 
 
 class CliTests(unittest.TestCase):
@@ -34,7 +34,7 @@ class CliTests(unittest.TestCase):
                                                  '(exact or substring for runtime auto-splice)')
 
     def test_trace_capacity_defaults_and_overrides(self) -> None:
-        for flags, default in [(['--auto'], 1024), (['--auto', 'cta'], 128),
+        for flags, default in [(['--auto'], 1024), (['--auto', 'async'], 1024), (['--auto', 'cta'], 128),
                                (['--range', 'work=10-20'], 128), (['--source', 'kernel.cu'], 128),
                                (['--mark', 'work=10'], 128), (['--sync', 'anchor=20'], 128)]:
             for override, expected in [([], default), (['--capacity', '256'], 256)]:
@@ -74,6 +74,7 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for flags, mode, budget in [(['--auto'], 'skeleton', 8), (['--auto', 'cta'], 'cta', 8),
+                                        (['--auto', 'async'], 'async', 8),
                                         (['--auto', 'skeleton', '--max-auto-ranges', '2'], 'skeleton', 2)]:
                 with (self.subTest(flags=flags), patch('aiket.__main__.run_runtime_trace') as trace,
                       patch('aiket.__main__.collect_and_write_outputs'), redirect_stdout(StringIO())):
@@ -122,8 +123,26 @@ class CliTests(unittest.TestCase):
                     self.assertEqual(report['capacity_per_warp'], 1024)
                     self.assertEqual(report['warnings'], [])
                     self.assertEqual(report['range_audits'][0]['name'], 'body_sfu_0')
+                    self.assertEqual(report['sass']['instructions'], {'0': opcode, '16': 'EXIT'})
+                    self.assertEqual(report['sass']['lines']['0'], 'sample.cu:17')
                     self.assertEqual([site['auto_resolution']['source_hint'] for site in report['sites']],
                                      ['/src/sample.cu:17'] * 2)
+                    # Recover the same table for an older capture. Never attach unrelated SASS.
+                    table = report.pop('sass')
+                    meta.write_text(json.dumps(report))
+                    (root / 'launch.json').write_text(json.dumps(dict(grid=[1, 1, 1], block=[32, 1, 1])))
+                    raw = bytearray(report['warp_slab_bytes'])
+                    struct.pack_into('<QIIQIIIIII', raw, 0, 1000, 100, 2, 1100, 200, 48, 110 << 6 | 1, 0, 120 << 6 | 2, 0)
+                    (root / 'trace.bin').write_bytes(raw)
+                    html = root / 'view.html'
+                    args = ['report', directory, '--cubin', str(cubin), '-o', str(html)]
+                    with patch('aiket.standalone.line_info_listing', return_value=run.return_value.stdout):
+                        main(args)
+                    self.assertEqual(json.loads(report_json(html.read_text(), 'code-data'))['sass'], table)
+                    cubin.write_bytes(b'wrong image')
+                    with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                        main(args)
+                    cubin.write_bytes(self.auto_cubin())
                     continue
                 self.assertEqual(report['range_audits'], [])
                 self.assertIn('CTA lifetimes only', report['warnings'][0])
@@ -185,6 +204,28 @@ class CliTests(unittest.TestCase):
                     self.assertEqual(report[key], plan[key])
                 self.assertIn('body_sfu_0' if expected else 'CTA lifetimes only', output.getvalue())
                 self.assertIn('GPR=31->31', output.getvalue())
+
+    def test_probe_schedule_matches_offline_and_runtime_splice(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = root / 'u.cubin'
+            original.write_bytes(self.auto_cubin())
+            flags = ['--auto', '--probe-schedule', 'interleaved']
+            listing = '.text.kernel:\n/*0000*/ MUFU.EX2 R0, R1 ;\n/*0010*/ EXIT ;'
+            text = StringIO()
+            with (patch('aiket.standalone.shutil.which', return_value='nvdisasm'),
+                  patch('aiket.standalone.subprocess.run') as run, redirect_stdout(text), redirect_stderr(StringIO())):
+                run.return_value.stdout = listing
+                main(['trace', '--cubin', str(original), '--kernel', 'kernel', *flags, '--dry-run', '-o', directory])
+                with patch('aiket.__main__.run_runtime_trace') as trace, patch('aiket.__main__.collect_and_write_outputs'):
+                    main(['trace', '--kernel', 'kernel', *flags, '--', 'target'])
+                config = root / 'splice_config.json'
+                config.write_text(json.dumps(trace.call_args.kwargs['splice_config']))
+                runtime = execute_runtime_splice(original, 'kernel', config, root / 'runtime.cubin', root / 'runtime.json')
+            self.assertIn('scheduled pairs 1', text.getvalue())
+            self.assertEqual(runtime['probe_schedule']['requested'], 'interleaved')
+            self.assertEqual((root / 'runtime.cubin').read_bytes(), (root / 'patched.cubin').read_bytes())
+            self.assertEqual(runtime['probe_schedule'], json.loads((root / 'patched.json').read_text())['probe_schedule'])
 
     def test_profile_selects_original_cubin_digest_from_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -400,7 +441,7 @@ assert not {'aiket.auto_sites', 'aiket.lines', 'aiket.lineinfo', 'aiket.sites', 
                                 main()
                             config = (root / 'splice_config.json').read_text()
                             parsed = json.loads(config)
-                            self.assertEqual(parsed['site_resolution_version'], 4)
+                            self.assertEqual(parsed['site_resolution_version'], 6)
                             self.assertEqual(parsed['input_digests'],
                                              {str(input_path.resolve()): hashlib.sha256(contents).hexdigest()})
                             configs.append(config)

@@ -267,13 +267,15 @@ class TrackWriter:
                       else f'slot {visit.slot} generation {visit.generation}')
             missing = f' · unresolved consumers {visit.missing_consumers}' if visit.missing_consumers else ''
             label = f'#{number} {visit.track} {detail}{missing}'
-            end = max(w.end.ns for w in visit.waits)
             for first, group in zip(visit.first_mma, visit.confirmed):
                 spans[visit.track + ' before commit'].append((
                     max(p.ns for p in first), max(p.ns for p in group), f'{label} first MMA to commit'))
-            for group in visit.confirmed:
-                sources = ', '.join(f'W{p.warp} #{p.site}@{p.cycle}' for p in group)
-                spans[visit.track + ' to confirmation'].append((max(p.ns for p in group), end, f'{label} from {sources}'))
+            for edge in visit.dependencies():
+                sources = ', '.join(f'W{p.warp} #{p.site}@{p.cycle}' for p in edge.sources)
+                targets = ', '.join(f'W{p.warp} #{p.site}@{p.cycle}' for p in edge.targets)
+                spans[visit.track + ' to confirmation'].append((
+                    max(p.ns for p in edge.sources), max(p.ns for p in edge.targets),
+                    f'{label} from {sources} to {targets}'))
             waits = visit.waits + ([visit.next_acquire] if visit.next_acquire else [])
             for wait in waits:
                 kind = 'acquire' if wait is visit.next_acquire else 'wait'

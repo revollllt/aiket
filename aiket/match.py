@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 
 from .elf import Cubin, discover_single_kernel
+from .isa.opcodes import HIGH_SIGNAL_FAMILIES
 from .lineinfo import line_info_listing, parse_source_rows
 from .lines import audit_site_ranges
 from .markers import AIKET_SITE_META_RE
@@ -24,13 +25,6 @@ BAR_RE = re.compile(r'\bB(\d+)\b')
 LABEL_RE = re.compile(r'`?\(\.L_x_\d+\)')
 CONST_RE = re.compile(r'c\[0x[0-9a-fA-F]+\]\[0x[0-9a-fA-F]+\]')
 HEX_OR_DEC_RE = re.compile(r'^-?(?:0x[0-9a-fA-F]+|\d+)$')
-
-HIGH_SIGNAL_FAMILIES = frozenset({
-    'HGMMA', 'QGMMA', 'HMMA', 'IMMA', 'DMMA', 'GMMA',
-    'WARPGROUP', 'BAR', 'UTMALDG', 'UTMASTG', 'UTMAPF', 'UTMACCTL',
-    'LDG', 'STG', 'LDS', 'STS', 'LDSM', 'STSM', 'ATOMG', 'ATOMS', 'RED',
-    'F2FP', 'MUFU', 'SYNCS', 'MEMBAR', 'FENCE', 'ELECT', 'VOTE', 'SHFL',
-})
 
 
 @dataclass(frozen=True)

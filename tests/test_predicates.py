@@ -56,7 +56,8 @@ class ConstantGuardTests(unittest.TestCase):
         image = Mock(spec=Cubin, arch=90, text=bytes(16), kernel='kernel')
         image.indirect_targets.return_value = {}
         header = '\n.section .text.kernel,\n// | UGPR | UPRED |\n// | # 0| # 0|\n'
-        for asm, marker in (('UP2UR UR0, UPR, URZ, 0x1', '^'), ('UR2P UPR, UR0, 0x1', 'v')):
+        for asm, marker in (('UP2UR UR0, UPR, URZ, 0x1', '^'), ('UR2P UPR, UR0, 0x1', 'v'),
+                            ('UR2UP UPR, UR0, 0x1', 'v')):
             with self.subTest(asm=asm), self.assertRaises(UnsupportedStaticDecodeError):
                 parse_life_listing(image, header + f'/*0000*/ {asm}; // |   {marker}|    |')
 

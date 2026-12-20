@@ -260,6 +260,7 @@ class StandaloneScan:
             events: list[Event] = []
             intervals: list[Interval] = []
             start_order: list[int] = []
+            end_order: list[int] = []
             count = unmatched = used = 0
             first = min(entry, exit_ns) if exit_ns else None
             last = max(entry, exit_ns) if exit_ns else None
@@ -320,24 +321,22 @@ class StandaloneScan:
                     name = site.range_name
                     if site.phase == 'start':
                         named[name].append((ns, previous, payload, site_id, count))
+                        continue
                     elif site.phase == 'push':
                         stack.append((name, ns, previous, payload, site_id, count))
+                        continue
                     elif site.phase == 'end' and named[name]:
                         start_ns, start_clock, start_payload, start_sid, ordinal = named[name].popleft()
-                        intervals.append(Interval(name, start_ns, ns, previous - start_clock, start_payload, start_sid, site_id))
-                        if visit_order:
-                            start_order.append(ordinal)
-                        else:
-                            pass
                     elif site.phase == 'pop' and stack:
                         name, start_ns, start_clock, start_payload, start_sid, ordinal = stack.pop()
-                        intervals.append(Interval(name, start_ns, ns, previous - start_clock, start_payload, start_sid, site_id))
-                        if visit_order:
-                            start_order.append(ordinal)
-                        else:
-                            pass
                     else:
                         unmatched += site.phase in ('end', 'pop')
+                        continue
+                    intervals.append(Interval(name, start_ns, ns, previous - start_clock, start_payload, start_sid, site_id))
+                    if not visit_order:
+                        continue
+                    start_order.append(ordinal)
+                    end_order.append(count)
             unmatched += len(stack) + sum(map(len, named.values()))
             if self.mode == 'stop' and self.capacity:
                 limit_bytes = HEADER.size + self.capacity * RECORD.size
@@ -352,7 +351,7 @@ class StandaloneScan:
             else:
                 overflow = False
             yield Warp(index, cta, local, sm, entry, exit_ns, events, intervals, count, unmatched,
-                       overflow, wrapped, first, last, slot, start_order)
+                       overflow, wrapped, first, last, slot, start_order, end_order)
 
 
 def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_events: bool = False,
@@ -379,15 +378,9 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
     latest: int | None = None
     active = events = ranges = 0
     for warp in scan.warps(cta_filter, sm_filter, warp_filter, include_events=include_events, visit_order=True):
-        truncated = bool(warp.overflow or warp.wrapped or warp.unmatched or warp.exit < warp.entry)
-        if truncated:
-            last_phase, status = None, 'incomplete_history'
-        elif warp.ranges:
-            last_phase = max(warp.ranges, key=lambda r: (r.end, r.start)).name
-            status = 'recorded'
-        else:
-            last_phase, status = None, 'no_recorded_range'
-        warp_lifetimes.append(WarpLifetime(warp.entry, warp.exit, warp.sm, warp.cta, warp.local, last_phase, status))
+        lifetime = WarpLifetime.from_warp(warp)
+        warp_lifetimes.append(lifetime)
+        truncated = lifetime.last_phase_status == 'incomplete_history'
         # Nested push/pop visits close inside-out. Opening record ordinals survive clock quantization.
         ordered_visits = sorted(zip(warp.range_start_order, warp.ranges)) if not truncated else []
         visits.observe(warp.local, (interval for _, interval in ordered_visits), truncated)
@@ -471,10 +464,8 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
     missing_headers = scan.missing_headers
     reasons = [reason for reason, applies in (
         ('cta_filtered', cta_filter is not None), ('sm_filtered', sm_filter is not None),
-        ('warp_filtered', warp_filter is not None), ('missing_warp_lifetimes', missing_headers > 0),
-        ('ring_wrapped', wrapped > 0),
-        ('overflow', overflow > 0), ('unmatched_events', unmatched > 0),
-    ) if applies]
+        ('warp_filtered', warp_filter is not None),
+    ) if applies] + work.partial_reasons(missing_headers)
     result['launch_tail'] = summarize_launch_tail(warp_lifetimes, scan.num_warps, missing_headers,
                                                   cluster, scan.grid, reasons, min(5, top_k), windows=work.windows)
     result['visit_dynamics'] = summarize_visit_dynamics(visits)

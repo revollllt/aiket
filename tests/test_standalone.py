@@ -11,7 +11,7 @@ from unittest.mock import patch
 from typing import cast
 
 from aiket.decode import decode_standalone_buffer
-from aiket.flow import control_flow
+from aiket.flow import control_flow, register_definitions
 from aiket.operands import decode_register_instruction
 from aiket.elf import Cubin, NvAttribute, Section, encode_attributes
 from aiket.isa.sm90 import Control, branch_target, encode_nop, relocate_branch
@@ -54,10 +54,19 @@ from aiket.standalone import (
 
 
 class StandaloneTests(unittest.TestCase):
+    def test_local_register_links_stop_at_conditional_writes_and_control_flow(self) -> None:
+        body = ['MOV R1, R0', 'FADD R2, R1, R1', '@P0 MOV R1, R3', 'FADD R4, R1, R2',
+                'NOP', 'FADD R5, R2, R4', 'EXIT']
+        rows = [decode_register_instruction(16 * i, 0, asm) for i, asm in enumerate(body)]
+        cfg = control_flow(rows)
+        cfg[48].add(80)
+        self.assertEqual(register_definitions(rows, cfg), {16: {'R1': 0}, 48: {'R2': 16}})
+
     def splice_kernel(
         self, arch: int, body: list[tuple[str, int]], sites: list[StandaloneSite], *,
         attributes: tuple[NvAttribute, ...] = (), register_count: int = 10, overflow_mode: str = 'stop', window_shift: int = 0,
         native_listing: str | None = None, capacity: int = 64, site_plan: dict[str, object] | None = None,
+        probe_schedule: str = 'immediate',
     ) -> tuple[list[int], dict[str, object]]:
         """Splice a small ELF with real parameter metadata and reparse its emitted text."""
         names = b'\0.strtab\0.symtab\0.text.k\0.nv.info.k\0.nv.constant0.k\0.nv.info\0k\0'
@@ -90,7 +99,7 @@ class StandaloneTests(unittest.TestCase):
         candidate, report = splice_standalone_sm_clock(
             original, listing if native_listing is None else native_listing, sites,
             window_shift=window_shift, overflow_mode=overflow_mode, native_effects=native_listing is not None,
-            capacity=capacity, site_plan=site_plan,
+            capacity=capacity, site_plan=site_plan, probe_schedule=probe_schedule,
         )
         self.assertEqual(report['original_cubin_sha256'], hashlib.sha256(original.original).hexdigest())
         emitted = Cubin.parse(candidate, 'k')
@@ -100,6 +109,101 @@ class StandaloneTests(unittest.TestCase):
         else:
             pass
         return [int.from_bytes(emitted.text[i:i + 16], 'little') for i in range(0, len(emitted.text), 16)], report
+
+    def test_deferred_samples_survive_the_original_arithmetic(self) -> None:
+        ctrl = Control(stall=1)
+        math = [('FADD R0, R1, R2', ctrl.apply(0)), ('FFMA R4, R1, R0, R2', ctrl.apply(1))]
+        body = [*math, ('EXIT', encode_exit(7, False, ctrl))]
+        sites = [StandaloneSite(32, 'end'), StandaloneSite(0, 'begin')]
+        ordinary, _ = self.splice_kernel(90, body, sites)
+        words, report = self.splice_kernel(90, body, sites, probe_schedule='deferred')
+        self.assertEqual(len(words), len(ordinary))
+        pair, = report['probe_schedule']['pairs']
+        self.assertEqual(pair['site_ids'], [2, 1])
+        begin, end = (pc // 16 for pc in pair['clock_pcs'])
+        self.assertEqual(words[begin + 1:end - 1], [w for _, w in math])
+        self.assertEqual(begin, report['init_instruction_count'] + 1)
+        for pc, site in zip(pair['clock_pcs'], reversed(report['sites']), strict=True):
+            self.assertNotIn(site['scratch_gpr'], (0, 1, 2, 4))
+            self.assertEqual(words[pc // 16], encode_cs2r_clock32(site['scratch_gpr'], Control(stall=6, yield_flag=False)))
+        self.assertEqual(len({s['scratch_gpr'] for s in report['sites']}), 2)
+        self.assertEqual(len({s['guard_predicate'] for s in report['sites']}), 2)
+        self.assertGreater(pair['store_pcs'][0], pair['clock_pcs'][1])
+        self.assertLess(*pair['store_pcs'])
+        interleaved, schedule = self.splice_kernel(90, body, sites, probe_schedule='interleaved')
+        self.assertEqual(schedule['probe_schedule']['pairs'], [pair])
+        first_store, second_store = (pc // 16 for pc in pair['store_pcs'])
+        # Only B's tag moves. A's retire and cursor advance still precede B's offset.
+        expected = words.copy()
+        expected.insert(first_store + 1, expected.pop(first_store + 3))
+        self.assertEqual(interleaved, expected)
+        self.assertEqual(interleaved[first_store + 1], encode_lea_imm(
+            report['sites'][0]['scratch_gpr'], report['sites'][0]['scratch_gpr'], 1, SITE_ID_BITS,
+            Control(stall=1, yield_flag=False)))
+        for store, wait in ((first_store, first_store + 2), (second_store, second_store + 1)):
+            slot = Control.from_word(interleaved[store]).read_barrier
+            self.assertEqual(Control.from_word(interleaved[wait]).wait_mask, 1 << slot)
+
+    def test_deferred_fallback_keeps_the_immediate_binary(self) -> None:
+        ctrl = Control(stall=1)
+        add = ('FADD R0, R1, R2', ctrl.apply(0))
+        end = ('EXIT', encode_exit(7, False, ctrl))
+        sites = [StandaloneSite(16, 'a'), StandaloneSite(32, 'b')]
+        for body, options in [
+            ([('@P0 BRA 0x20', encode_bra(0, False, 0, 32, ctrl)), add, end], {}),
+            ([add, ('@P0 FADD R0, R1, R2', ctrl.apply(0)), end], {}),
+            ([add, ('BAR.SYNC.DEFER_BLOCKING 0x0', ctrl.apply(0)), end], {}),
+            ([add, add, end], {'overflow_mode': 'ring'}),
+        ]:
+            expected, _ = self.splice_kernel(90, body, sites, **options)
+            actual, meta = self.splice_kernel(90, body, sites, probe_schedule='deferred', **options)
+            self.assertEqual(actual, expected)
+            self.assertEqual(meta['probe_schedule']['pairs'], [])
+            self.assertTrue(meta['probe_schedule']['fallback'][1])
+
+    def test_pair_requires_resources_across_the_whole_span(self) -> None:
+        ctrl = Control(stall=1)
+        end = ('EXIT', encode_exit(7, False, ctrl))
+        sites = [StandaloneSite(0, 'first'), StandaloneSite(48, 'second')]
+        # Each endpoint has room, but the interval touches R0:R3.
+        body = [('FADD R0, R1, R1', ctrl.apply(0)), ('FADD R2, R0, R0', ctrl.apply(0)),
+                ('FADD R3, R2, R2', ctrl.apply(0)), end]
+        _, meta = self.splice_kernel(90, body, sites, register_count=7, probe_schedule='interleaved')
+        self.assertIn('scratch', meta['probe_schedule']['fallback'][1])
+        producers = [(f'MUFU.EX2 R{i}, R6', Control(write_barrier=i).apply(0)) for i in range(6)]
+        _, meta = self.splice_kernel(90, [*producers, end], [sites[0], StandaloneSite(96, 'last')],
+                                     register_count=14, probe_schedule='deferred')
+        self.assertIn('barrier', meta['probe_schedule']['fallback'][1])
+        self.assertTrue(meta['sites'][1]['reclaimed_scoreboard'])
+
+    def test_schedule_skips_ineligible_sites_and_whole_plan_payload(self) -> None:
+        ctrl = Control(stall=1)
+        body = [('NOP', encode_nop(ctrl)), ('FADD R1, R2, R3', ctrl.apply(0)),
+                ('EXIT', encode_exit(7, False, ctrl))]
+        sites = [StandaloneSite(0, 'outer'), StandaloneSite(16, 'begin'), StandaloneSite(32, 'end')]
+        _, meta = self.splice_kernel(90, body, sites, probe_schedule='deferred')
+        self.assertEqual(meta['probe_schedule']['pairs'][0]['site_ids'], [2, 3])
+        for arch, plan in [(120, sites), (90, [StandaloneSite(0, 'outer', payload_ur=3), *sites[1:]])]:
+            ordinary, _ = self.splice_kernel(arch, body, plan)
+            actual, meta = self.splice_kernel(arch, body, plan, probe_schedule='interleaved')
+            self.assertEqual(ordinary, actual)
+            self.assertFalse(meta['probe_schedule']['pairs'])
+
+    def test_adjacent_boundaries_keep_event_order_and_relocated_pcs(self) -> None:
+        ctrl = Control(stall=1)
+        body = [('FADD R1, R2, R3', ctrl.apply(0)), ('EXIT', encode_exit(7, False, ctrl))]
+        sites = [StandaloneSite(0, 'outer'), StandaloneSite(16, 'end'),
+                 StandaloneSite(0, 'begin'), StandaloneSite(16, 'after')]
+        words, meta = self.splice_kernel(90, body, sites, probe_schedule='interleaved')
+        pair, = meta['probe_schedule']['pairs']
+        self.assertEqual(pair['site_ids'], [3, 2])
+        self.assertEqual(pair['clock_pcs'][0] // 16, meta['init_instruction_count'] + 7 + 1)
+        self.assertEqual([site['probe_instruction_count'] for site in meta['sites']], [7, 12, 2, 7])
+        for sid, pc in zip(pair['site_ids'], pair['store_pcs'], strict=True):
+            site = meta['sites'][sid - 1]
+            self.assertEqual(words[pc // 16], encode_stg_ur(
+                site['scratch_gpr'], meta['ur_cursor_pair'][0], 0, site['guard_predicate'], 32,
+                Control(stall=4, yield_flag=False, read_barrier=site['scoreboard_slot'])))
 
     def test_unreachable_allocation_path_rejects_manual_and_drops_auto_pair(self) -> None:
         from aiket.auto_sites import discover_auto_sites_from_listing
@@ -607,6 +711,9 @@ class StandaloneTests(unittest.TestCase):
         _, report = self.splice_kernel(90, body, [site], register_count=8, window_shift=2)
         shifted = cast(list[dict[str, object]], report['sites'])[0]
         self.assertEqual((shifted['original_pc'], shifted['window_shift_insns']), (128, 2))
+        self.assertEqual(shifted['requested_pc'], 96)
+        instructions = report['sass']['instructions']
+        self.assertEqual((instructions[96], instructions[128]), ('MOV R0, RZ', 'EXIT'))
 
     def test_async_overwrite_stays_unavailable_until_ready(self) -> None:
         ctrl = Control(stall=1)
@@ -1345,8 +1452,8 @@ class StandaloneTests(unittest.TestCase):
                     cycles += ctrl_c.stall
         rec120 = _build_record_words(1, 0, 4, 255, 0, 0, payload_ur=68, arch=120)
         self.assertEqual(len(rec120), 7)
-        # Negated explicit-UP branch (`BRA.U !UP0, ...`) observed in SM120 kernels decodes cleanly.
-        bra_u_word = (0x000FE20003800000 << 64) | 0x547
+        # Negated explicit-UP branch (`BRA.U !UP0, ...`, 13-bit opcode 0x1547) decodes cleanly.
+        bra_u_word = (0x000FE2000B800000 << 64) | 0x547
         proj = decode_predicate_instruction(0x60, bra_u_word, 'BRA.U !UP0, `(.L_x_0)')
         self.assertEqual(proj.flow, 'branch')
         self.assertEqual(proj.predicate, '!UP0')

@@ -28,10 +28,11 @@ import subprocess
 import tempfile
 from typing import cast
 
+from .auto_sites import ARITHMETIC
 from .elf import Cubin, decode_attributes, encode_attributes
-from .flow import control_flow, register_liveness
+from .flow import control_flow, register_definitions, register_liveness
 from .hazards import pending_register_holds, pending_tensor_holds, tensor_fence_uses
-from .lineinfo import parse_source_rows
+from .lineinfo import line_info_listing, parse_source_rows
 from .lines import audit_site_ranges
 from .operands import parse_life_listing, parse_listing
 from .roles import register_budgets
@@ -48,6 +49,14 @@ from .isa import (
     relocate_call_rel,
     relocate_mov_imm32,
     relocate_ret_rel,
+)
+from .isa.opcodes import (
+    ASYNC_TENSOR_FAMILIES,
+    OBSERVATION_CUT_FAMILIES,
+    QUALIFIED_CALL_RET_OPCODES,
+    UNBARRIERED_ASYNC_LOAD_FAMILIES,
+    UNBARRIERED_MEM_FAMILIES,
+    UNSUPPORTED_CONTROL_OPCODES,
 )
 from .isa.sm90 import DISABLED_GUARDS
 from .isa.emit import (
@@ -89,17 +98,9 @@ from .sites import (
 
 
 DEFAULT_WINDOW_SHIFT = 3
+PROBE_SCHEDULES = ('immediate', 'deferred', 'interleaved')
 SM90_RESERVED_TAIL_GPRS = 2  # SM90/SM120 reserve the top 2 registers of nominal allocation
 C0_DIM_OFFSETS = {arch: arch_spec(arch).c0_dim_offsets for arch in SUPPORTED_ARCHS}
-UNSUPPORTED_CONTROL_OPCODES = frozenset({'BRXU', 'JMX', 'JMXU', 'CAL'})
-QUALIFIED_CALL_RET_OPCODES = frozenset({'CALL.REL.NOINC', 'RET.REL.NODEC'})
-OBSERVATION_CUT_FAMILIES = frozenset({
-    'BAR', 'BSYNC', 'BSSY', 'WARPSYNC', 'WARPGROUP', 'SYNCS', 'ARRIVES',
-    'MEMBAR', 'FENCE', 'ERRBAR', 'CGAERRBAR', 'DEPBAR', 'LDGDEPBAR',
-    'UCGABAR_ARV', 'UCGABAR_WAIT', 'USETMAXREG', 'ACQBULK',
-    'UTMALDG', 'UTMASTG', 'UTMAREDG', 'UBLKCP', 'UBLKRED',
-    'HGMMA', 'QGMMA', 'PMTRIG', 'CALL', 'RET', 'BRA', 'BRX', 'BREAK', 'EXIT',
-})
 UR_DESC_RE = re.compile(r'g?desc\[UR(\d+)\]')
 C2_TABLE_LOAD_RE = re.compile(
     r'^(?:@\S+\s+)?LDC\s+R(\d+),\s*c\[0x2\]\[R\d+(?:\+(0x[0-9a-fA-F]+|\d+))?\]$'
@@ -548,18 +549,6 @@ def _build_sync_anchor_words(
     return words
 
 
-UNBARRIERED_MEM_FAMILIES = frozenset({
-    'ST', 'STG', 'STS', 'STL', 'STAS', 'STSM', 'LDGSTS', 'LD', 'LDG', 'LDS', 'LDL', 'LDSM',
-    'ATOM', 'ATOMG', 'ATOMS', 'RED', 'REDG', 'REDS',
-    'UTMASTG', 'UTMALDG', 'UTMAREDG', 'UBLKCP', 'UBLKRED',
-})
-
-UNBARRIERED_ASYNC_LOAD_FAMILIES = frozenset({
-    'LDC', 'LDCU', 'ULDC', 'LD', 'LDG', 'LDS', 'LDL', 'LDSM',
-    'ATOM', 'ATOMG', 'ATOMS',
-})
-
-
 def propagate_register_holds(
     entry: int, successors: Mapping[int, set[int]],
     transfers: Mapping[int, tuple[frozenset[str], frozenset[str]]],
@@ -627,7 +616,7 @@ def _unbarriered_async_reads(
         # For delayed writes, the slot, slotless-load or tensor pass continues
         # to protect the destination. Keep unqualified slotless writers held.
         ordered = (family in fixed_writers or ctrl.write_barrier < 6
-                   or family in UNBARRIERED_ASYNC_LOAD_FAMILIES or family in {'HGMMA', 'QGMMA'})
+                   or family in UNBARRIERED_ASYNC_LOAD_FAMILIES or family in ASYNC_TENSOR_FAMILIES)
         if row.predicate is not None or not row.writes or not ordered:
             transfers[row.pc] = kill, gen
             continue
@@ -872,6 +861,55 @@ def _observation_safe_window_pcs(
     return candidates
 
 
+def life_listing(original: Path, image: Cubin) -> str:
+    """Some nvdisasm releases require the complete image for register life ranges."""
+    executable = shutil.which('nvdisasm')
+    if executable is None:
+        raise FileNotFoundError('nvdisasm must be available on PATH')
+    command = [executable, '--print-life-ranges']
+    path = str(original.resolve())
+    proc = subprocess.run([*command, '--cuda-function-index', str(image.symbol_index), path],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    if proc.returncode == 0:
+        return proc.stdout
+    if 'Invalid register count' in proc.stderr:
+        return subprocess.run([*command, path], stdout=subprocess.PIPE, text=True, check=True).stdout
+    raise subprocess.CalledProcessError(proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr)
+
+
+def recover_instruction_table(original: Path, report: Mapping[str, object]) -> dict[str, object]:
+    """Enrich an older report only from its exact original cubin."""
+    raw = original.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != report.get('original_cubin_sha256'):
+        raise ValueError('Cannot verify --cubin against original_cubin_sha256 in patched.json')
+    image = Cubin.parse(raw, str(report['kernel']))
+    if report.get('analysis_mode') == 'native_effects':
+        listing = life_listing(original, image)
+        rows = parse_life_listing(image, listing)
+    else:
+        listing = line_info_listing(original)
+        try:
+            rows = parse_listing(image, listing)
+        except UnsupportedStaticDecodeError as error:
+            return dict(version=1, instructions={r.pc: r.text for r in parse_source_rows(listing, image.kernel)},
+                        unknown=str(error))
+    return instruction_table(rows, control_flow(rows), listing, image.kernel)
+
+
+def instruction_table(rows: Sequence[Instruction], successors: Mapping[int, set[int]],
+                      listing: str, kernel: str) -> dict[str, object]:
+    """Retain the original instruction text and local register links once per kernel."""
+    lines = {}
+    if '//##' in listing:
+        for row in parse_source_rows(listing, kernel):
+            if not row.frames:
+                continue
+            path, line = row.frames[0]
+            lines[row.pc] = f'{Path(path).name}:{line}'
+    return dict(version=1, instructions={row.pc: row.text for row in rows},
+                definitions=register_definitions(rows, successors), lines=lines)
+
+
 def splice_standalone_sm_clock(
     original: Cubin,
     original_listing: str,
@@ -884,6 +922,7 @@ def splice_standalone_sm_clock(
     window_shift: int = DEFAULT_WINDOW_SHIFT,
     overflow_mode: str = 'stop',
     pack_entry_warpid: bool = False,
+    probe_schedule: str = 'immediate',
 ) -> tuple[bytes, dict[str, object]]:
     """Splice standalone SM-clock + guarded globaltimer-anchor tracer into unmarked U."""
     spec = arch_spec(original.arch)
@@ -898,6 +937,8 @@ def splice_standalone_sm_clock(
         raise ValueError('extra_registers must be a nonnegative integer')
     if overflow_mode not in {'stop', 'ring'}:
         raise ValueError(f'overflow_mode must be "stop" or "ring"; got {overflow_mode!r}')
+    if probe_schedule not in PROBE_SCHEDULES:
+        raise ValueError(f'Unknown probe schedule {probe_schedule!r}')
     reader = parse_life_listing if native_effects else parse_listing
     rows = reader(original, original_listing)
 
@@ -951,7 +992,7 @@ def splice_standalone_sm_clock(
     unavailable_pcs = site_pcs - budgets.guaranteed_caps.keys()
     skipped: set[str] = set()
     if unavailable_pcs:
-        if site_plan is None or site_plan.get('resolution_mode') != 'auto_skeleton':
+        if site_plan is None or site_plan.get('resolution_mode') not in ('auto_skeleton', 'auto_async'):
             raise ValueError(f'Site at {min(unavailable_pcs):#x} is unreachable under register-budget analysis')
         skipped = {site.name for site in sites if site.original_pc in unavailable_pcs}
         sites = [site for site in sites if site.name not in skipped]
@@ -1056,6 +1097,14 @@ def splice_standalone_sm_clock(
     unbarriered_writes = _unbarriered_async_writes(rows, successors)
     unbarriered_reads = _unbarriered_async_reads(rows, successors)
     branch_targets = _non_fallthrough_targets(by_pc, successors)
+
+    def unavailable_at(pc: int) -> tuple[set[str], set[str]]:
+        held = ({reg for _, reg in holds[pc].reads | holds[pc].writes}
+                | unbarriered_reads[pc] | unbarriered_writes[pc])
+        return held | live[pc] | tensors[pc].open | tensors[pc].committed | future[pc], held
+
+    record_pcs: list[int] = []
+    records: list[list[int]] = []
     site_reports: list[dict[str, object]] = []
     window_shifted_sites = 0
     for index, site in enumerate(sites):
@@ -1077,10 +1126,7 @@ def splice_standalone_sm_clock(
         for cand_pc in candidates:
             try:
                 cap = _usable_gpr_cap(budgets.guaranteed_caps[cand_pc])
-                held = (unbarriered_reads[cand_pc] | unbarriered_writes[cand_pc]
-                        | {reg for _, reg in holds[cand_pc].reads | holds[cand_pc].writes})
-                unavailable = (set(live[cand_pc]) | tensors[cand_pc].open | tensors[cand_pc].committed
-                               | future[cand_pc] | held)
+                unavailable, held = unavailable_at(cand_pc)
                 if payload_name is not None:
                     if any(reg == payload_name for _, reg in holds[cand_pc].writes):
                         raise ValueError(f'Payload {payload_name} at {cand_pc:#x} has an unretired scoreboard write')
@@ -1184,7 +1230,8 @@ def splice_standalone_sm_clock(
             window_shifted_sites += 1
         else:
             pass
-        insertion.setdefault(pc, []).extend(probe_words)
+        record_pcs.append(pc)
+        records.append(probe_words)
         site_reports.append({
             'site_id': site_id,
             'requested_pc': site.original_pc,
@@ -1207,6 +1254,95 @@ def splice_standalone_sm_clock(
             'coalesced_record': coalesced,
             'probe_instruction_count': len(probe_words),
         })
+
+    # Resolve ordinary observations first. Scheduling cannot rescue an unsafe
+    # site, move its clock to another original PC or renumber the event.
+    fallback: dict[int, str] = {}
+    pairs: list[tuple[int, int]] = []
+    store_words: dict[int, int] = {}
+    arithmetic = ARITHMETIC | {'MUFU', 'F2FP'}
+
+    def pair_resources(start: int, end: int) -> tuple[int, int, int, int, int] | str:
+        if arch != 90 or extra_registers:
+            return 'requires SM90 with no extra registers'
+        if not elide_zero_payload:
+            return 'requires stop mode without SYNC or stored payloads'
+        if start == end:
+            return 'same observation boundary'
+        if len({slot for slot, _ in holds[start].reads | holds[start].writes}) == 6:
+            return 'requires scoreboard reclamation at sample'
+        busy, _ = unavailable_at(end)
+        cap = _usable_gpr_cap(budgets.guaranteed_caps[end])
+        for pc in range(start, end, 16):
+            row = by_pc[pc]
+            if row.flow != 'fallthrough' or successors[pc] != {pc + 16} or pc + 16 in branch_targets:
+                return 'control flow or side entry'
+            if row.predicate is not None or row.opcode.partition('.')[0] not in arithmetic or '[' in row.text:
+                return 'outside unpredicated register arithmetic'
+            unavailable, _ = unavailable_at(pc)
+            busy.update(unavailable, row.reads, row.writes)
+            cap = min(cap, _usable_gpr_cap(budgets.guaranteed_caps[pc]))
+        gprs = [r for r in range(cap) if f'R{r}' not in busy]
+        preds = [p for p in range(7) if f'P{p}' not in busy]
+        if len(gprs) < 2 or len(preds) < 2:
+            return 'insufficient scratch across interval'
+        # A has no STG at its sample. Both stores execute at B and retire
+        # their source reads serially before the cursor can be advanced.
+        occupied = {slot for slot, _ in holds[end].reads | holds[end].writes}
+        control = Control.from_word(by_pc[end].word)
+        occupied.update((control.read_barrier, control.write_barrier))
+        occupied.update(slot for slot in range(6) if control.wait_mask & (1 << slot))
+        slot, reclaim = _pick_free_scoreboard(occupied)
+        if reclaim:
+            return 'no free store barrier at writeback'
+        return gprs[0], gprs[1], preds[0], preds[1], slot
+
+    # Stable order matters for adjacent ranges that share a PC. Only the last
+    # record at A and the first at B can straddle application instructions.
+    pending = deque(sorted(range(len(sites)), key=record_pcs.__getitem__)) if probe_schedule != 'immediate' else deque()
+    while pending:
+        first = pending.popleft()
+        if not pending:
+            fallback[first + 1] = 'no following site'
+            break
+        second = pending[0]
+        resources = pair_resources(record_pcs[first], record_pcs[second])
+        if isinstance(resources, str):
+            fallback[first + 1] = resources
+            continue
+        clock_a, clock_b, guard_a, guard_b, slot = resources
+        pending.popleft()
+        pairs.append((first, second))
+        samples, tails = [], []
+        for index, clock, guard in ((first, clock_a, guard_a), (second, clock_b, guard_b)):
+            # Decompose the qualified zero-payload template before relocation.
+            elect, read, tag, offset, store, wait, advance = _build_record_words(
+                index + 1, ur_cursor_pair, clock, 255, guard, slot,
+                elide_zero_payload=True, stop_clamp=stop_clamp, arch=arch,
+            )
+            samples.append([elect, read])
+            tails.append([tag, offset, store, wait, advance])
+            store_words[index] = store
+            site_reports[index].update(scratch_gpr=clock, guard_predicate=guard, scoreboard_slot=slot,
+                                       preserved_predicate=None, predicate_save_gpr=None, reclaimed_scoreboard=False)
+        records[first] = samples[0]
+        if probe_schedule == 'interleaved':
+            # B's tag depends only on its clock. Put it in A's store-read
+            # latency window. B's offset still needs the updated cursor.
+            tag_a, offset_a, store_a, wait_a, advance_a = tails[0]
+            tag_b, offset_b, store_b, wait_b, advance_b = tails[1]
+            records[second] = samples[1] + [
+                tag_a, offset_a, store_a, tag_b, wait_a, advance_a, offset_b, store_b, wait_b, advance_b,
+            ]
+        else:
+            records[second] = samples[1] + tails[0] + tails[1]
+        for index in (first, second):
+            site_reports[index]['probe_instruction_count'] = len(records[index])
+    record_offsets = []
+    for pc, words in zip(record_pcs, records, strict=True):
+        prefix = insertion.setdefault(pc, [])
+        record_offsets.append(16 * len(prefix))
+        prefix.extend(words)
 
     # 3. Handle EXIT instructions:
     #    - Unconditional EXIT: insert exit anchor directly before EXIT, wait sb on EXIT.
@@ -1447,11 +1583,15 @@ def splice_standalone_sm_clock(
         'cold_exit_stub_count': len(cold_stubs),
         'deduplicated_cold_exit_stubs': len(conditional_exit_stub_index) - len(cold_stubs),
         'sites': site_reports,
+        'sass': instruction_table(rows, successors, original_listing, original.kernel) if sites else None,
         'exits': exit_reports,
     }
     if site_plan is not None:
         report.update({key: site_plan[key] for key in ('resolution_mode', 'warnings', 'range_audits')
                        if key in site_plan})
+        if 'async_bindings' in site_plan:
+            report['async_bindings'] = (dict(version=1, unknown=['Unreachable sites removed during splicing'])
+                                        if skipped else site_plan['async_bindings'])
         planned = cast(Sequence[Mapping[str, object]], site_plan['sites'])
         kept = (entry for entry in planned if entry.get('name') not in skipped)
         for entry, emitted_site in zip(kept, site_reports, strict=True):
@@ -1474,6 +1614,16 @@ def splice_standalone_sm_clock(
         report['explicit_cluster'] = True
     else:
         pass
+    if probe_schedule == 'immediate':
+        return output_bytes, report
+    scheduled = []
+    for first, second in pairs:
+        entry_a = entry_map[record_pcs[first]] + record_offsets[first]
+        entry_b = entry_map[record_pcs[second]] + record_offsets[second]
+        scheduled.append(dict(site_ids=[first + 1, second + 1], clock_pcs=[entry_a + 16, entry_b + 16],
+                              store_pcs=[entry_b + 16 * records[second].index(store_words[i])
+                                         for i in (first, second)]))
+    report['probe_schedule'] = dict(version=1, requested=probe_schedule, pairs=scheduled, fallback=fallback)
     return output_bytes, report
 
 
@@ -1511,6 +1661,7 @@ def optimize_standalone(
     native_effects: bool | None = None,
     overflow_mode: str = 'stop',
     pack_entry_warpid: bool = False,
+    probe_schedule: str = 'immediate',
 ) -> dict[str, object]:
     """Splice standalone SM-clock + guarded globaltimer-anchor recorder directly into U."""
     plan = json.loads(sites.read_text())
@@ -1544,40 +1695,7 @@ def optimize_standalone(
         raise FileNotFoundError('nvdisasm must be available on PATH')
 
     def _run_splice(native_mode: bool) -> tuple[bytes, dict[str, object]]:
-        if native_mode:
-            proc = subprocess.run(
-                [
-                    disassembler,
-                    '--print-life-ranges',
-                    '--cuda-function-index',
-                    str(original_image.symbol_index),
-                    str(original.resolve()),
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=False,
-            )
-            if proc.returncode != 0 and 'Invalid register count' in proc.stderr:
-                listing = subprocess.run(
-                    [disassembler, '--print-life-ranges', str(original.resolve())],
-                    stdout=subprocess.PIPE,
-                    text=True,
-                    check=True,
-                ).stdout
-            elif proc.returncode != 0:
-                raise subprocess.CalledProcessError(
-                    proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
-                )
-            else:
-                listing = proc.stdout
-        else:
-            listing = subprocess.run(
-                [disassembler, '--print-line-info-inline', str(original.resolve())],
-                stdout=subprocess.PIPE,
-                text=True,
-                check=True,
-            ).stdout
+        listing = life_listing(original, original_image) if native_mode else line_info_listing(original)
         return splice_standalone_sm_clock(
             original_image,
             listing,
@@ -1587,9 +1705,10 @@ def optimize_standalone(
             extra_registers=extra_registers,
             native_effects=native_mode,
             # The CFG proof applies to the selected endpoints only.
-            window_shift=0 if plan.get('resolution_mode') == 'auto_skeleton' else DEFAULT_WINDOW_SHIFT,
+            window_shift=0 if plan.get('resolution_mode') in ('auto_skeleton', 'auto_async') else DEFAULT_WINDOW_SHIFT,
             overflow_mode=overflow_mode,
             pack_entry_warpid=pack_entry_warpid,
+            probe_schedule=probe_schedule,
         )
 
     used_native = use_native_effects

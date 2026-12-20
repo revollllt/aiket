@@ -25,6 +25,21 @@ SOFTWARE.
 from dataclasses import dataclass
 import re
 
+from .opcodes import (
+    BRA_UNIFORM_PRED_OPCODE,
+    BRX_OPCODE,
+    BSSY_OPCODE,
+    CALL_REL_OPCODE,
+    COPY_OPCODES,
+    DIRECT_BRANCH_OPCODES,
+    FALLTHROUGH_FAMILIES,
+    GLOBAL_ADD_ATOMICS,
+    GLOBAL_ADD_REDUCTIONS,
+    MOV_IMM32_OPCODE,
+    RET_REL_OPCODE,
+    opcode13,
+)
+
 
 class UnsupportedStaticDecodeError(ValueError):
     """Static decoding lacks a qualified model for this instruction form."""
@@ -99,12 +114,14 @@ class PredicateInstruction:
 
 
 def branch_target(word: int, pc: int) -> int:
-    opcode = word & 0xFFF
-    if opcode == 0x945:
+    opcode = opcode13(word)
+    if opcode == BSSY_OPCODE:
+        if (word >> 32) & 3:
+            raise ValueError('BSSY displacement must be 4-byte aligned')
         displacement = (word >> 32) & 0xFFFFFFFF
         displacement -= (1 << 32) if displacement & (1 << 31) else 0
         return pc + 16 + displacement
-    if opcode not in (0x947, 0x547, 0x348):
+    if opcode not in DIRECT_BRANCH_OPCODES:
         raise ValueError(f"Unsupported direct-control encoding 0x{opcode:x}")
     displacement = ((word >> 16) & 255) | (((word >> 34) & ((1 << 48) - 1)) << 8)
     displacement -= (1 << 56) if displacement & (1 << 55) else 0
@@ -115,12 +132,12 @@ def relocate_branch(word: int, old_pc: int, new_pc: int, new_target: int) -> int
     if (old_pc | new_pc | new_target) & 15:
         raise ValueError("SM90 instruction addresses must be 16-byte aligned")
     displacement = new_target - new_pc - 16
-    opcode = word & 0xFFF
-    if opcode == 0x945:
+    opcode = opcode13(word)
+    if opcode == BSSY_OPCODE:
         if not -(1 << 31) <= displacement < (1 << 31):
             raise ValueError("BSSY displacement exceeds its signed 32-bit field")
         return (word & ~(0xFFFFFFFF << 32)) | ((displacement & 0xFFFFFFFF) << 32)
-    if opcode not in (0x947, 0x547, 0x348):
+    if opcode not in DIRECT_BRANCH_OPCODES:
         raise ValueError(f"Unsupported direct-control encoding 0x{opcode:x}")
     encoded = displacement // 4
     if not -(1 << 55) <= encoded < (1 << 55):
@@ -137,7 +154,7 @@ def brx_base(word: int, pc: int) -> int:
     Bit33 has an additional immediate meaning in the reverse-engineered BRX
     map; qualify only the observed zero-bit, 16-byte-aligned form here.
     """
-    if (word & 0xFFF != 0x949 or (word >> 32) & 3 or (word >> 85) & 3
+    if (opcode13(word) != BRX_OPCODE or (word >> 32) & 3 or (word >> 85) & 3
             or (word >> 87) & 15 != 7 or (word >> 24) & 255 >= 254
             or (word >> 24) & 1):
         raise ValueError('Unsupported plain BRX encoding')
@@ -166,9 +183,10 @@ def relocate_brx(word: int, old_pc: int, new_pc: int, new_base: int) -> int:
 
 
 def call_rel_target(word: int, pc: int) -> int:
-    """Decode PC-relative target of SM90 CALL.REL.NOINC (opcode 0x944)."""
-    if (word & 0xFFF) != 0x944 or pc % 16:
-        raise ValueError(f'Unsupported CALL.REL encoding 0x{word & 0xFFF:x} at {pc:#x}')
+    """Decode PC-relative target of SM90 CALL.REL.NOINC (13-bit opcode 0x944)."""
+    opcode = opcode13(word)
+    if opcode != CALL_REL_OPCODE or pc % 16:
+        raise ValueError(f'Unsupported CALL.REL encoding 0x{opcode:x} at {pc:#x}')
     displacement = ((word >> 16) & 255) | (((word >> 34) & ((1 << 48) - 1)) << 8)
     displacement -= (1 << 56) if displacement & (1 << 55) else 0
     if displacement % 4:
@@ -194,9 +212,10 @@ def relocate_call_rel(word: int, old_pc: int, new_pc: int, new_target: int) -> i
 
 
 def ret_rel_base(word: int, pc: int) -> int:
-    """Decode PC-relative base of SM90 RET.REL.NODEC (opcode 0x950)."""
-    if (word & 0xFFF) != 0x950 or pc % 16:
-        raise ValueError(f'Unsupported RET.REL encoding 0x{word & 0xFFF:x} at {pc:#x}')
+    """Decode PC-relative base of SM90 RET.REL.NODEC (13-bit opcode 0x950)."""
+    opcode = opcode13(word)
+    if opcode != RET_REL_OPCODE or pc % 16:
+        raise ValueError(f'Unsupported RET.REL encoding 0x{opcode:x} at {pc:#x}')
     displacement = ((word >> 16) & 255) | (((word >> 34) & ((1 << 48) - 1)) << 8)
     displacement -= (1 << 56) if displacement & (1 << 55) else 0
     if displacement % 4:
@@ -222,9 +241,10 @@ def relocate_ret_rel(word: int, old_pc: int, new_pc: int, new_base: int) -> int:
 
 
 def relocate_mov_imm32(word: int, old_imm: int, new_imm: int) -> int:
-    """Relocate the 32-bit immediate operand of SM90 MOV Rd, imm32 (opcode 0x802)."""
-    if (word & 0xFFF) != 0x802:
-        raise ValueError(f'Expected SM90 MOV imm32 opcode 0x802; got 0x{word & 0xFFF:x}')
+    """Relocate the 32-bit immediate operand of SM90 MOV Rd, imm32 (13-bit opcode 0x802)."""
+    opcode = opcode13(word)
+    if opcode != MOV_IMM32_OPCODE:
+        raise ValueError(f'Expected SM90 MOV imm32 opcode 0x802; got 0x{opcode:x}')
     actual = (word >> 32) & 0xFFFFFFFF
     if actual != old_imm:
         raise ValueError(f'MOV imm32 mismatch: expected {old_imm:#x}, found {actual:#x}')
@@ -253,40 +273,12 @@ def operand_registers(operand: str, width: int = 1) -> set[str]:
 LEADING_GUARD = re.compile(r'@(!?(?:UP|P)(?:[0-6]|T))\s+')
 DISABLED_GUARDS = frozenset({'!PT', '!UPT'})
 
-# Shared by CFG discovery and the native life-table reader. WARPSYNC.COLLECTIVE
-# has a direct target and must be decoded separately.
-FALLTHROUGH_FAMILIES = frozenset({
-    'ACQBULK', 'AL2P', 'ARRIVES', 'ATOM', 'ATOMG', 'ATOMS', 'BAR', 'BFE', 'BFI', 'BMOV', 'BPT', 'BREV',
-    'CCTL', 'CCTLL', 'CGAERRBAR', 'CS2R', 'CS2UR', 'DADD', 'DEPBAR', 'DFMA',
-    'DMMA', 'DMUL', 'DSETP', 'ELECT', 'ENDCOLLECTIVE', 'ERRBAR', 'F2F',
-    'F2FP', 'F2I', 'F2IP', 'FADD', 'FADD2', 'FCHK', 'FENCE', 'FFMA', 'FLO',
-    'FMNMX', 'FMUL', 'FSEL', 'FSETP', 'HADD2', 'HFMA2', 'HGMMA', 'HMMA',
-    'HMUL2', 'HSETP2', 'I2F', 'I2FP', 'IABS', 'IADD', 'IADD3', 'IDP', 'IMAD', 'IMMA',
-    'ISETP', 'LD', 'LDC', 'LDCU', 'LDG', 'LDGDEPBAR', 'LDGSTS', 'LDL', 'LDS',
-    'LDSM', 'LEA', 'LOP3', 'MATCH', 'MEMBAR', 'MOV', 'MOVM', 'MUFU',
-    'NANOSLEEP', 'NOP', 'P2R', 'PLOP3', 'PMTRIG', 'POPC', 'PREEXIT', 'PRMT', 'QGMMA', 'QMMA',
-    'QSPC', 'R2P', 'R2UR', 'RED', 'REDG', 'REDUX', 'REDUXU', 'RPCMOV', 'S2R', 'S2UR', 'SEL', 'SGXT',
-    'SHF', 'SHFL', 'ST', 'STAS', 'STG', 'STL', 'STS', 'STSM', 'SYNCS', 'UBLKCP',
-    'UBLKPF', 'UBLKRED', 'UBREV', 'UCGABAR_ARV', 'UCGABAR_WAIT', 'UF2I', 'UFLO', 'UFMUL',
-    'UFSEL', 'UFSETP', 'UGETNEXTWORKID', 'UI2F', 'UI2FP',
-    'UIADD3', 'UIMAD', 'UISETP', 'ULDC', 'ULEA', 'ULOP3', 'UMOV', 'UP2UR',
-    'UPLOP3', 'UPOPC', 'UPRMT', 'UR2P', 'USEL', 'USETMAXREG', 'USGXT', 'USHF',
-    'UTMACCTL', 'UTMACMDFLUSH', 'UTMALDG', 'UTMAPF', 'UTMAREDG', 'UTMASTG', 'UVIMNMX',
-    'VIADD', 'VIADDMNMX', 'VIMNMX', 'VOTE', 'VOTEU', 'WARPGROUP',
-    'WARPSYNC', 'YIELD',
-})
-
 # Only these verified SM90 layouts have qualified register effects.
 GPR = r'R(?:\d+|Z)'
 VALUE_GPR = GPR + r'(?:\.reuse)?'
 SMEM_ADDRESS = r'\[R(?:\d+|Z)(?:[+-]0x[0-9a-fA-F]+)?\]'
 GLOBAL_ADDRESS = r'desc\[UR\d+\]\[R\d+\.64(?:[+-]0x[0-9a-fA-F]+)?\]'
 PRED = r'P(?:[0-6]|T)'
-GLOBAL_ADD_ATOMICS = frozenset({'ATOM.E.ADD.BF16x2.RN.STRONG.GPU', 'ATOMG.E.ADD.STRONG.GPU'})
-GLOBAL_ADD_REDUCTIONS = frozenset({'REDG.E.ADD.S32.STRONG.GPU', 'REDG.E.ADD.STRONG.GPU'})
-COPY_OPCODES = frozenset(f'LDGSTS.E{bypass}{cache}.128{zfill}'
-                         for bypass in ('', '.BYPASS') for cache in ('', '.LTC64B', '.LTC128B', '.LTC256B')
-                         for zfill in ('', '.ZFILL'))
 
 
 def split_instruction_guard(assembly: str) -> tuple[str | None, str]:
@@ -295,6 +287,17 @@ def split_instruction_guard(assembly: str) -> tuple[str | None, str]:
         return None, assembly
     guard = match[1]
     return None if guard in ('PT', 'UPT') else guard, assembly[match.end():]
+
+
+WGMMA_COMMIT = re.compile(r',\s*gsb0(?:,|$)')
+
+
+def wgmma_keep(text: str) -> int | None:
+    """Maximum groups still pending after a qualified warpgroup wait."""
+    wait = re.fullmatch(r'(?:@\S+\s+)?WARPGROUP\.DEPBAR\.LE gsb0, (0x[0-9a-f]+|[0-9]+)', text)
+    if wait is None or not 0 <= int(wait[1], 0) <= 7:
+        return None
+    return int(wait[1], 0)
 
 
 def copy_wait_groups(operands: str) -> int | None:
@@ -406,7 +409,7 @@ def decode_predicate_instruction(pc: int, word: int, text: str) -> PredicateInst
             flow = 'reconverge'
         elif opcode == 'BRA':
             flow = 'branch'
-            if word & 0xFFF == 0x547:
+            if opcode13(word) == BRA_UNIFORM_PRED_OPCODE:
                 if ((predicate is not None and predicate not in DISABLED_GUARDS)
                         or mnemonic != 'BRA.U' or len(operands) != 2
                         or not re.fullmatch(r'!?UP[0-6]', operands[0])):

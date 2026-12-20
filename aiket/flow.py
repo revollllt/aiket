@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 
 from collections.abc import Mapping, Sequence, Set
 
@@ -174,6 +174,28 @@ def control_flow(instructions: Sequence[Instruction | PredicateInstruction]) -> 
     for pc, return_edges in continuations.items():
         successors[pc].update(return_edges.keys())
     return successors
+
+
+def register_definitions(instructions: Sequence[Instruction], successors: Mapping[int, Set[int]]) -> dict[int, dict[str, int]]:
+    """Map uses to unconditional definitions along unique fallthrough edges within a basic block."""
+    incoming = Counter(target for targets in successors.values() for target in targets)
+    definitions: dict[str, int] = {}
+    uses: dict[int, dict[str, int]] = {}
+    for row in instructions:
+        # Native life listings can conservatively mark untracked uniform
+        # registers as both read and written. Neither direction is proven.
+        uncertain = {reg for reg in row.reads & row.writes if reg.startswith('UR')}
+        uses[row.pc] = {reg: definitions[reg] for reg in sorted(row.reads - uncertain) if reg in definitions}
+        next_pc = row.pc + 16
+        if row.flow != 'fallthrough' or successors[row.pc] != {next_pc} or incoming[next_pc] != 1:
+            definitions.clear()
+            continue
+        for reg in row.writes:
+            if row.predicate is None and reg not in uncertain:
+                definitions[reg] = row.pc
+            else:
+                definitions.pop(reg, None)
+    return {pc: sources for pc, sources in uses.items() if sources}
 
 
 def register_liveness(

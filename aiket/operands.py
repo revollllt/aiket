@@ -8,8 +8,23 @@ import re
 
 from .elf import Cubin
 from .isa import Instruction, UnsupportedStaticDecodeError, arch_spec, decode_predicate_instruction, operand_registers
-from .isa.sm90 import (COPY_OPCODES, DISABLED_GUARDS, FALLTHROUGH_FAMILIES, GLOBAL_ADD_ATOMICS, GLOBAL_ADD_REDUCTIONS,
-                       GPR, VALUE_GPR, split_instruction_guard)
+from .isa.opcodes import (
+    ASYNC_TENSOR_FAMILIES,
+    COPY_OPCODES,
+    FALLTHROUGH_FAMILIES,
+    GLOBAL_ADD_ATOMICS,
+    GLOBAL_ADD_REDUCTIONS,
+    PREDICATE_BANK_FAMILIES,
+)
+from .isa.sm90 import DISABLED_GUARDS, GPR, VALUE_GPR, split_instruction_guard
+
+
+HGMMA_F32 = re.compile(r'HGMMA\.64x(64|128|192|256)x16\.F32(?:\.BF16)?')
+
+
+def commit_only(mnemonic: str, operands: list[str]) -> bool:
+    """CUDA 13.1 can use a disabled, all-zero MMA to commit preceding work."""
+    return mnemonic == 'HGMMA.64x8x16.F16' and operands == ['RZ', 'gdesc[URZ]', 'RZ', '!UPT', 'gsb0']
 
 
 def decode_register_instruction(pc: int, word: int, text: str) -> Instruction:
@@ -117,14 +132,14 @@ def decode_register_instruction(pc: int, word: int, text: str) -> Instruction:
             widths[0] = 2
         else:
             pass
-    elif opcode in {'HGMMA', 'QGMMA'}:
+    elif opcode in ASYNC_TENSOR_FAMILIES:
         # SM90 nvdisasm omits the input-type suffix for the native FP16 form.
         # Both 16-bit inputs use the same register/descriptor tuple widths.
-        shape = re.fullmatch(r'HGMMA\.64x(64|128|192|256)x16\.F32(?:\.BF16)?', mnemonic)
+        shape = HGMMA_F32.fullmatch(mnemonic)
         # PTX m64nNk32 F32 fragments have N/2 registers, N = 8..256 by 8.
         # The shared/shared SASS form combines both 64-bit descriptors.
         fp8_shape = re.fullmatch(r'QGMMA\.64x([0-9]+)x32\.F32\.E4M3\.E4M3', mnemonic)
-        if mnemonic == 'HGMMA.64x8x16.F16' and operands == ['RZ', 'gdesc[URZ]', 'RZ', '!UPT', 'gsb0']:
+        if commit_only(mnemonic, operands):
             # Observed CUDA13.1 lowering of explicit commit_group() when a
             # marker separates the last real MMA from the commit. Math is
             # disabled and every explicit operand is zero; gsb0 still commits
@@ -311,7 +326,7 @@ def parse_life_listing(image: Cubin, listing: str) -> list[Instruction]:
         if predicate in DISABLED_GUARDS:
             reads.clear()
             writes.clear()
-        elif family in {'P2R', 'R2P', 'UP2UR', 'UR2P'}:
+        elif family in PREDICATE_BANK_FAMILIES:
             effects = decode_predicate_instruction(pc, word, assembly)
             reads.update(effects.reads)
             writes.update(effects.writes)

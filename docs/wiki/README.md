@@ -12,6 +12,8 @@ Organized into **6 Parts, 23 Chapters, plus a Glossary**, every chapter builds i
 
 ## Reading Paths
 
+Start with the [execution model and component diagrams](../ARCHITECTURE.md) to connect warp scheduling with a measured 12-warp timeline.
+
 | Your Goal | Recommended Path |
 | :--- | :--- |
 | **Trace your own CUDA / Triton kernel quickly** | [01](01-intro.md) → [02](02-setup-and-first-trace.md) → [03](03-tracing-modes.md) → [22](22-reading-production-traces.md) |
@@ -82,7 +84,7 @@ Organized into **6 Parts, 23 Chapters, plus a Glossary**, every chapter builds i
 
 | Chapter | Highlights |
 | :--- | :--- |
-| [99 GPU & AIKET Glossary](99-glossary.md) | Plain-English + precise definitions for SM, CTA, Warp, Warpgroup, Cluster, TMA, SASS, OPEX, GPR, UR, Predicate, Scoreboard, WGMMA, `USETMAXREG`, `BSSY`/`BSYNC`, `BRX`, `EIATTR`, `.pftrace`, and `U`/`M`/`A`/`F(M)` |
+| [99 AIKET glossary](99-glossary.md) · [中文](99-glossary.zh.md) | English and Chinese terminology for GPU execution, instrumentation, timing, and the interpretation of AIKET summary fields |
 
 ---
 

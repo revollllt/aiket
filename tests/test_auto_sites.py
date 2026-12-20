@@ -246,6 +246,31 @@ class AutoSiteTests(unittest.TestCase):
         self.assertEqual(full['sites'][0]['auto_resolution']['source_hint'], '/src/kernel.cu:42')
         self.assertEqual(full['sites'][0]['name'], 'body_mem_0')
 
+    def test_loop_free_arithmetic_work_is_discovered(self) -> None:
+        plan = discover(['FADD', 'FFMA', 'IADD3', 'EXIT', 'HMMA', 'EXIT'], arch=120)
+        sites = cast(list[dict[str, object]], plan['sites'])
+        self.assertEqual([site['name'] for site in sites], ['body_arith_0', 'body_arith_0'])
+        self.assertEqual([site['original_pc'] for site in sites], [0, 48])
+        resolution = cast(dict[str, object], sites[0]['auto_resolution'])
+        self.assertEqual(resolution['family'], 'arith')
+        self.assertEqual(resolution['opcode_counts'], {'FADD': 1, 'FFMA': 1, 'IADD3': 1})
+        self.assertIn('instructions=3  FADD=1 FFMA=1 IADD3=1', format_line_site_preview(plan))
+
+    def test_arithmetic_runs_respect_gaps_and_range_budget(self) -> None:
+        body = ['IMAD.MOV.U32', 'LDG.E', 'FMUL', 'MOV', 'FFMA.FTZ', 'FADD', 'IMAD', 'STG.E', '@P0 BRA 1', 'EXIT']
+        plan = discover(body)
+        sites = cast(list[dict[str, object]], plan['sites'])
+        self.assertEqual([site['name'] for site in sites[::2]], ['L0_mem_0', 'L0_arith_0', 'L0_arith_1', 'L0_mem_1'])
+        self.assertEqual([site['original_pc'] for site in sites], [16, 32, 32, 48, 64, 112, 112, 128])
+        limited = cast(list[dict[str, object]], discover(body, max_ranges=1)['sites'])
+        self.assertEqual([site['name'] for site in limited], ['L0_arith_1', 'L0_arith_1'])
+
+    def test_arithmetic_preserves_pipeline_spans(self) -> None:
+        body = ['LDGSTS', 'IADD3', 'LDGSTS', 'HMMA', 'FFMA', 'HMMA', 'DEPBAR.LE', 'EXIT']
+        sites = cast(list[dict[str, object]], discover(body, max_ranges=3)['sites'])
+        self.assertEqual([site['name'] for site in sites[::2]], ['body_copy_0', 'body_mma_0', 'body_wait_0'])
+        self.assertEqual([site['original_pc'] for site in sites], [0, 48, 48, 96, 96, 112])
+
     def test_side_entry_predicated_exit_and_convergence(self) -> None:
         plan = discover(['@P0 BRA 2', 'LDG', 'HMMA', '@P0 EXIT', 'HMMA', 'EXIT', 'LDSM', 'EXIT'])
         self.assertEqual([s['original_pc'] for s in plan['sites']], [32, 48, 64, 80])
@@ -254,12 +279,13 @@ class AutoSiteTests(unittest.TestCase):
 
     def test_irreducible_and_no_work_fall_back(self) -> None:
         for body in (['@P0 BRA 3', 'LDG', 'BRA 3', 'HMMA', '@P0 BRA 1', 'EXIT'],
-                     ['NOP', 'EXIT', 'HMMA', 'EXIT'], ['@!PT LDG', 'EXIT']):
+                     ['NOP', 'EXIT', 'HMMA', 'EXIT'], ['@!PT LDG', 'EXIT'], ['IMAD.MOV.U32', '@!PT FFMA', 'EXIT']):
             with self.subTest(body=body):
                 plan = discover(body)
                 self.assertEqual(plan['sites'], [])
                 self.assertTrue(plan['warnings'])
                 self.assertIn('CTA lifetimes only', format_line_site_preview(plan))
+                self.assertIn('NCU', format_line_site_preview(plan))
                 self.assertEqual(plan['warning_count'], 1)
 
     def test_cta_needs_no_listing(self) -> None:

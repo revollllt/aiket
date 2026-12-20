@@ -1,13 +1,69 @@
 # AIKET Architecture (v2)
 
+[中文执行模型](wiki/00-execution-model.zh.md) · [Module boundaries](#3-five-layer-unidirectional-module-architecture) · [Glossary](wiki/99-glossary.md)
+
 AIKET (Agentic In-Kernel Execution Toolkit) is an **Agent-native, zero-intrusion,
 in-kernel GPU timeline profiler** for NVIDIA Hopper (`SM90`) and Blackwell
 (`SM120`).
 
-Its purpose is singular: give Coding Agents and kernel engineers trustworthy,
-per-warp SM-cycle visibility inside complex GPU kernels where coarse hardware
-counters are blind—without perturbing compilation, adding registers, or
-exposing low-level binary plumbing to everyday workflows.
+In the [interactive report](../GETTING_STARTED.md#interactive-report), select
+an SM in a GPU launch, open a CTA and follow each warp in time. A warp can
+wait for a task, issue a transfer and compute a result during the same launch.
+AIKET records these observations without requiring a fixed role for that warp.
+
+## From GPU execution to observations
+
+![GPU thread block placement, four SM subpartitions and twelve measured FA3 warp timelines](images/warp-execution.png)
+
+**Read the top two bands as a hardware model.** A grid supplies CTAs to
+available SMs. Register, shared memory, thread and block limits constrain
+residency. Within a Hopper SM each of four subpartitions (SMSPs) has a warp
+scheduler. It chooses from its own eligible warps. An eligible warp can go
+unselected. When none are eligible, that scheduler skips an issue slot.
+See [Nsight Compute, Scheduler Statistics and Hardware Model](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html).
+
+**Read the last band as a measurement.** The H100 FlashAttention-3 capture
+has 132 CTAs of 384 threads. The figure shows all 12 warps of CTA (0, 0, 0)
+on SM 124. W0's `tma_k_wait` spans cycles 14,591–16,769 relative to the
+first recorded range in this CTA. W4 and W8 cross several regions during
+those 2,178 cycles. This establishes overlap of recorded intervals. It cannot
+establish which warp caused the wait or how much latency could be saved.
+W1–W3 have lifetime records only.
+
+**Keep the identifiers separate.** The trace uses the CTA-local warp index.
+SM ID identifies placement. On SM90, `--hw-warpid` also samples the
+[hardware warp ID](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#special-registers-warpid)
+at entry. None of these fields records a scheduler decision. Do not assign
+W0–W11 to SMSPs using a modulo rule. Use calibrated time across SMs.
+
+## From kernel design to AIKET components
+
+![Three kernel designs, AIKET capture and analysis components, and one warp changing tasks](images/warp-model.png)
+
+Persistence determines whether a CTA takes more work during its lifetime.
+Warp specialization determines how the work is divided within the CTA.
+These choices are independent. In a megakernel, a warp can read task
+descriptors and dispatch work through software queues. Its own instructions
+still pass through a hardware warp scheduler. See the
+[CUTLASS tile scheduler examples](https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_gemm.html).
+
+The diagram follows one capture through the system. The five layers below
+describe module dependencies. [Automatic placement](../aiket/auto_sites.py)
+and [async site discovery](../aiket/async_sites.py) select sites before
+execution. [Decoding](../aiket/decode.py) recovers events and intervals.
+[Diagnostics](../aiket/diagnostics.py) organize lifetimes and warp timelines.
+[Async analysis](../aiket/async_trace.py) associates events with successful
+wait returns where evidence permits. A marker called `dispatch` alone
+cannot identify which warp consumed a task.
+
+To reproduce the view on a compatible capture, request every local warp
+explicitly. By default the pipeline view selects up to eight representatives
+by warpgroup and range sequence. The terminal samples intervals at column
+midpoints. The figure uses the original cycle endpoints.
+
+```bash
+aiket show OUT --pipeline --cta 0,0,0 --warps 0,1,2,3,4,5,6,7,8,9,10,11 --window 14000:18000 --width 92
+```
 
 ---
 
@@ -43,9 +99,11 @@ The `backend` field distinguishes `standalone_sm_clock` from `source_sm_clock`.
 
 1. **Level 0 — Auto-profile (shipped in M3).** `aiket trace --auto` selects
    `skeleton`. It uses the SASS CFG to find up to three loops by exclusive work
-   or straight-line work, then selects up to eight ranges by default.
-   Both endpoints must belong to one reachable basic block with unique
-   fallthrough edges through the end probe. Convergence targets are excluded.
+   or straight-line work. Its default 16-site budget prioritizes SM90 async
+   boundaries. Ordinary ranges require a single reachable basic block and
+   unique fallthrough edges. TMA waits require a verified retry path to a
+   successful return. `--auto async` reserves the full site budget for async
+   observations. Convergence targets are excluded.
    `--auto cta` records only INIT and EXIT warp headers. Skeleton discovery
    warns and uses this layout when it cannot prove a safe range.
 2. **Level 1 — Named markers.** `AIKET_START`, `AIKET_END` and `AIKET_POINT`
@@ -77,7 +135,7 @@ only when constructed.
 ```text
 L5 CLI   ──► L2, L3, L4 and views
 L5 views ──► L4 decode and diagnostics
-L4       ──► shared record format
+L4       ──► shared record format, L2 instruction analysis for WGMMA bounds
 L3       ──► L2 site resolution and L1 binary operations
 L2       ──► L1 binary and ISA core
 ```
@@ -88,22 +146,38 @@ L2       ──► L1 binary and ISA core
   Deterministic SM90/SM120 SASS decoding, CFG/liveness, `USETMAXREG` role
   register budgets, scoreboard & async WGMMA hazards, 128-bit encoding, and ELF
   relocation. Fail-closed on unsupported forms.
-- **Layer 2 (`sites.py`, `lineinfo.py`, `markers.py`, `lines.py`, `auto_sites.py`, `match.py`)**
+- **Layer 2 (`sites.py`, `lineinfo.py`, `markers.py`, `lines.py`, `auto_sites.py`, `async_sites.py`, `match.py`)**
   Resolves automatic, marker, line and sentinel inputs into site plans.
   Includes static SASS range audits and placement previews.
 - **Layer 3 (`standalone.py`, `source.py`, `profile.py`, `runtime/`)**:
   Produces runnable instrumented binaries (`sass` zero-intrusion splicing or
   explicit `source` nvcc recording) and captures traces via the zero-trampoline
   CUPTI injector (`libaiket_inject.so`).
-- **Layer 4 (`trace_format.py`, `calibration.py`, `decode.py`, `async_trace.py`, `diagnostics.py`)**:
+- **Layer 4 (`trace_format.py`, `calibration.py`, `decode.py`, `async_trace.py`, `tensor.py`, `diagnostics.py`)**:
   Owns decoded records, clock calibration, launch tails, repeated visits,
-  warp-peer comparison and explicit async wait analysis. Summary schema 2
+  warp-peer comparison and async wait analysis. It combines optional
+  `async_bindings` from `patched.json` with per-CTA evidence or uses an
+  explicit plan. Each warp event belongs to one CTA and carries a warp
+  index and event ordinal. A wait pairs two events on one warp. A dependency
+  links observed operations to successful wait returns. TMA uses barrier
+  addresses and observed generations, while WGMMA uses collective groups.
+  Warp labels describe tasks and never determine a match. Fixed participant
+  lists apply only to explicitly declared TMA transfers. Summary schema 2
   adds `fidelity`, `cta_work` and register counts. The pipeline uses unwrapped
   SM clocks and recorded cycle lengths. Cross-SM comparisons use launch time
-  in nanoseconds.
+  in nanoseconds. For the HTML report, [tensor.py](../aiket/tensor.py)
+  resolves dense BF16 work from the original SASS with L2 and applies
+  SM capacity constraints to confirmed WGMMA groups. These conditional
+  completion bounds reuse the measured event references. They cannot add
+  dependency edges or identify actual arbitration order.
 - **Layer 5 (`__main__.py`, `show.py`, `compare.py`, `report.py`, `pftrace.py`)**
   Coordinates commands and renders terminal, HTML and Perfetto output from
-  the shared decode and diagnostic results.
+  the shared decode and diagnostic results. The offline report indexes
+  placement and launch statistics up front. Each CTA block stores its events
+  once. Intervals and confirmed dependencies reference the same zero-based
+  warp event positions. Static register links use the original SASS table
+  produced at splice time. The report keeps external paired timing results
+  separate from trace fidelity.
 
 ---
 

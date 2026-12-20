@@ -229,6 +229,19 @@ class AsyncTests(unittest.TestCase):
         self.assertEqual(result.roles[1].wait_cycles['all'], 25)
         self.assertIn('overlapping waits', ' '.join(result.findings))
 
+    def test_role_annotations_do_not_constrain_dependencies(self) -> None:
+        rows = [producer, consumer, consumer, [(12, 10, 0), (13, 20, 0), (14, 25, 0)]]
+        spec = {'tma': [transfer]}
+        plain = self.analyze(rows, spec)
+        labeled = self.analyze(rows, dict(spec, roles={'0': 'scheduler', '3': 'instruction fetch'}))
+        self.assertEqual(labeled.visits, plain.visits)
+        self.assertEqual(labeled.roles[3].declared, 'instruction fetch')
+        self.assertEqual(labeled.roles[3].evidence, {'site first': [12], 'site outer': [13, 14]})
+        confirmed, reused = labeled.visits[0].dependencies()
+        self.assertEqual([e.warp for e in confirmed.targets], [1, 2])
+        self.assertEqual([e.warp for e in reused.sources], [1, 2])
+        self.assertEqual([e.warp for e in reused.targets], [0])
+
     def test_tma_cannot_shadow_a_wgmma_track(self) -> None:
         with self.assertRaisesRegex(ValueError, 'WG0.*WGMMA'):
             self.analyze([producer, consumer, consumer, []], {'tma': [dict(transfer, name='WG0')], 'wgmma': group})
@@ -263,7 +276,19 @@ class AsyncTests(unittest.TestCase):
         embedded = json.loads(
             html.read_text().split('id="capture-data" type="application/json">')[1].split('</script>')[0]
         )
-        self.assertEqual(embedded[0]['async'], record)
+        blocks = embedded[0]['blocks']
+        self.assertEqual([b['cta'] for b in blocks], [[0, 0, 0], record['cta']])
+        detail = json.loads(html.read_text().split('id="cta-0-1" type="application/json">')[1].split('</script>')[0])
+        analysis = detail['async']
+        self.assertEqual(analysis['depths'], record['depths'])
+        self.assertEqual(analysis['roles'], record['roles'])
+        for visit, original in zip(analysis['visits'], result.visits, strict=True):
+            self.assertEqual(visit['dependencies'], [
+                [[[p.warp, p.order] for p in group] for group in (edge.sources, edge.targets)]
+                for edge in original.dependencies()])
+            for begin, end, depth in visit['waits']:
+                self.assertEqual(detail['rows'][begin[0]]['events'][begin[1]][1], 7)
+                self.assertEqual(detail['rows'][end[0]]['events'][end[1]][1], 8)
         self.assertEqual(json.loads(raw.getvalue())['visit'], record['visits'][2])
         for evidence in [b'slot 0 generation 1', b'loader', b'16 cycles', b'3 visits']:
             self.assertIn(evidence, binary.read_bytes())

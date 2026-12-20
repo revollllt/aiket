@@ -7,6 +7,7 @@ from dataclasses import asdict
 from importlib import metadata
 import json
 from pathlib import Path
+import subprocess
 import sys
 from typing import cast
 
@@ -17,7 +18,7 @@ from .compare import compare_traces, format_comparison
 from .decode import (
     Capture, Dimensions, captures_from_dir, collect_trace, dimensions, load_trace, summarize_captures, write_json,
 )
-from .diagnostics import build_pipeline_view, observation_filters
+from .diagnostics import build_pipeline_view, describe_probe_schedule, observation_filters
 from .lineinfo import line_info_listing, parse_source_rows
 from .lines import (
     RangeAudit,
@@ -33,10 +34,10 @@ from .pftrace import TrackWriter, packet_stream, write_aligned_captures
 from .profile import (
     SpliceConfig, default_trace_capacity, execute_runtime_splice, run_runtime_trace, run_standalone_profile,
 )
-from .report import export_report, read_selection
+from .report import export_report, paired_timings, read_selection
 from .show import format_merged_summary, format_pipeline_ascii, format_trace_summary, load_decoded_or_raw
 from .sites import MAX_STANDALONE_SITES
-from .standalone import optimize_standalone
+from .standalone import PROBE_SCHEDULES, optimize_standalone, recover_instruction_table
 
 
 def collect_and_write_outputs(out_dir: Path, *, emit_pftrace: bool = False) -> dict[str, object]:
@@ -206,6 +207,10 @@ def main(argv: list[str] | None = None) -> None:
     p_report = sub.add_parser('report', help='Write a standalone interactive HTML report')
     p_report.add_argument('trace', type=Path, help='Capture directory')
     p_report.add_argument('-o', '--output', type=Path, required=True, help='Output .html file')
+    p_report.add_argument('--timings', type=Path, metavar='PAIRS.csv',
+                          help='Matched whole-kernel timings in uninstrumented_us and instrumented_us columns')
+    p_report.add_argument('--cubin', type=Path, metavar='U.cubin',
+                          help='Recover original SASS for older captures with a recorded cubin identity')
 
     p_compare = sub.add_parser('compare', help='Compare two capture directories or summary JSON files')
     p_compare.add_argument('baseline', type=Path)
@@ -223,10 +228,13 @@ def main(argv: list[str] | None = None) -> None:
     p_show.add_argument('--peers', type=int, metavar='WARP', help='Compare the selected interval with its warpgroup')
     p_show.add_argument('--select', help='Read the warp rows and time window copied from a report (capture directory)')
     for command in (p_show, p_report, p_export):
-        command.add_argument('--async-plan', type=Path, help='Bind async sites for one CTA in a capture directory')
-    p_report.add_argument('--cta', type=parse_cta, metavar='X,Y,Z', help='Select CTA for --async-plan')
+        binding = command.add_mutually_exclusive_group()
+        binding.add_argument('--async', dest='infer_async', action='store_true',
+                             help='Infer WGMMA and TMA waits from an automatic capture')
+        binding.add_argument('--async-plan', type=Path, help='Supply explicit async site bindings')
+    p_report.add_argument('--cta', type=parse_cta, metavar='X,Y,Z', help='Limit the report to one CTA')
     p_show.add_argument('--cta', type=lambda value: value if value == 'tail' else parse_cta(value),
-                        metavar='X,Y,Z|tail', help='Select a CTA for --pipeline or --async-plan (tail for pipeline only)')
+                        metavar='X,Y,Z|tail', help='Select a CTA for --pipeline, --async or --async-plan (tail for pipeline only)')
     p_show.add_argument('--pipeline', action='store_true', help='Append measured SM-cycle lanes for one CTA')
     p_show.add_argument('--warps', metavar='0,4,8', help='Pipeline warp IDs, in display order')
     p_show.add_argument('--window', metavar='START:END', help='SM cycles relative to the first CTA range')
@@ -261,8 +269,8 @@ def main(argv: list[str] | None = None) -> None:
     build.add_argument('--compile-commands', type=Path, help='Path to compile_commands.json for the source backend')
     p_trace.add_argument('--kernel', type=str, default=None,
                          help='Kernel name (exact or substring in runtime auto-splice mode; auto-detected if single in --cubin)')
-    p_trace.add_argument('--auto', nargs='?', choices=('cta', 'skeleton'), const='skeleton', default=None,
-                         help='Trace CTA lifetimes plus automatic SASS ranges (skeleton), or lifetimes only (cta)')
+    p_trace.add_argument('--auto', nargs='?', choices=('cta', 'skeleton', 'async'), const='skeleton', default=None,
+                         help='Trace CTA lifetimes plus automatic ranges (skeleton), async boundaries (async), or lifetimes only (cta)')
     p_trace.add_argument('--max-auto-ranges', type=int, metavar='N',
                          help='Range budget for --auto skeleton (default 8)')
     p_trace.add_argument('--source', dest='sources', type=Path, action='append', default=[],
@@ -279,7 +287,7 @@ def main(argv: list[str] | None = None) -> None:
     p_trace.add_argument('--allow-review', action='store_true', help='Splice even if marked sites need review')
     p_trace.add_argument('--sites', type=Path, default=None, help='Existing sites.json plan')
     p_trace.add_argument('--capacity', type=int, default=None,
-                         help='Records per warp (default: 1024 for --auto skeleton, 128 otherwise)')
+                         help='Records per warp (default: 1024 for --auto skeleton/async, 128 otherwise)')
     p_trace.add_argument('--overflow-mode', choices=('stop', 'ring'), default='stop',
                          help='Slab overflow policy: stop (linear) or ring (circular tail buffer)')
     p_trace.add_argument('--extra-registers', type=int, default=0, help='Optional static GPR increase')
@@ -295,6 +303,9 @@ def main(argv: list[str] | None = None) -> None:
                          default=Path('aiket_trace_out'), help='Output directory')
     p_trace.add_argument('--dry-run', action='store_true',
                          help='Resolve sites, print Source<->SASS preview, verify splice, and exit without running GPU')
+    for command in (p_trace, p_splice):
+        command.add_argument('--probe-schedule', choices=PROBE_SCHEDULES, default='immediate',
+                             help='Experimental SM90 writeback scheduling for eligible arithmetic intervals')
     for command in (p_trace, p_prof):
         command.add_argument('--pftrace', action='store_true')
     p_trace.add_argument('target_cmd', nargs=argparse.REMAINDER, help='Command to run after --')
@@ -316,7 +327,7 @@ def main(argv: list[str] | None = None) -> None:
         print(json.dumps(diff, indent=2) if options.json else format_comparison(diff))
         return
     if options.command == 'show' and options.pipeline:
-        if options.select or options.peers is not None or options.async_plan or options.visit is not None:
+        if options.select or options.peers is not None or options.async_plan or options.infer_async or options.visit is not None:
             parser.error('--pipeline requires a standalone show query')
         if options.meta is not None or options.grid is not None or options.block is not None:
             parser.error('--pipeline cannot be combined with --meta, --grid or --block')
@@ -358,7 +369,20 @@ def main(argv: list[str] | None = None) -> None:
     if options.command == 'show' and (options.cta == 'tail' or options.warps is not None or
                                       options.window is not None or options.width is not None):
         parser.error('--cta tail, --warps, --window and --width require --pipeline')
-    if options.command in ('show', 'report', 'export') and options.async_plan is not None:
+    if options.command == 'report':
+        try:
+            timings = paired_timings(options.timings) if options.timings else None
+            if options.cubin:
+                sass = recover_instruction_table(options.cubin, json.loads((options.trace / 'patched.json').read_text()))
+            else:
+                sass = None
+            export_report(options.trace, options.output, cta=options.cta, infer_async=options.infer_async,
+                          async_plan=options.async_plan, timings=timings, sass=sass)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            parser.error(str(error))
+        print(json.dumps(dict(report=str(options.output), perturbation=timings)) if timings else f'Wrote {options.output}')
+        return
+    if options.command in ('show', 'export') and (options.infer_async or options.async_plan is not None):
         if options.command == 'show' and (options.select or options.peers is not None):
             parser.error('Use --cta and --visit for async queries')
         if options.command == 'export' and (options.sm is not None or options.include_events):
@@ -371,19 +395,18 @@ def main(argv: list[str] | None = None) -> None:
                 try:
                     bindings = Plan(scan, options.async_plan)
                 except (KeyError, TypeError) as error:
-                    parser.error(f'Invalid async plan {options.async_plan}: {error}')
+                    parser.error(f'Invalid async bindings in {options.async_plan or options.trace}: {error}')
                 analysis = select_cta(scan, bindings, options.cta)
-                if options.command == 'report':
-                    export_report(options.trace, options.output, analysis=analysis)
-                    return
                 if options.command == 'show':
                     if options.visit is None:
                         print(json.dumps({'wait_summary': summarize_async_waits(analysis), **asdict(analysis)}, indent=2))
                     elif 0 <= options.visit < len(analysis.visits):
+                        visit = analysis.visits[options.visit]
                         print(json.dumps({
                             'backend': analysis.backend, 'cta': analysis.cta, 'selection': analysis.selection, 'sites': analysis.sites,
                             'origin': analysis.origin, 'health': analysis.health, 'findings': analysis.findings,
-                            'visit': asdict(analysis.visits[options.visit]),
+                            'inference': analysis.inference, 'visit': asdict(visit),
+                            'dependencies': [asdict(edge) for edge in visit.dependencies()],
                         }, indent=2))
                     else:
                         parser.error(f'Expected a zero-based visit among {len(analysis.visits)} resolved visits')
@@ -401,9 +424,8 @@ def main(argv: list[str] | None = None) -> None:
                 write_json(options.json, asdict(analysis))
         except (OSError, ValueError) as error:
             parser.error(str(error))
-    elif options.command in ('show', 'report') and (options.cta is not None or
-                                                   options.command == 'show' and options.visit is not None):
-        parser.error('--cta and --visit on show/report require --async-plan')
+    elif options.command == 'show' and (options.cta is not None or options.visit is not None):
+        parser.error('--cta and --visit on show require --async or --async-plan')
     elif options.command == 'splice':
         if options.capacity < 1:
             raise SystemExit('--capacity must be a positive integer')
@@ -416,6 +438,7 @@ def main(argv: list[str] | None = None) -> None:
             native_effects=True if options.native_effects else None,
             overflow_mode=options.overflow_mode,
             pack_entry_warpid=bool(options.hw_warpid),
+            probe_schedule=options.probe_schedule,
         )
         print(json.dumps({
             'backend': 'standalone',
@@ -426,6 +449,7 @@ def main(argv: list[str] | None = None) -> None:
             'candidate_register_count': report['candidate_register_count'],
             'warp_slab_bytes': report['warp_slab_bytes'],
             'cold_exit_stub_count': report['cold_exit_stub_count'],
+            **({'probe_schedule': report['probe_schedule']} if 'probe_schedule' in report else {}),
         }))
     elif options.command == 'match':
         plan = match_cubin_files(options.original, options.marked, options.output, kernel=options.kernel)
@@ -436,9 +460,6 @@ def main(argv: list[str] | None = None) -> None:
         }, indent=2))
     elif options.command in ('decode', 'export'):
         export_capture(options)
-    elif options.command == 'report':
-        export_report(options.trace, options.output)
-        print(f'Wrote {options.output}')
     elif options.command == 'show' and options.select is not None:
         try:
             selection = read_selection(options.trace, options.select, peer_warp=options.peers)
@@ -514,7 +535,7 @@ def main(argv: list[str] | None = None) -> None:
             if options.cubin is None or len(options.sources) != 1:
                 raise SystemExit('--backend source requires --cubin U.cubin and one --source kernel.cu')
             if (options.overflow_mode != 'stop' or options.extra_registers or options.native_effects
-                    or options.hw_warpid or options.payloads or options.allow_review):
+                    or options.hw_warpid or options.payloads or options.allow_review or options.probe_schedule != 'immediate'):
                 raise SystemExit('Source recording supports stop mode and CUDA payload expressions only. '
                                  'Remove SASS-specific options.')
             command = options.target_cmd[1:] if options.target_cmd[:1] == ['--'] else options.target_cmd
@@ -569,6 +590,7 @@ def main(argv: list[str] | None = None) -> None:
                 'extra_registers': options.extra_registers,
                 'native_effects': True if options.native_effects else None,
                 'pack_entry_warpid': bool(options.hw_warpid),
+                'probe_schedule': options.probe_schedule,
             }
             run_runtime_trace(
                 options.kernel,
@@ -636,6 +658,7 @@ def main(argv: list[str] | None = None) -> None:
             native_effects=True if options.native_effects else None,
             overflow_mode=options.overflow_mode,
             pack_entry_warpid=bool(options.hw_warpid),
+            probe_schedule=options.probe_schedule,
         )
         print(
             f'\nSpliced {patched_cubin} '
@@ -648,6 +671,9 @@ def main(argv: list[str] | None = None) -> None:
             for warning in cast(Sequence[str], report.get('warnings', ())):
                 if warning not in plan.get('warnings', ()):
                     print(f'WARNING: {warning}', file=sys.stderr)
+            if 'probe_schedule' not in report:
+                return
+            print(describe_probe_schedule(report))
             return
         cmd = list(options.target_cmd)
         if cmd and cmd[0] == '--':

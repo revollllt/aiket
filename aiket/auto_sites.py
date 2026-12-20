@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
+from .async_sites import discover_async_sites
 from .elf import Cubin, discover_single_kernel
 from .flow import control_flow as build_cfg
 from .isa import PredicateInstruction, arch_spec, decode_predicate_instruction
@@ -19,6 +20,8 @@ WORK_FAMILIES = {
     'UTMALDG': 'tma', 'UTMASTG': 'tma', 'UTMAREDG': 'tma', 'UBLKCP': 'tma', 'UBLKRED': 'tma',
     'LDGSTS': 'copy', 'LDSM': 'ldsm', 'MUFU': 'sfu', 'LDG': 'mem', 'STG': 'mem', 'LDS': 'mem', 'STS': 'mem',
 }
+ARITHMETIC = {'FADD', 'FFMA', 'FMUL', 'FMNMX', 'HADD2', 'HFMA2', 'HMUL2', 'IADD', 'IADD3', 'IMAD'}
+LIFETIME_HINT = 'CTA lifetimes only. Try explicit markers for phase timing or NCU for throughput.'
 
 
 @dataclass(frozen=True)
@@ -123,9 +126,9 @@ def natural_loop_bodies(
 def discover_auto_sites_from_listing(
     listing: str, kernel: str, text_bytes: bytes, *, mode: str = 'skeleton', max_ranges: int = 8, arch: int = 90,
 ) -> dict[str, object]:
-    """Select work and wait spans, using only single-basic-block proofs."""
+    """Select straight-line spans and CFG-verified asynchronous boundaries."""
     arch_spec(arch)
-    if mode not in ('skeleton', 'cta'):
+    if mode not in ('skeleton', 'cta', 'async'):
         raise ValueError(f'Unknown --auto mode {mode!r}')
     if not 1 <= max_ranges <= MAX_STANDALONE_SITES // 2:
         raise ValueError(f'--max-auto-ranges must be in 1..{MAX_STANDALONE_SITES // 2}')
@@ -150,7 +153,7 @@ def discover_auto_sites_from_listing(
             instructions.append(PredicateInstruction(row.pc, word, row.text, frozenset(), frozenset(),
                                                      guard, None, 'fallthrough', row.opcode))
         elif family in {'BRX', 'BRXU', 'JMX', 'JMXU'}:
-            warnings.append(f'Indirect control at {row.pc:#x} cannot be resolved from text alone. CTA lifetimes only.')
+            warnings.append(f'Indirect control at {row.pc:#x} cannot be resolved from text alone. {LIFETIME_HINT}')
             audit_site_ranges(plan, rows)
             return plan
         else:
@@ -166,14 +169,33 @@ def discover_auto_sites_from_listing(
         loop_cfg = loop_control_flow(instructions, full_cfg)
         predecessors, bodies, tails = natural_loop_bodies(rows, text_bytes, loop_cfg)
     except CycleError:
-        warnings.append('No proven loop structure (irreducible or unresolved CFG). CTA lifetimes only.')
+        warnings.append(f'No proven loop structure (irreducible or unresolved CFG). {LIFETIME_HINT}')
         audit_site_ranges(plan, rows)
         return plan
+
+    full_predecessors = predecessors if loop_cfg is full_cfg else reachable_predecessors(full_cfg, rows[0].pc)
+    budget = MAX_STANDALONE_SITES if mode == 'async' else 2 * max_ranges
+    if arch == 90:
+        bindings = discover_async_sites(rows, instructions, full_predecessors, convergence, sites, budget)
+        plan['async_bindings'] = bindings
+    else:
+        plan['async_bindings'] = dict(version=1, unknown=[f'Automatic async analysis unsupported on SM{arch}'])
+    if mode == 'async':
+        if not sites:
+            warnings.append('Async dependencies unknown. CTA lifetimes only.')
+        audit_site_ranges(plan, rows)
+        return plan
+
+    # Preserve matrix and copy pipelines. Interleaved address updates would
+    # split their issue runs and compete with waits for the range budget.
+    pipeline = any(
+        WORK_FAMILIES.get(ins.opcode.partition('.')[0]) in ('mma', 'tma', 'copy', 'ldsm')
+        for ins in instructions if ins.pc in predecessors and ins.predicate not in DISABLED_GUARDS
+    )
 
     # Admit an edge only when execution of either endpoint implies the
     # other, including at the end probe. A predicated EXIT may fall through
     # but can also leave the kernel, so testing successor count alone fails.
-    full_predecessors = predecessors if loop_cfg is full_cfg else reachable_predecessors(full_cfg, rows[0].pc)
     spans: list[Span] = []
     block_start = rows[0].pc
     for instruction in instructions:
@@ -184,12 +206,16 @@ def discover_auto_sites_from_listing(
                 or instruction.predicate in DISABLED_GUARDS):
             block_start = end
             continue
-        family = sync_family(instruction.opcode) or WORK_FAMILIES.get(instruction.opcode.partition('.')[0])
+        opcode = instruction.opcode.partition('.')[0]
+        if not pipeline and opcode in ARITHMETIC and not instruction.opcode.startswith('IMAD.MOV'):
+            family = 'arith'
+        else:
+            family = sync_family(instruction.opcode) or WORK_FAMILIES.get(opcode)
         if family is None:
             continue
         # Include interleaved address arithmetic within one work family.
         if (spans and spans[-1].start >= block_start and spans[-1].family == family
-                and family not in ('bar', 'wait')):
+                and family not in ('bar', 'wait') and (family != 'arith' or spans[-1].end == pc)):
             previous = spans.pop()
             spans.append(Span(previous.start, end, family, previous.count + 1))
         else:
@@ -230,7 +256,11 @@ def discover_auto_sites_from_listing(
             ranked.append((priority, int(span.family not in sync), -span.count, span.start, span))
             seen[span.family] += 1
     located = [row for row in rows if row.frames]
-    for span in sorted((item[-1] for item in sorted(ranked)[:max_ranges]), key=lambda s: s.start):
+    reserved = {site['original_pc'] for site in sites}
+    remaining = (budget - len(sites)) // 2
+    candidates = [item[-1] for item in sorted(ranked)
+                  if item[-1].start not in reserved and item[-1].end not in reserved]
+    for span in sorted(candidates[:remaining], key=lambda s: s.start):
         name, bounds = groups[span.start]
         opcodes = Counter(row.opcode for row in rows[span.start // 16:span.end // 16])
         for phase, pc in (('start', span.start), ('end', span.end)):
@@ -246,7 +276,7 @@ def discover_auto_sites_from_listing(
                               auto_resolution=dict(loop_bounds=bounds, family=span.family, opcode_counts=dict(opcodes),
                                                    source_hint=hint, target_sass=target.text)))
     if not sites:
-        warnings.append('No safe substantive SASS ranges found. CTA lifetimes only.')
+        warnings.append(f'No safe substantive SASS ranges found. {LIFETIME_HINT}')
     audit_site_ranges(plan, rows)
     return plan
 

@@ -5,409 +5,945 @@
   <style>
     :root {
       color-scheme: light;
-      font:
-        15px/1.5 system-ui,
-        sans-serif;
-      color: #172e34;
-      background: #f7f9f8;
-    }
-    * {
-      box-sizing: border-box;
-    }
-    body {
-      max-width: 1440px;
-      margin: auto;
-      padding: 28px clamp(15px, 4vw, 62px) 45px;
-    }
-    header {
-      display: flex;
-      align-items: baseline;
-      gap: 14px;
-      border-bottom: 1px solid #c7d5d3;
-      padding-bottom: 12px;
-    }
-    header b {
-      letter-spacing: 0.08em;
-      color: #15635c;
-    }
-    h1 {
-      font-size: clamp(22px, 3vw, 33px);
-      margin: 20px 0 8px;
-    }
-    h2 {
-      font-size: 19px;
-      margin: 20px 0 8px;
-    }
-    summary {
-      cursor: pointer;
-      color: #47615f;
-    }
-    code,
-    input {
-      font-family: ui-monospace, monospace;
-    }
-    code {
-      overflow-wrap: anywhere;
-    }
-    section {
-      background: white;
-      padding: 16px 20px;
-      border: 1px solid #d6dfdd;
-      border-radius: 6px;
-      margin: 14px 0;
-    }
-    label {
-      display: flex;
-      gap: 7px;
-      align-items: center;
-    }
-    .tools {
-      display: flex;
-      gap: 12px;
-      flex-wrap: wrap;
-      align-items: center;
-    }
-    select,
-    input,
-    button {
-      font: inherit;
-      border: 1px solid #a7bab6;
-      border-radius: 4px;
-      background: white;
-      color: inherit;
-      padding: 5px 9px;
-    }
-    button {
-      cursor: pointer;
-    }
-    button:hover {
-      background: #e6f1ee;
-    }
-    button:disabled {
-      opacity: 0.45;
-    }
-    input {
-      width: 100%;
-      font:
-        13px ui-monospace,
-        monospace;
-    }
-    p {
-      color: #4c6563;
-      margin: 8px 0;
-    }
-    table {
-      border-collapse: collapse;
-      width: 100%;
+      font: 14px/1.5 system-ui, sans-serif;
+      color: #183139;
+      background: #f4f7f8;
+      --ink: #0c6864;
+      --line: #d7e1e3;
+      --muted: #526a73;
+      --mono: ui-monospace, SFMono-Regular, monospace;
       font-variant-numeric: tabular-nums;
     }
-    td,
-    th {
-      border-bottom: 1px solid #dce6e3;
-      padding: 6px;
-      text-align: right;
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { max-width: 1660px; margin: auto; padding: 0 clamp(14px, 3vw, 50px) 44px; }
+    header, nav, .tools, label, .token, .legend { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    header { padding: 15px 0; border-bottom: 1px solid var(--line); color: var(--muted); }
+    header b { letter-spacing: .07em; color: var(--ink); font-size: 18px; }
+    header details { min-width: 0; flex: 1; }
+    summary, button, select { cursor: pointer; }
+    summary { color: var(--ink); }
+    header details[open] { flex-basis: 100%; order: 2; }
+    code, input, pre { font: 13px/1.6 var(--mono); overflow-wrap: anywhere; }
+    h1, h2, h3 { margin: 0; letter-spacing: -.02em; }
+    h1 { font-size: 22px; }
+    h2 { font-size: 17px; }
+    h3 { font-size: 14px; }
+    p { margin: 6px 0; color: var(--muted); }
+    .push { margin-left: auto; }
+    .muted { color: var(--muted); font-size: 13px; }
+    .warn, #health { color: #914712; }
+    select, input, button {
+      background: white; color: inherit; border: 1px solid #bfced1; border-radius: 5px;
+      font: inherit; padding: 5px 10px; max-width: 100%;
     }
-    th:first-child,
-    td:first-child {
-      text-align: left;
-    }
-    th {
-      color: #496360;
-      font-weight: 550;
-    }
-    canvas {
-      display: block;
-      width: 100%;
-      touch-action: none;
-      cursor: crosshair;
-    }
-    .plot {
-      max-height: 60vh;
-      overflow: auto;
-      margin: 12px 0;
-    }
-    .legend {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 12px;
-    }
-    .legend span:before {
-      content: '';
-      display: inline-block;
-      width: 10px;
-      height: 10px;
-      background: var(--ink);
-      margin-right: 5px;
-    }
-    .token {
-      display: flex;
-      gap: 8px;
-    }
-    #cycleForm input { width: 10em; }
+    button:hover, button[aria-pressed="true"] { background: #e2f3f0; color: var(--ink); border-color: #58a7a0; }
+    button.primary { background: var(--ink); color: white; border-color: var(--ink); }
+    button:disabled { opacity: .5; cursor: default; }
+    :focus-visible { outline: 2px solid #187fce; outline-offset: 2px; }
+    nav { margin: 14px 0; gap: 6px; }
+    nav button { background: none; border: 0; color: var(--ink); font-weight: 600; padding: 5px 6px; }
+    nav button[aria-current] { color: #19343a; background: #e1ecec; }
+    nav #crumb { font: 13px var(--mono); }
+    section, .card { background: white; padding: 16px 18px; border: 1px solid var(--line); border-radius: 8px; margin: 12px 0; }
+    #health, #perturbation { font-size: 13px; }
+    #metrics { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); padding: 14px 0; }
+    #metrics div { padding: 0 18px; border-right: 1px solid var(--line); }
+    #metrics div:last-child { border: 0; }
+    #metrics strong { display: block; font-size: 23px; font-weight: 600; letter-spacing: -.03em; }
+    table { border-collapse: collapse; width: 100%; }
+    td, th { border-bottom: 1px solid #e6edef; padding: 6px 10px; text-align: right; white-space: nowrap; }
+    th:first-child, td:first-child, .left { text-align: left; }
+    th { color: var(--muted); font-weight: 550; font-size: 12px; }
+    thead { position: sticky; top: 0; z-index: 1; background: #f3f7f8; }
+    tbody tr:last-child td { border-bottom: 0; }
+    #distribution { max-height: 56vh; margin-top: 12px; }
+    #distribution tbody tr { cursor: pointer; }
+    #distribution tbody tr:hover, #distribution tbody tr:focus-within { background: #edf7f6; }
+    #distribution button, .link { font-weight: 550; padding: 0; color: var(--ink); border: 0; background: none; }
+    #distribution button:hover, .link:hover { text-decoration: underline; }
+    .axis { display: flex; justify-content: space-between; }
+    .track { width: 60%; min-width: 300px; }
+    .track div { position: relative; height: 17px; background: #edf2f4; border-radius: 2px; overflow: hidden; }
+    .track span { position: absolute; height: 100%; min-width: 1px; background: rgba(17,121,118,.74); }
+    .plot, .scroll { overflow: auto; }
+    .plot { max-height: 55vh; margin: 10px 0; }
+    .plot canvas, #depthPlot { display: block; width: 100%; touch-action: none; cursor: crosshair; }
+    .legend { gap: 5px 13px; font-size: 12px; max-height: 62px; overflow: auto; margin-top: 8px; }
+    .legend span:before { content: ''; display: inline-block; width: 10px; height: 10px; border-radius: 2px;
+      background: var(--ink); margin-right: 5px; }
+    .token input { flex: 1; min-width: 120px; font: 12px var(--mono); }
+    #cycleForm input { width: 9em; }
     #cycleTip {
-      position: fixed;
-      max-width: 95vw;
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-      padding: 8px 12px;
-      border-radius: 5px;
-      background: #172e34;
-      color: white;
-      font: 13px/1.6 ui-monospace, monospace;
-      pointer-events: none;
+      position: fixed; z-index: 3; max-width: 95vw; white-space: pre-wrap; overflow-wrap: anywhere;
+      padding: 8px 12px; border-radius: 5px; background: #172e34; color: white;
+      font: 13px/1.6 var(--mono); pointer-events: none;
     }
-    #work { font-variant-numeric: tabular-nums; }
-    #health {
-      color: #854516;
-    }
-    .scroll {
-      overflow: auto;
-    }
-    .token button {
-      white-space: nowrap;
+    #inspector { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 20px;
+      border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
+    #inspector > div { min-width: 0; }
+    #code, #links { max-height: 36vh; overflow: auto; overflow-wrap: anywhere; }
+    #code td, #code th { text-align: left; font: 12px/1.5 var(--mono); padding: 4px; }
+    #code tr.boundary { background: #e1f3f0; }
+    #code tr.end { background: #f1f4f6; color: var(--muted); }
+    #code tr.definition { background: #fce8c5; }
+    #links button { margin: 3px 4px 2px 0; font-size: 12px; }
+    #links .source { border-bottom: 3px solid #bb490e; }
+    #links .target { border-bottom: 3px solid #2854ba; }
+    #links article { border-left: 3px solid #338381; padding-left: 10px; margin: 8px 0; }
+    #relation, #diagnosis, #boundaries { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+    #phase, #visit, #occurrence { max-width: min(65vw, 450px); }
+    #cta { max-width: 148px; }
+    #tensor { border-top: 1px solid var(--line); margin: 10px 0; padding-top: 10px; }
+    #tensorPlot, #smTensor { display: block; width: 100%; cursor: pointer; }
+    #tensorGroup { max-width: min(60vw, 380px); }
+    #tensorReading { color: #23415d; font: 13px/1.6 var(--mono); }
+    .hatch { display: inline-block; width: 15px; height: 11px; vertical-align: middle; margin-right: 4px;
+      background: repeating-linear-gradient(-45deg, #e3ebfb 0 3px, #476cad 3px 4px); }
+    #markers { display: inline-flex; gap: 12px; margin-left: 8px; }
+    #markers span { padding-left: 5px; border-left: 3px solid; }
+    #links .first { border-bottom: 3px solid #16756d; }
+    #links .group { color: var(--ink); font-weight: 600; }
+    @media (max-width: 840px) {
+      header details { flex-basis: 100%; order: 2; }
+      header label { margin-left: auto; }
+      #metrics { grid-template-columns: repeat(2, minmax(0,1fr)); row-gap: 14px; }
+      #metrics strong { font-size: 19px; }
+      #inspector { grid-template-columns: 1fr; }
+      .push { margin-left: 0; }
+      .card, section { padding: 12px; }
+      nav .tools { flex-basis: 100%; }
     }
   </style>
-  <header><b>AIKET</b><span>Kernel trace</span></header>
-  <h1>Phase timing</h1>
-  <div class="tools">
-    <label
-      >Capture
-      <select id="capture"></select
-    ></label>
-    <details>
-      <summary>Kernel symbol</summary>
-      <code id="symbol"></code>
-    </details>
-  </div>
+  <header>
+    <b>AIKET</b><span>Kernel trace</span>
+    <details><summary>Kernel symbol</summary><code id="symbol"></code></details>
+    <label>Capture <select id="capture"></select></label>
+  </header>
+  <nav aria-label="Execution path">
+    <button id="home">GPU launch</button><span id="smStep" hidden>› <button id="smCrumb"></button></span>
+    <span id="ctaStep" hidden>› <button id="ctaCrumb"></button></span><span id="crumb"></span>
+    <label class="tools push">Jump to CTA <select id="cta"></select></label>
+  </nav>
   <p id="health"></p>
-  <p id="work"></p>
-  <section class="scroll">
-    <table>
-      <thead>
-        <tr>
-          <th>Phase</th>
-          <th>Visits</th>
-          <th>p50 cycles</th>
-          <th>p95 cycles</th>
-          <th>Max cycles</th>
-        </tr>
-      </thead>
-      <tbody id="stats"></tbody>
-    </table>
-  </section>
-  <h2>Warp timeline</h2>
-  <section>
-    <div class="tools">
-      <label
-        >CTA
-        <select id="cta"></select></label
-      ><label
-        >Phase
-        <select id="phase"></select></label
-      ><label
-        >Warp
-        <select id="warp"></select></label
-      ><button id="longest">Find longest in capture</button>
-    </div>
-    <p id="where"></p>
-    <div id="legend" class="legend"></div>
-    <div class="plot"><canvas id="plot" aria-label="Warp intervals and recorded events"></canvas></div>
-    <div id="asyncSection" hidden>
-      <h2>Async dependencies</h2>
+  <p id="perturbation"></p>
+  <main id="overview">
+    <div id="metrics" class="card"></div>
+    <section>
+      <div class="tools">
+        <h1 id="level"></h1>
+        <label class="push">Order by <select id="sort"></select></label>
+      </div>
+      <p id="work"></p>
+      <div id="tailLinks" class="tools"></div>
+      <div class="scroll" id="distribution">
+        <table><thead><tr id="head"></tr></thead><tbody id="placements"></tbody></table>
+      </div>
+      <p class="muted" id="scope"></p>
+    </section>
+  </main>
+  <div id="detail" hidden>
+    <section id="timeline">
+      <div class="tools">
+        <h1>Warp timeline</h1>
+        <button class="push" id="nsTab">Launch ns</button><button id="cycleTab">SM cycles</button>
+      </div>
+      <p id="where"></p>
+      <div id="tensor" hidden>
+        <div class="tools">
+          <h2>Tensor Core</h2>
+          <span class="muted" id="tensorCount"></span>
+          <label class="push" id="tensorPicker">Group <select id="tensorGroup"></select></label>
+          <button id="tensorFocus">Focus group</button>
+        </div>
+        <p class="muted"><span id="tensorNote"></span><span id="markers" hidden>
+          <span style="border-color:#16756d">Before first MMA</span><span style="border-color:#bb490e">After commit</span>
+          <span style="border-color:#2854ba">Wait return</span></span></p>
+        <canvas id="tensorPlot" aria-label="Possible WGMMA service ends by warpgroup"></canvas>
+        <p id="tensorReading" aria-live="polite"></p>
+      </div>
+      <div id="nsPanel">
+        <div class="plot"><canvas id="plot" aria-label="Warp intervals and recorded events"></canvas></div>
+        <div class="tools">
+          <button id="zoomIn">Zoom in</button><button id="zoomOut">Zoom out</button>
+          <button id="zoom">Zoom to selection</button><button id="reset">Show whole CTA</button>
+          <span class="muted">Click to inspect · Drag to select · Scroll to zoom · Shift + scroll to pan</span>
+        </div>
+        <div id="legend" class="legend"></div>
+      </div>
+      <div id="cycles" hidden>
+        <p id="cycleInfo"></p>
+        <div id="cyclePanel">
+          <div class="plot"><canvas id="pipeline" aria-label="Real-Cycle Pipeline (SM Cycles)"></canvas></div>
+          <form class="tools" id="cycleForm">
+            <label>From <input type="number" id="cycleStart" min="0" required /></label>
+            <label>To <input type="number" id="cycleEnd" min="1" required /></label>
+            <button>Apply window</button><button type="button" id="earlier">← Earlier</button>
+            <button type="button" id="later">Later →</button><button type="button" id="closer">Zoom in</button>
+            <button type="button" id="wider">Zoom out</button><button type="button" id="fullSpan">Full span</button>
+          </form>
+          <div id="cycleLegend" class="legend"></div>
+          <p class="muted" id="cycleNote">Zero is the first range start in this CTA. Blank space is unmarked. Switch to ns for point events.</p>
+        </div>
+      </div>
+      <div class="tools" id="choices" hidden>
+        <label>At cursor <select id="occurrence"></select></label>
+      </div>
+      <p id="selected">Select a region in the timeline.</p>
+      <div id="inspector" hidden>
+        <div>
+          <h2>Original SASS</h2>
+          <p id="boundaries"></p>
+          <div id="code"></div>
+          <p class="muted" id="staticNote"></p>
+        </div>
+        <div>
+          <h2>Async dependencies</h2>
+          <div id="links"></div>
+        </div>
+      </div>
+      <div class="token">
+        <input id="token" readonly aria-label="Selection token" /><button id="copy" disabled>Copy selection</button>
+        <code id="queryCommand">aiket show CAPTURE --select TOKEN</code>
+      </div>
+    </section>
+    <details class="card"><summary>Site visits in this CTA</summary><div class="scroll">
+      <table><thead><tr><th>Site</th><th>Phase</th><th>Visits</th><th>Warps</th></tr></thead><tbody id="hits"></tbody></table>
+    </div></details>
+    <section id="asyncSection" hidden>
+      <h2>Async pipeline</h2>
       <p id="asyncSummary"></p>
       <canvas id="depthPlot" aria-label="Unconfirmed groups and selected visit"></canvas>
       <p id="depthStats"></p>
       <div class="tools">
-        <label>Visit <select id="visit" style="max-width:60vw"></select></label>
-        <button id="follow">Select related warps</button>
+        <label>Visit <select id="visit"></select></label>
+        <button id="inspectWait">Inspect wait</button><button id="follow">Select related warps</button>
       </div>
-      <p id="relation" style="white-space:pre-wrap;overflow-wrap:anywhere"></p>
+      <p id="relation"></p>
       <div class="scroll"><table>
         <thead><tr><th>Warp</th><th>Declared</th><th>Observed · site IDs</th><th>Wait union / lifetime (cycles)</th></tr></thead>
         <tbody id="roleRows"></tbody>
       </table></div>
-      <p id="diagnosis" style="white-space:pre-wrap"></p>
-    </div>
-    <p>
-      Scroll up or down over the plot to zoom at the pointer. Scroll horizontally or use Shift + wheel to pan.
-      Drag to select warp rows and time, or click an interval. The axis shows nanoseconds from capture start.
-    </p>
+      <p id="diagnosis"></p>
+    </section>
+  </div>
+  <section>
     <div class="tools">
-      <button id="zoomIn">Zoom in</button>
-      <button id="zoomOut">Zoom out</button>
-      <button id="zoom">Zoom to selection</button>
-      <button id="reset">Show whole CTA</button>
+      <h2>Phase timing</h2>
+      <label class="push">Phase <select id="phase"></select></label><label>Warp <select id="warp"></select></label>
+      <button class="primary" id="longest">Find longest in capture</button>
     </div>
-  </section>
-  <h2>Real-Cycle Pipeline (SM Cycles)</h2>
-  <section>
-    <p id="cycleInfo"></p>
-    <div id="cyclePanel">
-      <form class="tools" id="cycleForm">
-        <label>From <input type="number" id="cycleStart" min="0" required /></label>
-        <label>To <input type="number" id="cycleEnd" min="1" required /></label>
-        <button>Apply window</button>
-        <button type="button" id="earlier">← Earlier</button>
-        <button type="button" id="later">Later →</button>
-        <button type="button" id="closer">Zoom in</button>
-        <button type="button" id="wider">Zoom out</button>
-        <button type="button" id="fullSpan">Full span</button>
-      </form>
-      <div class="plot"><canvas id="pipeline" aria-label="Measured intervals by CTA warp in SM cycles"></canvas></div>
-      <div id="cycleLegend" class="legend"></div>
-      <p>Zero is the first recorded range start in this CTA. Blank space is unmarked.
-        Hover for boundaries or click an interval to select it on the timeline.</p>
-      <div id="cycleTip" role="tooltip" hidden></div>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Phase</th><th>Visits</th><th>p50 cycles</th><th>p95 cycles</th><th>Max cycles</th></tr></thead>
+        <tbody id="stats"></tbody>
+      </table>
     </div>
+    <p class="muted" id="phaseNote"></p>
   </section>
-  <h2>Selected events</h2>
-  <section>
-    <p id="selected">Select a region in the timeline.</p>
-    <div class="token">
-      <input id="token" readonly aria-label="Selection token" /><button id="copy" disabled>Copy selection</button>
-    </div>
-    <p>Read the original events with <code id="queryCommand">aiket show CAPTURE --select TOKEN</code>.</p>
-  </section>
-  <script id="capture-data" type="application/json"><!--CAPTURES--></script>
+  <div id="cycleTip" role="tooltip" hidden></div>
+  <!--CAPTURES-->
   <script>
     'use strict';
-    const captures = JSON.parse(document.getElementById('capture-data').textContent);
-    const ui = Object.fromEntries([...document.querySelectorAll('[id]')].map((element) => [element.id, element]));
-    const colors = ['#267c77', '#b27730', '#517ca5', '#9a668c', '#678848', '#b65d50', '#706ab0'];
-    const left = 64,
-      right = 16,
-      topPad = 29,
-      rowHeight = 25;
-    let capture, blocks, names, bounds, view, selection, dragStart;
-    function option(label, value) {
-      return new Option(label, value);
-    }
-    function activeRows() {
-      return blocks.get(ui.cta.value) || [];
-    }
-    function phaseName(interval) {
-      return capture.sites[interval[3]][2];
-    }
+    const ui = Object.fromEntries([...document.querySelectorAll('[id]:not(script)')].map(el => [el.id, el]));
+    const readBlock = id => JSON.parse(document.getElementById(id).textContent);
+    const captures = readBlock('capture-data');
+    const colors = ['#197875', '#ac671c', '#466ca2', '#935489', '#558146', '#ac504d', '#706ab0'];
+    const left = 64, right = 16, topPad = 29, rowHeight = 25;
+    const option = (label, value) => new Option(label, value);
+    const fmt = value => value == null ? '—' : value.toLocaleString('en-US');
+    const signed = value => (value > 0 ? '+' : '') + value.toFixed(3);
+    const smName = sm => sm === null ? 'Mixed SMs' : 'SM ' + sm;
+    const activeRows = () => rows;
+    const phaseName = span => span[6] ?? capture.sites[span[3]][2];
     function color(name) {
       const i = names.indexOf(name);
       return colors[i] ?? 'hsl(' + ((i * 137.508) % 360) + ' 50% 38%)';
     }
+    function button(label, action) {
+      const node = document.createElement('button');
+      node.textContent = label;
+      node.onclick = action;
+      return node;
+    }
+    let capture, blocks, sms, names, limit, currentSM, currentCTA, rows, bounds, view, selection, dragStart, code;
+    const positions = new Map(), sorting = new Map();
     function clearSelection() {
       selection = null;
-      ui.token.value = '';
+      ui.tensorReading.textContent = '';
+      ui.tensorGroup.selectedIndex = 0;
+      ui.token.value = ui.crumb.textContent = '';
       ui.queryCommand.textContent = 'aiket show CAPTURE --select TOKEN';
       ui.selected.textContent = 'Select a region in the timeline.';
-      ui.copy.disabled = true;
-      ui.zoom.disabled = true;
+      ui.copy.disabled = ui.zoom.disabled = ui.inspector.hidden = ui.choices.hidden = true;
     }
     function displayCapture() {
-      capture = captures[Number(ui.capture.value)];
+      capture = {...captures[Number(ui.capture.value)]};
       ui.symbol.textContent = capture.kernel + ' · ' + capture.backend;
-      ui.asyncSection.hidden = !capture.async;
-      if (capture.async) {
-        const a = capture.async;
-        ui.asyncSummary.textContent = a.selection + ' · ' + a.visits.length + ' visits · ' +
-          (a.depths.length ? 'Depth counts committed groups or fills awaiting confirmation.' : 'Depth unknown.') +
-          (a.visits.length ? ' The blue bar follows the selected visit.' : '');
-        ui.depthStats.textContent = a.depths.map(d => d.track + ' peak ' + d.peak +
-          ' · time-weighted mean ' + (d.mean?.toFixed(2) ?? 'unknown')).join('  /  ');
-        ui.roleRows.replaceChildren();
-        for (const [warp, role] of Object.entries(a.roles)) {
-          const row = ui.roleRows.insertRow();
-          const evidence = Object.entries(role.evidence).map(([key, ids]) => key + ' · ' + ids.join(',')).join(' / ');
-          for (const value of ['W' + warp, role.declared || '—', evidence || role.state,
-                 (role.wait_cycles.all ?? '—') + ' / ' + (role.lifetime_cycles || '—')])
-            row.insertCell().textContent = value;
-        }
-        ui.diagnosis.textContent = [...a.health, ...a.findings,
-          'Unseen sites in CTA · ' + (a.unseen_sites.join(', ') || 'none'), a.perturbation].join('\n');
-        ui.visit.replaceChildren(...a.visits.map((v, i) => option('#' + i + ' · ' + v.track +
-          (v.keep === null ? ' · slot ' + v.slot + ' · generation ' + v.generation : ' · wait ' + v.keep) +
-          ' · ' + a.sites[v.waits[0].begin.site], i)));
-        ui.visit.disabled = ui.follow.disabled = !a.visits.length;
-      }
+      ui.home.textContent = (capture.device == null ? 'GPU' : 'GPU ' + capture.device) +
+        (capture.launch_tail ? ' / Launch' : ' / CTA subset');
+      currentCTA = currentSM = undefined;
+      positions.clear();
+      sorting.clear();
       blocks = new Map();
-      const distributions = new Map(),
-        warps = new Set();
-      for (const row of capture.rows) {
-        const key = row.cta.join(',');
-        const ctaRows = blocks.get(key) ?? [];
-        ctaRows.push(row);
-        blocks.set(key, ctaRows);
-        warps.add(row.warp);
-        for (const interval of row.intervals) {
-          const name = phaseName(interval);
-          const cycles = distributions.get(name) ?? [];
-          cycles.push(interval[2]);
-          distributions.set(name, cycles);
-        }
+      sms = new Map();
+      limit = 1;
+      rows = [];
+      ui.cta.replaceChildren(option('Select…', ''));
+      for (const block of capture.blocks) {
+        const key = block.cta.join(',');
+        blocks.set(key, block);
+        ui.cta.add(option(key, key));
+        if (!sms.has(block.sm))
+          sms.set(block.sm, {sm: block.sm, blocks: [], entry: block.entry, exit: null, events: 0});
+        const group = sms.get(block.sm);
+        group.blocks.push(block);
+        group.entry = Math.min(group.entry, block.entry);
+        if (block.exit !== null) group.exit = Math.max(group.exit, block.exit);
+        group.events += block.events;
+        limit = Math.max(limit, block.exit ?? block.entry);
       }
-      names = [...distributions.keys()].sort();
-      ui.cta.replaceChildren();
-      for (const key of blocks.keys()) ui.cta.append(option(key, key));
-      ui.warp.replaceChildren(option('All', ''), ...[...warps].sort((a, b) => a - b).map((w) => option(w, w)));
-      ui.phase.replaceChildren(option('All', ''), ...names.map((n) => option(n, n)));
+      names = Object.keys(capture.phases);
+      ui.warp.replaceChildren(option('All', ''),
+        ...Array.from({length: capture.warps_per_cta}, (_, w) => option('W' + w, w)));
+      ui.phase.replaceChildren(option('All', ''), ...names.map(n => option(n, n)));
       ui.stats.replaceChildren();
       ui.legend.replaceChildren();
       for (const name of names) {
-        const times = distributions.get(name).sort((a, b) => a - b);
         const tr = ui.stats.insertRow();
-        for (const value of [
-          name,
-          times.length,
-          times[Math.floor(times.length * 0.5)],
-          times[Math.floor(times.length * 0.95)],
-          times[times.length - 1],
-        ])
-          tr.insertCell().textContent = value;
+        for (const value of [name, ...capture.phases[name]]) tr.insertCell().textContent = fmt(value);
         const swatch = document.createElement('span');
         swatch.textContent = name;
         swatch.style.setProperty('--ink', color(name));
         ui.legend.append(swatch);
       }
-      const health = capture.fidelity, work = capture.cta_work;
-      ui.health.style.color = health.status === 'ok' ? '#15635c' : '#854516';
-      ui.health.textContent = ['Fidelity ' + health.status, health.backend,
+      const health = capture.fidelity, tail = capture.launch_tail;
+      ui.health.style.color = health.status === 'ok' ? '#15635c' : '#914712';
+      ui.health.textContent = [tail ? 'Launch' : 'Selected CTA only', 'Fidelity ' + health.status, health.backend,
         'GPR Δ ' + (health.register_delta ?? 'unknown'), health.window_shifted_sites + ' shifted sites',
-        ...health.issues].join(' · ');
-      const activity = Object.keys(capture.sites).length
-        ? [work.active_ctas + ' active', work.idle_ctas + ' idle', work.active_sms + ' active SMs',
-           'Ranges / active CTA p50 ' + (work.ranges_per_active_cta?.p50 ?? '—')]
-        : ['Lifetimes only', 'No interior probes'];
-      ui.work.textContent = [work.launched_ctas + ' CTAs launched', capture.async ? 'Selected CTA only' : 'Full capture',
-        work.observed_ctas + ' observed', ...activity].join(' · ');
+        health.probe_schedule, ...health.issues].filter(Boolean).join(' · ');
+      const t = capture.timings;
+      ui.perturbation.textContent = t ? [
+        'Kernel perturbation', fmt(t.rounds) + ' paired rounds · ' + t.source,
+        t.uninstrumented_us.toFixed(3) + ' → ' + t.instrumented_us.toFixed(3) + ' µs',
+        'paired median ' + signed(t.delta_us) + ' µs (' + signed(t.delta_pct) + '%)',
+        t.delta_mad_us === null ? 'spread unknown' : 'MAD ' + t.delta_mad_us.toFixed(3) + ' µs',
+        ...(t.candidate_delta_us === undefined ? [] : [
+          'candidate Δ ' + signed(t.candidate_delta_us) + ' → ' + signed(t.instrumented_candidate_delta_us) + ' µs',
+          t.ranking_reversed === null ? 'tied median' : t.ranking_reversed ? 'median ranking reversed' : 'same median ranking'
+        ])
+      ].join(' · ') : 'Kernel perturbation unknown · Supply paired whole-kernel timings with --timings.';
+      ui.perturbation.classList.toggle('warn', !!t?.ranking_reversed);
+      ui.phaseNote.textContent = (tail ? 'Across the launch' : 'Selected CTA only') +
+        (names.length ? ' · Recorded intervals only. Overlapping durations are not additive.' : ' · No named intervals.');
       ui.longest.disabled = !names.length;
-      displayCTA();
-    }
-    function displayCTA() {
-      const rows = activeRows();
+      ui.overview.hidden = true;
       clearSelection();
-      let begin = Infinity,
-        end = -Infinity;
-      for (const row of rows) {
-        begin = Math.min(begin, row.entry);
-        end = Math.max(end, row.exit);
-        for (const span of row.intervals) {
-          begin = Math.min(begin, span[0]);
-          end = Math.max(end, span[1]);
-        }
-        for (const event of row.events) {
-          begin = Math.min(begin, event[0]);
-          end = Math.max(end, event[0]);
+      if (!tail) openCTA(capture.blocks[0]);
+      else overview();
+    }
+    function rememberPosition() {
+      if (!ui.overview.hidden) positions.set(currentSM, [ui.distribution.scrollTop, window.scrollY]);
+    }
+    function path(sm, block) {
+      currentSM = sm;
+      ui.smStep.hidden = sm === undefined;
+      ui.ctaStep.hidden = !block;
+      ui.overview.hidden = !!block;
+      ui.detail.hidden = !block;
+      ui.home.toggleAttribute('aria-current', sm === undefined);
+      ui.smCrumb.toggleAttribute('aria-current', !block);
+      ui.smCrumb.textContent = smName(sm);
+      ui.ctaCrumb.textContent = block ? 'CTA (' + block.cta + ')' : '';
+      ui.ctaCrumb.toggleAttribute('aria-current', !!block);
+      ui.cta.value = block ? block.cta.join(',') : '';
+      ui.crumb.textContent = block && selection ? selection.label : '';
+      ui.cycleTip.hidden = true;
+    }
+    function overview(sm) {
+      rememberPosition();
+      path(sm, null);
+      const launch = sm === undefined, tail = capture.launch_tail, group = sms.get(sm);
+      const items = launch ? [...sms.values()] : group.blocks.slice();
+      const scoped = !tail ? 'Selected CTA only · ' : '';
+      ui.level.textContent = launch ? 'SM activity' : smName(sm) + ' · CTA lifetimes';
+      const metrics = launch && tail ? [
+        ['Observed SMs', fmt(tail.observed_sms)],
+        ['CTAs · observed / launched', fmt(tail.observed_ctas) + ' / ' + fmt(tail.expected_ctas)],
+        ['Warps · observed / expected', fmt(tail.observed_warps) + ' / ' + fmt(tail.expected_warps)],
+        ['Median to last exit', fmt(tail.median_to_last_exit_ns) + ' ns']
+      ] : [
+        ['Recorded CTAs', fmt(launch ? blocks.size : items.length)],
+        ['Peak concurrent CTAs', fmt(capture.peaks[sm])],
+        ['First entry', fmt(group?.entry ?? capture.blocks[0].entry) + ' ns'],
+        ['Last exit', fmt(launch ? capture.blocks[0].exit : group.exit) + ' ns']
+      ];
+      ui.metrics.replaceChildren();
+      for (const [key, value] of metrics) {
+        const item = document.createElement('div'), number = document.createElement('strong');
+        number.textContent = value;
+        item.append(key, number);
+        ui.metrics.append(item);
+      }
+      ui.work.textContent = scoped + (launch && tail
+        ? 'Grid (' + capture.grid + ') · ' + capture.warps_per_cta + ' warps per CTA · Peak ' +
+          fmt(tail.peak_active_sms) + ' active SMs · Mean ' + fmt(tail.time_weighted_active_sm_pct) +
+          '% of observed peak · Select an SM to inspect its CTAs.'
+        : 'Compare the start and duration of each CTA. Select a row to inspect warp execution.');
+      ui.tailLinks.replaceChildren();
+      if (launch && tail?.tail_ctas.length) {
+        ui.tailLinks.append('Last exits');
+        for (const item of tail.tail_ctas) {
+          const block = blocks.get(item.cta_id.join(','));
+          ui.tailLinks.append(button(smName(block.sm) + ' · (' + block.cta + ')', () => openCTA(block)));
         }
       }
-      bounds = rows.length ? [begin, Math.max(begin + 1, end)] : [0, 1];
-      view = bounds.slice();
-      ui.where.textContent = rows.length
-        ? 'SM ' + rows[0].sm + ' · ' + rows.length + ' recorded warp rows'
-        : 'No recorded warp rows.';
-      displayPipeline(rows);
-      draw();
+      ui.sort.replaceChildren(option(launch ? 'SM ID' : 'CTA ID', 'id'), option('Last exit', 'exit'),
+        option('First entry', 'entry'), ...(launch ? [option('CTA count', 'count')] : [option('Longest lifetime', 'duration')]),
+        option('Event count', 'events'));
+      ui.sort.value = sorting.get(sm) ?? 'id';
+      const by = ui.sort.value;
+      if (by === 'id' && launch) items.sort((a,b) => (a.sm ?? Infinity) - (b.sm ?? Infinity));
+      if (by === 'exit' || by === 'events') items.sort((a,b) => (b[by] ?? -1) - (a[by] ?? -1));
+      if (by === 'entry') items.sort((a,b) => a.entry - b.entry);
+      if (by === 'count') items.sort((a,b) => b.blocks.length - a.blocks.length);
+      const duration = item => item.exit === null ? null : item.exit - item.entry;
+      if (by === 'duration') items.sort((a,b) => (duration(b) ?? -1) - (duration(a) ?? -1));
+      ui.head.replaceChildren();
+      const hasTensor = capture.blocks.some(b => b.tensor);
+      for (const label of [launch ? 'SM' : 'CTA', 'timeline', ...(launch ? ['CTAs', 'Peak CTAs'] :
+          ['Entry ns', 'Duration ns', 'Last warp']), ...(hasTensor ? ['WGMMA bounded / seen'] : []), 'Events', 'Exit ns']) {
+        const th = document.createElement('th');
+        if (label === 'timeline') {
+          const axis = document.createElement('div');
+          axis.className = 'axis';
+          for (const value of [0, Math.round(limit / 2), limit]) {
+            const tick = document.createElement('span');
+            tick.textContent = fmt(value) + ' ns';
+            axis.append(tick);
+          }
+          th.append(axis);
+        } else th.textContent = label;
+        ui.head.append(th);
+      }
+      ui.placements.replaceChildren();
+      for (const item of items) {
+        const tr = ui.placements.insertRow(), related = launch ? item.blocks : [item];
+        const name = launch ? smName(item.sm) : '(' + item.cta + ')';
+        const warning = related.some(b => b.partial);
+        tr.onclick = () => launch ? overview(item.sm) : openCTA(item);
+        const target = document.createElement('button');
+        target.textContent = name + (warning ? ' *' : '') + '  ›';
+        tr.insertCell().append(target);
+        const track = tr.insertCell(), band = document.createElement('div');
+        track.className = 'track';
+        track.append(band);
+        for (const block of related) {
+          if (block.exit === null) continue;
+          const bar = document.createElement('span');
+          bar.style.left = (block.entry * 100 / limit) + '%';
+          bar.style.width = (duration(block) * 100 / limit) + '%';
+          bar.title = 'CTA (' + block.cta + ') · ' + fmt(block.entry) + '–' + fmt(block.exit) + ' ns';
+          band.append(bar);
+        }
+        const values = launch ? [related.length, capture.peaks[item.sm]] :
+          [item.entry, duration(item), item.last.map(w => 'W' + w).join(', ') || '—'];
+        if (hasTensor) values.push([0,1].map(i => fmt(related.reduce((n,b) => n + (b.tensor?.[i] ?? 0),0))).join(' / '));
+        for (const value of [...values, item.events, item.exit]) tr.insertCell().textContent = fmt(value);
+      }
+      ui.scope.textContent = scoped + (items.length ? 'Bars show recorded CTA lifetimes. Darker regions indicate overlap. ' +
+        'Events count interior records. * Partial or ambiguous records.' : 'No recorded warp entries.');
+      if (hasTensor && !launch) {
+        const tr = ui.placements.insertRow(), block = items[0];
+        tr.insertCell().textContent = 'Tensor Core';
+        const track = tr.insertCell();
+        if (sharedScope(block) && block.tensor?.[0]) {
+          const canvas = document.createElement('canvas');
+          canvas.id = 'smTensor';
+          canvas.setAttribute('aria-label','Tensor Core completion bounds in launch nanoseconds');
+          track.append(canvas);
+          const groups = tensorGroups(readBlock(block.id).async);
+          drawTensor(canvas, groups, block);
+          const caption = tr.insertCell();
+          caption.colSpan = ui.head.cells.length - 2;
+          caption.append([...new Set(groups.map(g => g.track))].sort().join(' / '), '　',
+            button('Inspect WGMMA', () => openCTA(block)));
+          ui.scope.append(' Hatching shows possible completion times under the H100 peak assumption. Select a mark to follow its group.');
+        } else {
+          track.colSpan = ui.head.cells.length - 1;
+          track.className = 'left muted';
+          track.textContent = 'Shared timing unknown · ' + (sharedScope(block)
+            ? 'No supported bounds. Select the CTA for details.' : 'Inspect the available evidence within each CTA.');
+        }
+      }
+      const [position, page] = positions.get(sm) ?? [0, 0];
+      ui.distribution.scrollTop = position;
+      window.scrollTo(0, page);
     }
-    let cycleRows, cycleLimit, cycleBegin, cycleEnd;
-    function displayPipeline(rows) {
+    ui.home.onclick = () => overview();
+    ui.smCrumb.onclick = () => overview(currentSM);
+    ui.ctaCrumb.onclick = () => window.scrollTo(0, 0);
+    ui.sort.onchange = () => {
+      sorting.set(currentSM, ui.sort.value);
+      overview(currentSM);
+      ui.distribution.scrollTop = 0;
+    };
+    ui.cta.onchange = () => ui.cta.value ? openCTA(blocks.get(ui.cta.value)) : overview();
+    function openCTA(block) {
+      rememberPosition();
+      path(block.sm, block);
+      window.scrollTo(0, 0);
+      if (currentCTA === block) {
+        draw();
+        drawPipeline();
+        return;
+      }
+      currentCTA = block;
+      clearSelection();
+      const detail = readBlock(block.id);
+      const byWarp = new Map(detail.rows.map(row => [row.warp, row]));
+      const hits = new Map();
+      bounds = [block.entry, Math.max(block.entry + 1, block.exit ?? 0)];
+      rows = Array.from({length: capture.warps_per_cta}, (_, warp) => {
+        const row = byWarp.get(warp);
+        if (!row) return {warp, missing: true, events: [], intervals: []};
+        for (const [time, site] of row.events) {
+          bounds[0] = Math.min(bounds[0], time);
+          bounds[1] = Math.max(bounds[1], time);
+          if (!hits.has(site)) hits.set(site, {count: 0, members: new Set()});
+          const hit = hits.get(site);
+          hit.count++;
+          hit.members.add(warp);
+        }
+        row.intervals = row.intervals.map(([start, end]) => {
+          const a = row.events[start], b = row.events[end];
+          return [a[0], b[0], b[2]-a[2], a[1], start, end];
+        }).sort((a,b) => a[4] - b[4]);
+        return row;
+      });
+      ui.hits.replaceChildren();
+      for (const [site, [name, phase]] of Object.entries(capture.sites)) {
+        const hit = hits.get(Number(site)), tr = ui.hits.insertRow();
+        for (const value of ['#' + site + ' ' + name, phase, fmt(hit?.count ?? 0),
+          hit ? [...hit.members].map(w => 'W' + w).join(', ') : '—']) tr.insertCell().textContent = value;
+      }
+      ui.where.textContent = smName(block.sm) + ' · CTA (' + block.cta + ') · ' + block.warps +
+        ' / ' + rows.length + ' warps · ' + fmt(block.events) + ' events' +
+        (Object.keys(capture.sites).length ? '' : ' · Lifetimes only') +
+        (block.partial ? ' Partial or ambiguous records.' : '');
+      capture.async = detail.async;
+      view = bounds.slice();
+      displayAsync();
+      displayPipeline(rows, capture.async?.groups.length);
+      setAxis(false);
+    }
+    function setAxis(cycles) {
+      ui.nsPanel.hidden = cycles;
+      ui.cycles.hidden = !cycles;
+      ui.cycleTab.setAttribute('aria-pressed', cycles);
+      ui.nsTab.setAttribute('aria-pressed', !cycles);
+      ui.cycleTip.hidden = true;
+      draw();
+      drawPipeline();
+    }
+    ui.cycleTab.onclick = () => setAxis(true);
+    ui.nsTab.onclick = () => setAxis(false);
+    const hex = pc => pc == null ? 'unknown' : '0x' + pc.toString(16);
+    function showInstructions(startId, endId) {
+      code ??= readBlock('code-data');
+      const sass = code.sass?.version === 1 ? code.sass : null;
+      const first = code.sites[startId], last = code.sites[endId];
+      const low = first.original_pc, high = last?.original_pc;
+      const boundaries = last ? [first, last] : [first];
+      ui.boundaries.textContent = boundaries.map((site, i) => {
+        const pc = site.original_pc, requested = site.requested_pc ?? pc;
+        const resolution = site.auto_resolution ?? site.source_resolution;
+        const source = resolution?.source_hint ?? (resolution?.file_name ?
+          resolution.file_name + ':' + resolution.matched_line : '');
+        const label = last ? (i ? 'End' : 'Start') : 'Point';
+        const schedule = code.schedule?.version === 1 ? code.schedule : null;
+        const pair = schedule?.pairs.find(p => p.site_ids.includes(site.site_id));
+        const member = pair?.site_ids.indexOf(site.site_id);
+        const writeback = pair ? ' · patched clock ' + hex(pair.clock_pcs[member]) +
+          ' → store ' + hex(pair.store_pcs[member]) : schedule ? ' · immediate · ' + schedule.fallback[site.site_id] : '';
+        return label + ' #' + site.site_id + ' · ' + site.name + ' · PC ' + hex(pc) +
+          (requested !== pc ? ' (requested ' + hex(requested) + ')' : '') +
+          writeback +
+          (source ? ' · target ' + source : '') +
+          (!sass && resolution?.target_sass ? '\nRequested instruction · ' + resolution.target_sass : '');
+      }).join('\n');
+      ui.code.replaceChildren();
+      if (!sass?.instructions[low]) {
+        ui.staticNote.textContent = 'Full SASS unknown · ' + (capture.backend === 'source_sm_clock'
+          ? 'Source recording does not bind these sites to original instruction PCs.'
+          : 'No supported original instruction table for this site. Use a matching --cubin when identity is recorded.');
+        return;
+      }
+      const table = document.createElement('table');
+      const head = table.createTHead().insertRow();
+      for (const text of ['PC', 'Instruction', 'Register source']) {
+        const th = document.createElement('th');
+        th.textContent = text;
+        head.append(th);
+      }
+      const body = table.createTBody();
+      ui.code.append(table);
+      const pcRows = new Map();
+      function addInstruction(pc) {
+        const tr = body.insertRow();
+        pcRows.set(pc, tr);
+        tr.className = pc === low ? 'boundary' : pc === high ? 'end' : '';
+        tr.insertCell().textContent = hex(pc) + (pc === high && high !== low ? ' end' : '');
+        const text = tr.insertCell();
+        text.textContent = sass.instructions[pc];
+        if (sass.lines?.[pc]) text.append('  ·  ' + sass.lines[pc]);
+        const links = tr.insertCell();
+        for (const [reg, source] of Object.entries(sass.definitions?.[pc] ?? {})) {
+          const jump = button(reg + ' ← ' + hex(source), () => {
+            const definition = pcRows.get(source) ?? addInstruction(source);
+            body.querySelector('.definition')?.classList.remove('definition');
+            definition.classList.add('definition');
+            definition.scrollIntoView({block:'nearest'});
+          });
+          jump.className = 'link';
+          links.append(jump, ' ');
+        }
+        return tr;
+      }
+      const forward = high > low && sass.instructions[high];
+      if (forward) {
+        for (let pc = low; pc <= high; pc += 16) addInstruction(pc);
+      } else {
+        addInstruction(low);
+        if (high < low && sass.instructions[high]) addInstruction(high);
+      }
+      ui.code.scrollTop = 0;
+      ui.staticNote.textContent = (forward
+        ? 'Static [start, end) address range. The end row marks the excluded boundary. Execution can branch or be predicated.'
+        : 'Only recorded boundaries shown. No dynamic instruction sequence inferred.') +
+        (sass.unknown ? ' Register sources unknown · ' + sass.unknown : ' Links show local register definitions within a basic block.');
+    }
+    function eventAt([warp, order]) {
+      const [ns, site, cycle, payload] = rows[warp].events[order];
+      return {warp, order, ns, site, cycle, payload};
+    }
+    const eventName = p => 'W' + p.warp + ' · ' + capture.sites[p.site][0] + ' · event ' + p.order;
+    const visitName = (v, i) => '#' + i + ' · ' + v.track +
+      (v.keep === null ? ' · slot ' + v.slot + ' · generation ' + v.generation : ' · wait ' + v.keep);
+    function sharedScope(block) {
+      return capture.launch_tail && !capture.missing_headers && block.sm !== null &&
+        sms.get(block.sm).blocks.length === 1 && !block.partial;
+    }
+    function tensorGroups(a) {
+      if (!a.tensor) return [];
+      const ordinals = new Map();
+      const before = a.visits.map(v => {
+        const n = ordinals.get(v.track) ?? 0;
+        ordinals.set(v.track, n + v.dependencies.length);
+        return n;
+      });
+      return a.tensor.bounds.map(([visit, edge, count, work, lo, ns, hi, end, at, min, max], id) => {
+        const track = a.visits[visit].track, ordinal = before[visit] + edge + 1;
+        return {visit, edge, count, work, lo, ns, hi, end, at, min, max, id, track, ordinal};
+      });
+    }
+    const groupName = g => g.track + ' · group ' + g.ordinal + ' · ' + g.count + ' MMA';
+    function canvasPoint(event) {
+      // Clicks truncate fractional pointer coordinates. Hit-test the same pixel center on hover.
+      const rect = event.currentTarget.getBoundingClientRect();
+      return {x: Math.floor(event.clientX) + .5 - rect.left, y: Math.floor(event.clientY) + .5 - rect.top};
+    }
+    function showTip(event, text) {
+      ui.cycleTip.textContent = text;
+      ui.cycleTip.hidden = false;
+      ui.cycleTip.style.left = Math.min(event.clientX + 12, innerWidth - ui.cycleTip.offsetWidth - 8) + 'px';
+      ui.cycleTip.style.top = Math.min(event.clientY + 12, innerHeight - ui.cycleTip.offsetHeight - 8) + 'px';
+    }
+    function drawTensor(canvas, groups, block) {
+      if (!groups?.length) return;
+      const cycles = !block && ui.nsPanel.hidden;
+      const [begin, finish] = block ? [0,limit] : cycles ? [cycleBegin,cycleEnd] : view;
+      const start = block ? 0 : left, width = canvas.clientWidth, stop = width - (block ? 0 : right);
+      const x = t => start + (t - begin) * (stop-start) / (finish-begin);
+      const tracks = [...new Set(groups.map(g => g.track))].sort();
+      const ratio = devicePixelRatio || 1, height = rowHeight * tracks.length;
+      canvas.width = width*ratio;
+      canvas.height = height*ratio;
+      canvas.style.height = height+'px';
+      const ctx = canvas.getContext('2d');
+      ctx.scale(ratio,ratio);
+      ctx.font = '12px system-ui';
+      const hits = [];
+      for (const [i,track] of tracks.entries()) {
+        const y = i*rowHeight;
+        ctx.fillStyle = '#eef3f6';
+        ctx.fillRect(start,y,stop-start,rowHeight-3);
+        if (!block) {
+          ctx.fillStyle = '#24433e';
+          ctx.fillText(track,6,y+15);
+        }
+        const tile = document.createElement('canvas');
+        tile.width = tile.height = 6;
+        const stripe = tile.getContext('2d');
+        stripe.fillStyle = i%2 ? '#f6e8d7' : '#dfeaf9';
+        stripe.fillRect(0,0,6,6);
+        stripe.strokeStyle = i%2 ? '#995012' : '#305b96';
+        stripe.moveTo(0,6);
+        stripe.lineTo(6,0);
+        stripe.stroke();
+        const hatch = ctx.createPattern(tile,'repeat');
+        for (const g of groups) {
+          if (g.track !== track) continue;
+          const a = cycles ? g.lo-cycleOrigin : g.ns, b = cycles ? g.hi-cycleOrigin : g.end;
+          if (b<begin || a>finish) continue;
+          const l = x(Math.max(a,begin)), r = x(Math.min(b,finish));
+          const w = Math.max(1,r-l);
+          ctx.fillStyle = hatch;
+          ctx.fillRect(l,y+2,w,rowHeight-7);
+          if (!block && selection?.groups.includes(g)) {
+            ctx.strokeStyle = '#142e3a';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(l,y+2,Math.max(w,2),rowHeight-7);
+          }
+          hits.push({g,i,l,r,a,b});
+        }
+      }
+      canvas.onpointerleave = () => { ui.cycleTip.hidden = true; };
+      canvas.onpointermove = canvas.onclick = event => {
+        const {x, y} = canvasPoint(event), row = Math.floor(y/rowHeight);
+        const matches = hits.filter(h => h.i === row && h.l-1 <= x && x <= h.r+1)
+          .sort((a,b) => Math.abs(a.l+a.r-2*x) - Math.abs(b.l+b.r-2*x));
+        const hit = matches[0];
+        ui.cycleTip.hidden = true;
+        if (!hit) return;
+        if (event.type === 'click') {
+          if (block) openCTA(block);
+          inspectGroup(hit.g.id, !!block, matches.map(h => h.g.id));
+          return;
+        }
+        showTip(event, groupName(hit.g) + ' · possible end ' + fmt(hit.a) + '–' + fmt(hit.b) +
+          (cycles ? ' cycles' : ' ns') + ' · work ' + fmt(hit.g.work) + ' equivalent cycles' +
+          (matches.length > 1 ? ' · ' + matches.length + ' groups at cursor' : ''));
+      };
+    }
+    function inspectGroup(id, focus, choices = []) {
+      const g = capture.async.groups[id], edge = capture.async.visits[g.visit].dependencies[g.edge];
+      const first = edge.first, commit = edge.sources[0];
+      const begin = Math.min(...first.map(p => p.ns)), end = Math.max(...edge.targets.map(p => p.ns));
+      select(first[0].warp, first.at(-1).warp, begin, end, groupName(g));
+      if (choices.length > 1) {
+        ui.choices.hidden = false;
+        ui.occurrence.replaceChildren(...choices.map(i => option(groupName(capture.async.groups[i]), i)));
+        ui.occurrence.value = id;
+        ui.occurrence.onchange = () => inspectGroup(+ui.occurrence.value, focus, choices);
+      }
+      ui.inspector.hidden = false;
+      showInstructions(first[0].site, commit.site);
+      showLinks(commit.warp, commit.order, commit.order);
+      if (focus) {
+        const low = Math.min(...first.map(p => p.cycle)) - cycleOrigin, high = g.hi - cycleOrigin;
+        setViewport((begin+end)/2, Math.max(4, (end-begin)*1.4), .5);
+        setCycles(low-(high-low)*.2, (high-low)*1.4);
+        return;
+      }
+      draw();
+      drawPipeline();
+    }
+    ui.tensorGroup.onchange = ui.tensorFocus.onclick = () => inspectGroup(+ui.tensorGroup.value, true);
+    function displayAsync() {
+      const a = capture.async;
+      ui.asyncSection.hidden = !a;
+      ui.tensor.hidden = !a?.tensor;
+      if (!a) return;
+      a.byEvent = new Map();
+      a.groups = tensorGroups(a);
+      function bind(p, index) {
+        const key = p.warp + '/' + p.order;
+        if (!a.byEvent.has(key)) a.byEvent.set(key, new Set());
+        a.byEvent.get(key).add(index);
+      }
+      function wait([start, stop, entry_depth]) {
+        const begin = eventAt(start), end = eventAt(stop);
+        // Explicit plans can bind two standalone marks even when there is no named range.
+        if (['mark','point'].includes(capture.sites[begin.site][1])) {
+          rows[begin.warp].intervals.push([begin.ns, end.ns, end.cycle - begin.cycle,
+            begin.site, begin.order, end.order, 'Async wait']);
+        }
+        return {begin, end, cycles: end.cycle - begin.cycle, entry_depth};
+      }
+      for (const [index, v] of a.visits.entries()) {
+        v.waits = v.waits.map(wait);
+        v.pending = v.pending.map(group => group.map(eventAt));
+        v.first_mma = v.first_mma.map(group => group.map(eventAt));
+        v.releases = v.releases.map(eventAt);
+        if (v.next_acquire) v.next_acquire = wait(v.next_acquire);
+        v.dependencies = v.dependencies.map(([from, to],j) => ({
+          sources: from.map(eventAt), targets: to.map(eventAt),
+          first: v.first_mma[j] ?? [],
+          reuse: v.next_acquire && v.next_acquire.end.warp === to[0][0] && v.next_acquire.end.order === to[0][1]
+        }));
+        for (const edge of v.dependencies) for (const p of [...edge.first,...edge.sources,...edge.targets]) bind(p,index);
+        for (const w of v.waits) bind(w.end, index);
+      }
+      if (a.tensor) {
+        for (const g of a.groups) a.visits[g.visit].dependencies[g.edge].group = g;
+        ui.tensorPicker.hidden = ui.tensorFocus.hidden = ui.tensorPlot.hidden = ui.markers.hidden = !a.groups.length;
+        ui.tensorCount.textContent = currentCTA.tensor.map(fmt).join(' / ') + ' matched groups bounded';
+        ui.tensorGroup.replaceChildren(...a.groups.map(g => option(groupName(g), g.id)));
+        ui.tensorNote.replaceChildren();
+        if (a.groups.length) {
+          const key = document.createElement('i');
+          key.className = 'hatch';
+          ui.tensorNote.append(key, 'Possible completion · H100 BF16 peak of 4,096 FLOP/SM/cycle assumed. Hatching does not measure busy time. ');
+        }
+        if (!sharedScope(currentCTA)) ui.tensorNote.append('CTA evidence only · shared SM activity unknown. ');
+        for (const [reason,n] of Object.entries(a.tensor.missing)) ui.tensorNote.append(fmt(n) + ' unknown · ' + reason + ' ');
+        if (!currentCTA.tensor[1] || a.inference.wgmma === 'unknown')
+          ui.tensorNote.append(a.health[0] ?? a.findings.find(f => f.startsWith('WG')) ?? 'No confirmed WGMMA groups in this CTA.');
+      }
+      ui.asyncSummary.textContent = a.visits.length + ' visits · ' +
+        (a.depths.length ? 'Depth counts committed groups or fills awaiting confirmation.' : 'Depth unknown.') +
+        (a.visits.length ? ' The blue bar follows the selected visit.' : '');
+      ui.depthStats.textContent = a.depths.map(d => d.track + ' peak ' + d.peak +
+        ' · time-weighted mean ' + (d.mean?.toFixed(2) ?? 'unknown')).join('  /  ');
+      ui.roleRows.replaceChildren();
+      for (const [warp, role] of Object.entries(a.roles)) {
+        const tr = ui.roleRows.insertRow();
+        const evidence = Object.entries(role.evidence).map(([key, ids]) => key + ' · ' + ids.join(',')).join(' / ');
+        for (const value of ['W' + warp, role.declared || '—', evidence || role.state,
+               (role.wait_cycles.all ?? '—') + ' / ' + (role.lifetime_cycles || '—')])
+          tr.insertCell().textContent = value;
+      }
+      ui.diagnosis.textContent = [...a.health, ...a.findings,
+        'Unseen sites in CTA · ' + (a.unseen_sites.join(', ') || 'none')].join('\n');
+      ui.visit.replaceChildren(...a.visits.map((v, i) => option(visitName(v,i), i)));
+      ui.visit.disabled = ui.follow.disabled = ui.inspectWait.disabled = !a.visits.length;
+      ui.relation.textContent = '';
+    }
+    function showLinks(warp, start, end) {
+      ui.links.replaceChildren();
+      ui.links.scrollTop = 0;
+      const a = capture.async;
+      if (!a) {
+        ui.links.textContent = 'Unknown · No automatic bindings recorded. Capture supported operations with --auto async.';
+        return;
+      }
+      // A wait start can also commit a group that only a later wait confirms.
+      // A selected range follows its return. A single point follows that event.
+      const matches = a.byEvent.get(warp + '/' + end) ?? [];
+      const selected = p => p.warp === warp && p.order === end;
+      function jump(p, kind) {
+        selection.related.push({event: p, kind});
+        const link = button(eventName(p), () => {
+          const row = rows[p.warp];
+          const span = kind === 'target' ? row.intervals.find(s => s[5] === p.order) : null;
+          inspect(row, span ?? p.order);
+          const tick = p.cycle - cycleOrigin;
+          if (ui.nsPanel.hidden && (tick < cycleBegin || tick > cycleEnd))
+            setCycles(tick-(cycleEnd-cycleBegin)/2, cycleEnd-cycleBegin);
+          if (selection.begin < view[0] || selection.end > view[1])
+            setViewport((selection.begin + selection.end) / 2,
+              Math.max(view[1] - view[0], 2 * (selection.end - selection.begin)), 0.5);
+        });
+        link.className = kind;
+        link.setAttribute('aria-pressed', selected(p));
+        return link;
+      }
+      for (const index of matches) {
+        const visit = a.visits[index];
+        const edges = visit.dependencies.filter(edge => edge.targets.some(selected) ||
+          (start === end && (edge.sources.some(selected) || edge.first.some(selected))));
+        if (!ui.links.childElementCount) ui.visit.value = index;
+        const article = document.createElement('article');
+        const heading = document.createElement('h3');
+        heading.textContent = visitName(visit, index);
+        article.append(heading);
+        for (const edge of edges) {
+          if (edge.group) {
+            const g = edge.group;
+            selection.groups.push(g);
+            const group = button(groupName(g), () => inspectGroup(g.id, false));
+            group.className = 'group';
+            article.append(group);
+          }
+          if (edge.first.length) {
+            const first = document.createElement('div');
+            first.append('First MMA ', ...edge.first.map(p => jump(p,'first')));
+            article.append(first);
+          }
+          const source = document.createElement('div'), target = document.createElement('div');
+          source.append(edge.reuse ? 'Release ' : 'Confirmed group ', ...edge.sources.map(p => jump(p, 'source')));
+          target.append(edge.reuse ? '→ Next acquire ' : '→ Wait return ', ...edge.targets.map(p => jump(p, 'target')));
+          article.append(source, target);
+          if (visit.keep !== null) {
+            const overlap = Math.max(...edge.sources.map(p => p.cycle)) - Math.min(...edge.targets.map(p => p.cycle));
+            if (overlap > 0) article.append('Group markers overlap the earliest return by ' + overlap +
+              ' cycles. Individual cross-warp ordering is unknown.');
+          }
+        }
+        if (!edges.length) article.append('No new group confirmed. ');
+        if (visit.pending.length) article.append(visit.pending.length + ' pending groups excluded.');
+        ui.links.append(article);
+      }
+      if (selection.groups.length) {
+        ui.tensorGroup.value = selection.groups[0].id;
+        ui.tensorReading.textContent = selection.groups.map(g => {
+          const origin = Math.min(...a.visits[g.visit].dependencies[g.edge].first.map(p => p.cycle));
+          return groupName(g) + ' · ' + fmt(g.work) + ' equivalent cycles · possible end +' + fmt(g.lo-origin) +
+            '…+' + fmt(g.hi-origin) + ' cycles from first marker' + (g.at === null ? '' :
+              ' · at +' + fmt(g.at-origin) + ' after first partial wait, ' + fmt(g.min) + '–' + fmt(g.max) + ' equivalent cycles remain');
+        }).join('  /  ');
+      }
+      if (!ui.links.childElementCount) {
+        ui.links.textContent = 'Unknown · No confirmed dependency at these endpoints. ' +
+          (a.health[0] ?? a.findings.find(f => f.toLowerCase().includes('unknown')) ?? 'Only confirmed wait returns create links.');
+      }
+    }
+    function inspect(row, item, choices = []) {
+      const point = typeof item === 'number';
+      const start = point ? item : item[4], end = point ? item : item[5];
+      const a = eventAt([row.warp,start]), b = eventAt([row.warp,end]);
+      const name = point ? capture.sites[a.site][0] : phaseName(item);
+      const label = 'W' + row.warp + ' · ' + name + ' · event ' + start + (point ? '' : ' → ' + end);
+      const unique = !point && !item[6] && !row.ambiguous_clock && currentCTA.sm !== null &&
+        row.intervals.filter(s => s[0] === a.ns && s[1] === b.ns).length === 1;
+      select(row.warp, row.warp, a.ns, b.ns, label, unique ? row.warp : null);
+      selection.startOrder = start;
+      ui.choices.hidden = choices.length < 2;
+      if (!ui.choices.hidden) {
+        ui.occurrence.replaceChildren(...choices.map((hit,i) => option(typeof hit === 'number' ?
+          capture.sites[row.events[hit][1]][0] + ' · event ' + hit : phaseName(hit) + ' · events ' + hit[4] + '–' + hit[5], i)));
+        ui.occurrence.value = choices.indexOf(item);
+        ui.occurrence.onchange = () => inspect(row, choices[ui.occurrence.value], choices);
+      }
+      ui.inspector.hidden = false;
+      const info = [label, a.ns + (point ? '' : '–' + b.ns) + ' ns'];
+      if (row.ambiguous_clock) info.push('ambiguous clock');
+      else info.push(point ? 'SM clock ' + a.cycle : fmt(b.cycle-a.cycle) + ' cycles');
+      if (a.payload !== undefined) info.push('payload ' + a.payload);
+      if (!point && b.payload !== undefined) info.push('end payload ' + b.payload);
+      ui.selected.textContent = info.join(' · ');
+      showInstructions(a.site, point ? null : b.site);
+      showLinks(row.warp, start, end);
+      draw();
+      drawPipeline();
+    }
+    function drawRelated(ctx, x, start, end, cycles) {
+      for (const {event, kind} of selection.related) {
+        const time = cycles ? event.cycle - cycleOrigin : event.ns;
+        if (time < start || time > end) continue;
+        const y = topPad + event.warp * rowHeight;
+        ctx.fillStyle = 'white';
+        ctx.fillRect(x(time) - 3, y, 6, rowHeight - 3);
+        ctx.fillStyle = kind === 'first' ? '#16756d' : kind === 'source' ? '#bb490e' : '#2854ba';
+        ctx.fillRect(x(time) - 2, y, 4, rowHeight - 3);
+      }
+    }
+    let cycleRows, cycleOrigin, cycleLimit, cycleBegin, cycleEnd;
+    function displayPipeline(rows, tensor = false) {
       ui.cycleTip.hidden = ui.cyclePanel.hidden = true;
-      if (new Set(rows.map(row => row.sm)).size > 1) {
+      const recorded = rows.filter(row => !row.missing);
+      if (new Set(recorded.map(row => row.sm)).size > 1) {
         ui.cycleInfo.textContent = 'CTA spans multiple SMs. Its clocks cannot be combined.';
         return;
       }
@@ -415,28 +951,34 @@
         ui.cycleInfo.textContent = 'Ambiguous 26-bit SM clocks. Capture more frequent SYNC anchors.';
         return;
       }
-      if (!rows.some(row => row.intervals.some(interval => interval[2] > 0))) {
+      if (!tensor && !rows.some(row => row.intervals.some(interval => interval[2] > 0))) {
         ui.cycleInfo.textContent = 'No positive-duration ranges in this CTA.';
         return;
       }
       let first = Infinity, last = -Infinity;
       const phases = new Set();
       cycleRows = rows.map(row => {
-        const ranges = row.intervals.map((interval, i) => {
-          const [clock, endSite] = row.cycle_sites[i];
+        if (tensor && row.events.length) {
+          first = Math.min(first,row.events[0][2]);
+          last = Math.max(last,row.events.at(-1)[2]);
+        }
+        const ranges = row.intervals.map(interval => {
+          const clock = row.events[interval[4]][2], endSite = row.events[interval[5]][1];
           first = Math.min(first, clock);
           last = Math.max(last, clock + interval[2]);
           phases.add(phaseName(interval));
           return {clock, endSite, interval};
         });
         ranges.sort((a, b) => a.clock - b.clock || b.interval[2] - a.interval[2]);
-        return {warp: row.warp, ranges};
+        return {warp: row.warp, ranges, missing: row.missing, anchorsOnly: !row.events.length};
       });
       for (const row of cycleRows) for (const range of row.ranges) range.clock -= first;
+      cycleOrigin = first;
       cycleLimit = last - first;
       ui.cyclePanel.hidden = false;
-      ui.cycleInfo.textContent = 'CTA ' + ui.cta.value + ' · SM ' + rows[0].sm + ' · ' + cycleLimit.toLocaleString() +
-        ' cycles from first start to last end';
+      ui.cycleInfo.textContent = cycleLimit.toLocaleString() + (tensor ? ' cycles from first to last event' : ' cycles from first start to last end');
+      ui.cycleNote.textContent = tensor ? 'Zero is the first event in this CTA. Blank space is unmarked.' :
+        'Zero is the first range start in this CTA. Blank space is unmarked. Switch to ns for point events.';
       ui.cycleLegend.replaceChildren(...[...ui.legend.children].filter(s => phases.has(s.textContent)).map(s => s.cloneNode(true)));
       ui.cycleStart.max = cycleLimit - 1;
       ui.cycleEnd.max = cycleLimit;
@@ -456,7 +998,8 @@
       drawPipeline();
     }
     function drawPipeline() {
-      if (ui.cyclePanel.hidden) return;
+      if (ui.cyclePanel.hidden || ui.cycles.hidden) return;
+      drawTensor(ui.tensorPlot,capture.async?.groups);
       const canvas = ui.pipeline, width = canvas.clientWidth, height = topPad + rowHeight * cycleRows.length;
       const ratio = window.devicePixelRatio || 1;
       canvas.width = width * ratio;
@@ -481,18 +1024,32 @@
         ctx.fillRect(left, y, plotWidth, rowHeight - 3);
         ctx.fillStyle = '#24433e';
         ctx.fillText('W' + row.warp, 6, y + 15);
+        if (row.missing || row.anchorsOnly)
+          ctx.fillText(row.missing ? 'Missing record' : 'Lifetime only', left + 5, y + 15);
         for (const {clock, interval} of row.ranges) {
           const begin = Math.max(cycleBegin, clock), end = Math.min(cycleEnd, clock + interval[2]);
           if (end <= begin) continue;
           const name = phaseName(interval), length = x(end) - x(begin);
           ctx.fillStyle = color(name);
           ctx.fillRect(x(begin), y + 2, length, rowHeight - 7);
-          if (length > ctx.measureText(name).width + 10) {
+          if (selection?.first === row.warp && selection.startOrder === interval[4]) {
+            ctx.strokeStyle = '#142e3a';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x(begin), y + 1, Math.max(2, length), rowHeight - 5);
+          }
+          if (length > 12 && length > ctx.measureText(name).width + 10) {
             ctx.fillStyle = 'white';
             ctx.fillText(name, x(begin) + 5, y + 15);
           }
         }
       });
+      if (capture.async?.groups.length) for (const row of rows) for (const [,site,clock] of row.events) {
+        const t = clock-cycleOrigin;
+        if (t<cycleBegin || t>cycleEnd || !['point','mark'].includes(capture.sites[site][1])) continue;
+        ctx.fillStyle='#203640';
+        ctx.fillRect(x(t),topPad+row.warp*rowHeight+1,1,rowHeight-5);
+      }
+      if (selection) drawRelated(ctx, x, cycleBegin, cycleEnd, true);
     }
     ui.cycleForm.onsubmit = event => {
       event.preventDefault();
@@ -508,22 +1065,28 @@
     ui.fullSpan.onclick = () => setCycles(0, cycleLimit);
     ui.pipeline.onpointerleave = () => { ui.cycleTip.hidden = true; };
     ui.pipeline.onpointermove = ui.pipeline.onclick = event => {
-      const row = cycleRows[Math.floor((event.offsetY - topPad) / rowHeight)];
-      const time = cycleBegin + (event.offsetX - left) * (cycleEnd-cycleBegin) / (ui.pipeline.clientWidth-left-right);
+      const {x, y} = canvasPoint(event);
+      const row = cycleRows[Math.floor((y - topPad) / rowHeight)];
+      const time = cycleBegin + (x - left) * (cycleEnd-cycleBegin) / (ui.pipeline.clientWidth-left-right);
       ui.cycleTip.hidden = true;
       if (!row || time < cycleBegin || time >= cycleEnd) return;
-      const hit = row.ranges.findLast(r => r.clock <= time && time < r.clock + r.interval[2]);
-      if (!hit) return;
-      const {clock, interval, endSite} = hit;
+      const source = rows[row.warp];
+      const hits = row.ranges.filter(r => r.clock <= time && time < r.clock + r.interval[2]).reverse();
+      const points = capture.async?.groups.length ? nearbyMarks(source, time+cycleOrigin, 2,
+        (cycleEnd-cycleBegin)/(ui.pipeline.clientWidth-left-right)) : [];
+      if (!hits.length && !points.length) return;
       if (event.type === 'click') {
-        select(row.warp, row.warp, interval[0], interval[1], phaseName(interval) + ' · ' + interval[2] + ' cycles', row.warp);
+        const choices = [...hits.map(h => h.interval), ...points];
+        inspect(source, choices[0], choices);
         return;
       }
-      ui.cycleTip.textContent = 'W' + row.warp + ' · ' + phaseName(interval) + ' · sites ' + interval[3] + ' → ' + endSite +
-        '\nSM cycles [' + clock + ', ' + (clock + interval[2]) + ') · duration ' + interval[2] + ' cycles';
-      ui.cycleTip.hidden = false;
-      ui.cycleTip.style.left = Math.min(event.clientX + 12, innerWidth - ui.cycleTip.offsetWidth - 8) + 'px';
-      ui.cycleTip.style.top = Math.min(event.clientY + 12, innerHeight - ui.cycleTip.offsetHeight - 8) + 'px';
+      if (!hits.length) {
+        showTip(event, eventName(eventAt([row.warp,points[0]])));
+        return;
+      }
+      const {clock, interval, endSite} = hits[0];
+      showTip(event, 'W' + row.warp + ' · ' + phaseName(interval) + ' · sites ' + interval[3] + ' → ' + endSite +
+        '\nSM cycles [' + clock + ', ' + (clock + interval[2]) + ') · duration ' + interval[2] + ' cycles');
     };
     function setViewport(anchor, requestedSpan, fraction) {
       const span = Math.max(1, Math.min(bounds[1] - bounds[0], requestedSpan));
@@ -532,6 +1095,7 @@
       draw();
     }
     function draw() {
+      if (capture.async?.groups.length && !ui.nsPanel.hidden) drawTensor(ui.tensorPlot,capture.async.groups);
       ui.zoomIn.disabled = view[1] - view[0] <= 1;
       ui.zoomOut.disabled = view[1] - view[0] >= bounds[1] - bounds[0];
       const canvas = ui.plot,
@@ -547,7 +1111,7 @@
       const plotWidth = width - left - right;
       const x = (t) => left + ((t - view[0]) * plotWidth) / (view[1] - view[0]);
       ctx.font = '12px system-ui';
-      const ticks = Math.min(4, Math.max(1, Math.floor(view[1] - view[0])));
+      const ticks = Math.min(4, Math.max(1, Math.floor(plotWidth / 95)), Math.max(1, Math.floor(view[1] - view[0])));
       for (let i = 0; i <= ticks; i++) {
         const t = Math.round(view[0] + ((view[1] - view[0]) * i) / ticks);
         ctx.fillStyle = '#46635f';
@@ -562,10 +1126,18 @@
         ctx.fillRect(left, y, plotWidth, rowHeight - 3);
         ctx.fillStyle = '#24433e';
         ctx.fillText('W' + row.warp, 6, y + 15);
-        if (lifetimeOnly) {
+        if (row.missing) {
+          ctx.fillText('Missing record', left + 5, y + 15);
+          return;
+        }
+        if (row.exit != null) {
           const begin = Math.max(left, x(row.entry)), end = Math.min(width - right, x(row.exit));
-          ctx.fillStyle = colors[0];
+          ctx.fillStyle = lifetimeOnly ? colors[0] : '#ccdbdf';
           if (end > begin) ctx.fillRect(begin, y + 3, Math.max(1, end - begin), rowHeight - 9);
+        }
+        if (!lifetimeOnly && !row.events.length) {
+          ctx.fillStyle = '#45646a';
+          ctx.fillText('Lifetime only', left + 5, y + 15);
         }
         for (const span of row.intervals) {
           if (span[1] < view[0] || span[0] > view[1]) continue;
@@ -573,6 +1145,11 @@
             end = Math.min(width - right, x(span[1]));
           ctx.fillStyle = color(phaseName(span));
           ctx.fillRect(begin, y + 3, Math.max(1, end - begin), rowHeight - 9);
+          const name = phaseName(span);
+          if (end - begin > 40 && end - begin > ctx.measureText(name).width + 8) {
+            ctx.fillStyle = 'white';
+            ctx.fillText(name, begin + 4, y + 15);
+          }
         }
         for (const [t, site] of row.events) {
           if (t < view[0] || t > view[1] || !['mark', 'point', 'sync'].includes(capture.sites[site][1])) continue;
@@ -583,14 +1160,18 @@
         const begin = Math.max(left, x(selection.begin));
         const end = Math.min(width - right, x(selection.end));
         if (end < begin) return;
-        ctx.fillStyle = 'rgba(198,137,38,0.23)';
+        ctx.fillStyle = 'rgba(235,172,38,.25)';
         ctx.fillRect(begin, y, Math.max(2, end - begin), rowHeight - 3);
+        ctx.strokeStyle = '#122c32';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(begin, y + 1, Math.max(2, end - begin), rowHeight - 5);
       });
+      if (selection) drawRelated(ctx, x, view[0], view[1], false);
       if (capture.async) drawAsync();
     }
     function drawAsync() {
       const a = capture.async, visit = a.visits[Number(ui.visit.value)];
-      const canvas = ui.depthPlot, width = ui.plot.clientWidth, height = a.depths.length * 34 + 16;
+      const canvas = ui.depthPlot, width = canvas.clientWidth, height = a.depths.length * 34 + 16;
       const ratio = window.devicePixelRatio || 1;
       canvas.width = width * ratio;
       canvas.height = height * ratio;
@@ -612,10 +1193,11 @@
         });
       });
       if (!visit) return;
-      const point = p => 'W' + p.warp + ' ' + a.sites[p.site] + ' #' + p.site + ' @' + p.cycle;
+      const point = p => eventName(p) + ' @' + p.cycle;
+      const confirmed = visit.dependencies.filter(edge => !edge.reuse).map(edge => edge.sources);
       const lines = visit.first_mma.map(group => 'Before commit · ' + group.map(point).join(', '));
       if (visit.missing_consumers.length) lines.push('Unresolved consumers · W' + visit.missing_consumers.join(', W'));
-      for (const group of visit.confirmed) lines.push('Confirmed · ' + group.map(point).join(', '));
+      for (const group of confirmed) lines.push('Confirmed · ' + group.map(point).join(', '));
       for (const group of visit.pending) lines.push('Unconfirmed · ' + group.map(point).join(', '));
       for (const wait of visit.waits) lines.push(point(wait.begin) + ' → ' + point(wait.end) +
         ' · ' + wait.cycles + ' cycles · entry depth ' + (wait.entry_depth ?? 'unknown'));
@@ -624,25 +1206,40 @@
       if (acquire) lines.push('Next acquire · ' + point(acquire.begin) + ' → ' + point(acquire.end) +
                               ' · ' + acquire.cycles + ' cycles');
       ui.relation.textContent = lines.join('\n');
-      const points = [...visit.confirmed.flat(), ...visit.waits.flatMap(w => [w.begin, w.end])];
+      const points = [...confirmed.flat(), ...visit.waits.flatMap(w => [w.begin, w.end])];
       const end = Math.max(...visit.waits.map(w => w.end.ns));
       ctx.fillStyle = '#517ca5';
-      for (const group of visit.confirmed) {
+      for (const group of confirmed) {
         const start = Math.max(...group.map(p => p.ns));
         ctx.fillRect(x(start), height-10, x(end)-x(start), 6);
       }
+      ui.inspectWait.onclick = () => {
+        const {begin, end} = visit.waits[0];
+        const row = rows[begin.warp];
+        const span = row.intervals.find(s => s[4] === begin.order && s[5] === end.order);
+        setAxis(false);
+        setViewport((begin.ns + end.ns) / 2, Math.max(3, 3 * (end.ns - begin.ns)), .5);
+        inspect(row, span ?? end.order);
+        ui.timeline.scrollIntoView({block:'start'});
+      };
       ui.follow.onclick = () => {
         const related = [...points, ...visit.first_mma.flat(), ...visit.pending.flat(), ...visit.releases,
                          ...(acquire ? [acquire.begin, acquire.end] : [])];
         const warps = related.map(p => p.warp), times = related.map(p => p.ns);
+        setAxis(false);
         select(Math.min(...warps), Math.max(...warps), Math.min(...times), Math.max(...times), ui.visit.selectedOptions[0].text);
+        setViewport((selection.begin + selection.end) / 2, Math.max(2, 1.3 * (selection.end - selection.begin)), .5);
+        ui.timeline.scrollIntoView({block:'start'});
       };
     }
     ui.visit.onchange = drawAsync;
     function select(first, last, begin, end, label, referenceWarp = null) {
       ui.queryCommand.textContent = 'aiket show CAPTURE --select TOKEN' +
         (referenceWarp === null ? '' : ' --peers ' + referenceWarp);
-      selection = { first, last, begin, end };
+      selection = { first, last, begin, end, label, related: [], groups: [] };
+      ui.tensorReading.textContent = '';
+      ui.crumb.textContent = label;
+      ui.choices.hidden = ui.inspector.hidden = true;
       ui.token.value = [
         'aiket',
         ui.capture.value,
@@ -677,7 +1274,6 @@
         ' intersecting intervals · ' +
         events +
         ' events in window';
-      draw();
     }
     function cursor(event) {
       const rect = ui.plot.getBoundingClientRect(),
@@ -689,13 +1285,44 @@
       );
       return {
         row: rows[index],
-        time: Math.round(view[0] + fraction * (view[1] - view[0])),
+        time: view[0] + fraction * (view[1] - view[0]),
         x: event.clientX,
         y: event.clientY,
       };
     }
+    function nearbyMarks(row, time, column, unitsPerPixel) {
+      const hits = [];
+      row.events.forEach((event, order) => {
+        if (Math.abs(event[column]-time) <= 2*unitsPerPixel && ['mark','point'].includes(capture.sites[event[1]][1]))
+          hits.push(order);
+      });
+      return hits.sort((a,b) => Math.abs(row.events[a][column]-time) - Math.abs(row.events[b][column]-time));
+    }
+    function atCursor(row, time) {
+      const nsPerPixel = (view[1]-view[0]) / (ui.plot.clientWidth-left-right);
+      const hits = nearbyMarks(row, time, 0, nsPerPixel);
+      for (let i = row.intervals.length - 1; i >= 0; i--) {
+        const span = row.intervals[i];
+        if (span[0] <= time && time < Math.max(span[1], span[0] + nsPerPixel)) hits.push(span);
+      }
+      return hits;
+    }
+    ui.plot.onpointerleave = () => { ui.cycleTip.hidden = true; };
+    ui.plot.onpointermove = event => {
+      ui.cycleTip.hidden = true;
+      if (dragStart || event.offsetY < topPad || event.offsetX < left) return;
+      const {row,time} = cursor(event);
+      const hit = atCursor(row, time)[0];
+      if (hit === undefined) return;
+      ui.cycleTip.textContent = typeof hit === 'number' ? eventName(eventAt([row.warp,hit])) :
+        'W' + row.warp + ' · ' + phaseName(hit) + ' · ' + fmt(hit[2]) + ' cycles · events ' + hit[4] + '–' + hit[5];
+      ui.cycleTip.hidden = false;
+      ui.cycleTip.style.left = Math.min(event.clientX + 12, innerWidth - ui.cycleTip.offsetWidth - 8) + 'px';
+      ui.cycleTip.style.top = Math.min(event.clientY + 12, innerHeight - ui.cycleTip.offsetHeight - 8) + 'px';
+    };
     ui.plot.onpointerdown = (e) => {
-      if (!activeRows().length || e.button !== 0) return;
+      if (!activeRows().length || e.button !== 0 || e.offsetY < topPad || e.offsetX < left) return;
+      ui.cycleTip.hidden = true;
       dragStart = cursor(e);
       ui.plot.setPointerCapture(e.pointerId);
     };
@@ -723,56 +1350,38 @@
         b = cursor(e);
       dragStart = null;
       const click = Math.abs(a.x - b.x) < 3 && Math.abs(a.y - b.y) < 3;
-      const span = click && b.row.intervals.find((v) => v[0] <= b.time && v[1] >= b.time);
-      if (span) {
-        select(b.row.warp, b.row.warp, span[0], span[1], phaseName(span) + ' · ' + span[2] + ' cycles', b.row.warp);
+      const hits = click ? atCursor(b.row, b.time) : [];
+      if (hits.length) {
+        inspect(b.row, hits[0], hits);
         return;
       }
       select(
         Math.min(a.row.warp, b.row.warp),
         Math.max(a.row.warp, b.row.warp),
-        Math.min(a.time, b.time),
-        Math.max(a.time, b.time),
+        Math.round(Math.min(a.time, b.time)),
+        Math.round(Math.max(a.time, b.time)),
         '',
       );
+      draw();
     };
     ui.longest.onclick = () => {
-      let best = null,
-        bestRow = null;
-      for (const row of capture.rows) {
-        if (ui.warp.value !== '' && row.warp !== Number(ui.warp.value)) continue;
-        for (const span of row.intervals) {
-          if (ui.phase.value && phaseName(span) !== ui.phase.value) continue;
-          if (best && span[2] <= best[2]) continue;
-          best = span;
-          bestRow = row;
-        }
-      }
-      if (!best) {
-        clearSelection();
-        ui.selected.textContent = 'No matching interval.';
-        draw();
+      const matches = capture.longest.filter(([name, warp]) =>
+        (!ui.phase.value || name === ui.phase.value) && (!ui.warp.value || warp === Number(ui.warp.value)));
+      if (!matches.length) {
+        ui.phaseNote.textContent = 'No matching interval.';
         return;
       }
-      ui.cta.value = bestRow.cta.join(',');
-      displayCTA();
-      const rows = activeRows(),
-        pad = Math.max(1, best[1] - best[0]);
-      setViewport((best[0] + best[1]) / 2, best[1] - best[0] + 2 * pad, 0.5);
-      select(
-        rows[0].warp,
-        rows[rows.length - 1].warp,
-        best[0],
-        best[1],
-        phaseName(best) + ' · W' + bestRow.warp + ' · ' + best[2] + ' cycles',
-        bestRow.warp,
-      );
+      const [,warp,,block,start] = matches.sort((a,b) => b[2] - a[2])[0];
+      openCTA(capture.blocks[block]);
+      setAxis(false);
+      const row = rows[warp], span = row.intervals.find(s => s[4] === start);
+      setViewport((span[0] + span[1]) / 2, Math.max(3, 3*(span[1] - span[0])), 0.5);
+      inspect(row, span);
     };
     ui.zoomIn.onclick = () => setViewport((view[0] + view[1]) / 2, (view[1] - view[0]) / 2, 0.5);
     ui.zoomOut.onclick = () => setViewport((view[0] + view[1]) / 2, (view[1] - view[0]) * 2, 0.5);
     ui.zoom.onclick = () => setViewport(selection.begin, selection.end - selection.begin, 0);
-    ui.reset.onclick = displayCTA;
-    ui.cta.onchange = displayCTA;
+    ui.reset.onclick = () => { view = bounds.slice(); clearSelection(); draw(); };
     ui.capture.onchange = displayCapture;
     ui.copy.onclick = async () => {
       ui.token.select();
@@ -785,8 +1394,14 @@
     };
     for (const [i, c] of captures.entries())
       ui.capture.add(option(c.rank === null ? 'Capture ' + i : 'Rank ' + c.rank + ' · capture ' + i, i));
-    window.addEventListener('resize', draw);
-    window.addEventListener('resize', drawPipeline);
+    window.addEventListener('resize', () => {
+      if (ui.detail.hidden) {
+        if (document.getElementById('smTensor')) overview(currentSM);
+        return;
+      }
+      draw();
+      drawPipeline();
+    });
     displayCapture();
   </script>
 </html>

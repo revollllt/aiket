@@ -3,6 +3,48 @@
 Engineering-first roadmap focused on making AIKET a fast, reliable, everyday
 profiler for Coding Agents and GPU kernel engineers.
 
+The [interactive report plan](REPORT_PLAN.md) covers GPU → SM → CTA → warp
+navigation, instruction and dependency inspection, and evaluation.
+
+The [low-perturbation instrumentation plan](LOW_PERTURBATION_PLAN.md)
+describes the experimental SM90 writeback schedules and how to test
+whether local execution and optimization decisions remain stable.
+
+The [WGMMA execution plan](WGMMA_EXECUTION_PLAN.md) describes how to test
+Tensor Core timing estimates against hardware activity and show execution
+bounds alongside the measured warp timelines.
+
+## Research directions for kernel optimization
+
+**Which observations help an engineer or agent choose the next optimization?**
+In the [Omokage profiler ablation, §5.10.1](https://arxiv.org/pdf/2611.39217v1#page=10),
+63 pairs passed both evaluations and used Nsight tools in the profiler-enabled
+run. Of these, 23 improved and 22 regressed by more than 10%. Agents chose
+when to profile. These counts cannot establish causality or predict how
+AIKET will perform.
+
+The [glossary](wiki/99-glossary.md) ([中文](wiki/99-glossary.zh.md)) defines
+the measurements available today. The priorities below are proposals.
+
+| Priority | Question | Evidence and next step |
+| --- | --- | --- |
+| P0 | Do two ranges represent the same computation? | [Comparison](../aiket/compare.py) matches phase names. In a CPU example, prepending `IMAD.WIDE` to `LDG → FADD → FFMA → STG` moved the floating-point operations from `body_arith_0` to `body_arith_1`. Check boundaries, instructions and work per visit before reporting a phase delta. Flag uncertain matches. |
+| P0 | Which CTAs performed the work of interest? | [CTA diagnostics](../aiket/diagnostics.py) group peers by range count. Show which sites a CTA reached and state the denominator for SM activity. A trace with only one SM active throughout can report 100% of its observed peak. |
+| P0 | How much recording capacity does a short kernel need? | In a synthetic SM90 cubin with two arithmetic instructions and an exit, one range needed two records per warp. The default 1,024-slot buffer reserved 8,232 bytes per warp. Use a smaller buffer when control flow proves a bound on visits. Measure storage and runtime effects separately. |
+| P1 | Does instrumentation change the performance ranking? | A previous paired GPU comparison reversed the ordering of two candidates with four probes. Compare uninstrumented timings against multiple probe placements and densities, with repeated measurements and reversed execution order. |
+| P1 | Which dependencies delay completion? | Use [observed waits and buffer reuse](../aiket/async_trace.py) to distinguish late producer issue from delayed consumer release. Report missing dependencies. Test critical-path hypotheses by changing one dependency at a time. |
+| P1 | Where does a candidate diverge from a faster reference? | Compare work distribution, pipeline startup, repeated iterations and final CTA exits on matched inputs. Report the difference in uninstrumented latency separately. Overlapping waits cannot be added to estimate recoverable time. |
+
+**Longer term (P2).** Estimate remaining optimization potential only where
+the workload, dependencies and resource limits support a quantitative bound.
+Validate each estimate against a controlled change on the GPU.
+
+To evaluate these proposals, give independent sessions the same starting
+kernel, inputs and optimization budget. Vary which profiler information they
+receive. Track time to the first usable trace, the change selected and
+correctness on held-out inputs. Measure final performance on uninstrumented
+binaries. Report tool use separately from the outcome of the optimization.
+
 ---
 
 ## Milestone 1: Architecture Reset & Codebase Cleanup (done)
