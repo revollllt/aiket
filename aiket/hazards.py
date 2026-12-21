@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from .isa import Instruction, UnsupportedStaticDecodeError
 from .isa.common import DISABLED_GUARDS
 from .isa.opcodes import ASYNC_TENSOR_FAMILIES, ORDINARY_HAZARD_FAMILIES, QUALIFIED_ASYNC_OPCODES
-from .isa.sm90 import WARPGROUP_ARRIVE, WARPGROUP_WAIT, WGMMA_COMMIT, wgmma_keep
+from .isa.sm90 import WARPGROUP_ARRIVE, WARPGROUP_WAIT, WGMMA_COMMIT
 from .flow import ScoreboardHolds, control_flow, scoreboard_holds
 
 
@@ -67,7 +67,7 @@ def pending_tensor_holds(
             else:
                 open_operands |= operands
         elif instruction.opcode == WARPGROUP_WAIT:
-            keep = wgmma_keep(instruction.text)
+            keep = instruction.wgmma_keep
             if keep is None:
                 raise ValueError(f'Unqualified tensor completion at {pc:#x}: {instruction.text}')
             if keep == 0 and instruction.predicate is None:

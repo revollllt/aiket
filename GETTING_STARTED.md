@@ -128,6 +128,13 @@ wait. This can shift work into the following region. Check the
 and [paired kernel timings](#measurement-perturbation) before drawing a
 performance conclusion.
 
+If a deferred CTA barrier can still reach the second clock, a probe
+store can absorb a wait that the original program would encounter later.
+For eligible arithmetic pairs, both optional schedules can leave the
+stores until after the original blocking `NOP`. This requires a
+straight-line continuation with unchanged scratch registers, predicates
+and store slot. See the [controlled H100 measurements](docs/LOW_PERTURBATION_PLAN.md#deferred-cta-barriers).
+
 The splicer pairs adjacent sites in original PC order when it can reuse
 two free registers and two predicates across the interval. Besides
 straight-line register arithmetic, SM90 can carry a timestamp from a dense
@@ -588,17 +595,30 @@ in those cases.
 
 New SASS captures with interior sites save original instruction text and
 local register definitions in `patched.json` under `sass.version = 1`.
-Select the **Control** comment to the right of an instruction to inspect
-its 128-bit word. Expand **Opcode, guard and operands** for the lower 105
+Select an instruction or its **Control** comment to inspect the original
+128-bit word. Expand **Opcode, guard and operands** for the lower 105
 bits. The [field reference](docs/isa_notes/sm90.md#1-instruction-word-and-control-fields)
 describes which positions depend on the instruction form.
 
+When the word and instruction family identify one entry in the
+[generated tables](docs/DENVDIS_PLAN.md), the inspector shows its SM and
+denvdis class. Otherwise it uses the saved fields. Re-export an existing
+capture to see the new labels. No separate denvdis installation is needed.
+The register links still use the dependencies recorded at splice time.
+
 The optional `sass.encoding.version = 1` section records original words
-and their static interpretation. A possible deferred barrier links back
-to its original PC. A probe on this path can move where the warp waits.
-The stall field describes issue spacing. Neither it nor inferred warp
-priority measures elapsed time or the order of Tensor Core grants.
-Older captures without this section show control fields as unknown.
+and their static interpretation. Inspect a scoreboard wait to see possible
+pending register reads and writes. A warpgroup wait lists its separate
+limit on outstanding groups. Stall describes issue spacing. Warp priority
+concerns ready warps. Neither determines elapsed time or Tensor Core grants.
+
+Follow a deferred CTA barrier link to its origin and back to possible
+blocking instructions. When `probe_barriers` v1 is present, the report
+separates clock reads from stores at that boundary. A store before the
+original instruction can move the wait into the measured interval. A
+fidelity caution flags this risk even when the register count is unchanged.
+Compare the same sites with a different writeback schedule and an enclosing
+interval. Missing control fields or writeback positions remain unknown.
 
 The PC is the actual probe boundary in the original code. A shifted site
 also shows the requested PC. The static address span excludes the end

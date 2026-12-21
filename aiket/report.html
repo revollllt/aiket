@@ -91,13 +91,18 @@
     #code tr.end { background: #f1f4f6; color: var(--muted); }
     #code tr.definition { background: #fce8c5; }
     #code tr.active { box-shadow: inset 3px 0 var(--ink); }
-    #code .annotation { color: var(--ink); text-align: left; font-weight: 450; }
+    #code .annotation, #code .instruction { color: var(--ink); text-align: left; font-weight: 450; }
+    #code .instruction:hover { text-decoration: underline; }
     #code .annotation[aria-pressed="true"] { text-decoration: underline; }
     #word { grid-column: 1 / -1; border-top: 1px solid var(--line); padding-top: 9px; }
     #word p, #word summary { font-size: 13px; }
+    #issue { white-space: pre-line; overflow-wrap: anywhere; }
+    #probeEffect { background: #fff4df; border-left: 3px solid #bb490e; padding: 6px 10px; }
+    #machineForm { font: 12px var(--mono); overflow-wrap: anywhere; }
     #controlBits, #operandBits { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
       gap: 4px; margin: 7px 0; }
-    #word .field { padding: 5px 8px; font-size: 12px; background: #f1f4f6; }
+    #word .field { padding: 5px 8px; font-size: 12px; background: #f1f4f6; overflow-wrap: anywhere; }
+    #word .unassigned { color: var(--muted); background: #fafbfc; }
     #controlBits .field { background: #e7f4f2; }
     #word .field b, #word .field small { display: block; font: 12px/1.6 var(--mono); }
     #word .field b { font-weight: 600; overflow-wrap: anywhere; }
@@ -233,8 +238,9 @@
         <div id="word" hidden>
           <div class="tools"><h3 id="wordPC"></h3><code id="wordHex"></code></div>
           <p id="issue" aria-live="polite"></p>
+          <p id="probeEffect" hidden></p>
           <div id="controlBits"></div>
-          <details><summary>Opcode, guard and operands · bits 104–0</summary><div id="operandBits"></div></details>
+          <details><summary>Opcode, guard and operands · bits 104–0<span id="machineForm"></span></summary><div id="operandBits"></div></details>
         </div>
       </div>
       <div class="token">
@@ -588,6 +594,8 @@
       code ??= readBlock('code-data');
       const sass = code.sass?.version === 1 ? code.sass : null;
       const encoding = sass?.encoding?.version === 1 ? sass.encoding : null;
+      const schedule = code.schedule?.version === 1 ? code.schedule : null;
+      const placements = code.barriers?.version === 1 ? code.barriers.boundaries : {};
       ui.word.hidden = true;
       const first = code.sites[startId], last = code.sites[endId];
       const low = first.original_pc, high = last?.original_pc;
@@ -598,14 +606,14 @@
         const source = resolution?.source_hint ?? (resolution?.file_name ?
           resolution.file_name + ':' + resolution.matched_line : '');
         const label = last ? (i ? 'End' : 'Start') : 'Point';
-        const schedule = code.schedule?.version === 1 ? code.schedule : null;
         const pair = schedule?.pairs.find(p => p.site_ids.includes(site.site_id));
         const member = pair?.site_ids.indexOf(site.site_id);
         const writeback = pair ? ' · patched clock ' + hex(pair.clock_pcs[member]) +
           ' → store ' + hex(pair.store_pcs[member]) : schedule ? ' · immediate · ' + schedule.fallback[site.site_id] : '';
         return label + ' #' + site.site_id + ' · ' + site.name + ' · PC ' + hex(pc) +
           (requested !== pc ? ' (requested ' + hex(requested) + ')' : '') +
-          writeback +
+          (site.probe_instruction_count ? ' · ' + site.probe_instruction_count + ' probe instructions here' : '') +
+          (site.reclaimed_scoreboard ? ' · wait SB' + site.scoreboard_slot + ' before clock' : '') + writeback +
           (source ? ' · target ' + source : '') +
           (!sass && resolution?.target_sass ? '\nRequested instruction · ' + resolution.target_sass : '');
       }).join('\n');
@@ -637,50 +645,128 @@
         jump.className = 'link';
         return jump;
       }
+      // A single HGMMA can read 128 consecutive accumulators from one PC.
+      function registerRanges(regs) {
+        regs.sort(([a], [b]) => a.localeCompare(b, 'en', {numeric:true}));
+        const ranges = [];
+        for (let i = 0; i < regs.length; i++) {
+          const [first, source] = regs[i], parts = /^(U?[RP])(\d+)$/.exec(first);
+          let label = first;
+          if (parts) {
+            let next = Number(parts[2]) + 1;
+            while (regs[i+1]?.[1] === source && regs[i+1][0] === parts[1] + next) {
+              label = first + '–' + regs[++i][0];
+              next++;
+            }
+          }
+          ranges.push([label, source]);
+        }
+        return ranges;
+      }
       function annotate(tr, pc) {
         const [word, index] = encoding.words[pc];
         const form = encoding.forms[index], bits = BigInt('0x' + word).toString(2).padStart(128, '0');
-        const fields = form.fields.map(([hi, name], i) => {
-          const lo = i ? form.fields[i - 1][0] + 1 : 0;
+        const match = code.machine?.forms[code.machine.indices[pc]];
+        const operands = match?.[1];
+        const layout = operands?.length ? [...form.fields.slice(0, 3), ...operands, ...form.fields.slice(-7)] : form.fields;
+        const fields = layout.map(([hi, name], i) => {
+          const lo = i ? layout[i - 1][0] + 1 : 0;
           return {hi, lo, name, raw: bits.slice(127 - hi, 128 - lo)};
         });
-        const [stall, noYield, write, read, wait, flags] = fields.slice(-7).map(f => parseInt(f.raw, 2));
+        const [stall, noYield, write, read, wait] = fields.slice(-7).map(f => parseInt(f.raw, 2));
         const mark = form.scheduling_mark, pending = encoding.pending[pc] ?? [];
+        const probe = placements[pc];
+        const keep = encoding.group_waits?.[pc];
+        const slots = [...fields.at(-3).raw].reverse().flatMap((v, j) => v === '1' ? [j] : []);
         const comment = ['stall ' + stall, noYield ? 'no yield' : 'yield'];
-        if (write !== 7) comment.push('write SB' + write);
-        if (read !== 7) comment.push('read SB' + read);
-        if (wait) comment.push('wait ' + hex(wait));
+        if (write !== 7) comment.push(write < 6 ? 'write SB' + write : 'write SB?');
+        if (read !== 7) comment.push(read < 6 ? 'read SB' + read : 'read SB?');
+        if (wait) comment.push('wait SB' + slots.join(', SB'));
+        if (keep != null) comment.push('gsb0 ≤ ' + keep);
         if (form.reuse_mask) comment.push('reuse ' + hex(form.reuse_mask));
-        if (mark) comment.push(mark === 'unknown' ? 'mark ?' : mark);
-        if (pending.length) comment.push('BAR? ' + pending.map(hex).join('/'));
-        if (encoding.priority[pc]) comment.push('priority ' + encoding.priority[pc]);
+        if (mark) comment.push(mark === 'unknown' ? 'reuse / mark ?' : mark);
+        if (pending.length) comment.push('BAR? ' + pending.map(hex).join('/') + ' ' + form.deferred_barrier);
+        if (probe?.pending.length) comment.push('probe');
+        if (encoding.priority[pc]) comment.push('modeled priority ' + encoding.priority[pc]);
         const select = button('// ' + comment.join(' · '), () => {
           body.querySelector('.active')?.classList.remove('active');
           body.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
           tr.classList.add('active');
           select.setAttribute('aria-pressed', 'true');
           ui.word.hidden = false;
-          ui.wordPC.textContent = hex(pc) + ' · ' + form.pipeline + (form.asynchronous ? ' · async' : '');
+          ui.wordPC.textContent = hex(pc) + ' · Pipeline ' + form.pipeline + (form.asynchronous ? ' · async' : '');
           ui.wordHex.textContent = '0x' + word;
-          ui.issue.textContent = 'Inferred warp priority on entry · ' + (encoding.priority[pc] ?? 'normal') +
-            '   /   If a deferred CTA barrier is still pending · ' + form.deferred_barrier;
+          ui.machineForm.textContent = !match ? ' · Saved fields' : !operands.length ?
+            ' · Multiple denvdis forms · saved fields' : ' · SM' + code.machine.arch + ' · denvdis · ' + match[0];
+          const effect = form.deferred_barrier;
+          const meaning = {
+            START: 'START requests higher issue priority until END.',
+            TILE: 'TILE restores normal priority from low and arms END. TILE alone does not lower priority.',
+            END: 'END restores normal priority after START or lowers it after TILE.',
+            EXEMPT: effect === 'exempt' ? 'EXEMPT bypasses only the deferred CTA barrier.' :
+              'EXEMPT is encoded. Its effect on this instruction is ' + effect + '.',
+            unknown: 'Bits 124–122 have no confirmed interpretation for this form.'
+          };
+          ui.issue.textContent = 'Modeled warp issue priority on entry · ' + (encoding.priority[pc] ?? 'normal');
+          if (mark) ui.issue.append('   /   ' + meaning[mark]);
+          if (form.reuse_mask) ui.issue.append('   /   Operand reuse hint · mask ' + hex(form.reuse_mask));
+          if (form.asynchronous) ui.issue.append('\nAsync issue · a timestamp here cannot establish execution start or completion.');
+          for (const slot of slots) {
+            const held = encoding.waits?.[pc]?.[slot];
+            const terms = Object.entries(held ?? {}).filter(([, regs]) => regs.length).map(([kind, regs]) =>
+              kind + ' of ' + registerRanges(regs.map(reg => [reg, null])).map(([name]) => name).join(', '));
+            ui.issue.append('\nWait SB' + slot + ' · ' + (terms.length ? 'possible pending ' + terms.join(' and ') : 'registers unknown'));
+          }
+          if (keep != null) ui.issue.append('\nWarpgroup wait · gsb0 must have ' + keep + ' or fewer committed groups pending.');
+          if (form.pipeline === 'ADU') {
+            const blockers = Object.entries(encoding.pending).filter(([next, origins]) =>
+              origins.includes(pc) && encoding.forms[encoding.words[next][1]].deferred_barrier === 'block');
+            if (blockers.length) {
+              ui.issue.append('\nDeferred CTA arrival · possible first blocking instructions ');
+              for (const [next] of blockers) ui.issue.append(sourceLink(hex(+next), +next), ' ');
+            }
+          }
           if (pending.length) {
-            ui.issue.append('   /   Possible origin ');
+            ui.issue.append('\nOriginal path · deferred CTA barrier from ');
             for (const origin of pending) ui.issue.append(sourceLink(hex(origin), origin), ' ');
-            ui.issue.append('· A probe here can move the wait. Actual waiting is unknown.');
+            ui.issue.append('· ' + ({block:'may block here', pass:'can pass', exempt:'can pass with EXEMPT',
+              unknown:'blocking behavior unknown'})[effect] + '. Actual waiting is unknown.');
+          }
+          ui.probeEffect.hidden = true;
+          if (probe?.pending.length) {
+            const site = code.sites[probe.sample];
+            const qualified = code.arch === 90 && site?.phase !== 'sync' && !site?.reclaimed_scoreboard;
+            const sample = site ? 'Sample #' + probe.sample + (qualified
+              ? ' · ELECT and CS2R can precede the wait. ' : ' · ELECT and CS2R timing relative to the wait is unknown. ') : '';
+            ui.probeEffect.textContent = sample;
+            if (probe.store != null) {
+              ui.probeEffect.append('STG for #' + probe.store + ' can move the wait ahead of this instruction.');
+            } else if (schedule) {
+              const pair = schedule.pairs.find(p => p.site_ids.includes(probe.sample));
+              const [target] = Object.entries(placements).find(([, p]) => p.store === pair.site_ids[0]);
+              ui.probeEffect.append('The probe writes back later, before original PC ', sourceLink(hex(+target), +target), '.');
+            } else ui.probeEffect.append('Writeback location unknown.');
+            ui.probeEffect.hidden = false;
+          } else if (pending.length && probe) {
+            ui.issue.append('\nAn earlier probe store would encounter this barrier first.');
+          } else if (pending.length && Object.values(code.sites).some(site => site.original_pc === pc)) {
+            ui.issue.append('\nProbe effect unknown · this table has no writeback placement.');
+          } else if (probe?.store != null) {
+            ui.issue.append('\nProbe writeback · first STG for #' + probe.store + ' precedes this instruction.');
           }
           ui.controlBits.replaceChildren();
           ui.operandBits.replaceChildren();
           for (const {hi, lo, name, raw} of fields) {
             const cell = document.createElement('div'), range = document.createElement('small');
             const value = document.createElement('b');
-            cell.className = 'field';
+            cell.className = name === 'Unassigned' ? 'field unassigned' : 'field';
+            cell.title = raw;
             range.textContent = (hi === lo ? hi : hi + ':' + lo) + (lo >= 105 ? ' · ' + raw : '');
             const n = BigInt('0b' + raw);
             if (hi === 109) value.textContent = noYield ? 'yield = false' : 'yield = true';
-            else if (hi === 112 || hi === 115) value.textContent = n === 7n ? 'none' : 'slot ' + n;
-            else if (hi === 121) value.textContent = wait ? 'slots ' + [...raw].reverse().flatMap((v, j) => v === '1' ? [j] : []).join(', ') : 'none';
-            else if (hi === 124) value.textContent = mark ?? (flags ? 'reuse ' + hex(flags) : 'none');
+            else if (hi === 112 || hi === 115) value.textContent = n === 7n ? 'none' : n === 6n ? 'unknown' : 'slot ' + n;
+            else if (hi === 121) value.textContent = wait ? 'slots ' + slots.join(', ') : 'none';
+            else if (hi === 124) value.textContent = mark ?? (form.reuse_mask ? 'reuse ' + hex(form.reuse_mask) : 'none');
             else if (lo < 105) value.textContent = hex(n) + (n >= 10n && n < 256n ? ' (' + n + ')' : '');
             else value.textContent = n.toString();
             cell.append(range, name, value);
@@ -692,6 +778,7 @@
         select.setAttribute('aria-label', hex(pc) + ' · ' + comment.join(', '));
         tr.insertCell().append(select);
         if (pc === low) select.click();
+        return select;
       }
       function addInstruction(pc) {
         const tr = body.insertRow();
@@ -699,23 +786,15 @@
         tr.className = pc === low ? 'boundary' : pc === high ? 'end' : '';
         tr.insertCell().textContent = hex(pc) + (pc === high && high !== low ? ' end' : '');
         const text = tr.insertCell();
-        text.textContent = sass.instructions[pc];
+        if (encoding) {
+          const select = annotate(tr, pc);
+          const instruction = button(sass.instructions[pc], () => select.click());
+          instruction.className = 'link instruction';
+          text.append(instruction);
+        } else text.textContent = sass.instructions[pc];
         if (sass.lines?.[pc]) text.append('  ·  ' + sass.lines[pc]);
-        if (encoding) annotate(tr, pc);
         const links = tr.insertCell();
-        // A single HGMMA can read 128 consecutive accumulators from one PC.
-        const regs = Object.entries(sass.definitions?.[pc] ?? {});
-        regs.sort(([a], [b]) => a.localeCompare(b, 'en', {numeric:true}));
-        for (let i = 0; i < regs.length; i++) {
-          const [first, source] = regs[i], parts = /^(U?[RP])(\d+)$/.exec(first);
-          let label = first;
-          if (parts) {
-            let next = Number(parts[2]) + 1;
-            while (regs[i+1]?.[1] === source && regs[i+1][0] === parts[1] + next) {
-              label = first + '–' + regs[++i][0];
-              next++;
-            }
-          }
+        for (const [label, source] of registerRanges(Object.entries(sass.definitions?.[pc] ?? {}))) {
           links.append(sourceLink(label + ' ← ' + hex(source), source));
         }
         return tr;

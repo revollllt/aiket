@@ -9,7 +9,7 @@ description = "In-kernel GPU timeline profiling for NVIDIA SM90 and SM120"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE"]
+license-files = ["LICENSE", "NOTICE", "LICENSES/denvdis-LGPL-2.1.txt"]
 keywords = ["cuda", "gpu", "profiling", "tracing"]
 classifiers = [
     "Operating System :: POSIX :: Linux",

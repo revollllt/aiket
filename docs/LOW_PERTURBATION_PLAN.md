@@ -96,6 +96,62 @@ plan, simulator, global scheduler or trace records are needed.
 
 ## 3. Evaluate local perturbation
 
+### Deferred CTA barriers
+
+Follow a `BAR.SYNC.DEFER_BLOCKING` to its possible first blocking
+instructions. Compare the original path with the path through the
+**actual** probe stores. The requested schedule can fall back at one site
+and succeed at another. Check the clock and store separately.
+
+In a controlled H100 test, four warps reached a named barrier before the
+other four. A clock read in the early arm returned at 695.5 cycles from
+its reference. Placing the recorder's two-cycle `ELECT` first gave 697.5
+cycles. Placing a two-cycle plain `NOP` first gave 2,292. Both devices
+agreed after swapping roles and reversing test order. Changing the
+barrier to blocking `BAR.SYNC` made all three reads late. These controls
+qualify only the [tested SM90 forms](isa_notes/sm90.md#interpreting-scheduling-marks).
+
+With complete probes, A and B sampled the same two boundaries after 8
+and 24 additions. A separate clock C preceded the original blocking
+NOP. An outer read Q after all 96 additions ran in separate launches
+with C left in place. The table gives median SM cycles on H100
+across 192 launches per condition, with each launch reduced over its
+four early warps. All images used 122 registers.
+
+| Barrier | Writeback | A to B | B to C | Start to C | Start to Q |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Deferred | No probes | — | — | 103 | 1,996.25 |
+| Deferred | Immediate | 1,755 | 43 | 1,839 | 2,150.5 |
+| Deferred | Just after B | 72 | 1,654 | 1,767 | 2,076 |
+| Deferred | After the original NOP | 72 | 6 | 119 | 2,076 |
+| Deferred | Interleaved after the NOP | 72 | 6 | 119 | 2,075 |
+| Blocking | Immediate | 110 | 43 | 1,877 | 2,189.5 |
+| Blocking | Just after B | 72 | 81 | 1,877 | 2,189.5 |
+
+Writing just after B moved most of the wait past B. Moving the stores
+past the NOP reduced C's displacement from 1,664 to 16 cycles. Q still
+had about 80 cycles of overhead. Subtracting a fixed cost would miss
+the local change. The FA3 trace alone cannot establish whether its
+barrier was still pending.
+
+The final H100 run used the product splicer. Both the static and native
+life-range decoders reproduced the same six instrumented images. The
+product reader recovered 24 warp intervals from six saved launches.
+All matched the independently decoded clock tags in the launch harness.
+See the controlled runs in `aiket-research/issue-fidelity-20261221.owvPJgBU`
+(jobs 1179372, 1179423 and 1179574).
+
+For an already eligible arithmetic pair the splicer checks the original
+path from B to the first unmarked blocking NOP. It can cross the same
+qualified register arithmetic and the tested 32-bit SM clock read.
+Predication, marks, other sites, control flow and unknown forms end the
+search. The entire extended interval must pass the existing resource
+checks with the same registers, predicates and store slot. Otherwise
+the pair keeps its earlier writeback. Immediate mode and HGMMA pairing
+stay unchanged.
+
+### Independent enclosing interval
+
 **Use an independent enclosing interval.** In dedicated diagnostic captures
 keep sparse outer markers P and Q on the immediate path, excluded from pairing.
 Place P before A and Q after both record writes and a following region of

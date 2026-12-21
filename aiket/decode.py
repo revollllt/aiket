@@ -512,6 +512,27 @@ class Capture:
     def from_dir(cls, directory: str | Path) -> Capture:
         return captures_from_dir(Path(directory))[0]
 
+    def machine_fields(self, table: Mapping[str, object] | None) -> dict[str, object] | None:
+        """Share generated operand layouts in the HTML without changing saved SASS or dependency links."""
+        arch = self.report.get('arch')
+        if not table or table.get('version') != 1 or not isinstance(arch, int):
+            return None
+        encoding = cast(Mapping[str, object] | None, table.get('encoding'))
+        if not encoding or encoding.get('version') != 1:
+            return None
+        from .lineinfo import instruction_form
+
+        instructions = cast(Mapping[str | int, str], table['instructions'])
+        words = cast(Mapping[str | int, tuple[str, int]], encoding['words'])
+        forms: dict[tuple[str, tuple[tuple[int, str], ...]], int] = {}
+        indices = {}
+        for pc, word in words.items():
+            form = instruction_form(arch, int(word[0], 16), instructions[pc])
+            if form[0] == 'unmatched':
+                continue
+            indices[pc] = forms.setdefault(form, len(forms))
+        return dict(arch=arch, indices=indices, forms=list(forms))
+
     @contextmanager
     def buffer(self) -> Iterator[Buffer]:
         if self.path.suffix == '.gz':

@@ -37,6 +37,10 @@ selects `~URZ` on SM90 and `PT` on SM120. The destination predicate occupies
 bits 83..81 in both. Machine descriptions help identify forms. AIKET still
 qualifies register effects and probe timing separately on each target.
 
+See [Generating SASS fields and register effects](../DENVDIS_PLAN.md)
+to regenerate the shipped tables or compare inferred reads and writes
+with a native life listing.
+
 ## Cross-Generation Quick Matrix
 
 | Dimension | SM90 / SM90a (Hopper) | SM120 (Blackwell) | Code Anchor |

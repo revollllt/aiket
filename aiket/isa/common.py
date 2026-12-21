@@ -68,6 +68,11 @@ class Control:
                    write_barrier=(word >> 110) & 7, read_barrier=(word >> 113) & 7,
                    wait_mask=(word >> 116) & 63, reuse=(word >> 122) & 7)
 
+    @property
+    def wait_slots(self) -> tuple[int, ...]:
+        """Ordinary scoreboard slots selected by [121:116], independent of gsb0."""
+        return tuple(slot for slot in range(6) if self.wait_mask & (1 << slot))
+
     def apply(self, word: int) -> int:
         if not 0 <= self.stall <= 15:
             raise ValueError(f'OPEX stall out of 4-bit range: {self.stall}')
@@ -210,11 +215,18 @@ class Instruction(PredicateInstruction):
         return self.family in ASYNC_TENSOR_FAMILIES or self.family in ASYNC_MEM_TRANSFER_FAMILIES
 
     @property
+    def wgmma_keep(self) -> int | None:
+        """Maximum committed groups remaining after an executed warpgroup wait."""
+        return sm90.wgmma_keep(self.text) if self.opcode == sm90.WARPGROUP_WAIT else None
+
+    @property
     def reuse_mask(self) -> int | None:
         """Source reuse needs a qualified arithmetic form and logical no-yield."""
         if self.control.yield_flag:
             return None
-        if '.reuse' in self.text or self.pipeline in {'ALU', 'FMA', 'FP64', 'Tensor MMA'}:
+        # A decoded source modifier also qualifies forms outside the pipeline
+        # catalog, e.g. R2UR. A nonzero field on its own cannot do that.
+        if self.pipeline in {'ALU', 'FMA', 'FP64', 'Tensor MMA'} or '.reuse' in self.text:
             return self.control.reuse
         return None
 
@@ -223,7 +235,8 @@ class Instruction(PredicateInstruction):
         bits = self.control.reuse
         if not bits or self.reuse_mask is not None:
             return None
-        if self.pipeline == 'unknown' and not self.control.yield_flag:
+        # CUDA 13.1 nvdisasm rejects marked no-yield NOPs on SM90.
+        if not self.control.yield_flag and (self.pipeline == 'unknown' or self.family == 'NOP'):
             return 'unknown'
         return SCHEDULING_MARKS.get(bits, 'unknown')
 
@@ -234,12 +247,23 @@ class Instruction(PredicateInstruction):
             return 'pass'
         if self.family in {'ACQBULK', 'ERRBAR', 'WARPGROUP'}:
             return 'pass'
+        # H100 paired arrival tests. Qualify only the measured probe forms,
+        # without assigning an execution pipeline or clearing the barrier.
+        if (arch == 90 and self.predicate is None and self.opcode == 'ELECT'
+                and self.operands[1:] == ['URZ', '~URZ'] and self.control == Control(stall=2, yield_flag=False)):
+            return 'pass'
+        if (arch == 90 and self.predicate is None and self.opcode == 'CS2R.32'
+                and self.operands[1:] == ['SR_CLOCKLO']
+                and self.control in (Control(stall=4), Control(stall=6, yield_flag=False))):
+            return 'pass'
         if pipe == 'unknown' or (self.family == 'BRA' and self.predicate is not None):
             return 'unknown'
-        if pipe == 'Fence' or (pipe == 'Other' and not self.control.yield_flag):
+        if pipe == 'Fence':
             return 'block'
         if self.scheduling_mark == 'unknown':
             return 'unknown'
+        if pipe == 'Other' and not self.control.yield_flag:
+            return 'block'
         return 'exempt' if self.scheduling_mark == 'EXEMPT' else 'block'
 
 
@@ -612,7 +636,7 @@ def decode_predicate_instruction(pc: int, word: int, text: str) -> PredicateInst
     elif opcode in PREDICATE_INPUT_FAMILIES or mnemonic in sm90.WARPGROUP_OPCODES or mnemonic in {
         'HMMA.16816.F32', 'HMMA.16816.F32.BF16', 'HMMA.16816.F32.F16',
         'SGXT', 'USGXT', 'SGXT.U32', 'USGXT.U32',
-        'R2UR', 'BAR.ARV', 'BAR.SYNC.DEFER_BLOCKING', 'MEMBAR.ALL.CTA', 'FENCE.VIEW.ASYNC.S',
+        'R2UR', 'BAR.ARV', 'BAR.SYNC', 'BAR.SYNC.DEFER_BLOCKING', 'MEMBAR.ALL.CTA', 'FENCE.VIEW.ASYNC.S',
         'DEPBAR.LE', 'NANOSLEEP.SYNCS', 'LD.E.STRONG.SM',
         'SYNCS.ARRIVE.TRANS64', 'SYNCS.ARRIVE.TRANS64.A1T0', 'SYNCS.ARRIVE.TRANS64.ART0', 'SYNCS.EXCH.64',
         'USETMAXREG.DEALLOC.CTAPOOL', 'PREEXIT',

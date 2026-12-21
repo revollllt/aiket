@@ -218,12 +218,16 @@ def register_liveness(
     return live
 
 
-def issue_constraints(instructions: Sequence[Instruction], successors: Mapping[int, Set[int]],
-                      arch: int) -> tuple[dict[int, list[int]], dict[int, str]]:
+def issue_constraints(
+    instructions: Sequence[Instruction], successors: Mapping[int, Set[int]], arch: int, *,
+    blocking_before: Set[int] = frozenset(),
+) -> tuple[dict[int, list[int]], dict[int, str]]:
     """Possible pending CTA barrier PCs and inferred warp priority on entry.
 
     A barrier can complete earlier. Unknown instructions cannot prove that
-    it has drained. These facts never release registers or predict grants.
+    it has drained. A blocking probe runs before the original instruction,
+    even when that instruction is predicated off. Keep the barrier on
+    entry for inspection. These facts never release registers or predict grants.
     """
     by_pc = {row.pc: row for row in instructions}
     seen: dict[int, set[tuple[int | None, str]]] = {pc: set() for pc in by_pc}
@@ -233,6 +237,7 @@ def issue_constraints(instructions: Sequence[Instruction], successors: Mapping[i
         if (barrier, priority) in seen[pc]:
             continue
         seen[pc].add((barrier, priority))
+        barrier = None if pc in blocking_before else barrier
         row = by_pc[pc]
         targets = successors[pc]
         if row.predicate in DISABLED_GUARDS:
@@ -252,7 +257,9 @@ def issue_constraints(instructions: Sequence[Instruction], successors: Mapping[i
         # TILE alone does not lower priority. Remember it until END.
         mark = row.scheduling_mark
         if mark == 'START':
-            priority = 'high'
+            # In H100 clock-heavy controls, TILE followed by START did
+            # not reproduce START alone. Do not assume a reset from low.
+            priority = 'high' if priority in {'normal', 'high'} else 'unknown'
         elif mark == 'TILE':
             priority = 'tiled' if priority in {'normal', 'low', 'tiled'} else 'unknown'
         elif mark == 'END':

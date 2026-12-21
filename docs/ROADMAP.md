@@ -14,6 +14,24 @@ The [WGMMA execution plan](WGMMA_EXECUTION_PLAN.md) describes how to test
 Tensor Core timing estimates against hardware activity and show execution
 bounds alongside the measured warp timelines.
 
+## Current focus · measurement fidelity
+
+Can an engineer trust the interval and the optimization decision it suggests?
+
+1. Decode the original word once. Keep raw control bits separate from
+   [operand reuse and scheduling marks](isa_notes/sm90.md#interpreting-scheduling-marks).
+   The [denvdis tables](DENVDIS_PLAN.md) supply labels. Generated register
+   effects remain an independent check.
+2. Follow pending CTA barriers along the original control flow. Repeat
+   with the actual probe stores to locate waits that recording could move.
+3. Show those paths beside the selected SASS instruction, its register
+   sources, execution class, scoreboard dependencies and clock location.
+4. Test warp issue priority with controlled competition and isolated
+   changes to existing marks. Keep Tensor Core grant order unknown.
+
+Measure local changes at fixed probe sites, including sparse controls.
+Check optimization rankings against repeated uninstrumented runs.
+
 ## Research directions for kernel optimization
 
 **Which observations help an engineer or agent choose the next optimization?**

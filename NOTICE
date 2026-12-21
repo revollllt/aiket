@@ -4,6 +4,13 @@ AIKET is distributed under the Apache License, Version 2.0 (see LICENSE).
 
 Third-party material
 
+The field and form tables in aiket/isa/generated.py were extracted and
+rearranged by AIKET from the SM90 and SM120 machine descriptions in
+redplait/denvdis, data12, revision 35f110322fb0f91b0e7c1d4790881df0eacb7eb8.
+Source: https://github.com/redplait/denvdis/tree/35f110322fb0f91b0e7c1d4790881df0eacb7eb8/data12
+Upstream license: GNU Lesser General Public License version 2.1
+(LICENSES/denvdis-LGPL-2.1.txt). See tools/generate_isa.py for regeneration.
+
 The SASS encodings in aiket/isa/ reference MIT-licensed encoding material.
 Copyright (c) 2024 Kuter Dinel
 

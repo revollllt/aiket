@@ -143,6 +143,16 @@ def pipeline_scan(rows: list[list[tuple[int, int]]], warps: int = 1) -> Standalo
 
 
 class WorkAndCycleTests(unittest.TestCase):
+    def test_possible_probe_wait_warns_without_marking_the_capture_incomplete(self) -> None:
+        probes = {'16': dict(sample=1, store=None, pending=[0]),
+                  '32': dict(sample=2, store=1, pending=[0]),
+                  '48': dict(sample=3, store=3, pending=[])}
+        report = dict(backend='standalone_sm_clock', probe_barriers=dict(version=1, boundaries=probes))
+        health = summarize_fidelity(report, missing_warp_lifetimes=0, overflow_warps=0, ring_wrapped_warps=0,
+                                    unmatched_events=0, truncated_sync_warps=0, fallback_sms=0)
+        self.assertEqual(health['status'], 'caution')
+        self.assertIn('samples 2, first stores 1', health['issues'][0])
+
     def test_fidelity_priority_all_reasons_and_missing_counts(self) -> None:
         clean = dict(missing_warp_lifetimes=0, overflow_warps=0, unmatched_events=0, ring_wrapped_warps=0,
                      fallback_sms=0, truncated_sync_warps=0)

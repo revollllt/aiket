@@ -73,12 +73,19 @@ def summarize_fidelity(report: Mapping[str, object], *, missing_warp_lifetimes: 
         (mixed_sm_ctas, 'CTAs span multiple SMs and are excluded from per-SM load'),
     ) if count]
     incomplete = bool(issues)
+    barriers = report.get('probe_barriers')
+    probes = barriers['boundaries'] if isinstance(barriers, dict) and barriers.get('version') == 1 else {}
+    exposed = [probe for probe in probes.values() if probe['pending']]
+    samples = sum(probe['sample'] is not None for probe in exposed)
+    stores = sum(probe['store'] is not None for probe in exposed)
     issues.extend(message for applies, message in (
         (backend != 'standalone_sm_clock', 'Source recording recompiles the kernel' if backend == 'source_sm_clock'
          else 'Unknown recording backend'),
         (fallback_sms, f'{fallback_sms} SMs use fallback clock rates'),
         (fallback_calibration_segments, f'{fallback_calibration_segments} calibration segments used fallback rates'),
         (shifted, f'{shifted} probe sites shifted from requested instructions'),
+        (exposed, f'Deferred CTA barrier may reach probe code (samples {samples}, first stores {stores}). '
+                  'Actual waiting is unknown.'),
         (delta, f'Register count changed from {original} to {candidate}'),
     ) if applies)
     schedule = describe_probe_schedule(report)

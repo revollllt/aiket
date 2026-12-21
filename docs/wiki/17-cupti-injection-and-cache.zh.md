@@ -31,7 +31,7 @@ NVIDIA CUDA 驱动内建了一个官方扩展入口：只要进程启动时环�
 
 注意自动拼接模式里的三个关键工程细节与边界：
 1. **模块加载方式**：两种模式均继承 `CUDA_MODULE_LOADING`，未设置时使用 CUDA 默认值。在 CUDA 13.1 上，CUDART 直接启动内核时，`LAZY` 允许注入器在查询函数时确认模块归属。显式使用 `EAGER` 时，模块可能在主上下文初始化期间加载，此时无法确定其归属。如果遇到 `unresolved owning cubin`，可用 `CUDA_MODULE_LOADING=LAZY` 重试。
-2. **缓存失效边界**。缓存键包含 `sm90-stop-clamp-v10`、精确符号和序列化的拼接配置。显式输入文件的内容摘要写入 `input_digests`，版本前缀隔离采用旧载荷解析规则的缓存。
+2. **缓存失效边界**。缓存键包含 `sm90-stop-clamp-v11`、精确符号和序列化的拼接配置。显式输入文件的内容摘要写入 `input_digests`。本次更新会刷新 `patched.json` 中的 SASS 等待条件和探针位置。
 3. **如何防递归注入地回调 Python 拼接器？**（[aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp)）
    缓存未命中时，C++ `fork()` 出子进程，在 `execvp(python, "-m", "aiket", "_runtime_splice", ...)` **之前立刻调用 `unsetenv("CUDA_INJECTION64_PATH")`**，避免子进程误加载注入库；拼接产物分别通过带 PID 后缀的 `.tmp.<pid>` 文件与 `std::rename()` 写入缓存目录。
 
@@ -81,7 +81,7 @@ def fnv1a_64(data: bytes, seed: int = 14695981039346656037) -> int:
 def make_cache_key(cubin: bytes, kernel_name: str, splice_cfg: dict) -> str:
     cubin_digest = hashlib.sha256(cubin).hexdigest()
     cfg_text = json.dumps(splice_cfg, indent=2, sort_keys=True) + "\n"
-    config_bytes = ("sm90-stop-clamp-v10\n" + kernel_name + "\n" + cfg_text).encode()
+    config_bytes = ("sm90-stop-clamp-v11\n" + kernel_name + "\n" + cfg_text).encode()
     h2 = fnv1a_64(config_bytes, seed=0x9E3779B97F4A7C15)
     return f"{cubin_digest}-{h2:016x}"
 

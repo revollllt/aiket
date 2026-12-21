@@ -1032,10 +1032,82 @@ class StandaloneTests(unittest.TestCase):
         encoding = table['encoding']
         self.assertEqual(encoding['version'], 1)
         self.assertEqual(encoding['pending'], {16: [0], 32: [0]})
+        # The first probe's STG can absorb the wait even on an EXEMPT NOP.
+        probes = report['probe_barriers']['boundaries']
+        self.assertEqual(probes[16], dict(pending=[0], sample=1, store=1))
+        self.assertEqual(probes[32]['pending'], [])
         for pc, word, mark in [(16, exempt, 'EXEMPT'), (32, plain, None)]:
             raw, index = encoding['words'][pc]
             self.assertEqual(raw, f'{word:032x}')
             self.assertEqual(encoding['forms'][index]['scheduling_mark'], mark)
+
+    def test_first_hgmma_probe_exposes_only_stores_before_the_barrier_drains(self) -> None:
+        ctrl = Control(stall=2)
+        body = [('BAR.SYNC.DEFER_BLOCKING 0x2, 0x100', 0x000fe200000100000084000000007b1d),
+                ('WARPGROUP.ARRIVE', ctrl.apply(0)),
+                ('HGMMA.64x64x16.F32.BF16 R0, gdesc[UR4], RZ, !UPT, gsb0', ctrl.apply(1)),
+                ('WARPGROUP.DEPBAR.LE gsb0, 0x0', ctrl.apply(2)),
+                ('EXIT', encode_exit(7, False, ctrl))]
+        sites = [StandaloneSite(32, 'mma'), StandaloneSite(48, 'committed')]
+        for mode, store in [('immediate', 1), ('deferred', None), ('interleaved', None)]:
+            words, report = self.splice_kernel(90, body, sites, register_count=40, probe_schedule=mode)
+            encoding = report['sass']['encoding']
+            probes = report['probe_barriers']['boundaries']
+            self.assertEqual(probes[32], dict(pending=[0], sample=1, store=store))
+            self.assertEqual(probes[48]['pending'], [])
+            self.assertEqual(encoding['group_waits'], {48: 0})
+            prefix = words[words.index(body[1][1]) + 1:words.index(body[2][1])]
+            self.assertEqual([word & 0xfff for word in prefix].count(0x986), int(store is not None))
+
+    def test_wait_links_keep_source_reads_separate_from_result_writes(self) -> None:
+        body = [('MUFU.EX2 R0, R1', Control(write_barrier=1, read_barrier=2).apply(0)),
+                ('FADD R1, R0, R2', Control(wait_mask=6).apply(0)),
+                ('EXIT', encode_exit(7, False, Control()))]
+        _, report = self.splice_kernel(90, body, [StandaloneSite(16, 'consume')])
+        encoding = report['sass']['encoding']
+        self.assertEqual(encoding['waits'], {16: {1: dict(reads=[], writes=['R0']),
+                                                  2: dict(reads=['R1'], writes=[])}})
+        self.assertNotIn('probe_barriers', report)
+
+    def test_adjacent_ranges_expose_only_the_first_store_at_the_shared_pc(self) -> None:
+        ctrl = Control(stall=4)
+        body = [('BAR.SYNC.DEFER_BLOCKING 0x2, 0x100', 0x000fe200000100000084000000007b1d),
+                ('FADD R0, R1, R2', ctrl.apply(0)), ('NOP', encode_nop(ctrl)), ('EXIT', encode_exit(7, False, ctrl))]
+        sites = [StandaloneSite(32, 'end'), StandaloneSite(16, 'begin'), StandaloneSite(32, 'next')]
+        _, report = self.splice_kernel(90, body, sites, probe_schedule='deferred')
+        probes = report['probe_barriers']['boundaries']
+        self.assertEqual(probes[16], dict(pending=[0], sample=2, store=None))
+        self.assertEqual(probes[32], dict(pending=[0], sample=1, store=2))
+
+    def test_paired_writes_follow_the_original_blocking_nop_with_unchanged_clocks(self) -> None:
+        barrier = ('BAR.SYNC.DEFER_BLOCKING 0x2, 0x100', 0x000fe200000100000084000000007b1d)
+        blocking = ('BAR.SYNC 0x2, 0x100', barrier[1] & ~(1 << 80))
+        read = ('CS2R.32 R7, SR_CLOCKLO', encode_cs2r_clock32(7, Control(6, False)))
+        nop = ('NOP', encode_nop(Control(2, False)))
+        add = ('FADD R4, R5, 0.03125', Control(4).apply(0x3d00000005047421))
+        body = [barrier, add, read, nop, add, ('EXIT', encode_exit(7, False, Control()))]
+        sites = [StandaloneSite(16, 'A'), StandaloneSite(32, 'B')]
+        for mode in ('deferred', 'interleaved'):
+            control, plain = self.splice_kernel(90, [blocking, *body[1:]], sites, probe_schedule=mode)
+            words, shifted = self.splice_kernel(90, body, sites, probe_schedule=mode)
+            before, = plain['probe_schedule']['pairs']
+            after, = shifted['probe_schedule']['pairs']
+            self.assertEqual(after['clock_pcs'], before['clock_pcs'])
+            self.assertEqual(after['store_pcs'], [pc + 32 for pc in before['store_pcs']])
+            start = after['clock_pcs'][1] // 16 + 1
+            self.assertEqual(words[start:start+12], [read[1], nop[1], *control[start:start+10]])
+            boundaries = shifted['probe_barriers']['boundaries']
+            self.assertEqual(boundaries[32], dict(pending=[0], sample=2, store=None))
+            self.assertEqual(boundaries[64], dict(pending=[], sample=None, store=1))
+
+        # An EXEMPT NOP, a clock clobbering A's GPR, or an intervening
+        # observation preserves the ordinary schedule at B.
+        exempt = ('NOP', encode_nop(Control(4, reuse=5)))
+        clobber = ('CS2R.32 R0, SR_CLOCKLO', encode_cs2r_clock32(0, Control(6, False)))
+        for clock, stop, plan in ((read, exempt, sites), (clobber, nop, sites),
+                                  (read, nop, [*sites, StandaloneSite(64, 'C')])):
+            _, report = self.splice_kernel(90, [barrier, add, clock, stop, *body[4:]], plan, probe_schedule='deferred')
+            self.assertEqual(report['probe_barriers']['boundaries'][32]['store'], 1)
 
     def test_conditional_exit_preserves_high_bits_when_redirected(self) -> None:
         control = Control(stall=4, reuse=1)

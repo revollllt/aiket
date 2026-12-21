@@ -57,6 +57,18 @@ class ArchitectureTests(unittest.TestCase):
         self.assertIsNone(start.reuse_mask)
         self.assertEqual(start.operands, ['R12', 'R3', '-0x2', 'R12'])
 
+        # The same no-yield 101 pattern can be operand reuse, a scheduling
+        # mark, or unqualified.
+        control = Control(stall=4, yield_flag=False, reuse=5)
+        for text, base, mask, mark, effect in [
+            ('IMAD R12, R3.reuse, -0x2, R12.reuse', start.word, 5, None, 'pass'),
+            ('STG.E [RZ.U32+UR8], R2', 0x7986, None, 'EXEMPT', 'exempt'),
+            ('NOP', 0x7918, None, 'unknown', 'unknown'),
+            ('CS2R.32 R7, SR_CLOCKLO', 0x000fc800000050000000000000077805, None, 'unknown', 'unknown'),
+        ]:
+            row = decode_register_instruction(0, control.apply(base), text)
+            self.assertEqual((row.reuse_mask, row.scheduling_mark, row.deferred_barrier(90)), (mask, mark, effect))
+
     def test_m126b_nop_changes_which_instruction_can_expose_the_barrier(self) -> None:
         # Same disassembly and 4-cycle spacing. Only [124:122] changes.
         barrier = decode_register_instruction(0, 0, 'BAR.SYNC.DEFER_BLOCKING 0x2, 0x100')
@@ -72,7 +84,22 @@ class ArchitectureTests(unittest.TestCase):
             self.assertEqual(pending[16], [0])
             self.assertEqual(pending.get(32, []), at_clock)
             self.assertEqual(priorities[32], 'normal')
-        self.assertEqual(clock.deferred_barrier(90), 'unknown')
+        self.assertEqual(clock.deferred_barrier(90), 'pass')
+
+    def test_h100_sample_preserves_the_pending_barrier_until_the_store(self) -> None:
+        rows = [
+            decode_register_instruction(0, 0, 'BAR.SYNC.DEFER_BLOCKING 0x2, 0x100'),
+            decode_register_instruction(16, 0x000fe40008020100000000003f3f782f, 'ELECT P1, URZ, ~URZ'),
+            decode_register_instruction(32, 0x000fec00000050000000000000077805, 'CS2R.32 R7, SR_CLOCKLO'),
+            decode_register_instruction(48, 0x7986, 'STG.E [RZ.U32+UR8], R7'),
+            decode_register_instruction(64, 0, 'NOP'),
+        ]
+        pending, _ = issue_constraints(rows, control_flow(rows), 90)
+        self.assertEqual(pending, {16: [0], 32: [0], 48: [0]})
+        self.assertEqual([row.deferred_barrier(90) for row in rows[1:4]], ['pass', 'pass', 'block'])
+        self.assertEqual([row.deferred_barrier(120) for row in rows[1:3]], ['unknown', 'unknown'])
+        timer = decode_register_instruction(0, 0x000fda00000152000000000000027805, 'CS2R R2, SR_GLOBALTIMERLO')
+        self.assertEqual(timer.deferred_barrier(90), 'unknown')
 
     def test_shared_and_register_a_mma_have_distinct_operand_fields(self) -> None:
         shared = decode_register_instruction(0, 0x000fe8000c7018ff01e00000301879f0,
@@ -128,6 +155,13 @@ class ArchitectureTests(unittest.TestCase):
         self.assertEqual([priorities[row.pc] for row in rows],
                          ['normal', 'high', 'high', 'normal', 'normal', 'low', 'low', 'normal', 'normal', 'unknown'])
 
+    def test_start_after_tile_does_not_prove_high_priority(self) -> None:
+        for marks in ([2, 1, 0], [2, 4, 1, 0]):
+            rows = [decode_register_instruction(i * 16, Control(1, reuse=bits).apply(0x7918), 'NOP')
+                    for i, bits in enumerate(marks)]
+            _, priorities = issue_constraints(rows, control_flow(rows), 90)
+            self.assertEqual(priorities[rows[-1].pc], 'unknown')
+
     def test_path_join_keeps_a_possible_barrier_and_ambiguous_priority(self) -> None:
         rows = [
             decode_register_instruction(0, 0, 'BAR.SYNC.DEFER_BLOCKING 0x1, 0x100'),
@@ -143,6 +177,20 @@ class ArchitectureTests(unittest.TestCase):
         self.assertEqual(priority[48], 'unknown')
         self.assertEqual(rows[4].pipeline, 'Tensor WGMMA')
         self.assertTrue(rows[4].asynchronous)
+
+    def test_store_before_predicated_instruction_drains_only_its_path(self) -> None:
+        rows = [
+            decode_register_instruction(0, 0, 'BAR.SYNC.DEFER_BLOCKING 0x1, 0x100'),
+            decode_register_instruction(16, encode_bra(0, False, 16, 48, Control()), '@P0 BRA 0x30'),
+            decode_register_instruction(32, 0, '@P1 FADD R0, R1, R2'),
+            decode_register_instruction(48, 0, 'WARPGROUP.ARRIVE'),
+            decode_register_instruction(64, 0, 'NOP'),
+        ]
+        cfg = control_flow(rows)
+        one_arm, _ = issue_constraints(rows, cfg, 90, blocking_before={32})
+        self.assertEqual(one_arm[64], [0])
+        before_branch, _ = issue_constraints(rows, cfg, 90, blocking_before={16})
+        self.assertEqual(before_branch, {16: [0]})
 
     def test_supported_architecture_facts(self) -> None:
         self.assertEqual(SUPPORTED_ARCHS, {90, 120})

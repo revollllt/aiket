@@ -177,7 +177,10 @@ L2       ──► L1 binary and ISA core
   resolves dense BF16 work from the original SASS with L2 and applies
   SM capacity constraints to confirmed WGMMA groups. These conditional
   completion bounds reuse the measured event references. They cannot add
-  dependency edges or identify actual arbitration order.
+  dependency edges or identify actual arbitration order. At report export,
+  [Capture.machine_fields](../aiket/decode.py) resolves saved words through
+  [lineinfo.py](../aiket/lineinfo.py) and the [generated SASS tables](DENVDIS_PLAN.md).
+  The HTML stores these operand layouts separately from the original SASS.
 - **Layer 5 (`__main__.py`, `show.py`, `compare.py`, `report.py`, `pftrace.py`)**
   Coordinates commands and renders terminal, HTML and Perfetto output from
   the shared decode and diagnostic results. The offline report indexes
@@ -189,9 +192,19 @@ L2       ──► L1 binary and ISA core
   index into `forms`. Each form lists inclusive field ends from low to
   high, execution class, deferred barrier behavior and reuse or scheduling
   mark. `pending` lists possible barrier origins. `priority` records
-  non-default and unknown entry priorities. Readers can use the text and
-  register links independently. The report keeps external paired timing
-  results separate from trace fidelity.
+  non-default and unknown entry priorities. `waits` lists the registers
+  potentially held in each selected scoreboard slot. `group_waits` gives
+  the WGMMA group limit independently of those slots.
+
+  The optional `probe_barriers` v1 section of `patched.json` describes the
+  instrumented path. Its `boundaries` keys are original instruction PCs.
+  Each entry identifies the first sample and first store by site ID just
+  before that instruction and the barrier PCs that can still reach the
+  probe. An ordinary store blocks later probes at the same PC. A store
+  can be at a different boundary from its sample. Recovering SASS from
+  the original cubin cannot recover a missing placement. Potential waits
+  produce a fidelity caution, independent of capture completeness and
+  paired timing results.
 
 ---
 

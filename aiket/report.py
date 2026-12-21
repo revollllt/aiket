@@ -208,8 +208,10 @@ def export_report(directory: Path, output: Path, *, cta: Dimensions | None = Non
             # All ranks share patched.json. Delay parsing the static table until the first click.
             report = captures[0].report
             entries = cast(list[dict[str, object]], report['sites'])
-            code = dict(sites={entry['site_id']: entry for entry in entries}, sass=sass or report.get('sass'),
-                        schedule=report.get('probe_schedule'))
+            table = sass or cast(Mapping[str, object] | None, report.get('sass'))
+            code = dict(sites={entry['site_id']: entry for entry in entries}, sass=table,
+                        arch=report.get('arch'), barriers=report.get('probe_barriers'),
+                        machine=captures[0].machine_fields(table), schedule=report.get('probe_schedule'))
             stream.write('<script id="code-data" type="application/json">' + embedded_json(code) + '</script>\n')
             stream.write('<script id="capture-data" type="application/json">' + embedded_json(index) + '</script>')
             stream.write(after)

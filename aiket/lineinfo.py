@@ -24,6 +24,22 @@ class SourceRow:
         return f'{prefix}{self.opcode}{suffix}'
 
 
+def instruction_form(arch: int, word: int, text: str) -> tuple[str, tuple[tuple[int, str], ...]]:
+    """Match the original disassembly and word. Ambiguous aliases keep the saved layout."""
+    from .isa.common import split_instruction_guard
+    from .isa.denvdis import matching_forms, operand_fields
+
+    body = split_instruction_guard(text)[1]
+    family = body.split()[0].partition('.')[0]
+    candidates = matching_forms(arch, word, family)
+    if not candidates:
+        return 'unmatched', ()
+    if len(candidates) != 1:
+        return 'ambiguous', ()
+    name, layout = candidates[0]
+    return name, operand_fields(family, layout)
+
+
 def line_info_listing(cubin: Path) -> str:
     disassembler = shutil.which('nvdisasm')
     if disassembler is None:

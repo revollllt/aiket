@@ -30,7 +30,9 @@ from typing import cast
 
 from .auto_sites import ARITHMETIC
 from .elf import Cubin, decode_attributes, encode_attributes
-from .flow import control_flow, issue_constraints, register_definitions, register_liveness
+from .flow import (
+    ScoreboardHolds, control_flow, issue_constraints, register_definitions, register_liveness, scoreboard_holds,
+)
 from .hazards import pending_register_holds, pending_tensor_holds, tensor_fence_uses
 from .lineinfo import line_info_listing, parse_source_rows
 from .lines import audit_site_ranges
@@ -897,7 +899,9 @@ def recover_instruction_table(original: Path, report: Mapping[str, object]) -> d
 
 
 def instruction_table(rows: Sequence[Instruction], successors: Mapping[int, set[int]],
-                      listing: str, kernel: str, arch: int) -> dict[str, object]:
+                      listing: str, kernel: str, arch: int, *,
+                      holds: Mapping[int, ScoreboardHolds] | None = None,
+                      constraints: tuple[dict[int, list[int]], dict[int, str]] | None = None) -> dict[str, object]:
     """Keep one lossless original word per PC and share repeated field layouts."""
     lines = {}
     if '//##' in listing:
@@ -906,7 +910,9 @@ def instruction_table(rows: Sequence[Instruction], successors: Mapping[int, set[
                 continue
             path, line = row.frames[0]
             lines[row.pc] = f'{Path(path).name}:{line}'
-    pending, priorities = issue_constraints(rows, successors, arch)
+    pending, priorities = constraints or issue_constraints(rows, successors, arch)
+    holds = scoreboard_holds(rows, successors=successors) if holds is None else holds
+    waits = {}
     forms = {}
     words = {}
     for instruction in rows:
@@ -914,7 +920,16 @@ def instruction_table(rows: Sequence[Instruction], successors: Mapping[int, set[
                 instruction.reuse_mask, instruction.scheduling_mark)
         # JSON numbers cannot preserve a 128-bit instruction in the browser.
         words[instruction.pc] = (f'{instruction.word:032x}', forms.setdefault(form, len(forms)))
-    encoding = dict(version=1, words=words, pending=pending,
+        if not instruction.control.wait_mask:
+            continue
+        incoming = holds[instruction.pc]
+        waits[instruction.pc] = {
+            slot: dict(reads=sorted(reg for sb, reg in incoming.reads if sb == slot),
+                       writes=sorted(reg for sb, reg in incoming.writes if sb == slot))
+            for slot in instruction.control.wait_slots
+        }
+    encoding = dict(version=1, words=words, pending=pending, waits=waits,
+                    group_waits={row.pc: keep for row in rows if (keep := row.wgmma_keep) is not None},
                     priority={pc: level for pc, level in priorities.items() if level != 'normal'},
                     forms=[dict(fields=fields, pipeline=pipe, asynchronous=asynchronous,
                                 deferred_barrier=effect, reuse_mask=mask, scheduling_mark=mark)
@@ -1274,13 +1289,15 @@ def splice_standalone_sm_clock(
     pairs: list[tuple[int, int, int]] = []
     store_words: dict[int, int] = {}
     arithmetic = ARITHMETIC | {'MUFU', 'F2FP'}
+    constraints = issue_constraints(rows, successors, arch) if sites else None
+    barrier_origins = constraints[0] if constraints else {}
 
-    def pair_resources(start: int, end: int) -> tuple[int, int, int, int, int] | str:
+    def pair_resources(start: int, sample: int, end: int) -> tuple[int, int, int, int, int] | str:
         if arch != 90 or extra_registers:
             return 'requires SM90 with no extra registers'
         if not elide_zero_payload:
             return 'requires stop mode without SYNC or stored payloads'
-        if start == end:
+        if start == sample:
             return 'same observation boundary'
         if len({slot for slot, _ in holds[start].reads | holds[start].writes}) == 6:
             return 'requires scoreboard reclamation at sample'
@@ -1309,7 +1326,8 @@ def splice_standalone_sm_clock(
                 allowed = (row.opcode.endswith('.BF16') and HGMMA_F32.fullmatch(row.opcode) is not None
                            and re.match(r'gdesc\[UR\d+\]', row.operands[1]) is not None)
             else:
-                allowed = (family in arithmetic and '[' not in row.text) or (hgmma and row.opcode == 'NOP')
+                allowed = ((family in arithmetic and '[' not in row.text) or (hgmma and row.opcode == 'NOP')
+                           or (pc >= sample and row.opcode in {'NOP', 'CS2R.32'}))
             if row.predicate is not None or not allowed:
                 return 'outside unpredicated register arithmetic or SS HGMMA'
             unavailable, _ = unavailable_at(pc)
@@ -1324,7 +1342,7 @@ def splice_standalone_sm_clock(
         occupied = {slot for slot, _ in holds[end].reads | holds[end].writes}
         control = by_pc[end].control
         occupied.update((control.read_barrier, control.write_barrier))
-        occupied.update(slot for slot in range(6) if control.wait_mask & (1 << slot))
+        occupied.update(control.wait_slots)
         slot, reclaim = _pick_free_scoreboard(occupied)
         if reclaim:
             return 'no free store barrier at writeback'
@@ -1343,16 +1361,29 @@ def splice_standalone_sm_clock(
         # Two pre-MMA clocks can both survive the last instruction. If a
         # post-MMA site exists, leave it to pair with the last pre-MMA clock.
         after = sample + 16
+        limit = record_pcs[pending[1]] if len(pending) > 1 else len(original.text)
         if (begin < sample and by_pc[begin].opcode.startswith('HGMMA.')
-                and by_pc[sample].opcode.startswith('HGMMA.') and after in by_pc
-                and (len(pending) == 1 or record_pcs[pending[1]] > after)):
+                and by_pc[sample].opcode.startswith('HGMMA.') and after < limit):
             writeback = after
         else:
             writeback = sample
-        resources = pair_resources(begin, writeback)
+        resources = pair_resources(begin, sample, writeback)
         if isinstance(resources, str):
             fallback[first + 1] = resources
             continue
+        # Preserve a pending barrier's original blocking NOP. A longer
+        # lifetime must pass the same checks with identical scratch choices.
+        can_delay = sample in barrier_origins and by_pc[begin].family != 'HGMMA'
+        suffix = range(sample, limit - 16, 16) if can_delay else ()
+        for pc in suffix:
+            row = by_pc[pc]
+            if row.predicate is not None or row.scheduling_mark:
+                break
+            if row.opcode == 'NOP':
+                writeback = pc + 16 if pair_resources(begin, sample, pc + 16) == resources else sample
+                break
+            if row.deferred_barrier(arch) != 'pass' or (row.family not in arithmetic and row.opcode != 'CS2R.32'):
+                break
         clock_a, clock_b, guard_a, guard_b, slot = resources
         pending.popleft()
         pairs.append((first, second, writeback))
@@ -1593,6 +1624,22 @@ def splice_standalone_sm_clock(
         for indirect, bank in bank_operand.findall(row.text)
     )
     identity = original.kernel_identity_stream() if covered else None
+    # Only the first sample and first store at a shared boundary can see
+    # the incoming barrier. Paired stores start with A, even if B has a
+    # lower site ID. A clock alone cannot prove that a barrier has drained.
+    if barrier_origins:
+        first_samples: dict[int, int] = {}
+        for site_id, pc in enumerate(record_pcs, 1):
+            first_samples.setdefault(pc, site_id)
+        first_stores = {pc: sid for pc, sid in first_samples.items() if probe_schedule == 'immediate' or sid in fallback}
+        first_stores.update({writeback: first + 1 for first, _, writeback in pairs})
+        origins, _ = issue_constraints(rows, successors, arch, blocking_before=first_stores.keys())
+        boundaries = {
+            pc: dict(pending=origins.get(pc, []), sample=first_samples.get(pc), store=first_stores.get(pc))
+            for pc in sorted(first_samples.keys() | first_stores.keys())
+        }
+    else:
+        boundaries = {}
     report: dict[str, object] = {
         'backend': 'standalone_sm_clock',
         'original_kernel_sha256': hashlib.sha256(identity).hexdigest() if identity is not None else None,
@@ -1630,7 +1677,9 @@ def splice_standalone_sm_clock(
         'cold_exit_stub_count': len(cold_stubs),
         'deduplicated_cold_exit_stubs': len(conditional_exit_stub_index) - len(cold_stubs),
         'sites': site_reports,
-        'sass': instruction_table(rows, successors, original_listing, original.kernel, arch) if sites else None,
+        'sass': instruction_table(rows, successors, original_listing, original.kernel, arch, holds=holds,
+                                  constraints=constraints) if sites else None,
+        **({'probe_barriers': dict(version=1, boundaries=boundaries)} if boundaries else {}),
         'exits': exit_reports,
     }
     if site_plan is not None:
