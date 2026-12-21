@@ -1,4 +1,4 @@
-"""SM90 scalar, fragment and memory operand effects in original PC space."""
+"""SASS scalar, fragment and memory operand effects in original PC space."""
 import unittest
 
 from aiket.isa import UnsupportedStaticDecodeError
@@ -6,6 +6,13 @@ from aiket.operands import decode_register_instruction
 
 
 class RegisterEffectsTests(unittest.TestCase):
+    def test_sm90_fp8_accumulator_and_commit_only_operands(self) -> None:
+        mma = decode_register_instruction(0, 0, 'QGMMA.64x32x32.F32.E4M3.E4M3 R16, gdesc[UR4], R16')
+        self.assertEqual(mma.writes, {f'R{i}' for i in range(16, 32)})
+        self.assertEqual(mma.reads, mma.writes | {'UR4', 'UR5', 'UR6', 'UR7'})
+        commit = decode_register_instruction(16, 0, 'HGMMA.64x8x16.F16 RZ, gdesc[URZ], RZ, !UPT, gsb0')
+        self.assertEqual((commit.reads, commit.writes), (set(), set()))
+
     def test_qualified_register_layouts(self) -> None:
         for text, reads, writes in (
             ('SGXT.U32 R0, R1, 0x8', 'R1', 'R0'),

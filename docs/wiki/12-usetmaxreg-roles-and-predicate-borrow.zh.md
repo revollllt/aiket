@@ -59,8 +59,8 @@
 拼接器用 [`_usable_gpr_cap()`](../../aiket/standalone.py#L186-L188) 限制可借用的寄存器编号。
 
 ```python
-SM90_RESERVED_TAIL_GPRS = 2
-cap = max(0, min(guaranteed_cap - SM90_RESERVED_TAIL_GPRS, 255))
+RESERVED_TAIL_GPRS = 2
+cap = max(0, min(guaranteed_cap - RESERVED_TAIL_GPRS, 255))
 # 允许分配的 scratch GPR 严格落在 range(0, cap) 内（例如 guaranteed_cap=168 -> R0..R165）
 ```
 
@@ -110,7 +110,8 @@ AIKET 不会直接报错退出，而是挑出 1 块槽位 `sb_slot` 并标记 `r
 用真实 SM90 编码构造一段同时包含 **Producer `DEALLOC 24` 分支**与 **Consumer `TRY_ALLOC 232 + PLOP3 + @!P0 BRA` 重试循环**的 Hopper 内核，跑一遍 `register_budgets()`，亲眼验证路径敏感状态机如何精确算出每个 PC 的 `possible_caps`、`guaranteed_caps` 以及减去末尾 2 个保留寄存器后的真实可用 GPR 上限：
 
 ```python
-from aiket.isa.emit import Control, encode_bra
+from aiket.isa import Control
+from aiket.isa.emit import encode_bra
 from aiket.operands import decode_register_instruction
 from aiket.roles import register_budgets
 

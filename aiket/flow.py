@@ -8,8 +8,8 @@ from collections.abc import Mapping, Sequence, Set
 
 from dataclasses import dataclass
 
-from .isa.sm90 import DISABLED_GUARDS
-from .isa import Control, Instruction, PredicateInstruction
+from .isa import Instruction, PredicateInstruction
+from .isa.common import DISABLED_GUARDS
 
 
 def callee_effects(
@@ -62,7 +62,7 @@ def control_flow(instructions: Sequence[Instruction | PredicateInstruction]) -> 
     for instruction in instructions:
         next_pc = instruction.pc + 16
         fallthrough = {next_pc} if next_pc in by_pc else set()
-        opcode = instruction.opcode.split('.')[0]
+        opcode = instruction.family
         if instruction.predicate in DISABLED_GUARDS:
             targets = fallthrough
         elif opcode in {'BSSY', 'BSYNC'}:
@@ -104,7 +104,7 @@ def control_flow(instructions: Sequence[Instruction | PredicateInstruction]) -> 
         successors[instruction.pc] = targets
 
     initial = frozenset((barrier, -1) for barrier in barriers.values())
-    bsync_fallthroughs = {pc: successors[pc] for pc in barriers if by_pc[pc].opcode.partition('.')[0] == 'BSYNC'}
+    bsync_fallthroughs = {pc: successors[pc] for pc in barriers if by_pc[pc].family == 'BSYNC'}
     returns, callee_barriers = callee_effects(successors, calls, ret_pcs, barriers)
     while True:
         # A newly reachable RET can change which bindings cross a call.
@@ -125,7 +125,7 @@ def control_flow(instructions: Sequence[Instruction | PredicateInstruction]) -> 
             outgoing = bindings.get(pc, frozenset()) | incoming
             bindings[pc] = outgoing
             instruction = by_pc[pc]
-            if pc in barriers and instruction.opcode.partition('.')[0] == 'BSSY':
+            if pc in barriers and instruction.family == 'BSSY':
                 if instruction.target is None:
                     raise ValueError('BSSY requires an explicit barrier and direct target')
                 retained = outgoing if instruction.predicate is not None else frozenset(
@@ -218,6 +218,61 @@ def register_liveness(
     return live
 
 
+def issue_constraints(instructions: Sequence[Instruction], successors: Mapping[int, Set[int]],
+                      arch: int) -> tuple[dict[int, list[int]], dict[int, str]]:
+    """Possible pending CTA barrier PCs and inferred warp priority on entry.
+
+    A barrier can complete earlier. Unknown instructions cannot prove that
+    it has drained. These facts never release registers or predict grants.
+    """
+    by_pc = {row.pc: row for row in instructions}
+    seen: dict[int, set[tuple[int | None, str]]] = {pc: set() for pc in by_pc}
+    work: deque[tuple[int, int | None, str]] = deque([(instructions[0].pc, None, 'normal')])
+    while work:
+        pc, barrier, priority = work.popleft()
+        if (barrier, priority) in seen[pc]:
+            continue
+        seen[pc].add((barrier, priority))
+        row = by_pc[pc]
+        targets = successors[pc]
+        if row.predicate in DISABLED_GUARDS:
+            work.extend((dst, barrier, priority) for dst in targets)
+            continue
+        # Predication preserves the incoming state on the skipped path.
+        skipped = {pc + 16} & targets if row.predicate is not None else set()
+        work.extend((dst, barrier, priority) for dst in skipped)
+        if row.flow in {'branch', 'call_rel', 'ret_rel', 'exit'} and row.target != pc + 16:
+            targets = targets - (skipped - set(row.indirect_targets))
+        else:
+            targets = successors[pc]
+        if row.opcode == 'BAR.SYNC.DEFER_BLOCKING':
+            barrier = pc
+        else:
+            barrier = None if barrier is not None and row.deferred_barrier(arch) == 'block' else barrier
+        # TILE alone does not lower priority. Remember it until END.
+        mark = row.scheduling_mark
+        if mark == 'START':
+            priority = 'high'
+        elif mark == 'TILE':
+            priority = 'tiled' if priority in {'normal', 'low', 'tiled'} else 'unknown'
+        elif mark == 'END':
+            priority = {'high': 'normal', 'tiled': 'low'}.get(priority, 'unknown')
+        else:
+            priority = 'unknown' if mark == 'unknown' else priority
+        work.extend((dst, barrier, priority) for dst in targets)
+
+    pending = {}
+    priorities = {}
+    for pc, states in seen.items():
+        origins = {source for source, _ in states if source is not None}
+        levels = {'normal' if state == 'tiled' else state for _, state in states}
+        priorities[pc] = next(iter(levels)) if len(levels) == 1 else 'unknown'
+        if not origins:
+            continue
+        pending[pc] = sorted(origins)
+    return pending, priorities
+
+
 @dataclass(frozen=True)
 class ScoreboardHolds:
     reads: frozenset[tuple[int, str]] = frozenset()
@@ -245,7 +300,7 @@ def scoreboard_holds(
         pc = queue.popleft()
         queued.remove(pc)
         instruction = by_pc[pc]
-        control = Control.from_word(instruction.word)
+        control = instruction.control
         released = control.wait_mask if instruction.predicate is None else 0
         reads = {hold for hold in pending[pc].reads if not released & (1 << hold[0])}
         writes = {hold for hold in pending[pc].writes if not released & (1 << hold[0])}

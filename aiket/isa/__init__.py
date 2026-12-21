@@ -1,7 +1,7 @@
 """Instruction representation, control flow and supported architecture facts."""
 from .arch import ArchSpec, SUPPORTED_ARCHS, arch_spec
 from .opcodes import opcode13
-from .sm90 import (
+from .common import (
     Control, Instruction, PredicateInstruction, UnsupportedStaticDecodeError,
     branch_target, brx_base, call_rel_target, decode_predicate_instruction, encode_nop,
     operand_registers, relocate_branch, relocate_brx, relocate_call_rel,

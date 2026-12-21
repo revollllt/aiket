@@ -6,10 +6,11 @@ import re
 
 from .isa import PredicateInstruction
 from .isa.arch import SM90
+from .isa.common import DISABLED_GUARDS, split_instruction_guard
 from .isa.opcodes import ASYNC_TENSOR_FAMILIES, FALLTHROUGH_FAMILIES
-from .isa.sm90 import DISABLED_GUARDS, WGMMA_COMMIT, split_instruction_guard, wgmma_keep
+from .isa.sm90 import HGMMA_F32, WARPGROUP_WAIT, WGMMA_COMMIT, commit_only, wgmma_keep
 from .lineinfo import SourceRow
-from .operands import HGMMA_F32, commit_only, decode_register_instruction
+from .operands import decode_register_instruction
 
 CHECKS = {'SYNCS.PHASECHK.TRANS64', 'SYNCS.PHASECHK.TRANS64.TRYWAIT'}
 
@@ -179,7 +180,7 @@ def discover_async_sites(rows: list[SourceRow], instructions: list[PredicateInst
         tensor = family in ASYNC_TENSOR_FAMILIES
         boundary = predecessors[pc] != {pc - 16} or op.flow != 'fallthrough' or pc in convergence
         contiguous &= not (open_group and boundary)
-        if tensor or row.opcode == 'WARPGROUP.DEPBAR.LE':
+        if tensor or row.opcode == WARPGROUP_WAIT:
             if (op.predicate or pc in convergence or pc + 16 in convergence
                     or predecessors.get(pc + 16) != {pc}):
                 tensor_error = True

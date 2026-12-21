@@ -14,7 +14,7 @@ from typing import cast
 from unittest import mock
 
 from aiket import optimize_standalone
-from aiket.isa import UnsupportedStaticDecodeError
+from aiket.isa import Control, Instruction, UnsupportedStaticDecodeError, encode_nop
 from aiket.operands import decode_register_instruction
 from aiket.__main__ import collect_and_write_outputs, main
 from aiket.lineinfo import SourceRow
@@ -30,7 +30,6 @@ from aiket.lines import (
 )
 from aiket.profile import build_injector_library, execute_runtime_splice, run_runtime_trace, run_standalone_profile
 from aiket.show import format_trace_summary
-from aiket.isa.sm90 import Control, encode_nop
 from aiket.isa.emit import encode_bra
 
 
@@ -985,7 +984,6 @@ __global__ void k(float* x) {
 
     def test_sm120_carry_predicate_uiadd3_payload_inference_and_ui2fp_qualification(self) -> None:
         from aiket.hazards import pending_register_holds
-        from aiket.isa.sm90 import Instruction
 
         with tempfile.TemporaryDirectory() as tmp:
             cu_path = Path(tmp) / 'sm120_loop.cu'

@@ -4,7 +4,7 @@
 >
 > **本章目标**：彻底搞清插桩后为何必须同时维护 `pc_map` 与 `branch_entry_map` 两张地址映射表，逐位掌握四类 SM90/SM120 控制流指令（`BRA`、`BSSY`、`CALL.REL`/`MOV`/`RET.REL`、`BRX` + `.nv.constant2` 跳转表）的重定位公式与 fail-closed 准入条件，以及 `.text` 128 字节对齐与 ELF 元数据同步收尾。
 >
-> **对应源码**：[aiket/isa/sm90.py](../../aiket/isa/sm90.py)、[aiket/standalone.py](../../aiket/standalone.py)、[aiket/elf.py](../../aiket/elf.py)
+> **对应源码**：[aiket/isa/common.py](../../aiket/isa/common.py)、[aiket/standalone.py](../../aiket/standalone.py)、[aiket/elf.py](../../aiket/elf.py)
 
 ---
 
@@ -41,9 +41,9 @@
 
 ## 15.2 四类控制流重定位的逐位算例
 
-新流排好后，[aiket/standalone.py](../../aiket/standalone.py#L1225-L1265) 逐条扫描原指令，按 4 种控制流分类重定位（全部实现在 [aiket/isa/sm90.py](../../aiket/isa/sm90.py#L91-L224)）：
+新流排好后，[aiket/standalone.py](../../aiket/standalone.py) 逐条扫描原指令，按 4 种控制流分类重定位（全部实现在 [aiket/isa/common.py](../../aiket/isa/common.py)）：
 
-### 类别 1：直接分支 `BRA` / `BRA.U` / `WARPSYNC.COLLECTIVE`（`0x947` / `0x547` / `0x348`）与收敛点 `BSSY`（`0x945`）
+### 类别 1：直接分支 `BRA` / `BRA.U` / `WARPSYNC.COLLECTIVE`（`0x947` / `0x1947` / `0x1547` / `0x348` / `0x948`）与收敛点 `BSSY`（`0x945`）
 
 所有 PC 相对跳转的硬件计算基准都是**下一条指令地址 `new_pc + 16`**，所以通用位移都是（重定位前会严格检查 `old_pc`、`new_pc`、`new_target` 全部 16 字节对齐且位移不越界）：
 
@@ -51,7 +51,7 @@ $$\text{displacement} = \text{new\_target} - \text{new\_pc} - 16$$
 
 区别在于两者的位域编码方式：
 - **`BSSY`（`0x945`）**：直接把有符号 **32-bit 字节位移** 塞进 bits `32..63`（范围 `[-2 GiB, +2 GiB)`）；
-- **`BRA`（`0x947`，冷 `EXIT` 桩改写也使用此编码）、`BRA.U`（`0x547`）、`WARPSYNC.COLLECTIVE`（`0x348`）**：把位移除以 4 得到有符号 **56-bit 字（4-byte）位移 `encoded = displacement // 4`**，再拆成两段拼接写回：
+- **`BRA`（`0x947`，冷 `EXIT` 桩改写也使用此编码）、`BRA.U`（`0x1947` / `0x1547`）、`WARPSYNC.COLLECTIVE`（`0x348` / `0x948`）**：把位移除以 4 得到有符号 **56-bit 字（4-byte）位移 `encoded = displacement // 4`**，再拆成两段拼接写回：
   - 低 8 位 `encoded & 0xFF` 写入 bits `16..23`；
   - 高 48 位 `(encoded >> 8)` 写入 bits `34..81`（横跨 `lo` 与 `hi`！）。
 
@@ -85,7 +85,7 @@ $$\text{displacement} = \text{new\_target} - \text{new\_pc} - 16$$
 `switch-case` 或状态机在 SASS 里会编译成间接跳转 `BRX R_off, base`：硬件运行期算出目标 `target = runtime_base + R_off`，而 `R_off` 往往刚从内核专属的常量段 `.nv.constant2.<kernel>` 里通过 `LDC R_off, c[0x2][Ridx + table_off]` 查表读出！
 
 盲目重定位 `BRX` 极易把内核跳飞，因此 `_plan_brx_jump_tables()`（[standalone.py:591-665](../../aiket/standalone.py#L591-L665)）在动刀前执行了 **6 项静态准入核验**：
-1. **指令形态白名单**：`brx_base()`（[sm90.py:123-138](../../aiket/isa/sm90.py#L123-L138)）只放行 opcode `0x949`、bits `32..33 == 0`、bits `85..86 == 0`、bits `87..90 == 7`（无显式谓词）、且索引源寄存器为偶号且 `< 254` 的常规 `BRX`（`BRXU`/`JMX`/`JMXU`/`CAL` 全部拒绝）；
+1. **指令形态白名单**：`brx_base()`（[common.py](../../aiket/isa/common.py)）只放行 opcode `0x949`、bits `32..33 == 0`、bits `85..86 == 0`、bits `87..90 == 7`（无显式谓词）、且索引源寄存器为偶号且 `< 254` 的常规 `BRX`（`BRXU`/`JMX`/`JMXU`/`CAL` 全部拒绝）；
 2. **存在干净的 `.nv.constant2.<kernel>` 段**：段必须存在且不含任何 ELF 重定位表（`not container.constant2_has_relocations`）；
 3. **存在 `EIATTR_INDIRECT_BRANCH_TARGETS`（`0x34`）声明**：ELF 元数据必须明确列出该 `BRX` 的全部合法目标 PC；
 4. **局部 `LDC c[0x2]` 溯源**：在 `BRX` 前最多 16 条同基本块指令里按 `C2_TABLE_LOAD_RE` 扫描加载 `R_target` 的 `LDC R_target, c[0x2][Ridx + table_offset]`（若中途被其他指令改写或未找到则拒绝；注：这是面向标准 `nvcc` 跳表序列的局部模式检查，未对跨基本块入边或 64-bit 高半符号扩展做全路径数据流证明）；
@@ -112,9 +112,9 @@ $$\text{displacement} = \text{new\_target} - \text{new\_pc} - 16$$
 用 AIKET 的 5 个底层位域重定位函数，演示在 `0x00` 前插 21 条 `INIT`（`0x150` B）、在 `0x40` 前插 5 条 `RECORD`（`0x50` B）后，对 `BRA`、`BSSY`、`CALL.REL.NOINC` + `MOV imm32` + `RET.REL.NODEC` 与 `BRX` 逐一重定位并反向解码往返验证：
 
 ```python
-from aiket.isa import Control
 from aiket.isa.emit import encode_bra
-from aiket.isa.sm90 import (
+from aiket.isa import (
+    Control,
     branch_target,
     brx_base,
     call_rel_target,

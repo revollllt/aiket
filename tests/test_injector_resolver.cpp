@@ -424,7 +424,7 @@ CUresult CUDAAPI cuGraphExecKernelNodeSetParams(CUgraphExec, CUgraphNode node, c
 
 void test_capture_callbacks(const std::string& path) {
     g_splice_config_text = "{}";
-    assert(make_cache_key("image", "kernel") == "image-aa8652173627a246");
+    assert(make_cache_key("image", "kernel") == "image-0be47be8bd2d0768");
     g_patched_images.at("").param_count = 1;
     current_function_name = "kernel";
     CUcontext owner = reinterpret_cast<CUcontext>(51);

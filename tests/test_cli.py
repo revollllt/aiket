@@ -124,6 +124,11 @@ class CliTests(unittest.TestCase):
                     self.assertEqual(report['warnings'], [])
                     self.assertEqual(report['range_audits'][0]['name'], 'body_sfu_0')
                     self.assertEqual(report['sass']['instructions'], {'0': opcode, '16': 'EXIT'})
+                    encoding = report['sass']['encoding']
+                    self.assertEqual(encoding['version'], 1)
+                    word, form = encoding['words']['0']
+                    self.assertEqual(len(word), 32)
+                    self.assertEqual(encoding['forms'][form]['pipeline'], 'SFU')
                     self.assertEqual(report['sass']['lines']['0'], 'sample.cu:17')
                     self.assertEqual([site['auto_resolution']['source_hint'] for site in report['sites']],
                                      ['/src/sample.cu:17'] * 2)

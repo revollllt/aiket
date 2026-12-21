@@ -1,4 +1,4 @@
-"""CPU unit tests for standalone SM90 encoders, binary decoding, and SM-clock calibration."""
+"""CPU unit tests for standalone SM90 and SM120 encoders, binary decoding, and SM-clock calibration."""
 from __future__ import annotations
 
 import hashlib
@@ -14,7 +14,10 @@ from aiket.decode import decode_standalone_buffer
 from aiket.flow import control_flow, register_definitions
 from aiket.operands import decode_register_instruction
 from aiket.elf import Cubin, NvAttribute, Section, encode_attributes
-from aiket.isa.sm90 import Control, branch_target, encode_nop, relocate_branch
+from aiket.isa import (
+    Control, Instruction, branch_target, brx_base, call_rel_target, decode_predicate_instruction, encode_nop,
+    relocate_branch, relocate_brx, relocate_call_rel, relocate_mov_imm32, relocate_ret_rel, ret_rel_base,
+)
 from aiket.isa.emit import (
     SR_CTAID_X,
     SR_CTAID_Y,
@@ -144,13 +147,129 @@ class StandaloneTests(unittest.TestCase):
             slot = Control.from_word(interleaved[store]).read_barrier
             self.assertEqual(Control.from_word(interleaved[wait]).wait_mask, 1 << slot)
 
+    def test_hgmma_clocks_survive_both_accumulators_until_the_commit(self) -> None:
+        ctrl = Control(stall=2)
+        body = [
+            ('WARPGROUP.ARRIVE', ctrl.apply(0)),
+            ('HGMMA.64x64x16.F32.BF16 R0, gdesc[UR4], RZ, !UPT', ctrl.apply(1)),
+            ('NOP', encode_nop(ctrl)),
+            ('HGMMA.64x64x16.F32.BF16 R32, gdesc[UR4], RZ, !UPT, gsb0', ctrl.apply(2)),
+            ('WARPGROUP.DEPBAR.LE gsb0, 0x0', ctrl.apply(3)),
+            ('EXIT', encode_exit(7, False, ctrl)),
+        ]
+        sites = [StandaloneSite(16, 'first'), StandaloneSite(64, 'commit')]
+        for schedule in ('deferred', 'interleaved'):
+            words, report = self.splice_kernel(90, body, sites, register_count=68, probe_schedule=schedule)
+            pair, = report['probe_schedule']['pairs']
+            first, second = [pc // 16 for pc in pair['clock_pcs']]
+            self.assertEqual(words[first + 1:second - 1], [word for _, word in body[1:4]])
+            self.assertEqual([site['scratch_gpr'] for site in report['sites']], [64, 65])
+            self.assertEqual(len({site['guard_predicate'] for site in report['sites']}), 2)
+            self.assertTrue(16 * second < min(pair['store_pcs']) < max(pair['store_pcs']))
+            self.assertEqual(words[second + 11], body[4][1])
+        _, rejected = self.splice_kernel(90, body, sites, register_count=67, probe_schedule='deferred')
+        self.assertIn('scratch', rejected['probe_schedule']['fallback'][1])
+
+    def test_two_pre_hgmma_clocks_write_after_the_last_instruction_without_a_new_site(self) -> None:
+        ctrl = Control(stall=2)
+        body = [
+            ('HGMMA.64x64x16.F32.BF16 R0, gdesc[UR4], RZ, !UPT', ctrl.apply(1)),
+            ('HGMMA.64x64x16.F32.BF16 R32, gdesc[UR4], RZ, !UPT, gsb0', ctrl.apply(2)),
+            ('WARPGROUP.DEPBAR.LE gsb0, 0x0', Control(stall=2, wait_mask=1).apply(3)),
+            ('EXIT', encode_exit(7, False, ctrl)),
+        ]
+        sites = [StandaloneSite(0, 'first'), StandaloneSite(16, 'last'), StandaloneSite(48, 'return')]
+        for schedule in ('deferred', 'interleaved'):
+            words, report = self.splice_kernel(90, body, sites, register_count=68, probe_schedule=schedule)
+            pair, = report['probe_schedule']['pairs']
+            self.assertEqual(pair['site_ids'], [1, 2])
+            self.assertEqual([s['original_pc'] for s in report['sites']], [0, 16, 48])
+            first, last = (pc // 16 for pc in pair['clock_pcs'])
+            self.assertEqual(last, first + 3)
+            self.assertEqual([words[first + 1], words[last + 1], words[last + 12]], [w for _, w in body[:3]])
+            for pc, site in zip(pair['store_pcs'], report['sites'][:2], strict=True):
+                self.assertTrue(last + 1 < pc // 16 < last + 12)
+                self.assertGreaterEqual(site['scratch_gpr'], 64)
+                self.assertEqual(site['scoreboard_slot'], 1)
+                self.assertEqual(words[pc // 16], encode_stg_ur(
+                    site['scratch_gpr'], report['ur_cursor_pair'][0], 0, site['guard_predicate'], 32,
+                    Control(stall=4, yield_flag=False, read_barrier=1)))
+
+    def test_hgmma_writeback_skips_an_interior_observation(self) -> None:
+        ctrl = Control(stall=2)
+        mma = 'HGMMA.64x64x16.F32.BF16 R0, gdesc[UR4], R0'
+        sites = [StandaloneSite(0, 'first'), StandaloneSite(16, 'second'), StandaloneSite(32, 'commit')]
+        for suffix in ('', ', gsb0'):
+            body = [(mma + suffix, ctrl.apply(1)), (mma + ', gsb0', ctrl.apply(2)),
+                    ('WARPGROUP.DEPBAR.LE gsb0, 0x0', ctrl.apply(3)), ('EXIT', encode_exit(7, False, ctrl))]
+            words, report = self.splice_kernel(90, body, sites, register_count=48, probe_schedule='deferred')
+            pair, = report['probe_schedule']['pairs']
+            self.assertEqual(pair['site_ids'], [2, 3])
+            self.assertEqual(words[pair['clock_pcs'][0] // 16 + 1], body[1][1])
+            self.assertIn(1, report['probe_schedule']['fallback'])
+
+    def test_hgmma_pair_respects_partial_wait_and_live_predicate(self) -> None:
+        ctrl = Control(stall=2)
+        body = [
+            ('WARPGROUP.ARRIVE', ctrl.apply(0)),
+            ('HGMMA.64x64x16.F32.BF16 R0, gdesc[UR4], RZ, !UPT, gsb0', ctrl.apply(1)),
+            ('WARPGROUP.DEPBAR.LE gsb0, 0x1', ctrl.apply(2)),
+            ('HGMMA.64x64x16.F32.BF16 R32, gdesc[UR4], RZ, !UPT, gsb0', ctrl.apply(3)),
+            ('WARPGROUP.DEPBAR.LE gsb0, 0x0', ctrl.apply(4)),
+            ('@P0 MOV R66, RZ', ctrl.apply(5)),
+            ('EXIT', encode_exit(7, False, ctrl)),
+        ]
+        sites = [StandaloneSite(48, 'last'), StandaloneSite(64, 'drain')]
+        _, report = self.splice_kernel(90, body, sites, register_count=72, probe_schedule='deferred')
+        self.assertEqual(report['probe_schedule']['pairs'][0]['site_ids'], [1, 2])
+        self.assertEqual([s['scratch_gpr'] for s in report['sites']], [64, 65])
+        self.assertEqual([s['guard_predicate'] for s in report['sites']], [1, 2])
+
+    def test_hgmma_commit_with_padding_is_not_a_writeback_gap(self) -> None:
+        ctrl = Control(stall=2)
+        mma = 'HGMMA.64x64x16.F32.BF16 R0, gdesc[UR4], R0, gsb0'
+        body = [(mma, ctrl.apply(1)), ('NOP', encode_nop(ctrl)), ('FADD R32, R32, R33', ctrl.apply(2)),
+                (mma, ctrl.apply(3)), ('WARPGROUP.DEPBAR.LE gsb0, 0x0', ctrl.apply(4)),
+                ('EXIT', encode_exit(7, False, ctrl))]
+        first = StandaloneSite(0, 'first')
+        _, skipped = self.splice_kernel(90, body, [first, StandaloneSite(16, 'commit1')],
+                                        register_count=48, probe_schedule='deferred')
+        self.assertIn('another MMA', skipped['probe_schedule']['fallback'][1])
+        words, report = self.splice_kernel(90, body, [first, StandaloneSite(64, 'commit2')],
+                                           register_count=48, probe_schedule='deferred')
+        pair, = report['probe_schedule']['pairs']
+        start, end = [pc // 16 for pc in pair['clock_pcs']]
+        self.assertEqual(words[start + 1:end - 1], [op for _, op in body[:4]])
+        self.assertTrue(all(s['scratch_gpr'] >= 34 for s in report['sites']))
+
+    def test_unsupported_hgmma_spans_keep_immediate_records(self) -> None:
+        ctrl = Control(stall=2)
+        mma = 'HGMMA.64x64x16.F32.BF16 R0, gdesc[UR4], R0, gsb0'
+        wait = 'WARPGROUP.DEPBAR.LE gsb0, 0x0'
+        for sequence in [
+            ['@P0 ' + mma], [mma.replace('gdesc', 'R32, gdesc')], [mma.removesuffix(', gsb0')],
+            [mma.replace('.BF16', '')], [mma, 'WARPGROUP.DEPBAR.LE gsb0, 0x1', mma],
+            [mma.removesuffix(', gsb0'), 'LDS R40, [R42]', mma],
+        ]:
+            body = [(op, ctrl.apply(i)) for i, op in enumerate([*sequence, wait])]
+            body.append(('EXIT', encode_exit(7, False, ctrl)))
+            sites = [StandaloneSite(0, 'begin'), StandaloneSite(len(sequence) * 16, 'end')]
+            ordinary, _ = self.splice_kernel(90, body, sites, register_count=64)
+            deferred, report = self.splice_kernel(90, body, sites, register_count=64, probe_schedule='deferred')
+            self.assertEqual(report['probe_schedule']['pairs'], [], sequence)
+            self.assertEqual(deferred, ordinary)
+
     def test_deferred_fallback_keeps_the_immediate_binary(self) -> None:
         ctrl = Control(stall=1)
         add = ('FADD R0, R1, R2', ctrl.apply(0))
+        mma = ('HGMMA.64x64x16.F32.BF16 R0, gdesc[UR4], R0, gsb0', ctrl.apply(1))
         end = ('EXIT', encode_exit(7, False, ctrl))
         sites = [StandaloneSite(16, 'a'), StandaloneSite(32, 'b')]
         for body, options in [
             ([('@P0 BRA 0x20', encode_bra(0, False, 0, 32, ctrl)), add, end], {}),
+            # A branch to the unmarked writeback PC would store two unsampled clocks.
+            ([('@P0 BRA 0x30', encode_bra(0, False, 0, 48, ctrl)), mma, mma,
+              ('WARPGROUP.DEPBAR.LE gsb0, 0x0', ctrl.apply(2)), end], {'register_count': 48}),
             ([add, ('@P0 FADD R0, R1, R2', ctrl.apply(0)), end], {}),
             ([add, ('BAR.SYNC.DEFER_BLOCKING 0x0', ctrl.apply(0)), end], {}),
             ([add, add, end], {'overflow_mode': 'ring'}),
@@ -747,7 +866,6 @@ class StandaloneTests(unittest.TestCase):
 
     def test_break_decode_and_brx_relocation_round_trip(self) -> None:
         """Verify SM90 BREAK fallthrough decode and plain BRX base relocation."""
-        from aiket.isa.sm90 import brx_base, decode_predicate_instruction, relocate_brx
 
         brk = decode_predicate_instruction(0x14A80, 0, '@P0 BREAK B4 ;')
         self.assertEqual((brk.opcode, brk.flow, brk.predicate, brk.barrier), ('BREAK', 'fallthrough', 'P0', 4))
@@ -767,7 +885,6 @@ class StandaloneTests(unittest.TestCase):
     def test_brx_jump_table_plan_and_constant2_rewrite(self) -> None:
         """Verify strict c[0x2] jump-table qualification and int32 rewrite."""
         from aiket.elf import Cubin, NvAttribute, Section, encode_attributes
-        from aiket.isa.sm90 import Instruction
         from aiket.standalone import _plan_brx_jump_tables
 
         k02_brx = (0x000FEA000383FFFF << 64) | 0xFFFFFFF404D47949
@@ -802,15 +919,6 @@ class StandaloneTests(unittest.TestCase):
     def test_call_rel_ret_rel_and_return_pc_mov_relocation(self) -> None:
         """Verify K08-observed SM90 CALL.REL.NOINC / RET.REL.NODEC / MOV imm32 relocation."""
         from aiket.flow import control_flow
-        from aiket.isa.sm90 import (
-            Instruction,
-            call_rel_target,
-            decode_predicate_instruction,
-            relocate_call_rel,
-            relocate_mov_imm32,
-            relocate_ret_rel,
-            ret_rel_base,
-        )
         from aiket.standalone import _plan_call_rel_returns
 
         k08_mov = (0x000FCE0000000F00 << 64) | 0x00003910000E7802
@@ -864,7 +972,6 @@ class StandaloneTests(unittest.TestCase):
 
     def test_observation_safe_window_respects_cuts_targets_and_payload_writes(self) -> None:
         """M3 window shift stays within same BB and never crosses barriers, TMA/WGMMA, or payload writes."""
-        from aiket.isa.sm90 import Instruction
         from aiket.standalone import _observation_safe_window_pcs
 
         by_pc = {
@@ -900,7 +1007,6 @@ class StandaloneTests(unittest.TestCase):
     def test_window_shift_ignores_sequential_fallthrough_edges(self) -> None:
         """Non-branch fallthrough edges must not populate branch_targets and block ±window_shift."""
         from aiket.flow import control_flow
-        from aiket.isa.sm90 import Instruction
         from aiket.standalone import _non_fallthrough_targets, _observation_safe_window_pcs
 
         rows = [
@@ -915,9 +1021,32 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(branch_targets, set())
         self.assertEqual(_observation_safe_window_pcs(0x10, by_pc, branch_targets, set(), None, 3), [0x10, 0x20, 0x00, 0x30])
 
+    def test_original_sass_keeps_distinct_words_with_identical_text(self) -> None:
+        plain = 0x000fc800000000000000000000007918
+        exempt = 0x140fc800000000000000000000007918
+        body = [('BAR.SYNC.DEFER_BLOCKING 0x2, 0x100', 0x000fe200000100000084000000007b1d),
+                ('NOP', exempt), ('NOP', plain), ('EXIT', encode_exit(7, False, Control()))]
+        _, report = self.splice_kernel(90, body, [StandaloneSite(16, 'first'), StandaloneSite(32, 'second')])
+        table = report['sass']
+        self.assertEqual(table['instructions'][16], table['instructions'][32])
+        encoding = table['encoding']
+        self.assertEqual(encoding['version'], 1)
+        self.assertEqual(encoding['pending'], {16: [0], 32: [0]})
+        for pc, word, mark in [(16, exempt, 'EXEMPT'), (32, plain, None)]:
+            raw, index = encoding['words'][pc]
+            self.assertEqual(raw, f'{word:032x}')
+            self.assertEqual(encoding['forms'][index]['scheduling_mark'], mark)
+
+    def test_conditional_exit_preserves_high_bits_when_redirected(self) -> None:
+        control = Control(stall=4, reuse=1)
+        conditional = encode_exit(0, False, control) | (5 << 125)
+        body = [('@P0 EXIT', conditional), ('EXIT', encode_exit(7, False, Control()))]
+        words, _ = self.splice_kernel(90, body, [StandaloneSite(0, 'before')])
+        branch, = [word for word in words if word & 0xfff == 0x947]
+        self.assertEqual(branch >> 105, conditional >> 105)
+
     def test_control_apply_rejects_out_of_range_opex_fields(self) -> None:
         """Control.apply must reject out-of-range OPEX bitfields instead of spilling into neighbors."""
-        from aiket.isa import Control
 
         for bad in (
             Control(stall=16, yield_flag=True),
@@ -1388,7 +1517,6 @@ class StandaloneTests(unittest.TestCase):
 
     def test_sm120_encoders_and_init_offsets(self) -> None:
         """Verify SM120 Blackwell ISA deltas: LDCU, ELECT, URZ=0xFF, UR>62, and c[0x0] dim offsets."""
-        from aiket.isa.sm90 import decode_predicate_instruction
         from aiket.isa.emit import (
             encode_elect,
             encode_mov_r_ur,

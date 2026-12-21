@@ -4,7 +4,7 @@
 >
 > **Chapter Goal**: Understand how linearly laid-out SASS instructions are linked into a conservatively complete control-flow graph (CFG); master the edge-construction rules for conditional/unconditional `BRA`, `BRA.U` (uniform-predicate branches), `.DIV` divergent branches, `EXIT`, `BRX` indirect jump tables, and intra-section `CALL.REL.NOINC`/`RET.REL.NODEC` calls; and grasp why the GPU-specific explicit convergence stack (`BSSY`/`BSYNC`/`BREAK`) must be tracked with a **forward reaching-bindings dataflow analysis** (and how a naive whole-function textual merge creates phantom infinite loops).
 >
-> **Source**: [aiket/flow.py](../../aiket/flow.py), [aiket/isa/sm90.py](../../aiket/isa/sm90.py)
+> **Source**: [aiket/flow.py](../../aiket/flow.py), [aiket/isa/common.py](../../aiket/isa/common.py)
 
 ---
 
@@ -30,11 +30,11 @@ Let `next_pc = instruction.pc + 16` and `fallthrough = {next_pc}` (when `next_pc
 | Instruction Class | `flow` Field | Successor Set `targets` | Key Details & Subtle Pitfalls |
 | :--- | :--- | :--- | :--- |
 | **Ordinary / `BREAK` / `BSSY`** | `fallthrough` / `reconverge` | `fallthrough` | `BSSY` only registers a reconvergence target and falls through to the next instruction |
-| **Direct branch `BRA` / `BRA.U`** | `branch` | `{target}` (unioned with `fallthrough` if predicated or `.DIV`) | `BRA.U UP0, target` (opcode `0x547`) has no `@P0` prefix; `decode_predicate_instruction()` promotes its explicit operand `UP0` into `predicate` so `fallthrough` is preserved. **`BRA.DIV`** can still diverge and fall through on a subset of lanes even with no explicit predicate, so `fallthrough` must be kept |
+| **Direct branch `BRA` / `BRA.U`** | `branch` | `{target}` (unioned with `fallthrough` if predicated or `.DIV`) | `BRA.U UP0, target` (opcode `0x1547`) has no `@P0` prefix; `decode_predicate_instruction()` promotes its explicit operand `UP0` into `predicate` so `fallthrough` is preserved. **`BRA.DIV`** can still diverge and fall through on a subset of lanes even with no explicit predicate, so `fallthrough` must be kept |
 | **Indirect jump table `BRX`** | `branch` | `set(indirect_targets)` (unioned with `fallthrough` if predicated or `.DIV`) | Target list comes from ELF `.nv.info` `EIATTR 0x34`; missing `indirect_targets` raises immediately (fail-closed) |
 | **Internal call `CALL.REL.NOINC`** | `call_rel` | `{target}` (unioned with `fallthrough` if predicated) | Also records `call_sites_by_callee[target].add(next_pc)` for wiring subroutine return edges |
 | **Internal return `RET.REL.NODEC`** | `ret_rel` | Initially `fallthrough` (if predicated) or `∅`; caller return addresses are added by BFS | After verifying `ret_rel_base == 0`, connects every `call_pc + 16` whose callee reaches this `RET` via prior static edges (see Section 9.3 boundaries) |
-| **Collective sync `WARPSYNC.COLLECTIVE`** | `warpsync` | `fallthrough \| {target}` | Opcode `0x348` carries a direct target while retaining the sequential fallthrough edge |
+| **Collective sync `WARPSYNC.COLLECTIVE`** | `warpsync` | `fallthrough \| {target}` | Opcodes `0x348` and `0x948` carry a direct target while retaining the sequential fallthrough edge |
 | **Exit `EXIT`** | `exit` | `∅` if unpredicated; **`fallthrough` if predicated `@P0 EXIT`** | On a conditional exit, lanes whose predicate is false continue executing the next instruction |
 | **Reconvergence `BSYNC B<n>`** | `reconverge` | Initially `fallthrough`; all legal reconvergence targets are added by the **reaching-`BSSY` bindings dataflow** | Detailed in Section 9.4 below |
 

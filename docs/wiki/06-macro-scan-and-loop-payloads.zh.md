@@ -152,7 +152,7 @@ addend = -step if site_pc > inc_pc else 0
 
 在 `_apply_payload_binding()`（[aiket/lines.py](../../aiket/lines.py#L562-L614)）与 `resolve_line_sites_from_listing()`（[L697-L789](../../aiket/lines.py#L697-L789)）中，优先级从高到低为：
 
-1. **CLI 显式覆写 `--payload NAME=UR4-1` / `NAME=R12+0`**：按站点 `name` 覆写（同一个 `name` 传多次时最后一项生效），同时作用于范围的 `start`/`end` 两个端点以及非 `sync` 单点；并通过 `validate_register(arch)` 校验寄存器可编码范围（SM90 `UR0..UR62`，SM120 `UR0..UR254`，GPR `R0..R254`）；
+1. **CLI 显式覆写 `--payload NAME=UR4-1` / `NAME=R12+0`**：按站点 `name` 覆写（同一个 `name` 传多次时最后一项生效），同时作用于范围的 `start`/`end` 两个端点以及非 `sync` 单点；并通过 `validate_register(arch)` 校验寄存器可编码范围（SM90 `UR0..UR62`，SM120 `UR0..UR79`，GPR `R0..R254`）；
 2. **纯整型字面量（如 `AIKET_POINT("done", 99)`）**：设置 `payload_register=None, payload_ur=None, payload_addend=99`，不读任何寄存器，离线解码按 `0 + 99` 还原（注：设备端是否能省掉写载荷字的 store，还取决于整份计划是否同时满足 `stop` 模式、无 `sync` 与全站点无寄存器载荷，见第 14 章）；
 3. **自动循环变量推断**：仅在源码宏带了 payload 表达式时执行（因此下面示例里只有写了 `kv` 的两个 `start` 绑定了 `UR4`，未传参数的 `end` 保持默认零载荷）；推断失败时保留默认零载荷并发出 `WARNING`。
 

@@ -5,8 +5,7 @@ import unittest
 from aiket.elf import Cubin, Section
 from aiket.flow import control_flow, register_liveness
 from aiket.hazards import pending_register_holds, pending_tensor_holds, tensor_fence_uses
-from aiket.isa import UnsupportedStaticDecodeError
-from aiket.isa.sm90 import Control, Instruction, branch_target, encode_nop, relocate_branch
+from aiket.isa import Control, Instruction, UnsupportedStaticDecodeError, branch_target, encode_nop, relocate_branch
 from aiket.operands import decode_register_instruction, parse_life_listing
 from aiket.roles import register_budgets
 

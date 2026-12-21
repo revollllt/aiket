@@ -145,7 +145,15 @@ L2       ──► L1 binary and ISA core
 - **Layer 1 (`isa/`, `elf.py`, `flow.py`, `operands.py`, `hazards.py`, `roles.py`)**:
   Deterministic SM90/SM120 SASS decoding, CFG/liveness, `USETMAXREG` role
   register budgets, scoreboard & async WGMMA hazards, 128-bit encoding, and ELF
-  relocation. Fail-closed on unsupported forms.
+  relocation. [Instruction](../aiket/isa/common.py) carries the original
+  word and register effects. Its control fields and execution class feed
+  [the CFG analysis](../aiket/flow.py) of possible deferred CTA barriers
+  and priority on entry. These annotations cannot release register holds
+  or qualify an otherwise unsafe insertion. The [opcode catalog](../aiket/isa/opcodes.py)
+  combines shared families with the forms in [sm90.py](../aiket/isa/sm90.py)
+  and [sm120.py](../aiket/isa/sm120.py). For example, range discovery counts
+  both warp and warpgroup MMA, while only the latter uses the SM90 group
+  scoreboard. See the [ISA layout](isa_notes/README.md#where-instruction-forms-live).
 - **Layer 2 (`sites.py`, `lineinfo.py`, `markers.py`, `lines.py`, `auto_sites.py`, `async_sites.py`, `match.py`)**
   Resolves automatic, marker, line and sentinel inputs into site plans.
   Includes static SASS range audits and placement previews.
@@ -176,8 +184,14 @@ L2       ──► L1 binary and ISA core
   placement and launch statistics up front. Each CTA block stores its events
   once. Intervals and confirmed dependencies reference the same zero-based
   warp event positions. Static register links use the original SASS table
-  produced at splice time. The report keeps external paired timing results
-  separate from trace fidelity.
+  produced at splice time. Its optional `sass.encoding` v1 stores each
+  original PC as a key in `words`, with a pair of 32-digit hex word and
+  index into `forms`. Each form lists inclusive field ends from low to
+  high, execution class, deferred barrier behavior and reuse or scheduling
+  mark. `pending` lists possible barrier origins. `priority` records
+  non-default and unknown entry priorities. Readers can use the text and
+  register links independently. The report keeps external paired timing
+  results separate from trace fidelity.
 
 ---
 

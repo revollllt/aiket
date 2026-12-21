@@ -5,9 +5,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 from aiket.elf import Cubin
+from aiket.flow import control_flow, issue_constraints
 from aiket.hazards import pending_register_holds
-from aiket.operands import parse_life_listing
-from aiket.isa.arch import SUPPORTED_ARCHS, arch_spec
+from aiket.isa import (Control, SUPPORTED_ARCHS, arch_spec, branch_target, brx_base, call_rel_target,
+                       decode_predicate_instruction, relocate_branch, relocate_mov_imm32, ret_rel_base)
+from aiket.isa.emit import encode_bra
 from aiket.isa.opcodes import (
     ASYNC_TENSOR_FAMILIES,
     FALLTHROUGH_FAMILIES,
@@ -21,12 +23,127 @@ from aiket.isa.opcodes import (
     UNBARRIERED_MEM_FAMILIES,
     UNSUPPORTED_CONTROL_OPCODES,
 )
-from aiket.isa.sm90 import (Control, branch_target, brx_base, call_rel_target, decode_predicate_instruction,
-                            relocate_branch, relocate_mov_imm32, ret_rel_base)
 from aiket.lines import parse_payload_override, parse_point_spec, resolve_line_sites
+from aiket.operands import decode_register_instruction, parse_life_listing
 
 
 class ArchitectureTests(unittest.TestCase):
+    def test_control_fields_do_not_consume_reserved_or_operand_bits(self) -> None:
+        word = 0x000362000c1e19000000002602057981  # LDG.E R5, desc[UR38][R2.64]
+        control = Control.from_word(word)
+        self.assertEqual(control, Control(stall=1, yield_flag=False, write_barrier=5, read_barrier=1))
+        for high in range(8):
+            raw = word | (high << 125)
+            self.assertEqual(Control.from_word(raw), control)
+            self.assertEqual(control.apply(raw), raw)
+            self.assertEqual(Control(stall=4, reuse=5).apply(raw) >> 125, high)
+        with self.assertRaisesRegex(ValueError, '3-bit'):
+            Control(reuse=8).apply(word)
+
+    def test_reuse_and_priority_share_a_field_but_not_an_effect(self) -> None:
+        # H100 FA3. Raw bit 109 is one on each of these arithmetic instructions.
+        for raw, text, mask in [
+            (0x040fe200078e020cfffffffe030c7824, 'IMAD R12, R3.reuse, -0x2, R12', 1),
+            (0x080fe20000010813000000094a4a7223, 'FFMA.FTZ R74, R74, R9.reuse, -R19', 2),
+            (0x100fe200078e0097000000ffff967224, 'IMAD.MOV.U32 R150, RZ, RZ, R151.reuse', 4),
+        ]:
+            row = decode_register_instruction(0, raw, text)
+            self.assertFalse(row.control.yield_flag)
+            self.assertEqual(row.reuse_mask, mask)
+            self.assertIsNone(row.scheduling_mark)
+        start = decode_register_instruction(0, 0x040fc200078e020cfffffffe030c7824, 'IMAD R12, R3, -0x2, R12')
+        self.assertTrue(start.control.yield_flag)
+        self.assertEqual(start.scheduling_mark, 'START')
+        self.assertIsNone(start.reuse_mask)
+        self.assertEqual(start.operands, ['R12', 'R3', '-0x2', 'R12'])
+
+    def test_m126b_nop_changes_which_instruction_can_expose_the_barrier(self) -> None:
+        # Same disassembly and 4-cycle spacing. Only [124:122] changes.
+        barrier = decode_register_instruction(0, 0, 'BAR.SYNC.DEFER_BLOCKING 0x2, 0x100')
+        clock = decode_register_instruction(32, 0x000fc800000050000000000000077805, 'CS2R.32 R7, SR_CLOCKLO')
+        for word, mark, effect, at_clock in [
+            (0x000fc800000000000000000000007918, None, 'block', []),
+            (0x140fc800000000000000000000007918, 'EXEMPT', 'exempt', [0]),
+        ]:
+            nop = decode_register_instruction(16, word, 'NOP')
+            rows = [barrier, nop, clock]
+            pending, priorities = issue_constraints(rows, control_flow(rows), 90)
+            self.assertEqual((nop.scheduling_mark, nop.deferred_barrier(90)), (mark, effect))
+            self.assertEqual(pending[16], [0])
+            self.assertEqual(pending.get(32, []), at_clock)
+            self.assertEqual(priorities[32], 'normal')
+        self.assertEqual(clock.deferred_barrier(90), 'unknown')
+
+    def test_shared_and_register_a_mma_have_distinct_operand_fields(self) -> None:
+        shared = decode_register_instruction(0, 0x000fe8000c7018ff01e00000301879f0,
+            'HGMMA.64x128x16.F32.BF16 R24, gdesc[UR48], RZ, !UPT')
+        register = decode_register_instruction(16, 0x000fe2000870185841e00010b4587df0,
+            'HGMMA.64x128x16.F32.BF16 R88, R180, gdesc[UR16].tnspB, R88')
+        self.assertEqual(shared.reads, {'UR48', 'UR49', 'UR50', 'UR51'})
+        self.assertEqual(shared.writes, {f'R{i}' for i in range(24, 88)})
+        self.assertEqual(register.writes, {f'R{i}' for i in range(88, 152)})
+        self.assertEqual(register.reads, register.writes | {
+            'R180', 'R181', 'R182', 'R183', 'UR16', 'UR17', 'UR18', 'UR19',
+        })
+        for row, expected in [
+            (shared, {'D base GPR': 24, 'Descriptor UR': 48, 'C base GPR': 255}),
+            (register, {'D base GPR': 88, 'A base GPR': 180, 'B descriptor UR': 16, 'C base GPR': 88}),
+        ]:
+            fields = {}
+            lo = 0
+            for hi, label in row.fields:
+                fields[label] = (row.word >> lo) & ((1 << (hi + 1 - lo)) - 1)
+                lo = hi + 1
+            self.assertEqual(lo, 128)
+            self.assertEqual({key: fields[key] for key in expected}, expected)
+            self.assertEqual((fields['Tile N / 8 − 1'] + 1) * 8, 128)
+            self.assertEqual(fields['Group scoreboard'], 7)
+
+    def test_exempt_does_not_cancel_scoreboards_or_memory_fences(self) -> None:
+        word = Control(stall=4, wait_mask=2, read_barrier=0, reuse=5).apply(0x7986)
+        store = decode_register_instruction(0, word, 'STG.E [RZ.U32+UR8], R2')
+        fence = decode_register_instruction(16, Control(reuse=5).apply(0), 'MEMBAR.ALL.CTA')
+        self.assertEqual(store.deferred_barrier(90), 'exempt')
+        self.assertEqual(store.control.wait_mask, 2)
+        self.assertIn((0, 'R2'), pending_register_holds([store, fence])[16].reads)
+        self.assertEqual(fence.deferred_barrier(90), 'block')
+        reserved = decode_register_instruction(0, Control(reuse=3).apply(0x7918), 'NOP')
+        self.assertEqual((reserved.scheduling_mark, reserved.deferred_barrier(90)), ('unknown', 'unknown'))
+
+    def test_constant_load_offset_moves_one_bit_on_sm120(self) -> None:
+        for word, text, hi, expected in [
+            (0x000fe40000000a000000660000047ab9, 'ULDC.64 UR4, c[0x0][0x198]', 53, 0x198),
+            (0x000f2a0008000a0000006b00ff0a77ac, 'LDCU.64 UR10, c[0x0][0x358]', 52, 0x358),
+        ]:
+            row = decode_register_instruction(0, word, text)
+            self.assertIn((hi, 'Word offset'), row.fields)
+            self.assertEqual(((word >> (hi - 13)) & 0x3fff) * 4, expected)
+
+    def test_priority_context_and_predicated_marks(self) -> None:
+        # END undoes START. END after TILE lowers priority. TILE restores it.
+        marks = [1, 0, 4, 2, 4, 0, 2, 0, 1, 0]
+        rows = [decode_register_instruction(16 * i, Control(reuse=m).apply(0x7918), '@P0 NOP' if i == 8 else 'NOP')
+                for i, m in enumerate(marks)]
+        _, priorities = issue_constraints(rows, control_flow(rows), 90)
+        self.assertEqual([priorities[row.pc] for row in rows],
+                         ['normal', 'high', 'high', 'normal', 'normal', 'low', 'low', 'normal', 'normal', 'unknown'])
+
+    def test_path_join_keeps_a_possible_barrier_and_ambiguous_priority(self) -> None:
+        rows = [
+            decode_register_instruction(0, 0, 'BAR.SYNC.DEFER_BLOCKING 0x1, 0x100'),
+            decode_register_instruction(16, encode_bra(0, False, 16, 48, Control()), '@P0 BRA 0x30'),
+            decode_register_instruction(32, Control(reuse=1).apply(0x7918), 'NOP'),
+            decode_register_instruction(48, 0, 'WARPGROUP.ARRIVE'),
+            decode_register_instruction(64, 0, 'HGMMA.64x128x16.F32.BF16 R0, gdesc[UR4], R0, gsb0'),
+            decode_register_instruction(80, 0, 'WARPGROUP.DEPBAR.LE gsb0, 0x0'),
+        ]
+        pending, priority = issue_constraints(rows, control_flow(rows), 90)
+        self.assertEqual(pending[64], [0])
+        self.assertNotIn(80, pending)
+        self.assertEqual(priority[48], 'unknown')
+        self.assertEqual(rows[4].pipeline, 'Tensor WGMMA')
+        self.assertTrue(rows[4].asynchronous)
+
     def test_supported_architecture_facts(self) -> None:
         self.assertEqual(SUPPORTED_ARCHS, {90, 120})
         sm90, sm120 = arch_spec(90), arch_spec(120)

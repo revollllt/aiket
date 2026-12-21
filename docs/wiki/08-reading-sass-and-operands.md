@@ -4,7 +4,7 @@
 >
 > **Chapter Goal**: Read SM90 / SM120 NVIDIA SASS assembly syntax and all four register files (`R` / `UR` / `P` / `UP`) from scratch, understand why AIKET splits instruction decoding into a "predicate/control-flow projection" layer and a "full register-effect" layer, master the true expansion widths of wide registers and tensor/TMA operands, and understand the trade-offs between the static decoder `parse_listing()` and the native `--print-life-ranges` table path `parse_life_listing()`.
 >
-> **Source**: [aiket/isa/sm90.py](../../aiket/isa/sm90.py), [aiket/operands.py](../../aiket/operands.py)
+> **Source**: [aiket/isa/common.py](../../aiket/isa/common.py), [aiket/operands.py](../../aiket/operands.py)
 
 ---
 
@@ -12,7 +12,7 @@
 
 If you have written inline CUDA assembly, you have seen PTX (Parallel Thread Execution). PTX is an intermediate representation with "infinite virtual registers (`%r1`, `%r2`, ...)"—like a recipe that says "grab a pan to fry, then a bowl to serve" without specifying whether to pick up pan #3 or pan #8 on the stove.
 
-What GPU hardware actually issues and executes is **SASS (Shader Assembly)**. On SM90 (Hopper) and SM120 (Blackwell), every SASS instruction occupies **strictly 128 bits (16 bytes)**: the low 105 bits encode the opcode, physical source/destination registers, predicates, and immediates, while the upper 21 bits (`bits 105..125`) carry the OPEX scheduling control word (dissected bit by bit in Chapter 11).
+What GPU hardware actually issues and executes is **SASS (Shader Assembly)**. On SM90 (Hopper) and SM120 (Blackwell), every SASS instruction occupies **strictly 128 bits (16 bytes)**: the low 105 bits encode the opcode, physical source/destination registers, predicates, and immediates, while 20 bits (`bits 105..124`) carry the OPEX scheduling control word (dissected bit by bit in Chapter 11).
 
 To splice probes with **`+0 GPR`**, static analysis must run *after* `ptxas` register allocation at the **SASS layer** and answer one question with zero ambiguity: **which exact physical registers does each instruction read, and which does it write?** Miss a single implicit high-half register (for example, seeing only `R8` when `LDG.E.64` actually writes both `R8` and `R9`), and the moment a probe borrows `R9`, the kernel silently produces wrong results.
 
@@ -39,7 +39,7 @@ SM90 / SM120 provide four independent register files plus four hardwired zero/tr
 | Register File | Scope | Index Range | Hardwired Zero / True Symbol | Primary Role |
 | :--- | :--- | :--- | :--- | :--- |
 | **GPR (`R`)** | Per-thread private (32-bit) | `R0..R254` | `RZ` (always 0; writes discarded) | Per-thread arithmetic, addresses, accumulators, load/store data |
-| **UR / UGPR (`UR`)** | Warp-uniform across 32 threads (32-bit) | SM90: `UR0..UR62`<br>SM120: `UR0..UR254` | `URZ` (SM90 encoding `63`; SM120 encoding `255`) | Block indices, loop counters, constant pointers, TMA/cache descriptors |
+| **UR / UGPR (`UR`)** | Warp-uniform across 32 threads (32-bit) | SM90: `UR0..UR62`<br>SM120: `UR0..UR79` | `URZ` (SM90 encoding `63`; SM120 encoding `255`) | Block indices, loop counters, constant pointers, TMA/cache descriptors |
 | **Predicate (`P`)** | Per-thread private (1-bit) | `P0..P6` | `PT` (always True) | Conditional execution guards `@P0`, conditional branches, compare results |
 | **Uniform Predicate (`UP`)** | Warp-uniform (1-bit) | `UP0..UP6` | `UPT` (always True) | Uniform branches `BRA.U UP0`, `USETMAXREG.TRY_ALLOC` status |
 
@@ -49,12 +49,12 @@ SM90 / SM120 provide four independent register files plus four hardwired zero/tr
 
 ## 8.3 Two-Layer Decode Architecture: Why Split `PredicateInstruction` and `Instruction`?
 
-Open [aiket/isa/sm90.py](../../aiket/isa/sm90.py#L57-L87) and [aiket/operands.py](../../aiket/operands.py#L13-L173) and you will see two dataclasses with identical field shapes but **strictly separated semantic contracts**:
+Both projections live in [common.py](../../aiket/isa/common.py). [operands.py](../../aiket/operands.py) adds full register effects to the predicate and control-flow projection, using [sm90.py](../../aiket/isa/sm90.py) for WGMMA tuple widths.
 
 ```text
   Raw disassembly text + 16 B machine word
               │
-              ▼  decode_predicate_instruction()  (aiket/isa/sm90.py)
+              ▼  decode_predicate_instruction()  (aiket/isa/common.py)
      PredicateInstruction
      ├── Precisely extracts: predicate guard, P/UP read/write sets, flow type,
      │                       direct branch target, convergence barrier (B0..B15)
@@ -67,13 +67,13 @@ Open [aiket/isa/sm90.py](../../aiket/isa/sm90.py#L57-L87) and [aiket/operands.py
 
 Why keep these two layers separate? Two architectural reasons:
 1. **Shared CFG source for `parse_life_listing()`**: the native `--print-life-ranges` path reads GPR/UR reads and writes directly from `nvdisasm`'s table, yet still reuses `decode_predicate_instruction()` for all control flow (`BRA`/`BRA.U`/`BRX`/`BSSY`/`BSYNC`/`BREAK`/`CALL.REL.NOINC`/`RET.REL.NODEC`/`EXIT`), guaranteeing that both paths construct the exact same CFG;
-2. **Fail-closed isolation**: an unrecognized opcode family raises the typed exception `UnsupportedStaticDecodeError` ([aiket/isa/sm90.py](../../aiket/isa/sm90.py#L29)), while a known family with an unsupported matrix/tensor form (such as `LDSM.16.M88.8`) raises `ValueError`—never silently returning empty `reads`/`writes` sets.
+2. **Fail-closed isolation**: an unrecognized opcode family raises the typed exception `UnsupportedStaticDecodeError` ([aiket/isa/common.py](../../aiket/isa/common.py)), while a known family with an unsupported matrix/tensor form (such as `LDSM.16.M88.8`) raises `ValueError`—never silently returning empty `reads`/`writes` sets.
 
 ---
 
 ## 8.4 How Many Physical Registers Hide Behind One Name? Complete Width Rules
 
-Naively grepping for `R8` in disassembly text fails catastrophically on modern Hopper / Blackwell kernels. Look at how `operand_registers()` in [aiket/isa/sm90.py](../../aiket/isa/sm90.py#L230-L240) and [aiket/operands.py](../../aiket/operands.py#L40-L170) expand every hidden register:
+Naively grepping for `R8` in disassembly text fails catastrophically on modern Hopper / Blackwell kernels. Look at how `operand_registers()` in [aiket/isa/common.py](../../aiket/isa/common.py) and [aiket/operands.py](../../aiket/operands.py) expand every hidden register:
 
 ### 1. Implicit Widths Carried by Addressing and Descriptors (`operand_registers`)
 
@@ -97,7 +97,7 @@ def operand_registers(operand: str, width: int = 1) -> set[str]:
 
 ### 2. Eight High-Risk Opcode Families and Expansion Rules
 
-The table below maps directly to [aiket/operands.py](../../aiket/operands.py#L40-L165), highlighting the eight real SM90 / SM120 forms most easily miscounted:
+The table below maps directly to [aiket/operands.py](../../aiket/operands.py), highlighting the eight real SM90 / SM120 forms most easily miscounted:
 
 | Instruction Form | True Physical Register Expansion | What Breaks If You Only Read Literal Numbers |
 | :--- | :--- | :--- |
@@ -110,19 +110,19 @@ The table below maps directly to [aiket/operands.py](../../aiket/operands.py#L40
 | **`UTMALDG.2D/4D`, `UTMASTG.2D/4D/5D`, `UTMAPF.L2.4D`** | Dimension-indexed table expansion (e.g., `UTMALDG.4D`: `[URa]` = 6 URs, `[URb]` = 2 URs; `UTMASTG.5D`: `[URa]` = 6 URs, `[URb]` = 2 URs) | Borrowing a TMA coordinate/descriptor UR causes `ILLEGAL_ADDRESS` |
 | **`P2R` / `R2P` and `VOTEU`** | `P2R`/`R2P` expand `P0..P6` bit-by-bit from mask `0x00..0x7F`; `VOTEU.ANY UR8, UPT, PT` recognizes both 1st dest `UR8` and 2nd predicate dest `UPT` (`VOTEU.ANY UP1, !P4` has a single predicate dest) | Drops predicate pack/unpack dependencies or fails on dual-dest `VOTEU` in FA3 `D=128` |
 
-> Also note a fascinating real compiler artifact handled at `operands.py:94`: `HGMMA.64x8x16.F16 RZ, gdesc[URZ], RZ, !UPT, gsb0`. When a barrier separates instructions so an explicit `commit_group()` lowers on its own, CUDA 13.1 emits this all-zero "dummy HGMMA" solely to carry `gsb0` and commit the prior group. The static decoder accepts it cleanly (`accumulator_width = 2`, and because the destination is `RZ`, `writes` adds no ordinary GPRs), while Chapter 11's tensor hazard model still tracks its `gsb0` commit semantics.
+> Also note a fascinating real compiler artifact handled at [`commit_only`](../../aiket/isa/sm90.py): `HGMMA.64x8x16.F16 RZ, gdesc[URZ], RZ, !UPT, gsb0`. When a barrier separates instructions so an explicit `commit_group()` lowers on its own, CUDA 13.1 emits this all-zero "dummy HGMMA" solely to carry `gsb0` and commit the prior group. The static decoder accepts it cleanly (`accumulator_width = 2`, and because the destination is `RZ`, `writes` adds no ordinary GPRs), while Chapter 11's tensor hazard model still tracks its `gsb0` commit semantics.
 
 ---
 
 ## 8.5 Two Decode Paths: How `parse_listing()` and `parse_life_listing()` Work Together
 
-AIKET offers two ways to parse disassembly into `list[Instruction]` (see [aiket/operands.py](../../aiket/operands.py#L174-L331)):
+AIKET offers two ways to parse disassembly into `list[Instruction]` (see [aiket/operands.py](../../aiket/operands.py)):
 
 | Dimension | `parse_listing()` (Default Static Decoder) | `parse_life_listing()` (`nvdisasm --print-life-ranges` Fallback / Opt-in) |
 | :--- | :--- | :--- |
 | **Input Source** | Plain `nvdisasm -c` disassembly text + `Cubin.text` | `nvdisasm --print-life-ranges` 4-column liveness table (`GPR` / `PRED` / `UGPR` / `UPRED`) |
 | **Strengths** | Very fast; **supports full `regs=255` kernels** (such as SM120 Kimi KDA Triton); immune to `nvdisasm` life-range bugs | Handles rare arithmetic/conversion ops not yet modeled individually (e.g., `DADD`, `F2IP`, `REDUX`) directly from NVIDIA's `^` (write) / `v` (read) / `x` (read-write) markers across all four files |
-| **Known Limitations** | Unmodeled opcode families raise `UnsupportedStaticDecodeError`; unsupported forms of known families raise `ValueError` | 1. CUDA 13.0/13.2 `nvdisasm --print-life-ranges` crashes on `regs=255` kernels;<br>2. On SM120, `nvdisasm` hard-caps the `UGPR` column at `UR62`, so `parse_life_listing()` must conservatively mark any `UR63+` seen in instruction text above `ugpr_max_col` as both read and written ([L276-L286](../../aiket/operands.py#L276-L286));<br>3. `nvdisasm` omits trailing alignment `NOP`s, which are restored only after verifying the low 105 bits of each missing word strictly equal `0x7918` ([L322-L330](../../aiket/operands.py#L322-L330)) |
+| **Known Limitations** | Unmodeled opcode families raise `UnsupportedStaticDecodeError`; unsupported forms of known families raise `ValueError` | 1. CUDA 13.0/13.2 `nvdisasm --print-life-ranges` crashes on `regs=255` kernels;<br>2. On SM120, `nvdisasm` hard-caps the `UGPR` column at `UR62`, so `parse_life_listing()` must conservatively mark any `UR63+` seen in instruction text above `ugpr_max_col` as both read and written ([L276-L286](../../aiket/operands.py));<br>3. `nvdisasm` omits trailing alignment `NOP`s, which are restored only after verifying the low 105 bits of each missing word strictly equal `0x7918` ([L322-L330](../../aiket/operands.py)) |
 
 Accordingly, `optimize_standalone()` in `aiket/pipeline.py` runs **"static decoder first, catching `UnsupportedStaticDecodeError` to fall back automatically to `--print-life-ranges`"** in auto mode (whereas calling low-level `splice_standalone_sm_clock()` directly strictly uses the parser selected by its argument), while frequently seen instructions are distilled into `operands.py` over time (Code-as-Policy).
 

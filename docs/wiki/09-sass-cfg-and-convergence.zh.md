@@ -4,7 +4,7 @@
 >
 > **本章目标**：理解如何把线性排列的 SASS 指令连接成保守完备的控制流图（CFG），掌握条件/无条件 `BRA`、`BRA.U`（统一谓词分支）、`.DIV` 发散分支、`EXIT`、`BRX` 间接跳表与内部子函数 `CALL.REL.NOINC`/`RET.REL.NODEC` 的连边规则，并彻底搞懂 GPU 独有的 `BSSY`/`BSYNC`/`BREAK` 显式收敛栈为何必须用**前向可达绑定数据流**追踪（以及如果偷懒按文本全局合并会怎样制造虚假死循环）。
 >
-> **对应源码**：[aiket/flow.py](../../aiket/flow.py)、[aiket/isa/sm90.py](../../aiket/isa/sm90.py)
+> **对应源码**：[aiket/flow.py](../../aiket/flow.py)、[aiket/isa/common.py](../../aiket/isa/common.py)
 
 ---
 
@@ -30,11 +30,11 @@
 | 指令类别 | `flow` 字段 | 后继集合 `targets` | 关键细节与容易忽略的坑 |
 | :--- | :--- | :--- | :--- |
 | **普通指令 / `BREAK` / `BSSY`** | `fallthrough` / `reconverge` | `fallthrough` | `BSSY` 只登记集合点，本身顺序流向下一条 |
-| **直接分支 `BRA` / `BRA.U`** | `branch` | `{target}`（若带谓词或含 `.DIV`，再并上 `fallthrough`） | 注意 `BRA.U UP0, target`（opcode `0x547`）没有 `@P0` 前缀，`decode_predicate_instruction()` 会把显式操作数 `UP0` 提升为 `predicate`，从而正确保留 `fallthrough`！而 **`BRA.DIV`** 哪怕无显式谓词，也可能部分 lane 发散直行，必须保留 `fallthrough` |
+| **直接分支 `BRA` / `BRA.U`** | `branch` | `{target}`（若带谓词或含 `.DIV`，再并上 `fallthrough`） | 注意 `BRA.U UP0, target`（opcode `0x1547`）没有 `@P0` 前缀，`decode_predicate_instruction()` 会把显式操作数 `UP0` 提升为 `predicate`，从而正确保留 `fallthrough`！而 **`BRA.DIV`** 哪怕无显式谓词，也可能部分 lane 发散直行，必须保留 `fallthrough` |
 | **间接跳表 `BRX`** | `branch` | `set(indirect_targets)`（若带谓词或 `.DIV` 再并 `fallthrough`） | 目标列表来自 ELF `.nv.info` 的 `EIATTR 0x34`；若缺失 `indirect_targets` 直接报错拒绝 |
 | **内部子函数调用 `CALL.REL.NOINC`** | `call_rel` | `{target}`（带谓词则再并 `fallthrough`） | 同时登记 `call_sites_by_callee[target].add(next_pc)`，供子函数返回边使用 |
 | **内部子函数返回 `RET.REL.NODEC`** | `ret_rel` | 初始为 `fallthrough`（带谓词）或 `∅`；随后由 BFS 补上调用者返回地址 | `ret_rel_base == 0` 校验通过后，把能通过前置静态边到达该 `RET` 的 `call_pc + 16` 连为后继（见 9.3 节边界） |
-| **集合同步 `WARPSYNC.COLLECTIVE`** | `warpsync` | `fallthrough \| {target}` | `opcode 0x348` 带直接目标，同时保留顺序边 |
+| **集合同步 `WARPSYNC.COLLECTIVE`** | `warpsync` | `fallthrough \| {target}` | `0x348` 和 `0x948` 都带直接目标，同时保留顺序边 |
 | **退出 `EXIT`** | `exit` | 无谓词为 `∅`；**带谓词 `@P0 EXIT` 为 `fallthrough`** | 条件退出时，未满足条件的线程会继续顺序执行下一条！ |
 | **收敛点 `BSYNC B<n>`** | `reconverge` | 初始为 `fallthrough`，随后由**可达 `BSSY` 绑定数据流**补上所有合法汇聚目标 | 见下文 9.4 节深度拆解 |
 

@@ -176,7 +176,7 @@ See [Getting Started](GETTING_STARTED.md#measured-production-kernel-showcases) a
 | Architecture | Compute Capability | Verified GPUs | Notes |
 | :--- | :---: | :--- | :--- |
 | **Hopper** | `SM 90` (`sm_90a` / `sm_90`) | H100, H200, H20 | Includes per-role register checks for `USETMAXREG` |
-| **Blackwell** | `SM 120` (`sm_120a` / `sm_120`) | RTX PRO 6000D, RTX 50 series | Standalone (`UR0–UR254` payloads, `regs=255` static decode) |
+| **Blackwell** | `SM 120` (`sm_120a` / `sm_120`) | RTX PRO 6000D, RTX 50 series | Standalone (`UR0–UR79` payloads, `regs=255` static decode) |
 
 ### Tracing Modes
 

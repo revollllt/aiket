@@ -9,6 +9,8 @@ confirms, how much work they contain and when that work could have finished.
 Analysis runs offline with the existing bindings and probe budget.
 Queue experiments and CUPTI collection stay in the research workspace,
 consistent with the [product scope](ARCHITECTURE.md#explicit-non-goals).
+The [arbitration and result visibility plan](WGMMA_ARBITRATION_PLAN.md)
+tests which part of a longer wait can be attributed to contention.
 
 ## What the first evaluation established
 

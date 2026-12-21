@@ -31,7 +31,7 @@ On a cache miss, each build writes to a unique temporary file in the cache direc
 
 Keep three key engineering details and boundaries of auto-splice mode in mind:
 1. **Module loading.** Both profiling modes inherit `CUDA_MODULE_LOADING`. Leaving it unset uses the CUDA default. On CUDA 13.1, a direct CUDART launch with `LAZY` loading lets the injector associate the module image with the launching kernel during function lookup. With explicit `EAGER`, the image can load during primary-context initialization without an identifiable owner. If the injector reports `unresolved owning cubin` in this case, rerun with `CUDA_MODULE_LOADING=LAZY`.
-2. **Cache invalidation.** The key includes `sm90-stop-clamp-v9`, the exact symbol and the serialized configuration with explicit file digests in `input_digests`. The prefix prevents reuse of binaries built under older payload rules.
+2. **Cache invalidation.** The key includes `sm90-stop-clamp-v10`, the exact symbol and the serialized configuration with explicit file digests in `input_digests`. The prefix prevents reuse of binaries built under older payload rules.
 3. **Preventing Recursive Injection When Calling Back into Python** ([aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp)):
    On a cache miss, C++ `fork()`s a child process and **immediately calls `unsetenv("CUDA_INJECTION64_PATH")`** before `execvp(python, "-m", "aiket", "_runtime_splice", ...)` so the splicer subprocess never loads the injector library. Spliced artifacts are written into the cache directory via PID-suffixed `.tmp.<pid>` files and `std::rename()`.
 
@@ -81,7 +81,7 @@ def fnv1a_64(data: bytes, seed: int = 14695981039346656037) -> int:
 def make_cache_key(cubin: bytes, kernel_name: str, splice_cfg: dict) -> str:
     cubin_digest = hashlib.sha256(cubin).hexdigest()
     cfg_text = json.dumps(splice_cfg, indent=2, sort_keys=True) + "\n"
-    config_bytes = ("sm90-stop-clamp-v9\n" + kernel_name + "\n" + cfg_text).encode()
+    config_bytes = ("sm90-stop-clamp-v10\n" + kernel_name + "\n" + cfg_text).encode()
     h2 = fnv1a_64(config_bytes, seed=0x9E3779B97F4A7C15)
     return f"{cubin_digest}-{h2:016x}"
 

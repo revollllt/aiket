@@ -75,7 +75,11 @@
 | 寄存器活跃性 | register liveness | 如果某条后续指令可能在寄存器被覆盖前读取当前值，则该寄存器处于活跃状态。 |
 | 动态寄存器分配 | `setmaxnreg` / `USETMAXREG` | 前者为 PTX 指令，后者为相应的 SASS 助记符，用于调整参与线程的寄存器数量上限。 |
 | 记分牌 | scoreboard | 跟踪尚未满足的指令依赖的硬件机制。等待依赖满足可能推迟指令发射。 |
-| 指令控制字段 | instruction control fields | AIKET 的 SM90/SM120 解码器用 `OPEX` 指代第 105 至 125 位，包括停顿周期数、等待掩码和操作数复用等字段。 |
+| 指令控制字段 | instruction control fields | 105–124 位编码发射间隔、让出控制、记分牌和复用提示或调度标记。127–125 位保留。 |
+| 操作数复用掩码 | operand reuse mask | 为后续指令保留源操作数的提示。与调度标记共用 124–122 位。 |
+| 调度标记 | scheduling mark | 指令上的 START、TILE、END 或 EXEMPT，必须结合指令形式和让出位识别。 |
+| 屏障豁免 | barrier exemption | 允许符合条件的单条指令在延迟屏障尚未满足时发射。 |
+| 线程束优先级 | warp priority | 调度器从就绪 Warp 中选择下一条指令时使用的优先级。
 | 统一寄存器常量加载指令 | `ULDC` / `LDCU` | 把常量加载到统一寄存器的 SASS 指令。编码参见[架构差异](21-sm90-vs-sm120-and-extending.zh.md)。 |
 
 ## 4. 插桩与追踪

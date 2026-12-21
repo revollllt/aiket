@@ -1,4 +1,4 @@
-"""Observed SM90 register effects for conservative dependency analysis."""
+"""Observed SM90 and SM120 register effects for conservative dependency analysis."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import re
 
 from .elf import Cubin
 from .isa import Instruction, UnsupportedStaticDecodeError, arch_spec, decode_predicate_instruction, operand_registers
+from .isa.common import DISABLED_GUARDS, GPR, VALUE_GPR, split_instruction_guard
 from .isa.opcodes import (
     ASYNC_TENSOR_FAMILIES,
     COPY_OPCODES,
@@ -15,30 +16,20 @@ from .isa.opcodes import (
     GLOBAL_ADD_ATOMICS,
     GLOBAL_ADD_REDUCTIONS,
     PREDICATE_BANK_FAMILIES,
+    SCALAR_FAMILIES,
+    STATIC_LOAD_FAMILIES,
 )
-from .isa.sm90 import DISABLED_GUARDS, GPR, VALUE_GPR, split_instruction_guard
-
-
-HGMMA_F32 = re.compile(r'HGMMA\.64x(64|128|192|256)x16\.F32(?:\.BF16)?')
-
-
-def commit_only(mnemonic: str, operands: list[str]) -> bool:
-    """CUDA 13.1 can use a disabled, all-zero MMA to commit preceding work."""
-    return mnemonic == 'HGMMA.64x8x16.F16' and operands == ['RZ', 'gdesc[URZ]', 'RZ', '!UPT', 'gsb0']
+from .isa.sm90 import wgmma_operand_widths
 
 
 def decode_register_instruction(pc: int, word: int, text: str) -> Instruction:
     projection = decode_predicate_instruction(pc, word, text)
-    body = re.sub(r'^@\S+\s+', '', projection.text)
-    mnemonic, _, operand_text = body.partition(' ')
-    opcode = mnemonic.split('.')[0]
-    operands = [operand.strip() for operand in operand_text.split(',') if operand.strip()]
+    mnemonic, opcode = projection.opcode, projection.family
+    operands = projection.operands
     reads, writes = set(projection.reads), set(projection.writes)
     source_start = 0
     widths: dict[int, int] = {}
-    scalar = {'S2R', 'S2UR', 'MOV', 'UMOV', 'SEL', 'USEL', 'FSEL', 'UFSEL', 'PRMT', 'UPRMT',
-              'SHF', 'USHF', 'IADD', 'VIADD', 'VIADDMNMX', 'VIMNMX', 'UVIMNMX', 'FFMA', 'HFMA2', 'HADD2', 'HMUL2',
-              'FMUL', 'UFMUL', 'FADD', 'FMNMX', 'F2FP', 'F2I', 'UF2I', 'I2F', 'UI2F', 'I2FP', 'UI2FP', 'IABS', 'MUFU', 'P2R'}
+    scalar = SCALAR_FAMILIES | {'HADD2', 'HMUL2', 'P2R'}
     arithmetic = {'IADD3', 'UIADD3', 'IMAD', 'UIMAD', 'LEA', 'ULEA', 'LOP3', 'ULOP3', 'R2UR'}
     wide_conversion = re.fullmatch(r'(?:I2F\.[US]64(?:\.RP)?|F2I\.[US]64(?:\.TRUNC)?)', mnemonic)
     if wide_conversion or mnemonic in {'MOV.64', 'UMOV.64', 'IADD.64'}:
@@ -79,6 +70,7 @@ def decode_register_instruction(pc: int, word: int, text: str) -> Instruction:
         source_start = 1
         widths = {1: 4, 2: 2, 3: 4}
     elif mnemonic == 'RET.REL.NODEC':
+        operand_text = projection.text.partition(mnemonic)[2].strip()
         if not re.fullmatch(r'R\d+\s+`\([^()]+\)', operand_text):
             raise UnsupportedStaticDecodeError(f'Unqualified return address: {projection.text}')
         reads.update(operand_registers(operand_text.split()[0], 2))
@@ -98,7 +90,7 @@ def decode_register_instruction(pc: int, word: int, text: str) -> Instruction:
             widths.update({index: 2 for index in range(source_start, len(operands))})
         else:
             pass
-    elif opcode in {'LDC', 'LDCU', 'ULDC', 'LDG', 'LDL', 'LDS', 'LDSM', 'CS2R', 'CS2UR'} or mnemonic in {'LD.E', 'LD.E.STRONG.SM'}:
+    elif opcode in STATIC_LOAD_FAMILIES or mnemonic in {'LD.E', 'LD.E.STRONG.SM'}:
         if opcode == 'LDSM':
             ldsm_widths = {
                 'LDSM.16.M88': 1, 'LDSM.16.MT88': 1,
@@ -133,35 +125,9 @@ def decode_register_instruction(pc: int, word: int, text: str) -> Instruction:
         else:
             pass
     elif opcode in ASYNC_TENSOR_FAMILIES:
-        # SM90 nvdisasm omits the input-type suffix for the native FP16 form.
-        # Both 16-bit inputs use the same register/descriptor tuple widths.
-        shape = HGMMA_F32.fullmatch(mnemonic)
-        # PTX m64nNk32 F32 fragments have N/2 registers, N = 8..256 by 8.
-        # The shared/shared SASS form combines both 64-bit descriptors.
-        fp8_shape = re.fullmatch(r'QGMMA\.64x([0-9]+)x32\.F32\.E4M3\.E4M3', mnemonic)
-        if commit_only(mnemonic, operands):
-            # Observed CUDA13.1 lowering of explicit commit_group() when a
-            # marker separates the last real MMA from the commit. Math is
-            # disabled and every explicit operand is zero; gsb0 still commits
-            # the preceding group in the independent tensor-hold projection.
-            accumulator_width = 2
-        elif fp8_shape is not None and int(fp8_shape.group(1)) in range(8, 257, 8):
-            if not operands[1].startswith('gdesc['):
-                raise ValueError(f'Unqualified FP8 register-A operand at {pc:#x}')
-            accumulator_width = int(fp8_shape.group(1)) // 2
-        elif shape is not None:
-            accumulator_width = int(shape.group(1)) // 2
-        else:
-            raise ValueError(f'Unqualified tensor operand shape: {mnemonic}')
-        writes.update(operand_registers(operands[0], accumulator_width))
+        widths = wgmma_operand_widths(pc, mnemonic, operands)
+        writes.update(operand_registers(operands[0], widths[0]))
         source_start = 1
-        descriptor_index = 1 if operands[1].startswith('gdesc[') else 2
-        widths[descriptor_index] = 4
-        widths[descriptor_index + 1] = accumulator_width
-        if descriptor_index == 2:
-            widths[1] = 4
-        else:
-            pass
     elif opcode == 'SYNCS':
         if '.PHASECHK.' in mnemonic:
             source_start = 1

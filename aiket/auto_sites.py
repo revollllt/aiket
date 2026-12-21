@@ -10,14 +10,15 @@ from .async_sites import discover_async_sites
 from .elf import Cubin, discover_single_kernel
 from .flow import control_flow as build_cfg
 from .isa import PredicateInstruction, arch_spec, decode_predicate_instruction
-from .isa.sm90 import DISABLED_GUARDS, FALLTHROUGH_FAMILIES, split_instruction_guard
+from .isa.common import DISABLED_GUARDS, split_instruction_guard
+from .isa.opcodes import FALLTHROUGH_FAMILIES, MMA_FAMILIES, TMA_TRANSFER_FAMILIES
 from .lineinfo import SourceRow, line_info_listing, parse_source_rows
 from .lines import audit_site_ranges, detect_natural_loops, sync_family
 from .sites import MAX_STANDALONE_SITES
 
 WORK_FAMILIES = {
-    'HGMMA': 'mma', 'QGMMA': 'mma', 'QMMA': 'mma', 'HMMA': 'mma', 'IMMA': 'mma', 'DMMA': 'mma',
-    'UTMALDG': 'tma', 'UTMASTG': 'tma', 'UTMAREDG': 'tma', 'UBLKCP': 'tma', 'UBLKRED': 'tma',
+    **dict.fromkeys(MMA_FAMILIES, 'mma'),
+    **dict.fromkeys(TMA_TRANSFER_FAMILIES, 'tma'),
     'LDGSTS': 'copy', 'LDSM': 'ldsm', 'MUFU': 'sfu', 'LDG': 'mem', 'STG': 'mem', 'LDS': 'mem', 'STS': 'mem',
 }
 ARITHMETIC = {'FADD', 'FFMA', 'FMUL', 'FMNMX', 'HADD2', 'HFMA2', 'HMUL2', 'IADD', 'IADD3', 'IMAD'}

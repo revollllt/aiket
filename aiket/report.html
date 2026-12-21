@@ -79,14 +79,29 @@
       padding: 8px 12px; border-radius: 5px; background: #172e34; color: white;
       font: 13px/1.6 var(--mono); pointer-events: none;
     }
-    #inspector { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 20px;
+    #inspector { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 10px 20px;
       border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
     #inspector > div { min-width: 0; }
     #code, #links { max-height: 36vh; overflow: auto; overflow-wrap: anywhere; }
-    #code td, #code th { text-align: left; font: 12px/1.5 var(--mono); padding: 4px; }
+    #code td, #code th { text-align: left; font: 12px/1.5 var(--mono); padding: 4px 6px; white-space: normal; }
+    #code td:first-child, #code td:last-child button { white-space: nowrap; }
+    #code td:last-child button { display: block; }
+    #code th:nth-child(2) { width: 43%; }
     #code tr.boundary { background: #e1f3f0; }
     #code tr.end { background: #f1f4f6; color: var(--muted); }
     #code tr.definition { background: #fce8c5; }
+    #code tr.active { box-shadow: inset 3px 0 var(--ink); }
+    #code .annotation { color: var(--ink); text-align: left; font-weight: 450; }
+    #code .annotation[aria-pressed="true"] { text-decoration: underline; }
+    #word { grid-column: 1 / -1; border-top: 1px solid var(--line); padding-top: 9px; }
+    #word p, #word summary { font-size: 13px; }
+    #controlBits, #operandBits { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+      gap: 4px; margin: 7px 0; }
+    #word .field { padding: 5px 8px; font-size: 12px; background: #f1f4f6; }
+    #controlBits .field { background: #e7f4f2; }
+    #word .field b, #word .field small { display: block; font: 12px/1.6 var(--mono); }
+    #word .field b { font-weight: 600; overflow-wrap: anywhere; }
+    #word .field small { color: var(--muted); }
     #links button { margin: 3px 4px 2px 0; font-size: 12px; }
     #links .source { border-bottom: 3px solid #bb490e; }
     #links .target { border-bottom: 3px solid #2854ba; }
@@ -104,12 +119,26 @@
     #markers span { padding-left: 5px; border-left: 3px solid; }
     #links .first { border-bottom: 3px solid #16756d; }
     #links .group { color: var(--ink); font-weight: 600; }
+    @media (max-width: 1050px) {
+      #inspector { grid-template-columns: minmax(0, 1fr); }
+      #word { grid-row: 2; }
+    }
+    @media (max-width: 720px) {
+      #code table, #code tbody { display: block; }
+      #code thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+      #code tr { display: grid; grid-template-columns: auto minmax(0, 1fr); padding: 5px 4px;
+        border-bottom: 1px solid var(--line); }
+      #code td { border: none; padding: 2px 4px; }
+      #code td:nth-child(n+3) { grid-column: 1 / -1; }
+      #code td:last-child { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+      #code td:last-child:empty { display: none; }
+      #code .link { min-height: 28px; }
+    }
     @media (max-width: 840px) {
       header details { flex-basis: 100%; order: 2; }
       header label { margin-left: auto; }
       #metrics { grid-template-columns: repeat(2, minmax(0,1fr)); row-gap: 14px; }
       #metrics strong { font-size: 19px; }
-      #inspector { grid-template-columns: 1fr; }
       .push { margin-left: 0; }
       .card, section { padding: 12px; }
       nav .tools { flex-basis: 100%; }
@@ -200,6 +229,12 @@
         <div>
           <h2>Async dependencies</h2>
           <div id="links"></div>
+        </div>
+        <div id="word" hidden>
+          <div class="tools"><h3 id="wordPC"></h3><code id="wordHex"></code></div>
+          <p id="issue" aria-live="polite"></p>
+          <div id="controlBits"></div>
+          <details><summary>Opcode, guard and operands · bits 104–0</summary><div id="operandBits"></div></details>
         </div>
       </div>
       <div class="token">
@@ -552,6 +587,8 @@
     function showInstructions(startId, endId) {
       code ??= readBlock('code-data');
       const sass = code.sass?.version === 1 ? code.sass : null;
+      const encoding = sass?.encoding?.version === 1 ? sass.encoding : null;
+      ui.word.hidden = true;
       const first = code.sites[startId], last = code.sites[endId];
       const low = first.original_pc, high = last?.original_pc;
       const boundaries = last ? [first, last] : [first];
@@ -581,7 +618,7 @@
       }
       const table = document.createElement('table');
       const head = table.createTHead().insertRow();
-      for (const text of ['PC', 'Instruction', 'Register source']) {
+      for (const text of ['PC', 'Instruction', ...(encoding ? ['Control · select for fields'] : []), 'Register source']) {
         const th = document.createElement('th');
         th.textContent = text;
         head.append(th);
@@ -589,6 +626,73 @@
       const body = table.createTBody();
       ui.code.append(table);
       const pcRows = new Map();
+      function sourceLink(label, source) {
+        const jump = button(label, () => {
+          const definition = pcRows.get(source) ?? addInstruction(source);
+          body.querySelector('.definition')?.classList.remove('definition');
+          definition.classList.add('definition');
+          definition.querySelector('.annotation')?.click();
+          definition.scrollIntoView({block:'nearest'});
+        });
+        jump.className = 'link';
+        return jump;
+      }
+      function annotate(tr, pc) {
+        const [word, index] = encoding.words[pc];
+        const form = encoding.forms[index], bits = BigInt('0x' + word).toString(2).padStart(128, '0');
+        const fields = form.fields.map(([hi, name], i) => {
+          const lo = i ? form.fields[i - 1][0] + 1 : 0;
+          return {hi, lo, name, raw: bits.slice(127 - hi, 128 - lo)};
+        });
+        const [stall, noYield, write, read, wait, flags] = fields.slice(-7).map(f => parseInt(f.raw, 2));
+        const mark = form.scheduling_mark, pending = encoding.pending[pc] ?? [];
+        const comment = ['stall ' + stall, noYield ? 'no yield' : 'yield'];
+        if (write !== 7) comment.push('write SB' + write);
+        if (read !== 7) comment.push('read SB' + read);
+        if (wait) comment.push('wait ' + hex(wait));
+        if (form.reuse_mask) comment.push('reuse ' + hex(form.reuse_mask));
+        if (mark) comment.push(mark === 'unknown' ? 'mark ?' : mark);
+        if (pending.length) comment.push('BAR? ' + pending.map(hex).join('/'));
+        if (encoding.priority[pc]) comment.push('priority ' + encoding.priority[pc]);
+        const select = button('// ' + comment.join(' · '), () => {
+          body.querySelector('.active')?.classList.remove('active');
+          body.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
+          tr.classList.add('active');
+          select.setAttribute('aria-pressed', 'true');
+          ui.word.hidden = false;
+          ui.wordPC.textContent = hex(pc) + ' · ' + form.pipeline + (form.asynchronous ? ' · async' : '');
+          ui.wordHex.textContent = '0x' + word;
+          ui.issue.textContent = 'Inferred warp priority on entry · ' + (encoding.priority[pc] ?? 'normal') +
+            '   /   If a deferred CTA barrier is still pending · ' + form.deferred_barrier;
+          if (pending.length) {
+            ui.issue.append('   /   Possible origin ');
+            for (const origin of pending) ui.issue.append(sourceLink(hex(origin), origin), ' ');
+            ui.issue.append('· A probe here can move the wait. Actual waiting is unknown.');
+          }
+          ui.controlBits.replaceChildren();
+          ui.operandBits.replaceChildren();
+          for (const {hi, lo, name, raw} of fields) {
+            const cell = document.createElement('div'), range = document.createElement('small');
+            const value = document.createElement('b');
+            cell.className = 'field';
+            range.textContent = (hi === lo ? hi : hi + ':' + lo) + (lo >= 105 ? ' · ' + raw : '');
+            const n = BigInt('0b' + raw);
+            if (hi === 109) value.textContent = noYield ? 'yield = false' : 'yield = true';
+            else if (hi === 112 || hi === 115) value.textContent = n === 7n ? 'none' : 'slot ' + n;
+            else if (hi === 121) value.textContent = wait ? 'slots ' + [...raw].reverse().flatMap((v, j) => v === '1' ? [j] : []).join(', ') : 'none';
+            else if (hi === 124) value.textContent = mark ?? (flags ? 'reuse ' + hex(flags) : 'none');
+            else if (lo < 105) value.textContent = hex(n) + (n >= 10n && n < 256n ? ' (' + n + ')' : '');
+            else value.textContent = n.toString();
+            cell.append(range, name, value);
+            (lo >= 105 ? ui.controlBits : ui.operandBits).append(cell);
+          }
+        });
+        select.className = 'link annotation';
+        select.setAttribute('aria-pressed', 'false');
+        select.setAttribute('aria-label', hex(pc) + ' · ' + comment.join(', '));
+        tr.insertCell().append(select);
+        if (pc === low) select.click();
+      }
       function addInstruction(pc) {
         const tr = body.insertRow();
         pcRows.set(pc, tr);
@@ -597,16 +701,22 @@
         const text = tr.insertCell();
         text.textContent = sass.instructions[pc];
         if (sass.lines?.[pc]) text.append('  ·  ' + sass.lines[pc]);
+        if (encoding) annotate(tr, pc);
         const links = tr.insertCell();
-        for (const [reg, source] of Object.entries(sass.definitions?.[pc] ?? {})) {
-          const jump = button(reg + ' ← ' + hex(source), () => {
-            const definition = pcRows.get(source) ?? addInstruction(source);
-            body.querySelector('.definition')?.classList.remove('definition');
-            definition.classList.add('definition');
-            definition.scrollIntoView({block:'nearest'});
-          });
-          jump.className = 'link';
-          links.append(jump, ' ');
+        // A single HGMMA can read 128 consecutive accumulators from one PC.
+        const regs = Object.entries(sass.definitions?.[pc] ?? {});
+        regs.sort(([a], [b]) => a.localeCompare(b, 'en', {numeric:true}));
+        for (let i = 0; i < regs.length; i++) {
+          const [first, source] = regs[i], parts = /^(U?[RP])(\d+)$/.exec(first);
+          let label = first;
+          if (parts) {
+            let next = Number(parts[2]) + 1;
+            while (regs[i+1]?.[1] === source && regs[i+1][0] === parts[1] + next) {
+              label = first + '–' + regs[++i][0];
+              next++;
+            }
+          }
+          links.append(sourceLink(label + ' ← ' + hex(source), source));
         }
         return tr;
       }
@@ -621,7 +731,9 @@
       ui.staticNote.textContent = (forward
         ? 'Static [start, end) address range. The end row marks the excluded boundary. Execution can branch or be predicated.'
         : 'Only recorded boundaries shown. No dynamic instruction sequence inferred.') +
-        (sass.unknown ? ' Register sources unknown · ' + sass.unknown : ' Links show local register definitions within a basic block.');
+        (sass.unknown ? ' Register sources unknown · ' + sass.unknown : ' Links show local register definitions within a basic block.') +
+        (encoding ? ' Control fields constrain issue. Stall count is not instruction duration.'
+                  : ' Control fields unknown. Use a matching --cubin to recover them.');
     }
     function eventAt([warp, order]) {
       const [ns, site, cycle, payload] = rows[warp].events[order];

@@ -128,12 +128,25 @@ wait. This can shift work into the following region. Check the
 and [paired kernel timings](#measurement-perturbation) before drawing a
 performance conclusion.
 
-The splicer pairs adjacent sites in original PC order when it can carry
-two independent scratch registers and predicates across straight-line
-arithmetic. Pairs cannot cross branches, side entries, synchronization
-or memory operations. A payload register, SYNC, ring recording, a register
+The splicer pairs adjacent sites in original PC order when it can reuse
+two free registers and two predicates across the interval. Besides
+straight-line register arithmetic, SM90 can carry a timestamp from a dense
+BF16 HGMMA with both operands in shared memory (SS) through the final
+commit of a straight-line sequence. If the second clock is just before
+the last HGMMA and the next boundary is unmarked, both writes can go
+there without adding a clock. A commit alone does not release the
+accumulator registers. The splicer preserves all requested observations.
+Pairs cannot cross branches, side entries, waits, fences or ordinary
+memory operations. A payload register, SYNC, ring recording, a register
 increase or SM120 keeps the entire capture on immediate stores. The source
 backend does not accept these experimental schedules.
+
+For consecutive HGMMA instructions, first compare clocks before the first
+and after the last instruction. This choice of sites is explicit. Keep
+the confirming wait when interpreting completion. If the second clock
+marks wait entry, the wait interval can include both writes.
+Check [the HGMMA experiments](docs/HGMMA_PROBE_PLAN.md#5-h100-results)
+before interpreting the order of competing warpgroups.
 
 Check the **actual** pair count in the dry run, `show` or the report.
 `patched.json` includes `probe_schedule.version = 1` for opt-in requests.
@@ -575,6 +588,18 @@ in those cases.
 
 New SASS captures with interior sites save original instruction text and
 local register definitions in `patched.json` under `sass.version = 1`.
+Select the **Control** comment to the right of an instruction to inspect
+its 128-bit word. Expand **Opcode, guard and operands** for the lower 105
+bits. The [field reference](docs/isa_notes/sm90.md#1-instruction-word-and-control-fields)
+describes which positions depend on the instruction form.
+
+The optional `sass.encoding.version = 1` section records original words
+and their static interpretation. A possible deferred barrier links back
+to its original PC. A probe on this path can move where the warp waits.
+The stall field describes issue spacing. Neither it nor inferred warp
+priority measures elapsed time or the order of Tensor Core grants.
+Older captures without this section show control fields as unknown.
+
 The PC is the actual probe boundary in the original code. A shifted site
 also shows the requested PC. The static address span excludes the end
 instruction. Predication and branches can change which instructions ran.
@@ -1207,7 +1232,7 @@ With no interior sites, `--auto cta` stores only the 32-byte warp header.
 python3 -m aiket trace --cubin U.cubin --source kernel.cu \
   --overflow-mode ring --capacity 128 --out-dir ring_out -- ./my_app
 
-# Explicit payload register binding (--source or --range/--mark only; R0..R254, UR0..UR62 on SM90 or UR0..UR254 on SM120)
+# Explicit payload register binding (--source or --range/--mark only; R0..R254, UR0..UR62 on SM90 or UR0..UR79 on SM120)
 python3 -m aiket trace --cubin U.cubin --source kernel.cu \
   --payload qk_gemm=UR4-1 --out-dir pay_out -- ./my_app
 

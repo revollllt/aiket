@@ -2,9 +2,9 @@
 
 > 语言：**中文** | [English](11-opex-scoreboard-and-wgmma-hazards.md) | [目录首页](README.zh.md)
 >
-> **本章目标**：彻底理解在异步发射的现代 GPU 上「逻辑死寄存器」为何仍可能是危险雷区，逐位解剖 SM90 / SM120 的 21-bit OPEX 调度控制字，掌握 AIKET 的四大硬件冒险模型——Scoreboard 6 组记分牌屏障（`SB0..SB5`）、异步 WGMMA `open`/`committed` 飞行窗口、极隐蔽的 `tensor_fence_uses()` 栅栏保护、以及无屏障异步加载与未设读屏障的内存指令，最终看懂 `standalone.py` 的七路 `unavailable` 物理禁用并集。
+> **本章目标**：彻底理解在异步发射的现代 GPU 上「逻辑死寄存器」为何仍可能是危险雷区，逐位解剖 SM90 / SM120 的 20-bit OPEX 调度控制字，掌握 AIKET 的四大硬件冒险模型——Scoreboard 6 组记分牌屏障（`SB0..SB5`）、异步 WGMMA `open`/`committed` 飞行窗口、极隐蔽的 `tensor_fence_uses()` 栅栏保护、以及无屏障异步加载与未设读屏障的内存指令，最终看懂 `standalone.py` 的七路 `unavailable` 物理禁用并集。
 >
-> **对应源码**：[aiket/isa/sm90.py](../../aiket/isa/sm90.py)、[aiket/flow.py](../../aiket/flow.py)、[aiket/hazards.py](../../aiket/hazards.py)、[aiket/standalone.py](../../aiket/standalone.py)
+> **对应源码**：[aiket/isa/common.py](../../aiket/isa/common.py)、[aiket/flow.py](../../aiket/flow.py)、[aiket/hazards.py](../../aiket/hazards.py)、[aiket/standalone.py](../../aiket/standalone.py)、[aiket/isa/sm90.py](../../aiket/isa/sm90.py)
 
 ---
 
@@ -25,30 +25,21 @@
 
 ---
 
-## 11.2 逐位解剖 21-bit OPEX 控制字（bits `105..125`）
+## 11.2 SASS 指令控制字段
 
-不同于 CPU 靠庞大昂贵的硬件乱序执行引擎（ROB）在运行期自动检测寄存器依赖，NVIDIA GPU 把大量调度与屏障信息直接静态编进了**每条 128-bit SASS 指令的高位控制字（OPEX）**里。
+[Control](../../aiket/isa/common.py) 对 20 位调度字段解码和写入。高 3 位保留原值。下表位号以 128 位原始指令的最低位为 0。
 
-打开 [aiket/isa/sm90.py](../../aiket/isa/sm90.py#L33-L55)，`Control.from_word()` 和 `Control.apply()` 精确展示了 SM90 / SM120 控制字在 128 位机器字中的 21-bit 位域布局：
+| 位段 | 字段 | 作用 |
+| --- | --- | --- |
+| 108:105 | `stall` | 同一 Warp 下一条指令的最小发射间隔。 |
+| 109 | `!yield_flag` | 0 表示允许让出发射机会。编码器对不让出的指令只接受 1–11 周期间隔。 |
+| 112:110 | `write_barrier` | 结果写入的记分牌槽位。0–5 对应 SB0–SB5，7 表示未分配。 |
+| 115:113 | `read_barrier` | 源操作数读取的记分牌槽位。 |
+| 121:116 | `wait_mask` | 发射前需要等待的记分牌槽位掩码。 |
+| 124:122 | 操作数复用或调度标记 | 结合指令类型与逻辑 yield 解读。 |
+| 127:125 | 保留位 | 应用控制字段时原样保留。 |
 
-```text
-128-bit SASS 机器字高位（bits 105..125，共 21 bit）：
-
-bit:   125..122   121..116     115..113       112..110        109       108..105
-      +----------+-----------+--------------+---------------+---------+----------+
-      |  reuse   | wait_mask | read_barrier | write_barrier | !yield  |  stall   |
-      |  4 bits  |  6 bits   |    3 bits    |    3 bits     |  1 bit  |  4 bits  |
-      +----------+-----------+--------------+---------------+---------+----------+
-```
-
-| 字段 | 位宽 | 合法值与精确含义 |
-| :--- | :---: | :--- |
-| **`stall`** | 4 bit | 发射本条指令后，warp 调度器必须等待多少个周期才能发射下一条指令（`0..15`） |
-| **`yield_flag`** | 1 bit | 位 109 存的是 **`not yield_flag`**（`0` = 允许切给其他 warp，`1` = 禁止切换）。注意 SM90 约束：当 `yield_flag == False` 时，`stall` 只能在 **`1..11`**（见 [sm90.py:49](../../aiket/isa/sm90.py#L49)） |
-| **`write_barrier`** | 3 bit | 本指令的**变延迟写入**挂载到哪块记分牌号牌：`0..5` 表示占用 `SB0..SB5`；**`7` 表示不挂号牌** |
-| **`read_barrier`** | 3 bit | 本指令的**源寄存器读取**挂载到哪块记分牌号牌：`0..5` 表示占用 `SB0..SB5`（直到硬件抄完源操作数才释放）；**`7` 表示不挂号牌** |
-| **`wait_mask`** | 6 bit | 6 位掩码（位 `k` 对应 `SBk`）：本条指令发射前，必须**阻塞等待**掩码中所有置 1 的号牌全部归还！ |
-| **`reuse`** | 4 bit | 源操作数寄存器缓存复用位（供硬件省寄存器文件读端口功耗） |
+[Wang 等](https://arxiv.org/pdf/2611.24437#page=2) 说明了三位字段的两种含义。`Control.reuse` 保留旧编码参数名。分析时读取 `Instruction.reuse_mask` 和 `Instruction.scheduling_mark`。例如同样的 `001` 在不让出的 IMAD 上可以是源操作数复用提示，在标记模式下表示 START。EXEMPT 只影响特定指令能否通过尚未完成的延迟屏障，普通记分牌约束依然有效。[字段说明](../isa_notes/sm90.md#1-instruction-word-and-control-fields)
 
 ---
 
@@ -211,6 +202,6 @@ for r in rows:
 
 ## 小结与下一章
 
-本章拆穿了 GPU 底层插桩最危险的幻觉：「逻辑死 ≠ 物理可用」。我们解剖了 21-bit OPEX 控制字，打通了 Scoreboard 6 号牌、异步 WGMMA `open`/`committed` 队列、`tensor_fence_uses` 反向栅栏，以及无屏障加载/`EXIT` 前读保护四大硬件模型。
+本章拆穿了 GPU 底层插桩最危险的幻觉：「逻辑死 ≠ 物理可用」。我们解剖了 20-bit OPEX 控制字，打通了 Scoreboard 6 号牌、异步 WGMMA `open`/`committed` 队列、`tensor_fence_uses` 反向栅栏，以及无屏障加载/`EXIT` 前读保护四大硬件模型。
 
 但这还差最后一块拼图：**就算寄存器逻辑死了、物理上也没挂锁，它还必须在当前 warp 实际拥有的硬件配额之内！** 在 Hopper 上，生产者 warp 会把配额降到 24 个 GPR，消费者又会动态涨到 232 个；此外如果某个 PC 上 7 个谓词全活、或者 6 块记分牌全满、甚至 GPR 全满，AIKET 又靠什么绝招依然做到 `+0 GPR`？下一章 [12 Hopper `USETMAXREG` Warp 角色配额、末尾保留 GPR 与全谓词借用](12-usetmaxreg-roles-and-predicate-borrow.zh.md) 将揭开最后三道杀手锏。

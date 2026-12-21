@@ -152,7 +152,7 @@ This avoids emitting an extra runtime arithmetic instruction on the GPU to subtr
 
 In `_apply_payload_binding()` ([aiket/lines.py](../../aiket/lines.py#L562-L614)) and `resolve_line_sites_from_listing()` ([L697-L789](../../aiket/lines.py#L697-L789)), priority runs from highest to lowest:
 
-1. **Explicit CLI override `--payload NAME=UR4-1` / `NAME=R12+0`**: overrides by site `name` (if the same `name` is passed multiple times, the last one wins), applying to both `start`/`end` endpoints of a range and to non-`sync` single points; validates register encodability via `validate_register(arch)` (SM90 `UR0..UR62`, SM120 `UR0..UR254`, GPR `R0..R254`);
+1. **Explicit CLI override `--payload NAME=UR4-1` / `NAME=R12+0`**: overrides by site `name` (if the same `name` is passed multiple times, the last one wins), applying to both `start`/`end` endpoints of a range and to non-`sync` single points; validates register encodability via `validate_register(arch)` (SM90 `UR0..UR62`, SM120 `UR0..UR79`, GPR `R0..R254`);
 2. **Pure integer literal (e.g., `AIKET_POINT("done", 99)`)**: sets `payload_register=None, payload_ur=None, payload_addend=99`, reads no GPU register, and decodes offline as `0 + 99` (note: whether the device-side probe can omit storing the payload word also depends on whether the entire plan satisfies `stop` mode, zero `sync` sites, and zero register payloads across all sites—see Chapter 14);
 3. **Automatic loop-variable inference**: runs only when a source macro carries a payload expression (which is why only the two `start` sites passing `kv` in the lab below bind `UR4`, while the argument-free `end` sites stay at default zero payload); on failure, falls back to zero payload and emits a `WARNING`.
 

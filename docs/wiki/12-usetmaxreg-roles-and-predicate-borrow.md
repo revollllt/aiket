@@ -59,8 +59,8 @@ Once `guaranteed_caps[cand_pc]` is known, can the splicer freely borrow every GP
 The splicer enforces the limit in [`_usable_gpr_cap()`](../../aiket/standalone.py#L186-L188).
 
 ```python
-SM90_RESERVED_TAIL_GPRS = 2
-cap = max(0, min(guaranteed_cap - SM90_RESERVED_TAIL_GPRS, 255))
+RESERVED_TAIL_GPRS = 2
+cap = max(0, min(guaranteed_cap - RESERVED_TAIL_GPRS, 255))
 # Allocatable scratch GPRs lie strictly in range(0, cap) (e.g., guaranteed_cap=168 -> R0..R165)
 ```
 
@@ -110,7 +110,8 @@ Whenever a shift occurs, `site_reports` records `requested_pc`, `original_pc`, a
 Encode a realistic Hopper kernel containing both a **Producer `DEALLOC 24` arm** and a **Consumer `TRY_ALLOC 232 + PLOP3 + @!P0 BRA` retry loop**, run `register_budgets()`, and inspect `possible_caps`, `guaranteed_caps`, and the usable GPR prefix after subtracting the 2 reserved tail registers:
 
 ```python
-from aiket.isa.emit import Control, encode_bra
+from aiket.isa import Control
+from aiket.isa.emit import encode_bra
 from aiket.operands import decode_register_instruction
 from aiket.roles import register_budgets
 

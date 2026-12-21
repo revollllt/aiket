@@ -16,14 +16,17 @@ from typing import TypedDict, cast
 
 from .elf import Cubin, discover_single_kernel
 from .isa import arch_spec, branch_target, call_rel_target
+from .isa.common import breaks_copy_sequence, copy_wait_groups
 from .isa.opcodes import (
     ASYNC_OBSERVATION_FAMILIES,
+    BRA_OPCODE,
+    BRA_UNIFORM_PRED_OPCODE,
     CALL_REL_OPCODE,
     DIRECT_CONTROL_OPCODES,
+    MMA_FAMILIES,
     UNSUPPORTED_LINE_CONTROL_FAMILIES,
     opcode13,
 )
-from .isa.sm90 import breaks_copy_sequence, copy_wait_groups
 from .lineinfo import SourceRow, line_info_listing, parse_source_rows
 from .markers import cuda_text, named_markers
 from .operands import decode_register_instruction
@@ -141,7 +144,7 @@ def parse_payload_override(spec: str, *, arch: int = 90) -> PayloadOverride:
 
 
 def detect_natural_loops(rows: Sequence[SourceRow], text_bytes: bytes) -> list[tuple[int, int]]:
-    """Detect simple backward-branch loops `(header_pc, backedge_pc)` from SM90 text words."""
+    """Detect simple backward-branch loops `(header_pc, backedge_pc)` from SASS words."""
     loops: list[tuple[int, int]] = []
     for row in rows:
         if row.predicate in DISABLED_PREDICATES or row.opcode.split('.')[0] != 'BRA':
@@ -149,8 +152,8 @@ def detect_natural_loops(rows: Sequence[SourceRow], text_bytes: bytes) -> list[t
         if row.pc + 16 > len(text_bytes):
             continue
         word = int.from_bytes(text_bytes[row.pc:row.pc + 16], 'little')
-        opcode_bits = word & 0xFFF
-        if opcode_bits not in (0x947, 0x547):
+        # Filter by primary opcode. branch_target also validates the extension bit.
+        if (word & 0xFFF) not in (BRA_OPCODE, BRA_UNIFORM_PRED_OPCODE & 0xFFF):
             continue
         target = branch_target(word, row.pc)
         if target <= row.pc:
@@ -295,7 +298,7 @@ def _resolve_single_anchor(
     snap_direction: int = 1,
     origin: str = 'cli_line',
 ) -> dict[str, object]:
-    """Resolve one source line anchor to a concrete SM90 PC plus full diagnostic metadata."""
+    """Resolve one source line anchor to a concrete SASS PC plus full diagnostic metadata."""
     matched_line = requested_line
     indices, resolved_file = _matching_indices(rows, file_hint, requested_line)
     warnings: list[str] = []
@@ -819,7 +822,7 @@ def audit_site_ranges(plan: dict[str, object], rows: Sequence[SourceRow]) -> Non
                 counts[opcode if family == 'WARPGROUP' else family] += count
             elif family == 'MUFU':
                 counts['.'.join(opcode.split('.')[:2])] += count
-            elif family in async_families or family in ('QMMA', 'HMMA', 'IMMA', 'DMMA', 'LDSM', 'LDG', 'STG', 'LDS', 'STS'):
+            elif family in async_families or family in MMA_FAMILIES or family in ('LDSM', 'LDG', 'STG', 'LDS', 'STS'):
                 counts[family] += count
             elif arithmetic_run:
                 counts[opcode] += count

@@ -1,4 +1,4 @@
-"""SM90 ordinary scoreboard and asynchronous tensor operand holds.
+"""Shared scoreboard analysis and SM90 asynchronous tensor operand holds.
 
 Inputs are complete Instruction effects from decode_register_instruction. This
 projection covers the six ordinary read/write slots, including register tuples,
@@ -14,9 +14,10 @@ from collections import deque
 from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass
 
-from .isa import Control, Instruction, UnsupportedStaticDecodeError
+from .isa import Instruction, UnsupportedStaticDecodeError
+from .isa.common import DISABLED_GUARDS
 from .isa.opcodes import ASYNC_TENSOR_FAMILIES, ORDINARY_HAZARD_FAMILIES, QUALIFIED_ASYNC_OPCODES
-from .isa.sm90 import DISABLED_GUARDS, WGMMA_COMMIT, wgmma_keep
+from .isa.sm90 import WARPGROUP_ARRIVE, WARPGROUP_WAIT, WGMMA_COMMIT, wgmma_keep
 from .flow import ScoreboardHolds, control_flow, scoreboard_holds
 
 
@@ -58,14 +59,14 @@ def pending_tensor_holds(
         open_operands, committed = state.open, state.committed
         if instruction.predicate in DISABLED_GUARDS:
             pass
-        elif instruction.opcode.split('.')[0] in ASYNC_TENSOR_FAMILIES:
+        elif instruction.family in ASYNC_TENSOR_FAMILIES:
             operands = instruction.reads | instruction.writes
             if WGMMA_COMMIT.search(instruction.text):
                 committed |= open_operands | operands
                 open_operands = open_operands if instruction.predicate is not None else frozenset()
             else:
                 open_operands |= operands
-        elif instruction.opcode == 'WARPGROUP.DEPBAR.LE':
+        elif instruction.opcode == WARPGROUP_WAIT:
             keep = wgmma_keep(instruction.text)
             if keep is None:
                 raise ValueError(f'Unqualified tensor completion at {pc:#x}: {instruction.text}')
@@ -113,9 +114,9 @@ def tensor_fence_uses(
             incoming = frozenset().union(*(future[pc] for pc in cfg[instruction.pc]))
             if instruction.predicate in DISABLED_GUARDS:
                 pass
-            elif instruction.opcode == 'WARPGROUP.ARRIVE' and instruction.predicate is None:
+            elif instruction.opcode == WARPGROUP_ARRIVE and instruction.predicate is None:
                 incoming = frozenset()
-            elif instruction.opcode.split('.')[0] in ASYNC_TENSOR_FAMILIES:
+            elif instruction.family in ASYNC_TENSOR_FAMILIES:
                 incoming |= frozenset(register for register in instruction.reads | instruction.writes
                                       if register.startswith('R'))
             else:
@@ -142,14 +143,14 @@ def pending_register_holds(
     for instruction in instructions:
         if instruction.predicate in DISABLED_GUARDS:
             continue
-        opcode = instruction.opcode.split('.')[0]
+        opcode = instruction.family
         # Tensor shapes and operand tuples are validated by the register decoder.
         # Their asynchronous lifetimes belong to the separate tensor projection.
         if (opcode not in ORDINARY_HAZARD_FAMILIES
                 and opcode not in ASYNC_TENSOR_FAMILIES
                 and instruction.opcode not in QUALIFIED_ASYNC_OPCODES):
             raise UnsupportedStaticDecodeError(f'Unqualified scoreboard projection at {instruction.pc:#x}: {instruction.opcode}')
-        control = Control.from_word(instruction.word)
+        control = instruction.control
         if opcode in ASYNC_TENSOR_FAMILIES and (control.read_barrier < 6 or control.write_barrier < 6):
             raise ValueError('Tensor operands in ordinary scoreboard slots need separate qualification')
         else:

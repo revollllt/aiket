@@ -11,7 +11,7 @@ from aiket.flow import control_flow, register_liveness
 from aiket.isa import (Control, decode_predicate_instruction, encode_nop, relocate_branch, relocate_call_rel,
                        relocate_ret_rel)
 from aiket.isa.emit import encode_bra
-from aiket.lines import format_line_site_preview
+from aiket.lines import RangeAudit, format_line_site_preview
 from aiket.operands import decode_register_instruction
 from aiket.sites import SITE_ID_BITS
 
@@ -177,6 +177,16 @@ class AutoSiteTests(unittest.TestCase):
                 plan = discover(body)
                 self.assertEqual(plan['sites'], [])
                 self.assertIn('No proven loop structure', format_line_site_preview(plan))
+
+    def test_sm120_scaled_mma_forms_share_a_synchronous_range(self) -> None:
+        plan = discover(['OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.2X', 'IADD3',
+                         'MXQMMA.SF.16832.F32.E4M3.E4M3.E8M0.1X', 'EXIT'], arch=120)
+        sites = cast(list[dict[str, object]], plan['sites'])
+        self.assertEqual([(site['name'], site['original_pc']) for site in sites],
+                         [('body_mma_0', 0), ('body_mma_0', 48)])
+        audit, = cast(list[RangeAudit], plan['range_audits'])
+        self.assertEqual(audit['opcode_counts'], {'OMMA': 1, 'MXQMMA': 1})
+        self.assertEqual(audit['warnings'], [])
 
     def test_budget_keeps_pc_identity_of_later_heavy_span(self) -> None:
         for suffix, prefix in [(['EXIT'], 'body'), (['@P0 BRA 0', 'EXIT'], 'L0')]:

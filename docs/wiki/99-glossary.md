@@ -75,7 +75,11 @@ Use [CUDA Binary Utilities](https://docs.nvidia.com/cuda/cuda-binary-utilities/i
 | register liveness | 寄存器活跃性 | A register is live if a later instruction may read its current value before it is overwritten. |
 | `setmaxnreg` / `USETMAXREG` | 动态寄存器分配 | The PTX instruction and the corresponding SASS mnemonic adjust the register limit for participating threads. |
 | scoreboard | 记分牌 | Hardware that tracks outstanding dependencies. A scoreboard wait can delay instruction issue. |
-| instruction control fields | 指令控制字段 | AIKET uses `OPEX` for bits 105–125 in its SM90/SM120 decoder, including stall count, wait mask and operand reuse. |
+| instruction control fields | 指令控制字段 | Bits 105–124 encode issue spacing, yield, scoreboards and reuse or a scheduling mark. Bits 127:125 are reserved. |
+| operand reuse mask | 操作数复用掩码 | Hints which source operands to cache. Shares bits 124:122 with scheduling marks. |
+| scheduling mark | 调度标记 | START, TILE, END or EXEMPT, interpreted using the instruction form and yield. |
+| barrier exemption | 屏障豁免 | Allows an eligible instruction to issue while a deferred barrier remains pending. |
+| warp priority | 线程束优先级 | Priority used when selecting a ready warp for instruction issue.
 | `ULDC` / `LDCU` | 统一寄存器常量加载指令 | SASS mnemonics for constant loads into uniform registers. Check the [architecture-specific encoding](21-sm90-vs-sm120-and-extending.md). |
 
 ## 4. Instrumentation and tracing

@@ -23,7 +23,7 @@ import re
 
 from .flow import control_flow
 from .isa import Instruction, PredicateInstruction
-from .isa.sm90 import DISABLED_GUARDS, split_instruction_guard
+from .isa.common import DISABLED_GUARDS
 
 
 @dataclass(frozen=True)
@@ -50,10 +50,9 @@ def register_budgets(instructions: Sequence[Instruction | PredicateInstruction],
     transitions: dict[int, tuple[str, str, int]] = {}
     copies: dict[int, tuple[str, str]] = {}
     for instruction in instructions:
-        assembly = re.sub(r'/\*.*?\*/', '', instruction.text).strip().rstrip(';').strip()
-        _, assembly = split_instruction_guard(assembly)
-        mnemonic, _, operand_text = assembly.partition(' ')
-        operands = [operand.strip() for operand in operand_text.split(',')]
+        if instruction.family not in {'USETMAXREG', 'PLOP3'}:
+            continue
+        mnemonic, operands = instruction.opcode, instruction.operands
         if mnemonic == 'USETMAXREG.TRY_ALLOC.CTAPOOL':
             if len(operands) != 2 or not re.fullmatch(r'UP[0-6]', operands[0]):
                 raise ValueError(f'Unsupported allocation result at {instruction.pc:#x}')

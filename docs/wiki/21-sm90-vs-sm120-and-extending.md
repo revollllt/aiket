@@ -10,9 +10,9 @@
 
 ## 21.1 Both Are 128-bit SASS—What Changed from SM90 to SM120, and What Stayed the Same?
 
-The good news: SM90 (Hopper) and SM120 (Blackwell consumer/workstation) share a deep binary lineage—**the 21-bit OPEX control-word layout (bits `105..125`), most scalar/memory/branch encodings (`CS2R`, `LEA`, `STG.E [RZ.U32+UR]`, `BRA`, `BSSY`, `WARPSYNC`), and the 2 reserved tail GPRs rule remain identical**.
+SM90 and SM120 share an [instruction model](../../aiket/isa/common.py) and [family catalog](../../aiket/isa/opcodes.py). Both include `HMMA`, `UTMALDG` and `USETMAXREG`. A shared mnemonic can have several forms. For example, the probe uses `ELECT` with `~URZ` on [SM90](../../aiket/isa/sm90.py) and `PT` on [SM120](../../aiket/isa/sm120.py).
 
-The bad news: **six categories of encoding, ABI, microarchitectural, and toolchain differences between SM90 and SM120 must be handled precisely. Several microarchitectural write/read barrier hazards are completely invisible to `nvdisasm`, yet missing any one of them can trigger `CUDA_ERROR_ILLEGAL_ADDRESS` or silently corrupt records on a subset of warps.**
+Check the operands, encoding and timing for each target. For example, `nvdisasm` can decode an `LDCU` instruction, but only a hardware test can establish how soon a consumer may safely wait on its scoreboard slot.
 
 ---
 
@@ -23,7 +23,7 @@ Cross-referencing [docs/isa_notes/sm90.md](../isa_notes/sm90.md) and [docs/isa_n
 | Category | SM90 (H100 / H20) | SM120 (RTX 6000D) | Real-World Failure If Ignored |
 | :--- | :--- | :--- | :--- |
 | **1. Uniform constant load** | `ULDC` (`0x7AB9`), `(off >> 2) << 40` | **`LDCU`** (`0x77AC`), `(off >> 2) << 39` + `0xFF << 24` | Emitting `ULDC` on SM120 is rejected by the decoder; keeping SM90's `<< 40` misaligns the field, and omitting `off >> 2` multiplies the constant offset by 4 |
-| **2. `URZ` & uniform register file** | `UR0..UR62`, **`URZ = 63` (`0x3F`)** | Encodable `UR0..UR254` (`ptxas` observed using `UR63..UR69`), **`URZ = 255` (`0xFF`)** | Writing `0x3F` in SM120 `UIADD3` decodes as **`UR63`**, adding garbage into the cursor |
+| **2. `URZ` & uniform register file** | `UR0..UR62`, **`URZ = 63` (`0x3F`)** | Encodable `UR0..UR79` (`ptxas` observed using `UR63..UR69`), **`URZ = 255` (`0xFF`)** | Writing `0x3F` in SM120 `UIADD3` decodes as **`UR63`**, adding garbage into the cursor |
 | **3. `ELECT` encoding** | `lo=...3F3F782F`, `hi=0x08000100\|(Pd<<17)` | `lo=...00FF782F`, `hi=0x03800000\|(Pd<<17)` | Wrong leader-election predicate, causing duplicate or dropped writes |
 | **4. `c[0x0]` grid dimension offsets** | `blockDim = 0x00..0x08`, `gridDim = 0x0C..0x14` | **`blockDim = 0x360..0x368`, `gridDim = 0x370..0x378`**, parameters start at `0x380` (note: `ArchSpec.c0_dim_offsets` stores only `blockDim.xyz` and `gridDim.xy` needed by `INIT`) | Using SM90 offsets on SM120 computes corrupt `global_warp_id` values and silently tramples slabs |
 | **5. Toolchain boundaries (CUDA 13.2 `nvdisasm`)** | `UGPR` life table covers all `UR0..UR62` | (1) `nvdisasm` life table truncates at **`UR62`**;<br>(2) `--print-life-ranges` errors with `Invalid register count: 255` whenever a cubin contains a `REGCOUNT=255` kernel | (1) Persistent UR pairs stay within `UR0..UR61` (`UR62` may serve as a single-register `INIT` temporary); when an SM120 `UGPR` table is present with last column `<= 62`, `operands.py` conservatively backfills explicit `UR63+` operands into read/write sets;<br>(2) `pipeline.py` first isolates `<255` target kernels via `--cuda-function-index` (retaining one fallback retry without that flag on error), though a target kernel with `REGCOUNT=255` itself remains subject to the tool limit |
@@ -56,7 +56,7 @@ All three hardware hazards below were isolated on RTX 6000D silicon (156 SMs, si
 When porting AIKET to a brand-new GPU architecture (such as `sm_100`), **never claim support by merely adding a number to `SUPPORTED_ARCHS`**. Following the engineering protocol in [docs/isa_notes/README.md](../isa_notes/README.md), complete all six steps and document the results in `docs/isa_notes/sm<N>.md`:
 
 1. **Compile a minimal probe kernel to inspect `c[0x0]` and ELF ABI**: Write a tiny kernel that stores `blockDim`, `gridDim`, and its first parameter into an output buffer; compile with `nvcc -arch=sm_N` and inspect via `nvdisasm -c` to confirm `e_flags`, `c0_dim_offsets`, any new `EIATTR` kinds (scalar / PC / structured), and `KPARAM_INFO` appending.
-2. **Round-trip verify all 19 `emit.py` encoders and the `INIT` path**: Focus on `ULDC`/`LDCU`, `URZ` encoding, `ELECT`, and `@P STG.E [RZ.U32+UR]` under `nvdisasm -b SM<N> -c`, then validate `INIT` end to end on silicon (including a 3D grid such as `(4,3,2) × (64,2,1)` for unique slab indexing and header writes).
+2. **Round-trip verify all `emit.py` encoders and the `INIT` path**: Focus on `ULDC`/`LDCU`, `URZ` encoding, `ELECT`, and `@P STG.E [RZ.U32+UR]` under `nvdisasm -b SM<N> -c`, then validate `INIT` end to end on silicon (including a 3D grid such as `(4,3,2) × (64,2,1)` for unique slab indexing and header writes).
 3. **Verify control-flow relocation, 7/7 predicate borrowing, and `ring` wraparound**: Test displacement formulas for `BRA`/`BSSY`/`BRX`/`CALL.REL`/`RET.REL`, on-silicon `SEL`/`ISETP` save/restore when all 7 predicates are live, and the 3-instruction `ring` wraparound sequence.
 4. **Measure hardware tail-reserved GPRs and `nvdisasm` toolchain limits**: On `regs=240`/`255` production kernels, confirm `RESERVED_TAIL_GPRS` as well as `nvdisasm --print-life-ranges` `UGPR` column limits and high-register-count compatibility boundaries.
 5. **Run high-coverage microarchitectural hazard stress tests matched to the target device**: Stress-test `LDCU` `write_barrier` arming delay, `STG` `read_barrier` arming against `UIADD3.64`, and unbarriered dead loads across all SMs to confirm zero corruption (for instance, the RTX 6000D suite covers `62,400` warps across 156 SMs with `0` corrupted slots).
@@ -68,20 +68,21 @@ When porting AIKET to a brand-new GPU architecture (such as `sm_100`), **never c
 
 > Prerequisite: Run from the repository root with Python `>= 3.10`.
 
-Let's inspect every differing field between `SM90` and `SM120` in `aiket/isa/arch.py`, and verify two SM120-specific rules: `check_ur` accepts `UR65` while `_select_unused_ur_pairs` stays conservatively within `<= 62`, and a synthetic `BRA.U !UP0` machine word decodes the negated uniform predicate branch cleanly:
+Compare the two `ArchSpec` values, check the SM120 limits for user and scratch registers, and decode the shared `BRA.U !UP0` form.
 
 ```python
-from dataclasses import fields
+from dataclasses import asdict
 from aiket.isa.arch import SM90, SM120, arch_spec
 from aiket.isa.emit import check_ur, encode_bra
-from aiket.isa.sm90 import Control, decode_predicate_instruction
+from aiket.isa import Control, decode_predicate_instruction
 from aiket.standalone import _select_unused_ur_pairs
 
 print("ArchSpec deltas (SM90 vs SM120):")
-for f in fields(SM90):
-    v90, v120 = getattr(SM90, f.name), getattr(SM120, f.name)
+hopper, blackwell = asdict(SM90), asdict(SM120)
+for name, v90 in hopper.items():
+    v120 = blackwell[name]
     if v90 != v120:
-        print(f"  {f.name:28s}: SM90={v90!r}  |  SM120={v120!r}")
+        print(f"  {name:28s}: SM90={v90!r}  |  SM120={v120!r}")
 
 # 1. SM120 allows encoding UR65 (e.g., user payload_ur=65), whereas SM90 rejects it
 check_ur(65, arch_spec(120))
@@ -97,8 +98,8 @@ used_low = {f"UR{i}" for i in range(56)}  # occupy UR0..UR55
 base_p, cursor_p, tmp_u = _select_unused_ur_pairs(used_low, max_scratch_ur=SM120.max_scratch_ur)
 print(f"SM120 allocated UR pairs: cursor=UR{cursor_p}:UR{cursor_p+1}, base=UR{base_p}:UR{base_p+1}, init_tmp=UR{tmp_u}")
 
-# 3. Synthesize SM120 negated uniform predicate branch BRA.U !UP0, target (opcode 0x547) to verify decoding
-bra_u_word = (encode_bra(7, False, 0x10, 0x40, Control()) & ~0xFFF) | 0x547
+# 3. Synthesize SM120 negated uniform predicate branch BRA.U !UP0, target (opcode 0x1547) to verify decoding
+bra_u_word = (encode_bra(7, False, 0x10, 0x40, Control()) & ~0xFFF) | (1 << 91) | 0x547
 row = decode_predicate_instruction(0x10, bra_u_word, "BRA.U !UP0, 0x40")
 print(f"BRA.U !UP0 decode: flow={row.flow} reads={sorted(row.reads)} target={hex(row.target)}")
 ```
@@ -109,12 +110,11 @@ Expected output:
 ArchSpec deltas (SM90 vs SM120):
   arch                        : SM90=90  |  SM120=120
   c0_dim_offsets              : SM90=(0, 4, 8, 12, 16)  |  SM120=(864, 868, 872, 880, 884)
-  max_encodable_ur            : SM90=62  |  SM120=254
+  max_encodable_ur            : SM90=62  |  SM120=79
   urz_encoding                : SM90=63  |  SM120=255
   use_ldcu                    : SM90=False  |  SM120=True
   elect_uses_sm120_encoding   : SM90=False  |  SM120=True
-  dim_load_stall              : SM90=1  |  SM120=2
-  pointer_load_stall          : SM90=1  |  SM120=6
+  pointer_load_stall          : SM90=2  |  SM120=6
   nvdisasm_ugpr_life_cap      : SM90=None  |  SM120=62
 UR65 on SM90 : rejected (SM90 UR index out of range: UR65)
 SM120 allocated UR pairs: cursor=UR56:UR57, base=UR58:UR59, init_tmp=UR62

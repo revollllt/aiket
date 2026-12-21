@@ -4,7 +4,7 @@ AIKET is distributed under the Apache License, Version 2.0 (see LICENSE).
 
 Third-party material
 
-aiket/isa/sm90.py references MIT-licensed encoding material.
+The SASS encodings in aiket/isa/ reference MIT-licensed encoding material.
 Copyright (c) 2024 Kuter Dinel
 
 Permission is hereby granted, free of charge, to any person obtaining a copy

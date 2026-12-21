@@ -2,9 +2,9 @@
 
 > Language: **English** | [中文](13-encoding-128bit-sass.zh.md) | [Handbook Home](README.md)
 >
-> **Chapter Goal**: Understand why AIKET assembles 128-bit SASS words directly instead of recompiling through `ptxas`; master the three-region bit layout of NVIDIA SM90 / SM120 instruction words; survey all 19 minimal-complete encoders in `aiket/isa/emit.py`; and learn the six hardware encoding and microarchitectural timing differences between SM90 (Hopper) and SM120 (Blackwell) captured by `ArchSpec`.
+> This chapter covers the shared 128-bit SASS word, probe encoders and the register and timing choices in `ArchSpec`.
 >
-> **Source**: [aiket/isa/emit.py](../../aiket/isa/emit.py), [aiket/isa/arch.py](../../aiket/isa/arch.py), [aiket/isa/sm90.py](../../aiket/isa/sm90.py)
+> **Source**: [aiket/isa/emit.py](../../aiket/isa/emit.py), [aiket/isa/arch.py](../../aiket/isa/arch.py), [aiket/isa/common.py](../../aiket/isa/common.py)
 
 ---
 
@@ -14,7 +14,7 @@ As noted in Chapter 01, adding even one line of inline assembly to CUDA source�
 
 To **preserve the original SASS schedule without recompilation and keep static register growth at `+0 GPR` whenever no explicit register expansion is requested**, the only clean path is to leave the original `.cubin` instructions untouched and **splice small, hand-crafted sequences of 128-bit SASS words directly at the selected PCs**.
 
-Fortunately, AIKET Standalone probes perform an intentionally tiny set of operations—read a clock, compute an address, store a word, advance a cursor. That means AIKET does not need a full general-purpose GPU assembler: just **19 compact encoders in [aiket/isa/emit.py](../../aiket/isa/emit.py), round-trip verified against `nvcc`/`nvdisasm`**, cover every scenario from `INIT`, `RECORD`, `SYNC`, and `EXIT` to ring buffering and full-predicate borrowing.
+The probe reads clocks, computes addresses, stores records and advances a cursor. [emit.py](../../aiket/isa/emit.py) provides encoders for those operations.
 
 ---
 
@@ -34,20 +34,20 @@ Low 64 bits lo (bits 0..63):
 
 High 64 bits hi (bits 64..127, offsets 0..63 within hi):
   bits  64..104 (41 bits) : Source operand 3 Rc / modifiers / special register ID / dest predicate Pd (hi<<17, bits 81..83)
-  bits 105..125 (21 bits) : OPEX scheduling control word (stall 105..108 / !yield 109 / write_barrier 110..112 /
-                            read_barrier 113..115 / wait_mask 116..121 / reuse 122..125)
-  bits 126..127 ( 2 bits) : Upper reserved bits (preserved verbatim by Control.apply())
+  bits 105..124 (20 bits) : OPEX scheduling control word (stall 105..108 / !yield 109 / write_barrier 110..112 /
+                            read_barrier 113..115 / wait_mask 116..121 / reuse/mark 122..124)
+  bits 125..127 ( 3 bits) : Upper reserved bits (preserved verbatim by Control.apply())
 ```
 
 Two cross-instruction encoding invariants are immediately visible across [aiket/isa/emit.py](../../aiket/isa/emit.py):
 1. **Guard predicates always occupy bits `12..15`**: Unpredicated instructions (always-true `PT` / `UPT`) use `guard_field = 7`; positive `@Pk` uses `k`; negated `@!Pk` uses `k | 8` (`PT` is never negated). That is why 16-bit hex constants like `0x7919`, `0x7805`, and `0x7811` in the source are simply shorthand for `(7 << 12) | opcode12`.
-2. **OPEX control bits are always stamped uniformly via `control.apply(word)` into bits `105..125`**: Every one of the 19 encoders finishes with `control.apply((hi << 64) | lo)`. Because SM90 and SM120 share the exact same 21-bit OPEX layout, control fields are never hand-packed ad hoc.
+2. Every probe encoder calls [Control.apply](../../aiket/isa/common.py) to write bits `105..124`, preserving the instruction body and the top three bits.
 
 ---
 
-## 13.3 Minimal-Complete Encoder Reference (All 19 `encode_*` Functions)
+## 13.3 Probe encoders
 
-Grouping all 19 encoders in [aiket/isa/emit.py](../../aiket/isa/emit.py) (plus `encode_nop` in [aiket/isa/sm90.py](../../aiket/isa/sm90.py#L402)) into five functional families—each guarded by strict register-bounds and even-pair alignment checks (`check_gpr`, `check_ur`, `check_pred`):
+[emit.py](../../aiket/isa/emit.py) provides the probe encoders. [common.py](../../aiket/isa/common.py) supplies `encode_nop`. Uniform constant loads and `ELECT` select the corresponding [SM90](../../aiket/isa/sm90.py) or [SM120](../../aiket/isa/sm120.py) form.
 
 | Category | Encoder Function | Emitted SASS Mnemonic | Low 12-Bit Opcode | Role in AIKET |
 | :--- | :--- | :--- | :---: | :--- |
@@ -59,6 +59,8 @@ Grouping all 19 encoders in [aiket/isa/emit.py](../../aiket/isa/emit.py) (plus `
 | **Scalar & Shift Arithmetic** | `encode_imad_ru` | `IMAD Rd, Ra, URb, Rc` | `0xC24` | `INIT` computes `global_tid` via Horner multiply-add |
 | | `encode_shf_r_u32_hi` | `SHF.R.U32.HI Rd, RZ, shift, Rsrc` | `0x819` | `INIT` right-shifts by 5 for `global_warp_id = global_tid >> 5` |
 | | `encode_lea_imm` | `LEA Rd, Rsrc, imm32, shift` | `0x811` | Hot-path single-instruction pack `(clk << 6) \| site_id` |
+| | `encode_lea_rr` | `LEA Rd, Ra, Rb, shift` | `0x211` | Pack the entry warp ID with the SM ID |
+| | `encode_lop3_and_imm` | `LOP3.LUT Rd, Ra, imm32, RZ, 0xC0, !PT` | `0x812` | Mask the warp ID in `SR_VIRTID` |
 | **Uniform Datapath (`UR`/`UP`)** | `encode_r2ur` | `R2UR URd, Rsrc` | `0x2CA` | `INIT` moves `global_warp_id` into the uniform register file |
 | | `encode_mov_r_ur` | `MOV Rd, URs` | `0xC02` | Captures a `UR` payload or moves `ring_head` back to GPR for store |
 | | `encode_uimad_wide_u32_imm` | `UIMAD.WIDE.U32 URd, URa, imm32, URc` | `0x8A5` | `INIT` computes 64-bit `ur_base = trace_buf + warp_id * slab_bytes` |
@@ -68,9 +70,10 @@ Grouping all 19 encoders in [aiket/isa/emit.py](../../aiket/isa/emit.py) (plus `
 | **Election & Memory Store** | `encode_elect` | `ELECT Pd, URZ, ~URZ` (SM90) / `PT` (SM120) | `0x82F` | Elects a single active writer lane per warp |
 | | `encode_stg_ur` | `@P STG.E[.64] [RZ.U32+URbase+off], Rval` | `0x986` | Zero-GPR-base 32/64-bit global store (signed 24-bit offset) |
 | **Predicate Borrow & Control Flow** | `encode_sel_save_pred` | `SEL Rd, RZ, 0x1, !Psrc` | `0x807` | Saves `Psrc` as `0`/`1` into `r_save_pred` when all 7 predicates are live |
-| | `encode_isetp_restore_pred` | `ISETP.NE.AND Pd, PT, Rsrc, RZ, PT` | `0x20C` | Restores `0`/`1` back into `Pd` at probe exit |
+| | `encode_isetp_pred_from_gpr` | `ISETP.NE.AND Pd, PT, Rsrc, RZ, PT` | `0x20C` | Restores `0`/`1` back into `Pd` at probe exit |
 | | `encode_bra` | `[@[!]P] BRA target_pc` | `0x947` | Rewrites conditional `EXIT` into a jump to a cold stub (via `relocate_branch`) |
 | | `encode_exit` | `[@[!]P] EXIT` | `0x94D` | Terminal `EXIT` instruction at the end of a cold exit stub |
+| | `encode_nop` | `NOP` | `0x918` | Wait on a scoreboard or pad the instruction stream |
 
 > Two standout gems worth appreciating—`encode_lea_imm` and `encode_stg_ur`:
 > - **`LEA Rd, Rclk, site_id, 6`** performs both "shift left by 6" and "add 1-based `site_id`" in a single instruction, eliminating a separate `SHL` + `OR`.
@@ -86,10 +89,10 @@ Comparing [aiket/isa/arch.py](../../aiket/isa/arch.py#L5-L32) side by side highl
 | :--- | :---: | :---: | :--- |
 | **`c0_dim_offsets`** | `(0x00, 0x04, 0x08, 0x0C, 0x10)` | `(0x360, 0x364, 0x368, 0x370, 0x374)` | Completely different `c[0x0]` offsets when `INIT` loads `blockDim.xyz` and `gridDim.xy` |
 | **`use_ldcu`** | `False` (`ULDC 0x7AB9`, `(offset >> 2) << 40`) | `True` (`LDCU 0x77AC`, `(offset >> 2) << 39` + `0xFF<<24`) | Uniform constant load uses a new opcode and bit shift |
-| **`max_encodable_ur` / `urz_encoding`** | `62` / `63` | `254` / `255` | SM120 expands the UR encoding space to 8 bits; `URZ` in `UIADD3` changes from `63` to `255` |
+| **`max_encodable_ur` / `urz_encoding`** | `62` / `63` | `79` / `255` | SM120 expands the UR encoding space to 8 bits; `URZ` in `UIADD3` changes from `63` to `255` |
 | **`max_scratch_ur`** | `62` | `62` (capped by `nvdisasm_ugpr_life_cap=62`) | `nvdisasm --print-life-ranges` on SM120 only reports `UR0..UR62`, so probes stay conservatively within `<= 62` |
 | **`elect_uses_sm120_encoding`** | `False` (`lo=...3F3F782F`, `hi=0x08000100\|...`) | `True` (`lo=...00FF782F`, `hi=0x03800000\|...`) | Different source mask and high-word constant for SM120 `ELECT` |
-| **`dim_load_stall` / `pointer_load_stall` / `stg_wait_stall`** | `1` / `1` / `4` | `2` / `6` / `4` | SM120 `LDCU` empirically requires `>= 6` stall cycles to be observed by `wait_mask`; `STG` `read_barrier` uses conservative `stg_wait_stall=4` (isolated SM120 tests passed with zero errors at both `2` and `4`) |
+| **`dim_load_stall` / `pointer_load_stall` / `stg_wait_stall`** | `2` / `2` / `4` | `2` / `6` / `4` | SM120 `LDCU` empirically requires `>= 6` stall cycles to be observed by `wait_mask`; `STG` `read_barrier` uses conservative `stg_wait_stall=4` (isolated SM120 tests passed with zero errors at both `2` and `4`) |
 
 > Hard-won silicon lesson in the final row: `stg_wait_stall = 4` and SM120's `pointer_load_stall = 6` are not guesses—they come directly from hardware experiments. Setting `stall=1` on `STG` immediately before a uniform-datapath `UIADD3.64` carrying `wait_mask` can let `UIADD3.64` slip past before the hardware pipeline registers `STG`'s `read_barrier` in the scoreboard, causing a race between cursor advancement and source-operand capture! Those 3 extra stall cycles hide completely inside LSU operand-capture latency and add **zero extra instructions**.
 
@@ -99,7 +102,7 @@ Comparing [aiket/isa/arch.py](../../aiket/isa/arch.py#L5-L32) side by side highl
 
 > Prerequisites: run from the repository root with Python `>= 3.10`.
 
-Encode representative SM90 and SM120 instructions with `aiket/isa/emit.py`, unpack their low 12-bit opcode, guard-predicate bits `12..15`, `URZ` encoding, and upper 21-bit OPEX control word, and verify exact `Control.from_word()` round-tripping:
+Encode representative SM90 and SM120 instructions with `aiket/isa/emit.py`, unpack their low 12-bit opcode, guard-predicate bits `12..15`, `URZ` encoding, and upper 20-bit OPEX control word, and verify exact `Control.from_word()` round-tripping:
 
 ```python
 from aiket.isa import Control
@@ -149,6 +152,6 @@ Inspect the lowest byte of the upper 64-bit word on the last two lines (`SM90 UI
 
 ## Summary & Next Chapter
 
-This chapter laid out the low-level building blocks of AIKET's 128-bit SASS emitter: the three-region bit layout, all 19 minimal-complete encoders, and the byte- and cycle-accurate `ArchSpec` differences between SM90 and SM120.
+Both targets share the control fields and most probe instructions. When comparing words, check the constant offset, source operands and `URZ` encoding for the selected target.
 
 With these bricks in hand, the next chapter shows how AIKET builds the entire lock-free, zero-persistent-GPR Standalone probe suite supporting `stop`/`ring` overflow modes and cold `EXIT` deduplication: [14 Standalone Lock-Free, Runtime-Free Probes: `INIT`, `RECORD`, `SYNC`, Cold `EXIT`, and Ring Buffering](14-standalone-probes-and-ring.md).

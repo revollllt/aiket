@@ -2,12 +2,15 @@
 
 Each encoder emits an observed CUDA 13.1/13.2 SM90a/SM120 instruction encoding
 verified against nvcc/nvdisasm round-trips. Control words are applied through
-sm90.Control (OPEX bits 105..125 are identical across SM90 and SM120).
+common.Control. Bit ranges here are absolute within the little-endian word,
+including those on the high half. [15:12] is the guard, [11:0] the opcode.
 """
 from __future__ import annotations
 
+from . import sm90, sm120
 from .arch import ArchSpec, arch_spec
-from .sm90 import Control, relocate_branch
+from .common import Control, relocate_branch
+from .opcodes import BRA_OPCODE
 
 SR_VIRTID = 0x03
 SR_TID_X = 0x21
@@ -52,13 +55,8 @@ def encode_uldc_u32(ur_dst: int, c0_offset: int, control: Control, *, arch: int 
     check_ur(ur_dst, spec)
     if c0_offset < 0 or c0_offset % 4 != 0 or c0_offset >= 0x10000:
         raise ValueError(f'Unsupported c[0x0] offset for uniform cbank load: {c0_offset:#x}')
-    if spec.use_ldcu:
-        lo = ((c0_offset >> 2) << 39) | (0xFF << 24) | (ur_dst << 16) | 0x77AC
-        hi = 0x0000000008000800
-    else:
-        lo = ((c0_offset >> 2) << 40) | (ur_dst << 16) | 0x7AB9
-        hi = 0x0000000000000800
-    return control.apply((hi << 64) | lo)
+    load = sm120.ldcu if spec.use_ldcu else sm90.uldc
+    return control.apply(load(ur_dst, c0_offset))
 
 
 def encode_uldc_u64(ur_dst_pair: int, c0_offset: int, control: Control, *, arch: int = 90) -> int:
@@ -67,38 +65,33 @@ def encode_uldc_u64(ur_dst_pair: int, c0_offset: int, control: Control, *, arch:
     check_ur(ur_dst_pair, spec, even=True)
     if c0_offset < 0 or c0_offset % 8 != 0 or c0_offset >= 0x10000:
         raise ValueError(f'Unsupported c[0x0] offset for 64-bit uniform cbank load: {c0_offset:#x}')
-    if spec.use_ldcu:
-        lo = ((c0_offset >> 2) << 39) | (0xFF << 24) | (ur_dst_pair << 16) | 0x77AC
-        hi = 0x0000000008000A00
-    else:
-        lo = ((c0_offset >> 2) << 40) | (ur_dst_pair << 16) | 0x7AB9
-        hi = 0x0000000000000A00
-    return control.apply((hi << 64) | lo)
+    load = sm120.ldcu if spec.use_ldcu else sm90.uldc
+    return control.apply(load(ur_dst_pair, c0_offset) | (1 << 73))  # [75:73] 101 selects a 64-bit pair.
 
 
 def encode_s2r(r_dst: int, sr_id: int, control: Control) -> int:
     """Encode `S2R Rd, SR_*`."""
     check_gpr(r_dst)
     if sr_id not in {SR_VIRTID, SR_TID_X, SR_TID_Y, SR_TID_Z, SR_CTAID_X, SR_CTAID_Y, SR_CTAID_Z, SR_VIRTUALSMID}:
-        raise ValueError(f'Unsupported SM90 special register id: {sr_id:#x}')
-    lo = (r_dst << 16) | 0x7919
-    hi = sr_id << 8
+        raise ValueError(f'Unsupported special register id: {sr_id:#x}')
+    lo = (r_dst << 16) | 0x7919  # [23:16] Destination GPR.
+    hi = sr_id << 8              # [79:72] Special register selector.
     return control.apply((hi << 64) | lo)
 
 
 def encode_cs2r_clock32(r_dst: int, control: Control) -> int:
     """Encode `CS2R.32 Rd, SR_CLOCKLO`."""
     check_gpr(r_dst)
-    lo = (r_dst << 16) | 0x7805
-    hi = 0x0000000000005000
+    lo = (r_dst << 16) | 0x7805  # [23:16] Destination GPR.
+    hi = 0x0000000000005000      # [79:72] SR_CLOCKLO, [80] 32-bit read.
     return control.apply((hi << 64) | lo)
 
 
 def encode_cs2r_globaltimer64(r_dst_pair: int, control: Control) -> int:
     """Encode `CS2R Rd, SR_GLOBALTIMERLO` (64-bit into even pair Rd:Rd+1)."""
     check_gpr(r_dst_pair, even=True)
-    lo = (r_dst_pair << 16) | 0x7805
-    hi = 0x0000000000015200
+    lo = (r_dst_pair << 16) | 0x7805  # [23:16] Destination pair base.
+    hi = 0x0000000000015200           # [79:72] SR_GLOBALTIMERLO, [80] 64-bit read.
     return control.apply((hi << 64) | lo)
 
 
@@ -108,8 +101,8 @@ def encode_imad_ru(r_dst: int, r_a: int, ur_b: int, r_c: int, control: Control, 
     check_gpr(r_a, allow_rz=True)
     check_ur(ur_b, arch_spec(arch))
     check_gpr(r_c, allow_rz=True)
-    lo = (ur_b << 32) | (r_a << 24) | (r_dst << 16) | 0x7C24
-    hi = 0x000000000F8E0200 | r_c
+    lo = (ur_b << 32) | (r_a << 24) | (r_dst << 16) | 0x7C24  # [39:32] URb, [31:24] Ra, [23:16] Rd.
+    hi = 0x000000000F8E0200 | r_c                              # [71:64] Rc.
     return control.apply((hi << 64) | lo)
 
 
@@ -119,8 +112,8 @@ def encode_shf_r_u32_hi(r_dst: int, r_src: int, shift: int, control: Control) ->
     check_gpr(r_src, allow_rz=True)
     if not 0 <= shift <= 31:
         raise ValueError(f'Unsupported SHF shift amount: {shift}')
-    lo = (shift << 32) | (255 << 24) | (r_dst << 16) | 0x7819
-    hi = 0x0000000000011600 | r_src
+    lo = (shift << 32) | (255 << 24) | (r_dst << 16) | 0x7819  # Shift immediate, [31:24] RZ, [23:16] Rd.
+    hi = 0x0000000000011600 | r_src                             # [71:64] Upper source.
     return control.apply((hi << 64) | lo)
 
 
@@ -128,7 +121,7 @@ def encode_r2ur(ur_dst: int, r_src: int, control: Control, *, arch: int = 90) ->
     """Encode `R2UR URd, Rsrc`."""
     check_ur(ur_dst, arch_spec(arch))
     check_gpr(r_src)
-    lo = (r_src << 24) | (ur_dst << 16) | 0x72CA
+    lo = (r_src << 24) | (ur_dst << 16) | 0x72CA  # [31:24] GPR input, [23:16] uniform destination.
     hi = 0x00000000000E0000
     return control.apply((hi << 64) | lo)
 
@@ -140,8 +133,8 @@ def encode_uimad_wide_u32_imm(ur_dst_pair: int, ur_a: int, imm32: int, ur_c_pair
     check_ur(ur_dst_pair, spec, even=True)
     check_ur(ur_a, spec)
     check_ur(ur_c_pair, spec, even=True)
-    lo = ((imm32 & 0xFFFFFFFF) << 32) | (ur_a << 24) | (ur_dst_pair << 16) | 0x78A5
-    hi = 0x000000000F8E0000 | ur_c_pair
+    lo = ((imm32 & 0xFFFFFFFF) << 32) | (ur_a << 24) | (ur_dst_pair << 16) | 0x78A5  # [63:32] Multiplier.
+    hi = 0x000000000F8E0000 | ur_c_pair                                             # [71:64] Addend pair.
     return control.apply((hi << 64) | lo)
 
 
@@ -162,8 +155,12 @@ def encode_uiadd3_64_imm(
     check_pred(up_guard, allow_pt=True)
     guard_field = up_guard | (8 if negated and up_guard < 7 else 0)
     urz = spec.urz_encoding
-    lo = ((imm32 & 0xFFFFFFFF) << 32) | (ur_src_pair << 24) | (ur_dst_pair << 16) | (guard_field << 12) | 0x897
-    hi = 0x000000000FFFE000 | urz
+    lo = (((imm32 & 0xFFFFFFFF) << 32)  # [63:32] Cursor increment.
+          | (ur_src_pair << 24)         # [31:24] Source pair base.
+          | (ur_dst_pair << 16)         # [23:16] Destination pair base.
+          | (guard_field << 12)         # [15:12] Uniform predicate and negation.
+          | 0x897)                      # [11:0]  UIADD3.64 immediate form.
+    hi = 0x000000000FFFE000 | urz       # [71:64] Third input, architecture-specific URZ.
     return control.apply((hi << 64) | lo)
 
 
@@ -174,7 +171,7 @@ def encode_uiadd3_sub_ur(ur_dst: int, ur_a: int, ur_b: int, control: Control, *,
     check_ur(ur_a, spec)
     check_ur(ur_b, spec)
     urz = spec.urz_encoding
-    lo = (1 << 63) | (ur_b << 32) | (ur_a << 24) | (ur_dst << 16) | 0x7290
+    lo = (1 << 63) | (ur_b << 32) | (ur_a << 24) | (ur_dst << 16) | 0x7290  # [63] Negate URb.
     hi = 0x000000000FFFE000 | urz
     return control.apply((hi << 64) | lo)
 
@@ -184,7 +181,7 @@ def encode_uisetp_ge_u32_imm(up_dst: int, ur_src: int, imm32: int, control: Cont
     check_pred(up_dst)
     check_ur(ur_src, arch_spec(arch))
     lo = ((imm32 & 0xFFFFFFFF) << 32) | (ur_src << 24) | 0x788C
-    hi = 0x000000000BF06070 | (up_dst << 17)
+    hi = 0x000000000BF06070 | (up_dst << 17)  # [83:81] Uniform predicate destination.
     return control.apply((hi << 64) | lo)
 
 
@@ -192,7 +189,7 @@ def encode_mov_r_ur(r_dst: int, ur_src: int, control: Control, *, arch: int = 90
     """Encode `MOV Rd, URs` (uniform register to GPR copy)."""
     check_gpr(r_dst)
     check_ur(ur_src, arch_spec(arch))
-    lo = (ur_src << 32) | (r_dst << 16) | 0x7C02
+    lo = (ur_src << 32) | (r_dst << 16) | 0x7C02  # [39:32] Uniform input, [23:16] GPR destination.
     hi = 0x0000000008000F00
     return control.apply((hi << 64) | lo)
 
@@ -200,13 +197,8 @@ def encode_mov_r_ur(r_dst: int, ur_src: int, control: Control, *, arch: int = 90
 def encode_elect(pred_dst: int, control: Control, *, arch: int = 90) -> int:
     """Encode `ELECT Pd, URZ, ~URZ` (SM90) or `ELECT Pd, URZ, PT` (SM120)."""
     check_pred(pred_dst)
-    if arch_spec(arch).elect_uses_sm120_encoding:
-        lo = 0x0000000000FF782F
-        hi = 0x0000000003800000 | (pred_dst << 17)
-    else:
-        lo = 0x000000003F3F782F
-        hi = 0x0000000008000100 | (pred_dst << 17)
-    return control.apply((hi << 64) | lo)
+    base = sm120.ELECT_BASE if arch_spec(arch).elect_uses_sm120_encoding else sm90.ELECT_BASE
+    return control.apply(base | (pred_dst << 81))  # [83:81] Destination predicate.
 
 
 def encode_lea_imm(r_dst: int, r_src: int, imm32: int, shift: int, control: Control) -> int:
@@ -216,7 +208,7 @@ def encode_lea_imm(r_dst: int, r_src: int, imm32: int, shift: int, control: Cont
     if not 0 <= shift <= 31:
         raise ValueError(f'Unsupported LEA shift amount: {shift}')
     lo = ((imm32 & 0xFFFFFFFF) << 32) | (r_src << 24) | (r_dst << 16) | 0x7811
-    hi = 0x00000000078E00FF | (shift << 11)
+    hi = 0x00000000078E00FF | (shift << 11)  # [79:75] Left shift applied before adding imm32.
     return control.apply((hi << 64) | lo)
 
 
@@ -228,7 +220,7 @@ def encode_lea_rr(r_dst: int, r_a: int, r_b: int, shift: int, control: Control) 
     if not 0 <= shift <= 31:
         raise ValueError(f'Unsupported LEA shift amount: {shift}')
     lo = (r_b << 32) | (r_a << 24) | (r_dst << 16) | 0x7211
-    hi = 0x00000000078E00FF | (shift << 11)
+    hi = 0x00000000078E00FF | (shift << 11)  # [79:75] Left shift applied before adding Rb.
     return control.apply((hi << 64) | lo)
 
 
@@ -251,8 +243,12 @@ def encode_stg_ur(r_val: int, ur_base_pair: int, offset: int, pred_guard: int,
         raise ValueError(f'Unsupported STG width_bits: {width_bits}')
     if not -(1 << 23) <= offset < (1 << 23):
         raise ValueError(f'STG signed 24-bit offset out of range: {offset}')
-    lo = ((offset & 0xFFFFFF) << 40) | (r_val << 32) | (255 << 24) | (pred_guard << 12) | 0x986
-    hi = (0x08100B00 if width_bits == 64 else 0x08100900) | ur_base_pair
+    lo = (((offset & 0xFFFFFF) << 40)  # [63:40] Signed byte displacement.
+          | (r_val << 32)              # [39:32] Store data, single GPR or pair base.
+          | (255 << 24)                # [31:24] Zero per-lane offset (RZ).
+          | (pred_guard << 12)         # [15:12] Elected lane predicate.
+          | 0x986)                     # [11:0]  STG.E.
+    hi = (0x08100B00 if width_bits == 64 else 0x08100900) | ur_base_pair  # [71:64] Address UR pair.
     return control.apply((hi << 64) | lo)
 
 
@@ -261,7 +257,7 @@ def encode_sel_save_pred(r_dst: int, pred_src: int, control: Control) -> int:
     check_gpr(r_dst)
     check_pred(pred_src)
     lo = (1 << 32) | (255 << 24) | (r_dst << 16) | 0x7807
-    hi = (pred_src | 8) << 23
+    hi = (pred_src | 8) << 23  # [90:87] Negated input predicate.
     return control.apply((hi << 64) | lo)
 
 
@@ -270,7 +266,7 @@ def encode_isetp_pred_from_gpr(pred_dst: int, r_src: int, control: Control) -> i
     check_pred(pred_dst)
     check_gpr(r_src)
     lo = (255 << 32) | (r_src << 24) | 0x720C
-    hi = 0x0000000003F05270 | (pred_dst << 17)
+    hi = 0x0000000003F05270 | (pred_dst << 17)  # [83:81] Predicate destination.
     return control.apply((hi << 64) | lo)
 
 
@@ -278,7 +274,7 @@ def encode_bra(pred_guard: int, negated: bool, pc: int, target_pc: int, control:
     """Encode `[@[!]P] BRA target_pc`."""
     check_pred(pred_guard, allow_pt=True)
     guard_field = pred_guard | (8 if negated and pred_guard < 7 else 0)
-    base = (0x0000000003800000 << 64) | (guard_field << 12) | 0x947
+    base = (0x0000000003800000 << 64) | (guard_field << 12) | BRA_OPCODE
     return control.apply(relocate_branch(base, pc, pc, target_pc))
 
 

@@ -305,7 +305,7 @@ def main(argv: list[str] | None = None) -> None:
                          help='Resolve sites, print Source<->SASS preview, verify splice, and exit without running GPU')
     for command in (p_trace, p_splice):
         command.add_argument('--probe-schedule', choices=PROBE_SCHEDULES, default='immediate',
-                             help='Experimental SM90 writeback scheduling for eligible arithmetic intervals')
+                             help='Experimental SM90 writeback scheduling for eligible arithmetic and BF16 SS HGMMA intervals')
     for command in (p_trace, p_prof):
         command.add_argument('--pftrace', action='store_true')
     p_trace.add_argument('target_cmd', nargs=argparse.REMAINDER, help='Command to run after --')

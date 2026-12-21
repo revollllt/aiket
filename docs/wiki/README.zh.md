@@ -49,18 +49,18 @@
 | 章节 | 核心内容 | 对应源码 |
 | :--- | :--- | :--- |
 | [08 读懂 SASS 指令与宽操作数语义：`operands.py` 如何精确提取读写集](08-reading-sass-and-operands.zh.md) | 宽访存/张量/描述符多寄存器展开、`HGMMA`/`QGMMA` 白名单、未知指令 fail-closed 与 `nvdisasm --print-life-ranges` 生命表回退 | [aiket/operands.py](../../aiket/operands.py)、[aiket/isa/sm90.py](../../aiket/isa/sm90.py) |
-| [09 控制流图（CFG）与 `BSSY` / `BSYNC` / `BREAK` 可达收敛栈](09-sass-cfg-and-convergence.zh.md) | 直接跳转、间接 `BRX`（`EIATTR 0x34`）、`CALL.REL`/`RET.REL` 有限返回匹配与 `BSSY`/`BSYNC`/`BREAK` 显式收敛栈建模 | [aiket/flow.py](../../aiket/flow.py)、[aiket/isa/sm90.py](../../aiket/isa/sm90.py) |
+| [09 控制流图（CFG）与 `BSSY` / `BSYNC` / `BREAK` 可达收敛栈](09-sass-cfg-and-convergence.zh.md) | 直接跳转、间接 `BRX`（`EIATTR 0x34`）、`CALL.REL`/`RET.REL` 有限返回匹配与 `BSSY`/`BSYNC`/`BREAK` 显式收敛栈建模 | [aiket/flow.py](../../aiket/flow.py)、[aiket/isa/common.py](../../aiket/isa/common.py) |
 | [10 寄存器活性分析与反向数据流不动点迭代](10-liveness-and-fixed-point.zh.md) | `use`/`def` 与带谓词指令不杀死的保守转移、循环回边不动点收敛、Payload 虚拟读注入与 `PC 0x0` 回边特例 | [aiket/flow.py](../../aiket/flow.py)、[aiket/standalone.py](../../aiket/standalone.py) |
-| [11 为什么「逻辑死 ≠ 物理可用」：OPEX 控制字、Scoreboard 6 号牌与异步 WGMMA 冒险](11-opex-scoreboard-and-wgmma-hazards.zh.md) | 21-bit OPEX 位域、Scoreboard `SB0..SB5` 读写锁、WGMMA `open`/`committed`、`tensor_fence_uses` 反向栅栏与无屏障异步指令防护 | [aiket/hazards.py](../../aiket/hazards.py)、[aiket/flow.py](../../aiket/flow.py)、[aiket/standalone.py](../../aiket/standalone.py) |
+| [11 为什么「逻辑死 ≠ 物理可用」：OPEX 控制字、Scoreboard 6 号牌与异步 WGMMA 冒险](11-opex-scoreboard-and-wgmma-hazards.zh.md) | 20-bit OPEX 位域、Scoreboard `SB0..SB5` 读写锁、WGMMA `open`/`committed`、`tensor_fence_uses` 反向栅栏与无屏障异步指令防护 | [aiket/hazards.py](../../aiket/hazards.py)、[aiket/flow.py](../../aiket/flow.py)、[aiket/standalone.py](../../aiket/standalone.py) |
 | [12 Hopper `USETMAXREG` Warp 角色配额、末尾保留 GPR 与全谓词借用](12-usetmaxreg-roles-and-predicate-borrow.zh.md) | 路径敏感 `register_budgets()` 状态机、末尾 2 个保留 GPR（`guaranteed_cap - 2`）、记分牌回收、7 谓词全活借用与 ±3 局部窗口微移 | [aiket/roles.py](../../aiket/roles.py)、[aiket/standalone.py](../../aiket/standalone.py) |
 
 ### Part 4：二进制拼接、重定位与官方后端（第 13–16 章）
 
 | 章节 | 核心内容 | 对应源码 |
 | :--- | :--- | :--- |
-| [13 手搓 128-bit SM90 / SM120 SASS 机器码：`aiket/isa/emit.py` 编码器全解](13-encoding-128bit-sass.zh.md) | 128-bit 机器字三段布局、全部 19 个最小完备编码器与 `ArchSpec` 封装的 SM90/SM120 硬件编码和时序差异 | [aiket/isa/emit.py](../../aiket/isa/emit.py)、[aiket/isa/arch.py](../../aiket/isa/arch.py) |
+| [13 手搓 128-bit SM90 / SM120 SASS 机器码：`aiket/isa/emit.py` 编码器全解](13-encoding-128bit-sass.zh.md) | 128-bit 机器字三段布局、探针编码器与 `ArchSpec` 封装的 SM90/SM120 硬件编码和时序差异 | [aiket/isa/emit.py](../../aiket/isa/emit.py)、[aiket/isa/arch.py](../../aiket/isa/arch.py) |
 | [14 Standalone 零原子无外部运行时探针：`INIT`、`RECORD`、`SYNC`、冷 `EXIT` 与环形缓冲](14-standalone-probes-and-ring.zh.md) | Per-warp slab 内存布局、双持久 UR 对、`INIT`/`RECORD`/`SYNC`/冷 `EXIT` 去重、`stop` 线性前提与无分支 3 指令 `ring` 回绕 | [aiket/standalone.py](../../aiket/standalone.py)、[aiket/trace_format.py](../../aiket/trace_format.py) |
-| [15 二进制重定位全解析：`pc_map` / `branch_entry_map`、`BRA` / `BSSY`、`CALL.REL` 与 `BRX` 跳转表](15-binary-relocation-bra-call-brx.zh.md) | 双地址映射表、`BRA`/`BSSY`/`CALL.REL`+`MOV`+`RET.REL`/`BRX`+`.nv.constant2` 四类重定位与 ELF 躯壳收尾 | [aiket/isa/sm90.py](../../aiket/isa/sm90.py)、[aiket/standalone.py](../../aiket/standalone.py)、[aiket/elf.py](../../aiket/elf.py) |
+| [15 二进制重定位全解析：`pc_map` / `branch_entry_map`、`BRA` / `BSSY`、`CALL.REL` 与 `BRX` 跳转表](15-binary-relocation-bra-call-brx.zh.md) | 双地址映射表、`BRA`/`BSSY`/`CALL.REL`+`MOV`+`RET.REL`/`BRX`+`.nv.constant2` 四类重定位与 ELF 躯壳收尾 | [aiket/isa/common.py](../../aiket/isa/common.py)、[aiket/standalone.py](../../aiket/standalone.py)、[aiket/elf.py](../../aiket/elf.py) |
 | [16 官方 IKET 兼容后端：`restore_original_compute()` 如何把 `U` 的计算流装回 `M` 的躯壳](16-official-iket-backend.zh.md) | `U + M -> A` 借壳还原、`UR` 缓存 vs `R` 簇地址搬运、观测态 `ELECT` 13 周期规则、`store_retirement_frontier()` 与元数据守恒 | [aiket/restore.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py)、[aiket/native.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/native.py)、[aiket/pipeline.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/pipeline.py) |
 
 ### Part 5：运行期拦截、校准与可视化（第 17–20 章）

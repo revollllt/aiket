@@ -30,7 +30,7 @@ from typing import cast
 
 from .auto_sites import ARITHMETIC
 from .elf import Cubin, decode_attributes, encode_attributes
-from .flow import control_flow, register_definitions, register_liveness
+from .flow import control_flow, issue_constraints, register_definitions, register_liveness
 from .hazards import pending_register_holds, pending_tensor_holds, tensor_fence_uses
 from .lineinfo import line_info_listing, parse_source_rows
 from .lines import audit_site_ranges
@@ -50,6 +50,7 @@ from .isa import (
     relocate_mov_imm32,
     relocate_ret_rel,
 )
+from .isa.common import DISABLED_GUARDS
 from .isa.opcodes import (
     ASYNC_TENSOR_FAMILIES,
     OBSERVATION_CUT_FAMILIES,
@@ -58,7 +59,7 @@ from .isa.opcodes import (
     UNBARRIERED_MEM_FAMILIES,
     UNSUPPORTED_CONTROL_OPCODES,
 )
-from .isa.sm90 import DISABLED_GUARDS
+from .isa.sm90 import HGMMA_F32, WGMMA_COMMIT
 from .isa.emit import (
     SR_CTAID_X,
     SR_CTAID_Y,
@@ -99,7 +100,7 @@ from .sites import (
 
 DEFAULT_WINDOW_SHIFT = 3
 PROBE_SCHEDULES = ('immediate', 'deferred', 'interleaved')
-SM90_RESERVED_TAIL_GPRS = 2  # SM90/SM120 reserve the top 2 registers of nominal allocation
+RESERVED_TAIL_GPRS = 2  # SM90/SM120 reserve the top 2 registers of nominal allocation
 C0_DIM_OFFSETS = {arch: arch_spec(arch).c0_dim_offsets for arch in SUPPORTED_ARCHS}
 UR_DESC_RE = re.compile(r'g?desc\[UR(\d+)\]')
 C2_TABLE_LOAD_RE = re.compile(
@@ -189,8 +190,8 @@ def _build_ring_wrap_words(
 
 
 def _usable_gpr_cap(guaranteed_cap: int) -> int:
-    """Exclude the two SM90 hardware-reserved tail GPRs of the nominal allocation."""
-    return max(0, min(guaranteed_cap - SM90_RESERVED_TAIL_GPRS, 255))
+    """Exclude the two hardware-reserved tail GPRs of the nominal allocation."""
+    return max(0, min(guaranteed_cap - RESERVED_TAIL_GPRS, 255))
 
 
 def even_gpr_pairs(free: Sequence[int]) -> list[int]:
@@ -207,7 +208,7 @@ def _pick_free_gprs(unavailable: set[str], cap: int, count: int, *, need_even_pa
         if not pairs:
             raise ValueError(
                 f'No physically free even GPR pair below R{cap} '
-                f'(SM90 reserves top {SM90_RESERVED_TAIL_GPRS} tail GPRs; '
+                f'(top {RESERVED_TAIL_GPRS} GPRs reserved, '
                 f'try --extra-registers for static-allocation kernels)'
             )
         selected_pairs = pairs[:2] if prefer_second_pair and count >= 4 else pairs[:1]
@@ -228,7 +229,7 @@ def _pick_free_gprs(unavailable: set[str], cap: int, count: int, *, need_even_pa
 
 
 def _pick_free_scoreboard(occupied: set[int]) -> tuple[int, bool]:
-    """Return (slot, needs_reclaim) from SM90 scoreboard slots 0..5."""
+    """Return (slot, needs_reclaim) from scoreboard slots 0..5."""
     for slot in range(6):
         if slot not in occupied:
             return slot, False
@@ -581,8 +582,8 @@ def _unbarriered_async_writes(
     """Keep slotless load destinations unavailable until an unguarded original read."""
     transfers = {}
     for row in rows:
-        family = row.opcode.partition('.')[0]
-        slotless = family in UNBARRIERED_ASYNC_LOAD_FAMILIES and Control.from_word(row.word).write_barrier >= 6
+        family = row.family
+        slotless = family in UNBARRIERED_ASYNC_LOAD_FAMILIES and row.control.write_barrier >= 6
         transfers[row.pc] = (row.reads if row.predicate is None else frozenset(),
                              row.writes if slotless and row.predicate not in DISABLED_GUARDS else frozenset())
     return propagate_register_holds(rows[0].pc, successors, transfers)
@@ -604,8 +605,8 @@ def _unbarriered_async_reads(
         if row.predicate in DISABLED_GUARDS:
             transfers[row.pc] = kill, gen
             continue
-        family = row.opcode.partition('.')[0]
-        ctrl = Control.from_word(row.word)
+        family = row.family
+        ctrl = row.control
         if family in UNBARRIERED_MEM_FAMILIES and ctrl.read_barrier >= 6:
             gen = row.reads - {'RZ', 'URZ', 'PT', 'UPT'}
         else:
@@ -620,14 +621,13 @@ def _unbarriered_async_reads(
         if row.predicate is not None or not row.writes or not ordered:
             transfers[row.pc] = kill, gen
             continue
-        operands = row.text.partition(row.opcode)[2].strip(' ;').split(',')
+        operands = row.operands
         if (family in {'MOV', 'UMOV'}
                 and (row.opcode not in {'MOV', 'UMOV', 'MOV.64', 'UMOV.64'} or len(operands) != 2)):
             transfers[row.pc] = kill, gen
             continue
         destinations: set[str] = set()
-        for operand in operands:
-            register = operand.strip()
+        for register in operands:
             if register in {'PT', 'UPT'}:
                 continue
             if register not in row.writes or not re.fullmatch(r'U?[RP][0-9]+', register):
@@ -668,7 +668,7 @@ def _plan_brx_jump_tables(
 ) -> dict[int, _BrxJumpTablePlan]:
     """Qualify plain SM90 BRX instructions backed by `.nv.constant2.<kernel>` jump tables."""
     declared = container.indirect_targets()
-    brx_indices = [idx for idx, row in enumerate(rows) if row.opcode.split('.')[0] == 'BRX']
+    brx_indices = [idx for idx, row in enumerate(rows) if row.family == 'BRX']
     if not brx_indices:
         return {}
     c2_index = container.constant2_index()
@@ -828,7 +828,7 @@ def _observation_safe_window_pcs(
         nxt = cur + 16
         if (nxt not in by_pc or nxt in branch_targets or nxt in other_site_pcs
                 or row.flow != 'fallthrough'
-                or row.opcode.split('.')[0] in OBSERVATION_CUT_FAMILIES
+                or row.family in OBSERVATION_CUT_FAMILIES
                 or (payload_name is not None and payload_name in row.writes)):
             break
         forward.append(nxt)
@@ -842,7 +842,7 @@ def _observation_safe_window_pcs(
             break
         prev_row = by_pc[prev_pc]
         if (prev_row.flow != 'fallthrough'
-                or prev_row.opcode.split('.')[0] in OBSERVATION_CUT_FAMILIES
+                or prev_row.family in OBSERVATION_CUT_FAMILIES
                 or (payload_name is not None and payload_name in prev_row.writes)):
             break
         backward.append(prev_pc)
@@ -893,12 +893,12 @@ def recover_instruction_table(original: Path, report: Mapping[str, object]) -> d
         except UnsupportedStaticDecodeError as error:
             return dict(version=1, instructions={r.pc: r.text for r in parse_source_rows(listing, image.kernel)},
                         unknown=str(error))
-    return instruction_table(rows, control_flow(rows), listing, image.kernel)
+    return instruction_table(rows, control_flow(rows), listing, image.kernel, image.arch)
 
 
 def instruction_table(rows: Sequence[Instruction], successors: Mapping[int, set[int]],
-                      listing: str, kernel: str) -> dict[str, object]:
-    """Retain the original instruction text and local register links once per kernel."""
+                      listing: str, kernel: str, arch: int) -> dict[str, object]:
+    """Keep one lossless original word per PC and share repeated field layouts."""
     lines = {}
     if '//##' in listing:
         for row in parse_source_rows(listing, kernel):
@@ -906,7 +906,20 @@ def instruction_table(rows: Sequence[Instruction], successors: Mapping[int, set[
                 continue
             path, line = row.frames[0]
             lines[row.pc] = f'{Path(path).name}:{line}'
-    return dict(version=1, instructions={row.pc: row.text for row in rows},
+    pending, priorities = issue_constraints(rows, successors, arch)
+    forms = {}
+    words = {}
+    for instruction in rows:
+        form = (instruction.fields, instruction.pipeline, instruction.asynchronous, instruction.deferred_barrier(arch),
+                instruction.reuse_mask, instruction.scheduling_mark)
+        # JSON numbers cannot preserve a 128-bit instruction in the browser.
+        words[instruction.pc] = (f'{instruction.word:032x}', forms.setdefault(form, len(forms)))
+    encoding = dict(version=1, words=words, pending=pending,
+                    priority={pc: level for pc, level in priorities.items() if level != 'normal'},
+                    forms=[dict(fields=fields, pipeline=pipe, asynchronous=asynchronous,
+                                deferred_barrier=effect, reuse_mask=mask, scheduling_mark=mark)
+                           for fields, pipe, asynchronous, effect, mask, mark in forms])
+    return dict(version=1, instructions={row.pc: row.text for row in rows}, encoding=encoding,
                 definitions=register_definitions(rows, successors), lines=lines)
 
 
@@ -944,7 +957,7 @@ def splice_standalone_sm_clock(
 
     target_register_count = original.register_count + extra_registers
     if extra_registers:
-        if any(row.opcode.split('.')[0] == 'USETMAXREG' for row in rows):
+        if any(row.family == 'USETMAXREG' for row in rows):
             raise ValueError('extra_registers requires static allocation; U contains USETMAXREG')
         else:
             limit = next((attr.value for attr in decode_attributes(original.sections[original.info_index].data)
@@ -964,8 +977,8 @@ def splice_standalone_sm_clock(
 
     unsupported_cf = [
         (row.pc, row.opcode) for row in rows
-        if row.opcode.split('.')[0] in UNSUPPORTED_CONTROL_OPCODES
-        or (row.opcode.split('.')[0] in {'CALL', 'RET'} and row.opcode not in QUALIFIED_CALL_RET_OPCODES)
+        if row.family in UNSUPPORTED_CONTROL_OPCODES
+        or (row.family in {'CALL', 'RET'} and row.opcode not in QUALIFIED_CALL_RET_OPCODES)
     ]
     if unsupported_cf:
         sample = ', '.join(f'{op}@{pc:#x}' for pc, op in unsupported_cf[:4])
@@ -1258,7 +1271,7 @@ def splice_standalone_sm_clock(
     # Resolve ordinary observations first. Scheduling cannot rescue an unsafe
     # site, move its clock to another original PC or renumber the event.
     fallback: dict[int, str] = {}
-    pairs: list[tuple[int, int]] = []
+    pairs: list[tuple[int, int, int]] = []
     store_words: dict[int, int] = {}
     arithmetic = ARITHMETIC | {'MUFU', 'F2FP'}
 
@@ -1271,14 +1284,34 @@ def splice_standalone_sm_clock(
             return 'same observation boundary'
         if len({slot for slot, _ in holds[start].reads | holds[start].writes}) == 6:
             return 'requires scoreboard reclamation at sample'
+        # A commit alone need not end the issue sequence. Leave an interior
+        # observation available to pair with the following one.
+        hgmma = by_pc[start].opcode.startswith('HGMMA.')
+        if hgmma and not WGMMA_COMMIT.search(by_pc[end - 16].text):
+            return 'expected an HGMMA commit immediately before writeback'
+        cursor = end
+        while hgmma and cursor in by_pc:
+            family = by_pc[cursor].family
+            if family in ASYNC_TENSOR_FAMILIES:
+                return 'writeback would precede another MMA'
+            if family in OBSERVATION_CUT_FAMILIES:
+                break
+            cursor += 16
         busy, _ = unavailable_at(end)
         cap = _usable_gpr_cap(budgets.guaranteed_caps[end])
         for pc in range(start, end, 16):
             row = by_pc[pc]
             if row.flow != 'fallthrough' or successors[pc] != {pc + 16} or pc + 16 in branch_targets:
                 return 'control flow or side entry'
-            if row.predicate is not None or row.opcode.partition('.')[0] not in arithmetic or '[' in row.text:
-                return 'outside unpredicated register arithmetic'
+            family = row.family
+            # Only SS descriptors may bypass the arithmetic memory-operand check.
+            if hgmma and family == 'HGMMA':
+                allowed = (row.opcode.endswith('.BF16') and HGMMA_F32.fullmatch(row.opcode) is not None
+                           and re.match(r'gdesc\[UR\d+\]', row.operands[1]) is not None)
+            else:
+                allowed = (family in arithmetic and '[' not in row.text) or (hgmma and row.opcode == 'NOP')
+            if row.predicate is not None or not allowed:
+                return 'outside unpredicated register arithmetic or SS HGMMA'
             unavailable, _ = unavailable_at(pc)
             busy.update(unavailable, row.reads, row.writes)
             cap = min(cap, _usable_gpr_cap(budgets.guaranteed_caps[pc]))
@@ -1286,10 +1319,10 @@ def splice_standalone_sm_clock(
         preds = [p for p in range(7) if f'P{p}' not in busy]
         if len(gprs) < 2 or len(preds) < 2:
             return 'insufficient scratch across interval'
-        # A has no STG at its sample. Both stores execute at B and retire
-        # their source reads serially before the cursor can be advanced.
+        # Both stores use the slot at the actual writeback PC. Their source
+        # reads retire serially before the cursor can be advanced.
         occupied = {slot for slot, _ in holds[end].reads | holds[end].writes}
-        control = Control.from_word(by_pc[end].word)
+        control = by_pc[end].control
         occupied.update((control.read_barrier, control.write_barrier))
         occupied.update(slot for slot in range(6) if control.wait_mask & (1 << slot))
         slot, reclaim = _pick_free_scoreboard(occupied)
@@ -1306,13 +1339,23 @@ def splice_standalone_sm_clock(
             fallback[first + 1] = 'no following site'
             break
         second = pending[0]
-        resources = pair_resources(record_pcs[first], record_pcs[second])
+        begin, sample = record_pcs[first], record_pcs[second]
+        # Two pre-MMA clocks can both survive the last instruction. If a
+        # post-MMA site exists, leave it to pair with the last pre-MMA clock.
+        after = sample + 16
+        if (begin < sample and by_pc[begin].opcode.startswith('HGMMA.')
+                and by_pc[sample].opcode.startswith('HGMMA.') and after in by_pc
+                and (len(pending) == 1 or record_pcs[pending[1]] > after)):
+            writeback = after
+        else:
+            writeback = sample
+        resources = pair_resources(begin, writeback)
         if isinstance(resources, str):
             fallback[first + 1] = resources
             continue
         clock_a, clock_b, guard_a, guard_b, slot = resources
         pending.popleft()
-        pairs.append((first, second))
+        pairs.append((first, second, writeback))
         samples, tails = [], []
         for index, clock, guard in ((first, clock_a, guard_a), (second, clock_b, guard_b)):
             # Decompose the qualified zero-payload template before relocation.
@@ -1325,17 +1368,21 @@ def splice_standalone_sm_clock(
             store_words[index] = store
             site_reports[index].update(scratch_gpr=clock, guard_predicate=guard, scoreboard_slot=slot,
                                        preserved_predicate=None, predicate_save_gpr=None, reclaimed_scoreboard=False)
-        records[first] = samples[0]
+        records[first], records[second] = samples
         if probe_schedule == 'interleaved':
             # B's tag depends only on its clock. Put it in A's store-read
             # latency window. B's offset still needs the updated cursor.
             tag_a, offset_a, store_a, wait_a, advance_a = tails[0]
             tag_b, offset_b, store_b, wait_b, advance_b = tails[1]
-            records[second] = samples[1] + [
+            writes = [
                 tag_a, offset_a, store_a, tag_b, wait_a, advance_a, offset_b, store_b, wait_b, advance_b,
             ]
         else:
-            records[second] = samples[1] + tails[0] + tails[1]
+            writes = tails[0] + tails[1]
+        if writeback == sample:
+            records[second].extend(writes)
+        else:
+            insertion[writeback] = writes
         for index in (first, second):
             site_reports[index]['probe_instruction_count'] = len(records[index])
     record_offsets = []
@@ -1381,7 +1428,7 @@ def splice_standalone_sm_clock(
                 reclaim_entry_wait=reclaim_wait, ring_head=ring_head, arch=arch,
             )
             insertion.setdefault(pc, []).extend(anchor_words)
-            exit_ctrl = Control.from_word(row.word)
+            exit_ctrl = row.control
             replaced_exit_words[pc] = replace(exit_ctrl, wait_mask=exit_ctrl.wait_mask | (1 << sb_slot)).apply(row.word)
             exit_reports_by_pc[pc] = {
                 'original_pc': pc,
@@ -1469,9 +1516,9 @@ def splice_standalone_sm_clock(
         if row.pc in conditional_exit_stub_index:
             guard_pred, negated = _guard_fields_from_predicate(row.predicate)
             stub_target = cold_stub_pcs[conditional_exit_stub_index[row.pc]]
-            # Preserve the original EXIT's control word (wait_mask/stall) on the branch!
-            orig_ctrl = Control.from_word(row.word)
-            emitted.append(encode_bra(guard_pred, negated, new_pc, stub_target, orig_ctrl))
+            # Keep the EXIT controls and the three opaque bits above them.
+            branch = encode_bra(guard_pred, negated, new_pc, stub_target, row.control)
+            emitted.append(branch | (row.word & (7 << 125)))
             relocated_branches += 1
         elif row.pc in replaced_exit_words:
             emitted.append(replaced_exit_words[row.pc])
@@ -1510,7 +1557,7 @@ def splice_standalone_sm_clock(
     for stub_words in cold_stubs:
         emitted.extend(stub_words)
 
-    # Preserve ELF .text alignment (128 bytes = 8 SM90 instructions) after appending cold stubs.
+    # Preserve ELF .text alignment (128 bytes = 8 SASS instructions) after appending cold stubs.
     text_align_slots = max(1, container.sections[container.text_index].alignment // 16)
     pad_slots = (-len(emitted)) % text_align_slots
     for _ in range(pad_slots):
@@ -1583,7 +1630,7 @@ def splice_standalone_sm_clock(
         'cold_exit_stub_count': len(cold_stubs),
         'deduplicated_cold_exit_stubs': len(conditional_exit_stub_index) - len(cold_stubs),
         'sites': site_reports,
-        'sass': instruction_table(rows, successors, original_listing, original.kernel) if sites else None,
+        'sass': instruction_table(rows, successors, original_listing, original.kernel, arch) if sites else None,
         'exits': exit_reports,
     }
     if site_plan is not None:
@@ -1617,11 +1664,12 @@ def splice_standalone_sm_clock(
     if probe_schedule == 'immediate':
         return output_bytes, report
     scheduled = []
-    for first, second in pairs:
+    for first, second, writeback in pairs:
         entry_a = entry_map[record_pcs[first]] + record_offsets[first]
         entry_b = entry_map[record_pcs[second]] + record_offsets[second]
+        # The second site is first at its PC. A later writeback PC has no site.
         scheduled.append(dict(site_ids=[first + 1, second + 1], clock_pcs=[entry_a + 16, entry_b + 16],
-                              store_pcs=[entry_b + 16 * records[second].index(store_words[i])
+                              store_pcs=[entry_map[writeback] + 16 * insertion[writeback].index(store_words[i])
                                          for i in (first, second)]))
     report['probe_schedule'] = dict(version=1, requested=probe_schedule, pairs=scheduled, fallback=fallback)
     return output_bytes, report

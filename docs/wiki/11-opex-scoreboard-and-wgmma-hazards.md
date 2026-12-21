@@ -2,9 +2,9 @@
 
 > Language: **English** | [中文](11-opex-scoreboard-and-wgmma-hazards.zh.md) | [Handbook Home](README.md)
 >
-> **Chapter Goal**: Understand why a "logically dead" register can still be a live minefield on an asynchronously issued GPU; decode the 21-bit SM90 / SM120 OPEX scheduling control word bit by bit; master AIKET's four hardware hazard models—6-slot Scoreboard barriers (`SB0..SB5`), asynchronous WGMMA `open`/`committed` in-flight windows, the subtle `tensor_fence_uses()` fence guard, and unbarriered async loads plus unbarriered memory reads; and see how all seven terms combine into `standalone.py`'s physical `unavailable` union.
+> **Chapter Goal**: Understand why a "logically dead" register can still be a live minefield on an asynchronously issued GPU; decode the 20-bit SM90 / SM120 OPEX scheduling control word bit by bit; master AIKET's four hardware hazard models—6-slot Scoreboard barriers (`SB0..SB5`), asynchronous WGMMA `open`/`committed` in-flight windows, the subtle `tensor_fence_uses()` fence guard, and unbarriered async loads plus unbarriered memory reads; and see how all seven terms combine into `standalone.py`'s physical `unavailable` union.
 >
-> **Source**: [aiket/isa/sm90.py](../../aiket/isa/sm90.py), [aiket/flow.py](../../aiket/flow.py), [aiket/hazards.py](../../aiket/hazards.py), [aiket/standalone.py](../../aiket/standalone.py)
+> **Source**: [aiket/isa/common.py](../../aiket/isa/common.py), [aiket/flow.py](../../aiket/flow.py), [aiket/hazards.py](../../aiket/hazards.py), [aiket/standalone.py](../../aiket/standalone.py), [aiket/isa/sm90.py](../../aiket/isa/sm90.py)
 
 ---
 
@@ -25,30 +25,21 @@ Think of a restaurant counter: you have finished your meal (logically dead), yet
 
 ---
 
-## 11.2 Bit-by-Bit Anatomy of the 21-Bit OPEX Control Word (Bits `105..125`)
+## 11.2 SASS control fields
 
-Unlike CPUs that rely on large out-of-order reorder buffers (ROBs) to track register dependencies dynamically in silicon, NVIDIA GPUs encode scheduling and dependency-barrier metadata statically into the **upper control word (OPEX) of every 128-bit SASS instruction**.
+[Control](../../aiket/isa/common.py) reads and writes 20 scheduling bits and preserves the top three bits. Bit 0 is the least significant bit of the 128-bit instruction.
 
-Open [aiket/isa/sm90.py](../../aiket/isa/sm90.py#L33-L55): `Control.from_word()` and `Control.apply()` expose the exact 21-bit layout inside SM90 / SM120 instruction words:
+| Bits | Field | Purpose |
+| --- | --- | --- |
+| 108:105 | `stall` | Minimum spacing before the same warp issues again. |
+| 109 | `!yield_flag` | Zero permits a yield. The no-yield encoder accepts 1–11 cycles. |
+| 112:110 | `write_barrier` | Pending result slot. Values 0–5 denote SB0–SB5, 7 means none. |
+| 115:113 | `read_barrier` | Pending source read slot. |
+| 121:116 | `wait_mask` | Mask of scoreboard slots to wait for before issue. |
+| 124:122 | Reuse or scheduling mark | Depends on instruction class and logical yield. |
+| 127:125 | Reserved | Preserved when applying control fields. |
 
-```text
-Upper bits of a 128-bit SASS instruction word (bits 105..125, 21 bits total):
-
-bit:   125..122   121..116     115..113       112..110        109       108..105
-      +----------+-----------+--------------+---------------+---------+----------+
-      |  reuse   | wait_mask | read_barrier | write_barrier | !yield  |  stall   |
-      |  4 bits  |  6 bits   |    3 bits    |    3 bits     |  1 bit  |  4 bits  |
-      +----------+-----------+--------------+---------------+---------+----------+
-```
-
-| Field | Width | Legal Values & Exact Meaning |
-| :--- | :---: | :--- |
-| **`stall`** | 4 bits | Number of cycles the warp scheduler must wait after issuing this instruction before issuing the next one (`0..15`) |
-| **`yield_flag`** | 1 bit | Bit 109 stores **`not yield_flag`** (`0` = allow switching to another warp, `1` = suppress yield). Note the SM90 constraint: when `yield_flag == False`, `stall` must be in **`1..11`** (see [sm90.py:49](../../aiket/isa/sm90.py#L49)) |
-| **`write_barrier`** | 3 bits | Scoreboard slot attached to this instruction's **variable-latency write**: `0..5` acquires `SB0..SB5`; **`7` means no barrier** |
-| **`read_barrier`** | 3 bits | Scoreboard slot attached to this instruction's **source-register reads**: `0..5` holds `SB0..SB5` until hardware has captured the source operands; **`7` means no barrier** |
-| **`wait_mask`** | 6 bits | 6-bit mask (bit `k` maps to `SBk`): before issuing this instruction, hardware must **stall until every set scoreboard slot has drained** |
-| **`reuse`** | 4 bits | Source-operand register-file cache reuse hints (saves register-file read-port power) |
+[Wang et al.](https://arxiv.org/pdf/2611.24437#page=2) explain the two uses of bits 124:122. `Control.reuse` retains the original encoder keyword. Use `Instruction.reuse_mask` and `Instruction.scheduling_mark` for analysis. For example, `001` can mean a source reuse hint on a no-yield IMAD or START in mark mode. EXEMPT only affects eligible instructions at a pending deferred barrier. Ordinary scoreboards still apply. See the [field reference](../isa_notes/sm90.md#1-instruction-word-and-control-fields).
 
 ---
 
@@ -211,6 +202,6 @@ Read rows `0x10 → 0x20 → 0x40 → 0x50` to see the entire asynchronous hardw
 
 ## Summary & Next Chapter
 
-This chapter dismantled the most dangerous illusion in low-level GPU instrumentation: "logically dead ≠ physically available." We decoded the 21-bit OPEX control word and walked through all four hardware hazard models: 6-slot scoreboards, async WGMMA `open`/`committed` queues, the backward `tensor_fence_uses` fence guard, and unbarriered async load / pre-`EXIT` read protections.
+This chapter dismantled the most dangerous illusion in low-level GPU instrumentation: "logically dead ≠ physically available." We decoded the 20-bit OPEX control word and walked through all four hardware hazard models: 6-slot scoreboards, async WGMMA `open`/`committed` queues, the backward `tensor_fence_uses` fence guard, and unbarriered async load / pre-`EXIT` read protections.
 
 One final piece remains: **even if a register is logically dead and free of hardware holds, it must still lie inside the hardware register quota that the current warp actually owns!** On Hopper, producer warps shrink their quota down to 24 GPRs while consumer warps dynamically grow to 232; and when all 7 predicates, all 6 scoreboards, or even every GPR at a PC are saturated, how does AIKET still stay at `+0 GPR`? [12 Hopper `USETMAXREG` Warp-Role Budgets, Reserved Tail GPRs, and Full-Predicate Borrowing](12-usetmaxreg-roles-and-predicate-borrow.md) reveals those final three mechanisms.
