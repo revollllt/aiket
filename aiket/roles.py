@@ -78,7 +78,7 @@ def register_budgets(instructions: Sequence[Instruction | PredicateInstruction],
     # allocation facts. Union at joins preserves failure/success correlations.
     states: dict[int, set[tuple[int, frozenset[tuple[str, bool]]]]] = {
         pc: set() for pc in by_pc}
-    initial = (entry_cap, frozenset())
+    initial: tuple[int, frozenset[tuple[str, bool]]] = (entry_cap, frozenset())
     states[instructions[0].pc].add(initial)
     pending = deque([(instructions[0].pc, initial)])
     while pending:

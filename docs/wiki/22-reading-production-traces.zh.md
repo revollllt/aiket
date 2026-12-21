@@ -78,7 +78,7 @@ DeepSeek-V3.2 Cluster `2×1` 稀疏 FP8 解码内核（132 个 SM × 12 warp = 1
 
 ### 第一步：上卡前确定性检查（Code）——`--dry-run` 静态 SASS 区间审计
 
-无论站点来自 `--range`、`--source`、`--marked` 还是手工/Agent 修订的 `--sites sites.json`，跑 `--dry-run` 时，[aiket/lines.py](../../aiket/lines.py#L627-L679) 的 `audit_site_ranges()` 都会在预览末尾输出 `Static SASS ranges [start_pc, end_pc)`：
+无论站点来自 `--range`、`--source`、`--marked` 还是手工/Agent 修订的 `--sites sites.json`，跑 `--dry-run` 时，[aiket/placement/ranges.py](../../aiket/placement/ranges.py#L38) 的 `audit_site_ranges()` 都会在预览末尾输出 `Static SASS ranges [start_pc, end_pc)`：
 
 ```text
 Static SASS ranges [start_pc, end_pc)
@@ -129,7 +129,8 @@ Static SASS ranges [start_pc, end_pc)
 
 ```python
 import statistics
-from aiket.decode import HEADER, RECORD, StandaloneScan, collect_trace
+from aiket.decode import collect_trace
+from aiket.timeline.scan import HEADER, RECORD, StandaloneScan
 
 def tag(clk: int, site_id: int) -> int:
     return ((clk << 6) & 0xFFFFFFFF) | site_id

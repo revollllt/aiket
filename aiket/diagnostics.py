@@ -5,97 +5,20 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from math import ceil, prod
 from statistics import median
-from typing import Literal, NamedTuple, Protocol, cast
+from typing import Literal, NamedTuple
 
 from .trace_format import Dimensions, Interval, Site, Warp
-
-
-def resolve_cluster(grid: Dimensions | None, override: Sequence[int] | None = None,
-                    launch: Sequence[int] | None = None, static: Sequence[int] | None = None,
-                    *, existing: tuple[Dimensions | None, str] = (None, 'unknown')) -> tuple[Dimensions | None, str]:
-    selected, source = existing
-    precedence = ('override', 'launch', 'static_elf', 'unknown')
-    for name, dims in (('override', override), ('launch', launch), ('static_elf', static)):
-        if dims is None:
-            continue
-        elif not isinstance(dims, Sequence) or len(dims) != 3 or any(type(v) is not int or v <= 0 for v in dims):
-            raise ValueError(f'{name} cluster must have three positive integer dimensions: {dims}')
-        shape = dims[0], dims[1], dims[2]
-        if selected is not None and selected != shape:
-            raise ValueError(f'{source} cluster {selected} conflicts with {name} cluster {shape}')
-        elif selected is None or precedence.index(name) < precedence.index(source):
-            selected, source = shape, name
-    if selected and grid and any(n % c for n, c in zip(grid, selected)):
-        raise ValueError(f'grid {grid} is not divisible by {source} cluster {selected}')
-    return selected, source
+from .analysis.fidelity import (
+    observation_filters as observation_filters, describe_probe_schedule as describe_probe_schedule,
+    summarize_fidelity,
+)
+from .timeline.scan import StandaloneScan, resolve_cluster as resolve_cluster
 
 
 def cluster_location(cta: Dimensions, cluster: Dimensions) -> tuple[Dimensions, int]:
     x, y, z = cta
     cx, cy, cz = cluster
     return (x // cx, y // cy, z // cz), x % cx + cx * (y % cy + cy * (z % cz))
-
-
-def observation_filters(summary: Mapping[str, object]) -> list[str]:
-    tail = cast(Mapping[str, object], summary.get('launch_tail', {}))
-    reasons = cast(Sequence[str], tail.get('partial_observation_reasons', ()))
-    return [r for r in reasons if r in ('cta_filtered', 'sm_filtered', 'warp_filtered')]
-
-
-def describe_probe_schedule(report: Mapping[str, object]) -> str | None:
-    schedule = report.get('probe_schedule')
-    if schedule is None:
-        return None
-    if not isinstance(schedule, dict) or schedule.get('version') != 1:
-        return 'Probe schedule unknown'
-    return (f"Requested {schedule['requested']} · scheduled pairs {len(schedule['pairs'])} · "
-            f"immediate sites {len(schedule['fallback'])}")
-
-
-def summarize_fidelity(report: Mapping[str, object], *, missing_warp_lifetimes: int,
-                       overflow_warps: int, ring_wrapped_warps: int, unmatched_events: int,
-                       truncated_sync_warps: int, fallback_sms: int, ambiguous_clock_warps: int = 0,
-                       fallback_calibration_segments: int = 0, mixed_sm_ctas: int = 0) -> dict[str, object]:
-    recorded = report.get('backend')
-    backend = recorded if recorded in ('standalone_sm_clock', 'source_sm_clock') else 'unknown'
-    original, candidate = report.get('original_register_count'), report.get('candidate_register_count')
-    delta = candidate - original if type(original) is int and type(candidate) is int else None
-    sites = cast(Sequence[Mapping[str, object]], report.get('sites', ()))
-    shifts = [site['window_shift_insns'] for site in sites if 'window_shift_insns' in site]
-    shifted = sum(map(bool, shifts)) if shifts else report.get('window_shifted_sites', 0)
-    issues = [f'{count} {message}' for count, message in (
-        (missing_warp_lifetimes, 'missing or inverted warp lifetimes'),
-        (overflow_warps, 'warps overflowed'),
-        (ring_wrapped_warps, 'warps lost earlier records to ring wrap'),
-        (unmatched_events, 'unmatched range endpoints'),
-        (truncated_sync_warps, 'warps with truncated sync records'),
-        (ambiguous_clock_warps, 'warps with ambiguous 26-bit clocks due to insufficient SYNC anchors'),
-        (mixed_sm_ctas, 'CTAs span multiple SMs and are excluded from per-SM load'),
-    ) if count]
-    incomplete = bool(issues)
-    barriers = report.get('probe_barriers')
-    probes = barriers['boundaries'] if isinstance(barriers, dict) and barriers.get('version') == 1 else {}
-    exposed = [probe for probe in probes.values() if probe['pending']]
-    samples = sum(probe['sample'] is not None for probe in exposed)
-    stores = sum(probe['store'] is not None for probe in exposed)
-    issues.extend(message for applies, message in (
-        (backend != 'standalone_sm_clock', 'Source recording recompiles the kernel' if backend == 'source_sm_clock'
-         else 'Unknown recording backend'),
-        (fallback_sms, f'{fallback_sms} SMs use fallback clock rates'),
-        (fallback_calibration_segments, f'{fallback_calibration_segments} calibration segments used fallback rates'),
-        (shifted, f'{shifted} probe sites shifted from requested instructions'),
-        (exposed, f'Deferred CTA barrier may reach probe code (samples {samples}, first stores {stores}). '
-                  'Actual waiting is unknown.'),
-        (delta, f'Register count changed from {original} to {candidate}'),
-    ) if applies)
-    schedule = describe_probe_schedule(report)
-    return dict(status='incomplete' if incomplete else 'caution' if issues else 'ok', backend=backend,
-                **({'probe_schedule': schedule} if schedule else {}),
-                register_delta=delta, window_shifted_sites=shifted, missing_warp_lifetimes=missing_warp_lifetimes,
-                overflow_warps=overflow_warps, ring_wrapped_warps=ring_wrapped_warps, unmatched_events=unmatched_events,
-                ambiguous_clock_warps=ambiguous_clock_warps, mixed_sm_ctas=mixed_sm_ctas,
-                fallback_calibration_segments=fallback_calibration_segments,
-                truncated_sync_warps=truncated_sync_warps, fallback_sms=fallback_sms, issues=issues)
 
 
 class TraceWork:
@@ -132,6 +55,36 @@ class TraceWork:
             ('missing_warp_lifetimes', missing_headers), ('ring_wrapped', self.wrapped),
             ('overflow', self.overflow), ('unmatched_events', self.unmatched),
         ) if count]
+
+    def sm_max_concurrent_ctas(self) -> dict[int, int]:
+        """Sweep the half-open CTA windows already reduced from complete lifetimes."""
+        changes: dict[int, Counter[int]] = defaultdict(Counter)
+        for start, end, sm in self.windows.values():
+            changes[sm][start] += 1
+            changes[sm][end] -= 1
+        peaks = {}
+        for sm, deltas in changes.items():
+            live = peak = 0
+            for time in sorted(deltas):
+                live += deltas[time]
+                peak = max(peak, live)
+            peaks[sm] = peak
+        return peaks
+
+    def diagnostics(self, scan: StandaloneScan, *, filtered: bool = False) -> tuple[dict[str, object], dict[int, int]]:
+        mixed_sm_ctas = len(scan.mixed_sm_ctas)
+        peaks = None if filtered or scan.missing_headers or mixed_sm_ctas else self.sm_max_concurrent_ctas()
+        fidelity = summarize_fidelity(
+            scan.report, missing_warp_lifetimes=scan.missing_headers, overflow_warps=self.overflow,
+            ring_wrapped_warps=self.wrapped, unmatched_events=self.unmatched,
+            truncated_sync_warps=len(scan.truncated_sync_warps), mixed_sm_ctas=mixed_sm_ctas,
+            ambiguous_clock_warps=len(scan.ambiguous_clock_warps),
+            fallback_calibration_segments=sum(cal.fallback_segments for cal in scan.calibrators.values()),
+            fallback_sms=sum(cal.measured_ns_per_cycle is None for cal in scan.calibrators.values()),
+        )
+        cta_work = summarize_cta_work(self, scan.grid, peaks, scan.mixed_sm_ctas, filtered=filtered,
+                                      lifetime_only=scan.capacity == 0)
+        return dict(fidelity=fidelity, cta_work=cta_work), peaks or {}
 
 
 def summarize_cta_work(work: TraceWork, grid: Dimensions | None,
@@ -176,6 +129,7 @@ class WarpLifetime(NamedTuple):
 
     @classmethod
     def from_warp(cls, warp: Warp) -> 'WarpLifetime':
+        status: Literal['recorded', 'no_recorded_range', 'incomplete_history']
         if warp.overflow or warp.wrapped or warp.unmatched or warp.exit < warp.entry:
             phase, status = None, 'incomplete_history'
         elif warp.ranges:
@@ -302,7 +256,7 @@ def summarize_launch_tail(
 
 
 class VisitSample(NamedTuple):
-    count: int
+    visits: int
     first: int
     steady: float
     last: int
@@ -345,7 +299,7 @@ def visit_statistics(samples: Sequence[VisitSample]) -> dict[str, float]:
     first_delta = sorted(s.first - s.steady for s in samples)
     return dict(
         contributing_warps=len(samples),
-        median_visits_per_warp=median(s.count for s in samples),
+        median_visits_per_warp=median(s.visits for s in samples),
         first_p50_cycles=median(s.first for s in samples),
         steady_p50_cycles=median(s.steady for s in samples),
         last_p50_cycles=median(s.last for s in samples),
@@ -591,147 +545,3 @@ def compare_warp_visit(sites: Mapping[int, Site], warps_per_cta: int, warps: Seq
     return dict(reference_warp=reference, phase=anchor.name, sm=members[reference].sm,
                 site_pair=[anchor.start_site_id, anchor.end_site_id], reference_start_sm_cycle=first_clock,
                 duration_cycles=anchor.cycles, alignment=mode, peers=peers)
-
-
-class PipelineScan(Protocol):
-    """The part of StandaloneScan needed here, without importing the decoder."""
-
-    kernel: str
-    ambiguous_clock_warps: set[int]
-
-    def warps(self, cta_filter: Dimensions | None = None, *, include_events: bool = False,
-              visit_order: bool = False) -> Iterable[Warp]: ...
-
-
-class CycleInterval(NamedTuple):
-    name: str
-    start_cycle: int
-    end_cycle: int
-    start_site_id: int
-    end_site_id: int
-
-
-class PipelineView(NamedTuple):
-    kernel: str
-    cta: Dimensions
-    sm_id: int
-    origin_clock: int
-    lanes: dict[int, list[CycleInterval]]
-    window: tuple[int, int]
-    cycles_per_col: int
-    glyphs: dict[str, str]
-
-
-def pipeline_scale(span: int, width: int, *, nearest: bool = False) -> int:
-    target = span / width
-    unit = 10 ** max(0, len(str(ceil(target))) - 2)
-    scales = (n * unit for n in (1, 2, 5, 10, 20, 25, 40, 50, 100))
-    if nearest:
-        return min(scales, key=lambda scale: abs(scale - target))
-    return next(scale for scale in scales if scale >= target)
-
-
-def pipeline_window(lanes: Mapping[int, Sequence[CycleInterval]], width: int) -> tuple[int, int]:
-    """Use recurrence only to choose a viewport. It never supplies interval endpoints."""
-    spans = [span for lane in lanes.values() for span in lane if span.end_cycle > span.start_cycle]
-    if not spans:
-        raise ValueError('Selected warps have no positive-duration ranges')
-    start = min(span.start_cycle for span in spans)
-    end = max(span.end_cycle for span in spans)
-    if sum(s.end_cycle - s.start_cycle for s in spans) >= pipeline_scale(end - start, width) * len(spans):
-        return start, end
-    periods = []
-    for lane in lanes.values():
-        previous: dict[str, int] = {}
-        for span in lane:
-            last = previous.get(span.name, span.start_cycle)
-            previous[span.name] = span.start_cycle
-            if span.start_cycle <= last:
-                continue
-            periods.append(span.start_cycle - last)
-    length = end - start
-    if periods:
-        # Aim for four recurrences, rounding to the nearest clean scale for a full strip.
-        period = median(periods)
-        length = min(length, round(6 * period), width * pipeline_scale(round(4 * period), width, nearest=True))
-    center = round(median((s.start_cycle + s.end_cycle) / 2 for s in spans))
-
-    def repetitions(left: int) -> int:
-        names = [s.name for s in spans if left <= s.start_cycle < left + length]
-        return len(names) - len(set(names)) if names else -1
-
-    # Prefer repeated work near the center. The median can fall in a long gap.
-    anchor = min(spans, key=lambda s: abs(s.start_cycle - center))
-    candidates = [max(start, min(center - length // 2 + shift * length, end - length))
-                  for shift in (0, -1, 1, -2, 2)]
-    candidates.append(min(anchor.start_cycle, end - length))
-    begin = max(candidates, key=repetitions)
-    step = pipeline_scale(length, width)
-    if any(begin <= s.start_cycle and s.end_cycle <= begin + length and s.end_cycle - s.start_cycle >= step
-           for s in spans):
-        return begin, begin + length
-    # Anchor column zero inside a measured range even for isolated, sub-column bursts.
-    length = min(length, width * (anchor.end_cycle - anchor.start_cycle))
-    return anchor.start_cycle, min(end, anchor.start_cycle + length)
-
-
-def build_pipeline_view(scan: PipelineScan, cta: Dimensions | Literal['tail'] | None = None,
-                        warps: Sequence[int] | None = None, window: tuple[int, int] | None = None,
-                        width: int = 72) -> PipelineView:
-    if width <= 0:
-        raise ValueError('Pipeline width must be positive')
-    if window is not None and not 0 <= window[0] < window[1]:
-        raise ValueError('Expected a nonnegative, increasing SM-cycle window START:END')
-    if cta is None or cta == 'tail':
-        work = TraceWork()
-        for warp in scan.warps():
-            work.observe(warp)
-        active = work.active()
-        if not active:
-            raise ValueError('No active CTA with recorded ranges and valid lifetimes')
-        cta = (min(active, key=lambda c: (-work.windows[c][1], c)) if cta == 'tail'
-               else active[len(active) // 2])
-
-    records = {w.local: w for w in scan.warps(cta, include_events=True, visit_order=True)}
-    if len({w.sm for w in records.values()}) > 1:
-        raise ValueError(f'CTA {cta} spans multiple SMs, cannot compare SM clocks')
-    if any(w.index in scan.ambiguous_clock_warps for w in records.values()):
-        raise ValueError(f'CTA {cta} has ambiguous 26-bit SM clocks. Record more frequent SYNC anchors.')
-    starts = [w.events[i - 1].clock for w in records.values() for i in w.range_start_order]
-    if not starts:
-        raise ValueError(f'CTA {cta} has no recorded ranges')
-    origin = min(starts)
-    if warps is None:
-        roles: dict[tuple[int, tuple[str, ...]], int] = {}
-        for local, warp in records.items():
-            sequence = tuple(r.name for order, r in sorted(zip(warp.range_start_order, warp.ranges, strict=True)))
-            if not sequence:
-                continue
-            roles.setdefault((local // 4, sequence), local)
-        warps = list(roles.values())[:8]
-    elif not warps or len(set(warps)) != len(warps) or set(warps) - records.keys():
-        raise ValueError(f'Expected distinct recorded warp IDs for CTA {cta}, available: {sorted(records)}')
-
-    lanes: dict[int, list[CycleInterval]] = {}
-    for local in warps:
-        warp = records[local]
-        lane = []
-        for order, interval in sorted(zip(warp.range_start_order, warp.ranges, strict=True)):
-            start = warp.events[order - 1].clock - origin
-            lane.append(CycleInterval(interval.name, start, start + interval.cycles,
-                                      interval.start_site_id, interval.end_site_id))
-        lanes[local] = lane
-    begin, end = window or pipeline_window(lanes, width)
-    step = pipeline_scale(end - begin, width)
-    names = sorted({s.name for lane in lanes.values() for s in lane
-                    if s.start_cycle < end and s.end_cycle > begin})
-    glyphs: dict[str, str] = {}
-    alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz'
-    for name in names:
-        initials = ''.join(part[0] for part in name.upper().replace('-', '_').split('_') if part)
-        choices = initials + name.upper() + alphabet
-        glyph = next((c for c in choices if c in alphabet and c not in glyphs.values()), None)
-        if glyph is None:
-            raise ValueError('Too many phases for distinct glyphs, narrow --window or --warps')
-        glyphs[name] = glyph
-    return PipelineView(scan.kernel, cta, next(iter(records.values())).sm, origin, lanes, (begin, end), step, glyphs)

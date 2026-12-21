@@ -33,7 +33,7 @@ Interleaved  sample A             [ application ]   sample B   encode A   store 
 
 The last row illustrates one opportunity for instruction-level parallelism
 (ILP). The actual order must respect the following dependencies in
-[`_build_record_words`](../aiket/standalone.py).
+[`build_record_words`](../aiket/standalone.py).
 
 - **Sample.** Keep `ELECT` and `CS2R` at each resolved site. Preserve each
   clock value until encoding, then its tag and elected predicate through
@@ -216,8 +216,8 @@ disagrees. Do not subtract a constant cost per probe.
    negative cases. If hot paths have negligible coverage, revisit placement
    before adding more schedules.
 2. **Emission and correctness.** Implement immediate and deferred emission
-   first, then interleaving. Extend [splicer tests](../tests/test_standalone.py)
-   and [decode tests](../tests/test_pftrace_and_summary.py). Check original
+   first, then interleaving. Extend [splicer tests](../tests/instrumentation/test_writeback.py)
+   and [decode tests](../tests/timeline/test_events.py). Check original
    instruction order, relocation, clock placement, record order, last free
    slot, full buffer, overflow and clock wrap. Compare register counts and
    disassembly. Run numerical and trace checks on device before timing.

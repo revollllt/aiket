@@ -50,9 +50,9 @@ with a native life listing.
 | **Zero uniform register (`URZ`)** | `0x3F` (`UR0..UR62` addressable) | `0xFF` (AIKET accepts `UR0..UR79`) | [ArchSpec](../../aiket/isa/arch.py) and [check_ur](../../aiket/isa/emit.py) |
 | **`ELECT` base encoding** | `lo=...3F3F782F`, `hi=0x08000100 \| (P << 17)` | `lo=...00FF782F`, `hi=0x03800000 \| (P << 17)` | [aiket/isa/emit.py](../../aiket/isa/emit.py) (`encode_elect`) |
 | **`c[0x0]` grid/block dim offsets** | `blockDim` `0x00..0x08`, `gridDim` `0x0C..0x14` | `blockDim` `0x360..0x368`, `gridDim` `0x370..0x378` | [ArchSpec.c0_dim_offsets](../../aiket/isa/arch.py) (block XYZ and grid XY) |
-| **Reserved tail GPRs** | Top 2 registers (`guaranteed_cap - 2`) | Top 2 registers (`guaranteed_cap - 2`, verified on `regs=238, 255`) | [aiket/standalone.py](../../aiket/standalone.py) (`_usable_gpr_cap`) |
+| **Reserved tail GPRs** | Top 2 registers (`guaranteed_cap - 2`) | Top 2 registers (`guaranteed_cap - 2`, verified on `regs=238, 255`) | [aiket/standalone.py](../../aiket/standalone.py) (`usable_gpr_cap`) |
 | **UR-addressed `STG.E [RZ.U32+UR]`** | Native, zero extra GPRs | Native on silicon (no `desc[]` required) | [aiket/isa/emit.py](../../aiket/isa/emit.py) (`encode_stg_ur`) |
-| **Uniform load barrier arming hazard** | `ULDC` (`stall=1`) + immediate `wait_mask` safe | **`LDCU` (`stall=1`) + immediate `wait_mask` races (`ILLEGAL_ADDRESS`)**; require `>= 6` cycles before `wait_mask` | [aiket/standalone.py](../../aiket/standalone.py) (`_build_init_words`) |
+| **Uniform load barrier arming hazard** | `ULDC` (`stall=1`) + immediate `wait_mask` safe | **`LDCU` (`stall=1`) + immediate `wait_mask` races (`ILLEGAL_ADDRESS`)**; require `>= 6` cycles before `wait_mask` | [aiket/standalone.py](../../aiket/standalone.py) (`build_init_words`) |
 | **Tensor MMA pipeline** | Async warpgroup `HGMMA`/`QGMMA` (`gsb0` + `WARPGROUP`) | Warp-level `QMMA.SF` / `HMMA` (ordinary scoreboards) | [aiket/hazards.py](../../aiket/hazards.py) (`pending_tensor_holds`, `pending_register_holds`) |
 | **Extra ELF scalar attributes** | `0x66`, `0x6B` (CUDA 13.1) | `+0x4A` (`EIATTR_VRC_CTA_INIT_COUNT`); `.nv.capmerc.*` coexists | [aiket/elf.py](../../aiket/elf.py) (`Cubin.replace_text`) |
 
@@ -73,4 +73,4 @@ Every hardware or toolchain note in an `<arch>.md` file should explicitly state:
 3. Compile a minimal `blockDim`/`gridDim` probe with `nvcc -arch=sm_<N>` to verify `c[0x0]` offsets.
 4. Confirm hardware-reserved tail GPR count and maximum UR index on high-register production cubins, plus `nvdisasm --print-life-ranges` behavior.
 5. Validate live silicon execution (isolated `INIT`, `STG`, `LDCU`/uniform-load barrier timing, 3D grid indexing, 7/7 predicate save/restore, and ring-buffer wrap) before enabling `arch` in [aiket/standalone.py](../../aiket/standalone.py).
-6. Add `docs/isa_notes/sm<N>.md`, update the quick matrix above, and add unit tests in [tests/test_standalone.py](../../tests/test_standalone.py).
+6. Add `docs/isa_notes/sm<N>.md`, update the quick matrix above, and add unit tests in [tests/isa/test_encoding.py](../../tests/isa/test_encoding.py).

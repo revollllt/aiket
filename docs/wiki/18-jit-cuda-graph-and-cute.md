@@ -24,7 +24,7 @@ Below, we break down AIKET's dedicated engineering solution for each of these th
 
 ## 18.2 Triton / DeepGEMM JIT Frameworks: First-Match Symbol Lock + In-Memory Module Capture
 
-When you run `aiket trace --kernel flash_fwd --range ... -- python bench.py` without `--cubin`, [aiket/profile.py](../../aiket/profile.py#L253-L314) enables **`match_substr=True`** (`AIKET_KERNEL_MATCH_SUBSTR=1`) and **`AIKET_AUTO_SPLICE=1`** by default.
+When you run `aiket trace --kernel flash_fwd --range ... -- python bench.py` without `--cubin`, [aiket/profile.py](../../aiket/profile.py#L217) enables **`match_substr=True`** (`AIKET_KERNEL_MATCH_SUBSTR=1`) and **`AIKET_AUTO_SPLICE=1`** by default.
 
 Here is how the C++ injector coordinates cleanly with JIT frameworks ([aiket_inject.cpp:433-490](../../aiket/runtime/aiket_inject.cpp#L433-L490) and [L763-L792](../../aiket/runtime/aiket_inject.cpp#L763-L792)):
 1. **Capture on Module Load**: Whether Triton calls `cuModuleLoadData` or DeepGEMM loads a cached cubin, the moment the driver fires `CUPTI_CBID_RESOURCE_MODULE_LOADED`, the injector checks for the 4-byte `\x7fELF` header and the target substring inside the image, copying the raw cubin bytes into `g_captured_cubins`;

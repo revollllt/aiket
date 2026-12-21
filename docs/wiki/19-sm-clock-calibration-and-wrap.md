@@ -37,7 +37,7 @@ def s32_delta(reference: int, sample: int) -> int:
     return ((sample - reference + HALF32) & MASK32) - HALF32
 ```
 
-In Standalone mode ([aiket/decode.py](../../aiket/decode.py#L214-L234)), each event slot's `tag` shifts `SR_CLOCKLO` left by 6 bits, retaining the low **26 bits** (`MASK26 = (1 << 26) - 1`). Because events within a single warp are written monotonically in time, the decoder maintains a 64-bit monotonic absolute cycle cursor `previous`:
+In Standalone mode ([aiket/timeline/scan.py](../../aiket/timeline/scan.py#L209)), each event slot's `tag` shifts `SR_CLOCKLO` left by 6 bits, retaining the low **26 bits** (`MASK26 = (1 << 26) - 1`). Because events within a single warp are written monotonically in time, the decoder maintains a 64-bit monotonic absolute cycle cursor `previous`:
 1. Upon entering a warp, initialize `previous = cal.unwrap_sample(entry_sm_clock)` from the full 32-bit `entry_sm_clock` in the warp header.
 2. For each ordinary event `word`, advance via **26-bit unsigned forward modular difference**:
    ```python
@@ -70,7 +70,7 @@ Every contiguous subwindow must satisfy `(ticks - 1) × 32 ≤ total_cycles × m
 
 For example, at 0.5 ns/cycle, two ticks over 62 cycles qualify. Two ticks over four cycles require at least 8 ns/cycle, so two invalid two-cycle gaps retain their fallback flags. `clock_summary.quantized_calibration_segments` counts clamped segments for information only. Actual fallback segments contribute to `fidelity.fallback_calibration_segments` and trigger `caution` on an otherwise complete trace.
 
-`StandaloneScan.__init__()` ([decode.py:147-158](../../aiket/decode.py#L147-L158)) implements a **three-tier slope fallback**:
+`StandaloneScan.__init__()` ([scan.py:154](../../aiket/timeline/scan.py#L154)) implements a **three-tier slope fallback**:
 1. Prefer each SM's own measured `measured_ns_per_cycle` and piecewise segment slopes.
 2. Compute the launch-wide `fallback` as the median across SMs with a valid `measured_ns_per_cycle`. When it differs from the nominal rate, update `cal.fallback_rate` in place for SMs with no remaining fallback segments and rebuild only those still using fallback slopes.
 3. Only if the entire launch has no valid measured segment does it fall back to the caller-supplied `sm_clock_mhz` (defaulting to `DEFAULT_SM_CLOCK_MHZ = 1800.0`).
@@ -93,7 +93,7 @@ For example, at 0.5 ns/cycle, two ticks over 62 cycles qualify. Two ticks over f
 
 On a single GPU, `SR_GLOBALTIMER` is unified across all SMs. In **8-GPU NVLink or multi-node distributed inference**, however, each GPU has its own hardware `globaltimer` oscillator with a distinct offset relative to other devices.
 
-`align_trace_clocks()` in [aiket/decode.py](../../aiket/decode.py#L456-L559) uses host-side anchor timestamps captured by the injector (`host_launch_*_ns` and `host_sync_*_ns`) to align multi-rank traces onto one shared timeline (controlled via `aiket merge --align auto|global_timer|none`):
+`align_trace_clocks()` in [aiket/decode.py](../../aiket/decode.py#L190) uses host-side anchor timestamps captured by the injector (`host_launch_*_ns` and `host_sync_*_ns`) to align multi-rank traces onto one shared timeline (controlled via `aiket merge --align auto|global_timer|none`):
 
 | Mode / Resolved Strategy | Trigger Condition | Offset Formula & Semantics |
 | :--- | :--- | :--- |
@@ -102,7 +102,7 @@ On a single GPU, `SR_GLOBALTIMER` is unified across all SMs. In **8-GPU NVLink o
 | **`global_timer`** | User explicitly passes `--align global_timer` | Subtracts the global minimum `lo_ns` across all ranks (valid only on systems with hardware-synchronized `globaltimer`s) |
 | **`none`** | User explicitly passes `--align none` | Zero offset for all ranks; preserves raw device nanosecond timestamps verbatim |
 
-Alongside alignment, `combined_phase_statistics()` ([decode.py:562-596](../../aiket/decode.py#L562-L596)) aggregates over the ranks containing each phase and, whenever the minimum per-rank median is `> 0`, computes the 3-decimal cross-GPU straggler ratio **`straggler_ratio = round(max(rank_median_ns) / min(rank_median_ns), 3)`**—immediately exposing the slowest GPU holding back an AllReduce or MoE dispatch.
+Alongside alignment, `combined_phase_statistics()` ([decode.py:299](../../aiket/decode.py#L299)) aggregates over the ranks containing each phase and, whenever the minimum per-rank median is `> 0`, computes the 3-decimal cross-GPU straggler ratio **`straggler_ratio = round(max(rank_median_ns) / min(rank_median_ns), 3)`**—immediately exposing the slowest GPU holding back an AllReduce or MoE dispatch.
 
 ---
 

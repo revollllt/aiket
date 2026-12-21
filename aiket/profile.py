@@ -11,19 +11,13 @@ import struct
 import subprocess
 import sys
 import tempfile
-from typing import TypedDict
 
-from .auto_sites import discover_auto_sites
 from .elf import Cubin
-from .lines import (
-    format_line_site_preview,
-    parse_point_spec,
-    parse_range_spec,
-    resolve_line_sites,
-    resolve_source_marker_sites,
-)
 from .markers import source_report
-from .standalone import init_slab_bytes, optimize_standalone
+from .placement.plan import resolve_sites, validate_sources
+from .placement.ranges import format_line_site_preview
+from .sites import SpliceConfig, check_plan_output, default_trace_capacity
+from .standalone import init_slab_bytes, splice_plan
 
 
 def _locate_cuda_home() -> Path:
@@ -114,6 +108,23 @@ def build_injector_library(cache_dir: Path | None = None) -> Path:
     return lib_path
 
 
+def run_injected(command: Sequence[str], env: dict[str, str], library: Path, kernel: str, out_dir: Path) -> bool:
+    """Run a fresh capture and report whether the injector published a root or rank launch."""
+    ranks = out_dir / 'ranks'
+    if ranks.is_dir():
+        shutil.rmtree(ranks)
+    ranks.mkdir(parents=True)
+    trace = out_dir / 'trace.bin'
+    launch = out_dir / 'launch.json'
+    trace.unlink(missing_ok=True)
+    launch.unlink(missing_ok=True)
+    env.update(CUDA_INJECTION64_PATH=str(library.resolve()), AIKET_TARGET_KERNEL=kernel,
+               AIKET_TRACE_OUT=str(trace.resolve()), AIKET_LAUNCH_META_OUT=str(launch.resolve()),
+               AIKET_TRACE_DIR=str(ranks.resolve()))
+    subprocess.run(list(command), env=env, check=True)
+    return any(ranks.glob('launch_*.json')) or (trace.is_file() and launch.is_file())
+
+
 def run_standalone_profile(
     cubin: Path,
     meta: Path,
@@ -171,37 +182,16 @@ def run_standalone_profile(
     out_dir.mkdir(parents=True, exist_ok=True)
     if meta.resolve() != (out_dir / 'patched.json').resolve():
         shutil.copyfile(meta, out_dir / 'patched.json')
-    ranks_dir = out_dir / 'ranks'
-    if ranks_dir.is_dir():
-        shutil.rmtree(ranks_dir)
-    ranks_dir.mkdir(parents=True, exist_ok=True)
-    trace_bin = out_dir / 'trace.bin'
-    launch_meta = out_dir / 'launch.json'
-    for stale in (trace_bin, launch_meta):
-        if stale.is_file():
-            stale.unlink()
-    env['CUDA_INJECTION64_PATH'] = str(lib_path.resolve())
-    env['AIKET_TARGET_KERNEL'] = kernel
     env['AIKET_PATCHED_CUBIN'] = str(cubin.resolve())
     env['AIKET_SLAB_BYTES'] = str(slab_bytes)
     env['AIKET_ORIG_PARAM_COUNT'] = str(orig_param_count)
     if 'appended_param_offset' in meta_obj:
         env['AIKET_APPENDED_PARAM_OFFSET'] = str(int(meta_obj['appended_param_offset']))
-    env['AIKET_TRACE_OUT'] = str(trace_bin.resolve())
-    env['AIKET_LAUNCH_META_OUT'] = str(launch_meta.resolve())
-    env['AIKET_TRACE_DIR'] = str(ranks_dir.resolve())
-
-    subprocess.run(list(command), env=env, check=True)
-    has_ranks = bool(list(ranks_dir.glob('launch_*.json')))
-    if not has_ranks and (not trace_bin.is_file() or not launch_meta.is_file()):
+    if not run_injected(command, env, lib_path, kernel, out_dir):
         raise RuntimeError(
-            f'Target kernel was not captured (missing {trace_bin} or {launch_meta}). '
+            f'Target kernel was not captured (missing {out_dir / "trace.bin"} or {out_dir / "launch.json"}). '
             f'Verify the command launches {kernel}.'
         )
-
-
-def default_trace_capacity(auto_mode: str | None) -> int:
-    return 1024 if auto_mode in ('skeleton', 'async') else 128
 
 
 def execute_runtime_splice(
@@ -212,76 +202,16 @@ def execute_runtime_splice(
     out_meta: Path,
 ) -> dict[str, object]:
     """Splice a runtime-captured cubin using a JSON site/splice config (invoked by injector)."""
-    cfg = json.loads(config_path.read_text())
-    sources = [Path(p) for p in cfg.get('sources', [])]
-    ranges = [parse_range_spec(spec) for spec in cfg.get('ranges', [])]
-    marks = [parse_point_spec(spec, 'mark') for spec in cfg.get('marks', [])]
-    syncs = [parse_point_spec(spec, 'sync') for spec in cfg.get('syncs', [])]
-    payloads = cfg.get('payloads', [])
-    sites_file = cfg.get('sites')
-    capacity = int(cfg.get('capacity', default_trace_capacity(cfg.get('auto_mode'))))
-    overflow_mode = str(cfg.get('overflow_mode', 'stop'))
-    extra_registers = int(cfg.get('extra_registers', 0))
-    native_effects_raw = cfg.get('native_effects')
-    native_effects: bool | None = True if native_effects_raw is True else None
-    pack_entry_warpid = bool(cfg.get('pack_entry_warpid', False))
-
-    with tempfile.TemporaryDirectory(prefix='aiket_rt_') as tmpdir:
-        tmp = Path(tmpdir)
-        if sites_file is not None:
-            sites_path = Path(str(sites_file))
-            plan_kernel = json.loads(sites_path.read_text()).get('kernel')
-            if plan_kernel != kernel:
-                raise ValueError(f'Sites plan kernel {plan_kernel!r} differs from launch symbol {kernel!r}')
-        else:
-            if cfg.get('auto_mode'):
-                plan = discover_auto_sites(cubin, mode=cfg['auto_mode'], max_ranges=cfg.get('max_auto_ranges', 8),
-                                           kernel=kernel)
-            elif ranges or marks or syncs:
-                plan = resolve_line_sites(cubin, ranges=ranges, points=marks + syncs, payload_overrides=payloads,
-                                          kernel=kernel)
-            else:
-                plan = resolve_source_marker_sites(cubin, sources=sources, payload_overrides=payloads, kernel=kernel)
-            sites_path = tmp / 'sites.json'
-            sites_path.write_text(json.dumps(plan, indent=2) + '\n')
-            print(format_line_site_preview(plan), file=sys.stderr)
-
-        out_cubin.parent.mkdir(parents=True, exist_ok=True)
-        out_meta.parent.mkdir(parents=True, exist_ok=True)
-        report = optimize_standalone(
-            cubin,
-            sites_path,
-            out_cubin,
-            capacity=capacity,
-            extra_registers=extra_registers,
-            native_effects=native_effects,
-            overflow_mode=overflow_mode,
-            pack_entry_warpid=pack_entry_warpid,
-            probe_schedule=cfg.get('probe_schedule', 'immediate'),
-        )
-        auto_sidecar = out_cubin.with_suffix('.json')
-        out_meta.write_text(json.dumps(report, indent=2) + '\n')
-        if auto_sidecar != out_meta and auto_sidecar.is_file():
-            auto_sidecar.unlink()
-        return report
-
-
-class SpliceConfig(TypedDict, total=False):
-    auto_mode: str | None
-    max_auto_ranges: int
-    sources: list[str]
-    sites: str | None
-    marked: str | None
-    ranges: list[str]
-    marks: list[str]
-    syncs: list[str]
-    payloads: list[str]
-    capacity: int
-    overflow_mode: str
-    extra_registers: int
-    native_effects: bool | None
-    pack_entry_warpid: bool
-    probe_schedule: str
+    config: SpliceConfig = json.loads(config_path.read_text())
+    validate_sources(config)
+    # JIT stores a force-native switch. Only the direct Python API supports strict static mode.
+    config['native_effects'] = True if config.get('native_effects') is True else None
+    image, plan = resolve_sites(cubin, kernel, config)
+    if config.get('sites') is None:
+        print(format_line_site_preview(plan), file=sys.stderr)
+    out_cubin.parent.mkdir(parents=True, exist_ok=True)
+    out_meta.parent.mkdir(parents=True, exist_ok=True)
+    return splice_plan(image, plan, config, out_cubin, out_meta)
 
 
 def run_runtime_trace(
@@ -299,8 +229,13 @@ def run_runtime_trace(
         raise ValueError('A target --kernel name (exact or substring) is required when --cubin is omitted')
     if not command:
         raise ValueError('A target command is required after --')
+    validate_sources(splice_config)
     input_paths = list(splice_config.get('sources', []))
-    input_paths.extend(path for path in (splice_config.get('sites'), splice_config.get('marked')) if path is not None)
+    sites = splice_config.get('sites')
+    if sites is not None:
+        check_plan_output(sites, out_dir / 'splice_config.json', out_dir / 'patched.json', out_dir / 'patched.cubin',
+                          out_dir / 'ranks', out_dir / 'trace.bin', out_dir / 'launch.json', out_dir / 'summary.json')
+        input_paths.append(sites)
     input_digests = {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in input_paths}
     lib_path = build_injector_library(cache_dir=cache_dir)
     base_cache = cache_dir if cache_dir is not None else Path.home() / '.cache' / 'aiket'
@@ -308,10 +243,6 @@ def run_runtime_trace(
     splice_cache_dir.mkdir(parents=True, exist_ok=True)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    ranks_dir = out_dir / 'ranks'
-    if ranks_dir.is_dir():
-        shutil.rmtree(ranks_dir)
-    ranks_dir.mkdir(parents=True, exist_ok=True)
     config_path = out_dir / 'splice_config.json'
     # Invalidate cached plans after changes to control flow, placement or range audits.
     config = {**splice_config, 'input_digests': input_digests, 'site_resolution_version': 6}
@@ -319,31 +250,19 @@ def run_runtime_trace(
     config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
     patched_meta = out_dir / 'patched.json'
     patched_cubin = out_dir / 'patched.cubin'
-    trace_bin = out_dir / 'trace.bin'
-    launch_meta = out_dir / 'launch.json'
-    for stale in (patched_meta, patched_cubin, trace_bin, launch_meta):
-        if stale.is_file():
-            stale.unlink()
-
+    patched_meta.unlink(missing_ok=True)
+    patched_cubin.unlink(missing_ok=True)
     env = dict(os.environ)
-    env['CUDA_INJECTION64_PATH'] = str(lib_path.resolve())
     env['AIKET_AUTO_SPLICE'] = '1'
     if target_cubin_sha256 is not None:
         env['AIKET_TARGET_CUBIN_SHA256'] = target_cubin_sha256.lower()
-    env['AIKET_TARGET_KERNEL'] = kernel
     env['AIKET_KERNEL_MATCH_SUBSTR'] = '1' if match_substr else '0'
     env['AIKET_SPLICE_PYTHON'] = sys.executable
     env['AIKET_SPLICE_CONFIG'] = str(config_path.resolve())
     env['AIKET_CACHE_DIR'] = str(splice_cache_dir.resolve())
     env['AIKET_PATCHED_META_OUT'] = str(patched_meta.resolve())
     env['AIKET_PATCHED_CUBIN_OUT'] = str(patched_cubin.resolve())
-    env['AIKET_TRACE_OUT'] = str(trace_bin.resolve())
-    env['AIKET_LAUNCH_META_OUT'] = str(launch_meta.resolve())
-    env['AIKET_TRACE_DIR'] = str(ranks_dir.resolve())
-
-    subprocess.run(list(command), env=env, check=True)
-    has_ranks = bool(list(ranks_dir.glob('launch_*.json')))
-    if (not has_ranks and (not trace_bin.is_file() or not launch_meta.is_file())) or not patched_meta.is_file():
+    if not run_injected(command, env, lib_path, kernel, out_dir) or not patched_meta.is_file():
         raise RuntimeError(
             f'Target kernel was not captured or runtime-spliced (missing trace/meta under {out_dir}). '
             f'Check stderr for splicer or injector errors, and verify the command launches a kernel matching {kernel!r}.'

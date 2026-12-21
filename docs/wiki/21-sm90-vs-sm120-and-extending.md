@@ -45,7 +45,7 @@ All three hardware hazards below were isolated on RTX 6000D silicon (156 SMs, si
 
 ### Hazard C: Unbarriered Dead Load `LDC R1, c[0x0][0x37c]`
 - **Symptom**: In SM120 isolated runs, `nvcc` was observed emitting an unread `LDC R1, c[0x0][0x37c]` (stack pointer `0x00fffc00`) in the kernel prologue with `write_barrier = 7`. On a constant-cache miss (~`0.25%` of warps in that sample), the asynchronously returning data clobbered `R1` after a probe borrowed it. The same mechanism applies to SM90.
-- **Code invariant**: `_unbarriered_async_writes()` from [Chapter 11](11-opex-scoreboard-and-wgmma-hazards.md) forward-locks the destination register of every unbarriered async load **until an unpredicated original instruction reads that register**. Measured SM120 error rate drops to `0 / 62,400`.
+- **Code invariant**: `unbarriered_async_writes()` from [Chapter 11](11-opex-scoreboard-and-wgmma-hazards.md) forward-locks the destination register of every unbarriered async load **until an unpredicated original instruction reads that register**. Measured SM120 error rate drops to `0 / 62,400`.
 
 > **A welcome SM120 silicon finding**: Although `nvcc -arch=sm_120` itself emits global stores as `STG.E desc[URx][R.64]`, real-hardware testing verified that SM120 silicon **still natively executes descriptor-free `@P STG.E[.64] [RZ.U32+URbase+offset], Rval`** (zero extra GPRs and `max_err = 0.0`). That preserves Standalone's static `+0 GPR` budget on SM120 as well.
 
@@ -60,7 +60,7 @@ When porting AIKET to a brand-new GPU architecture (such as `sm_100`), **never c
 3. **Verify control-flow relocation, 7/7 predicate borrowing, and `ring` wraparound**: Test displacement formulas for `BRA`/`BSSY`/`BRX`/`CALL.REL`/`RET.REL`, on-silicon `SEL`/`ISETP` save/restore when all 7 predicates are live, and the 3-instruction `ring` wraparound sequence.
 4. **Measure hardware tail-reserved GPRs and `nvdisasm` toolchain limits**: On `regs=240`/`255` production kernels, confirm `RESERVED_TAIL_GPRS` as well as `nvdisasm --print-life-ranges` `UGPR` column limits and high-register-count compatibility boundaries.
 5. **Run high-coverage microarchitectural hazard stress tests matched to the target device**: Stress-test `LDCU` `write_barrier` arming delay, `STG` `read_barrier` arming against `UIADD3.64`, and unbarriered dead loads across all SMs to confirm zero corruption (for instance, the RTX 6000D suite covers `62,400` warps across 156 SMs with `0` corrupted slots).
-6. **Consolidate into `ArchSpec`, regression unit tests, and the cross-generation matrix**: Centralize verified constants in a new `ArchSpec` instance in `aiket/isa/arch.py`, lock in machine-word round-trip unit tests in `tests/test_standalone.py`, and update the cross-generation matrix in `docs/isa_notes/README.md`—never scatter `if arch == ...` patches across analysis or splicing logic.
+6. **Consolidate into `ArchSpec`, regression unit tests, and the cross-generation matrix**: Centralize verified constants in a new `ArchSpec` instance in `aiket/isa/arch.py`, lock in machine-word round-trip unit tests in `tests/isa/test_encoding.py`, and update the cross-generation matrix in `docs/isa_notes/README.md`—never scatter `if arch == ...` patches across analysis or splicing logic.
 
 ---
 
@@ -75,7 +75,7 @@ from dataclasses import asdict
 from aiket.isa.arch import SM90, SM120, arch_spec
 from aiket.isa.emit import check_ur, encode_bra
 from aiket.isa import Control, decode_predicate_instruction
-from aiket.standalone import _select_unused_ur_pairs
+from aiket.instrumentation.scratch import select_unused_ur_pairs
 
 print("ArchSpec deltas (SM90 vs SM120):")
 hopper, blackwell = asdict(SM90), asdict(SM120)
@@ -95,7 +95,7 @@ print("UR65 on SM90 :", sm90_ur65)
 
 # 2. Even on SM120, AIKET's own persistent UR pairs remain strictly within the <= 62 tracked range
 used_low = {f"UR{i}" for i in range(56)}  # occupy UR0..UR55
-base_p, cursor_p, tmp_u = _select_unused_ur_pairs(used_low, max_scratch_ur=SM120.max_scratch_ur)
+base_p, cursor_p, tmp_u = select_unused_ur_pairs(used_low, max_scratch_ur=SM120.max_scratch_ur)
 print(f"SM120 allocated UR pairs: cursor=UR{cursor_p}:UR{cursor_p+1}, base=UR{base_p}:UR{base_p+1}, init_tmp=UR{tmp_u}")
 
 # 3. Synthesize SM120 negated uniform predicate branch BRA.U !UP0, target (opcode 0x1547) to verify decoding

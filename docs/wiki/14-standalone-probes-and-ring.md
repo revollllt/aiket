@@ -13,7 +13,7 @@
 Traditional GPU kernel tracers—including early shared-buffer designs—funnel events from every warp into a single global array, forcing every probe to issue an `ATOMG.ADD` to claim a global index. When thousands of warps hammer the same cache line simultaneously, thousands of cycles of serialization pile up and completely distort the microsecond-scale kernel you set out to measure.
 
 AIKET Standalone eliminates this bottleneck with a minimalist design:
-1. **Per-warp slabs**. Each global warp (`global_tid >> 5`) receives an exclusive slice of memory. Standalone requires a positive multiple of 32 threads per CTA so warps from adjacent CTAs have distinct slab indices. [Launch-dimension validation](../../aiket/decode.py#L143)
+1. **Per-warp slabs**. Each global warp (`global_tid >> 5`) receives an exclusive slice of memory. Standalone requires a positive multiple of 32 threads per CTA so warps from adjacent CTAs have distinct slab indices. [Launch-dimension validation](../../aiket/timeline/scan.py#L69)
 2. **Two Resident Even Uniform-Register Pairs (`0` Persistent GPRs)**: Two even uniform-register pairs **`ur_cursor_pair`** and **`ur_base_pair`** that are **completely untouched** by the original kernel hold the current warp's write cursor and slab base address—because all 32 lanes in a warp share one UR file, zero GPRs are occupied across the kernel lifetime;
 3. **Single-writer stores**. `ELECT` picks one active lane to store the packed clock and site ID. A warp advances its cursor by 8 bytes for a record or 16 bytes for a sync anchor. A payload-free `stop` probe uses seven instructions, including the bounds check.
 
@@ -59,7 +59,7 @@ How does the first 32-bit word `tag` of each event slot carry both a timestamp a
 
 - **`site_id == 0` Is Reserved as the Empty-Slot Sentinel**: The host zero-fills `trace_buf` before launch, so whenever the decoder encounters `tag == 0` it knows the slot was never written. Consequently, a single kernel supports up to `MAX_STANDALONE_SITES = 63` distinct sites (1-based `1..63`);
 - **26-Bit Timestamp Wrap and Unwrapping Boundary**: `sm_clock32 << 6` retains the low **26 bits** of `SR_CLOCKLO` (`2^26 = 67,108,864` cycles, roughly **44.7 ms** per wrap at 1.5 GHz). The decoder anchors on the 32-bit `entry_sm_clock` in the header and advances monotonically using 26-bit unsigned modular differences—as long as the gap between consecutive records or anchors is strictly less than one full wrap (`< 2^26` cycles), the timeline is uniquely recoverable (if two adjacent records span a full wrap or more, the wrap count itself becomes ambiguous, in which case inline `SYNC` anchors should be inserted to re-lock the 32-bit phase; see [Chapter 19](19-sm-clock-calibration-and-wrap.md));
-- **Inline `SYNC` anchor**. An anchor refreshes the `(globaltimer64, sm_clock32)` calibration and occupies 16 contiguous bytes. [Sync probe builder](../../aiket/standalone.py#L472)
+- **Inline `SYNC` anchor**. An anchor refreshes the `(globaltimer64, sm_clock32)` calibration and occupies 16 contiguous bytes. [Sync probe builder](../../aiket/instrumentation/probes.py#L250)
   - `+0x00`: `(sm_clock32 << 6) | site_id` (non-zero tag identifying this as a sync site)
   - `+0x04`: `globaltimer_lo` (low 32 bits)
   - `+0x08`: `sm_clock32` (full 32-bit SM cycle counter)
@@ -69,7 +69,7 @@ How does the first 32-bit word `tag` of each event slot carry both a timestamp a
 
 ## 14.3 Global Uniform Register Selection
 
-Because `ur_base_pair` and `ur_cursor_pair` must survive the entire kernel without being clobbered by workload instructions, [aiket/standalone.py](../../aiket/standalone.py#L106-L158) enforces a strict UR selection hierarchy:
+Because `ur_base_pair` and `ur_cursor_pair` must survive the entire kernel without being clobbered by workload instructions, [aiket/instrumentation/scratch.py](../../aiket/instrumentation/scratch.py#L19) enforces a strict UR selection hierarchy:
 
 1. **Two Persistent Even Pairs**: Scans `0, 2, 4, ..., max_scratch_ur - 2` (capped at `62`) for two even pairs that **never appear anywhere** in the original kernel (`not in used_registers`)—assigning the lower pair to `ur_cursor_pair` and the next-lower pair to `ur_base_pair` (failing closed if fewer than 2 pairs exist);
 2. **One-Shot `INIT` Scratch `ur_init_tmp`**: Needed only during `INIT` and discarded afterward, so it searches downward from the top: first preferring a globally unused UR, and falling back to any UR that is **not live at kernel entry `PC 0x0`**;
@@ -79,7 +79,7 @@ Because `ur_base_pair` and `ur_cursor_pair` must survive the entire kernel witho
 
 ## 14.4 Instruction-by-Instruction Dissection of the Four Probes
 
-### 1. `INIT` Entry Probe ([`_build_init_words`](../../aiket/standalone.py#L253))
+### 1. `INIT` Entry Probe ([`build_init_words`](../../aiket/instrumentation/probes.py#L45))
 
 `INIT` is prepended before original `PC 0x0` and executes once when each warp enters the kernel (loop back-edges skip `INIT` via `branch_entry_map[0]`). It performs three jobs:
 1. **Compute 3D `global_tid` via Horner's Scheme** (`((((ctaid.z * gridDim.y + ctaid.y) * gridDim.x + ctaid.x) * blockDim.z + tid.z) * blockDim.y + tid.y) * blockDim.x + tid.x`), then `SHF.R.U32.HI >> 5` to obtain `global_warp_id`;
@@ -89,7 +89,7 @@ Because `ur_base_pair` and `ur_cursor_pair` must survive the entire kernel witho
 
 ### 2. `RECORD` Hot-Path Event Probe
 
-The minimal Variant A schedule applies to a `stop` plan with all-zero payloads and no `SYNC` sites. [Record probe builder](../../aiket/standalone.py#L389)
+The minimal Variant A schedule applies to a `stop` plan with all-zero payloads and no `SYNC` sites. [Record probe builder](../../aiket/instrumentation/probes.py#L177)
 
 ```text
   ELECT p_guard                                          2N
@@ -113,16 +113,16 @@ Other record paths handle payloads and predicate preservation.
 
 ### 3. `SYNC` Cycle Calibration Anchor Probe
 
-An inline `phase='sync'` probe reads `globaltimer64` and `sm_clock32`, packs the tag, and issues four `STG.E.32` stores across 16 bytes. In `stop` mode it uses the same bounds check and advances by 16 bytes when the starting cursor is below `L`. The probe uses 11 instructions, or 13 when it saves and restores a predicate. [Sync probe builder](../../aiket/standalone.py#L472)
+An inline `phase='sync'` probe reads `globaltimer64` and `sm_clock32`, packs the tag, and issues four `STG.E.32` stores across 16 bytes. In `stop` mode it uses the same bounds check and advances by 16 bytes when the starting cursor is below `L`. The probe uses 11 instructions, or 13 when it saves and restores a predicate. [Sync probe builder](../../aiket/instrumentation/probes.py#L250)
 
-### 4. `EXIT` Anchor and Cold-Stub Deduplication ([Exit handling](../../aiket/standalone.py#L1196))
+### 4. `EXIT` Anchor and Cold-Stub Deduplication ([Exit handling](../../aiket/instrumentation/relocation.py#L175))
 
 Real GPU kernels rarely have only a single unconditional `EXIT` at the end—they are peppered with **conditional early exits** (such as bounds checks `@!P0 EXIT`). Inlining 5–8 exit-anchor instructions right before every `@!P0 EXIT` would force active warps that **do not exit** to waste `CS2R` + `STG` every time they fall through!
 
 AIKET's solution reads like a compiler backend textbook:
-- **Unconditional `EXIT`**: Inlines `_build_exit_anchor_words()` directly before `EXIT` and ORs `1 << sb_slot` into the original `EXIT` instruction's OPEX `wait_mask`;
+- **Unconditional `EXIT`**: Inlines `build_exit_anchor_words()` directly before `EXIT` and ORs `1 << sb_slot` into the original `EXIT` instruction's OPEX `wait_mask`;
 - **Conditional `@[!]P EXIT`**: **Rewrites the instruction in place to `@[!]P BRA cold_stub`** (preserving the original `EXIT`'s control word `stall`/`wait_mask`!) and moves the exit anchor plus the real unconditional `EXIT` into a cold code region appended at the end of `.text`. Active fall-through warps therefore incur **zero extra exit-anchor overhead**!
-- **Greedy Compatibility Grouping & Machine-Word Deduplication**: Multiple conditional `EXIT` sites with matching `reclaimed` flags are merged into the same group whenever taking the **minimum available GPR quota**, **union of `unavailable` sets**, and **union of occupied scoreboard slots** still admits a shared `(gt_pair, clk, pred, sb_slot)` from `_try_exit_resources()`; generated cold stubs are then deduplicated by their exact machine-word sequence, and the report's `deduplicated_cold_exit_stubs` equals the number of conditional `EXIT` sites minus the number of unique cold stubs.
+- **Greedy Compatibility Grouping & Machine-Word Deduplication**: Multiple conditional `EXIT` sites with matching `reclaimed` flags are merged into the same group whenever taking the **minimum available GPR quota**, **union of `unavailable` sets**, and **union of occupied scoreboard slots** still admits a shared `(gt_pair, clk, pred, sb_slot)` from `try_exit_resources()`; generated cold stubs are then deduplicated by their exact machine-word sequence, and the report's `deduplicated_cold_exit_stubs` equals the number of conditional `EXIT` sites minus the number of unique cold stubs.
 
 ---
 
@@ -134,7 +134,7 @@ The decoder scans event starts within the logical capacity and reads the continu
 
 For very long or unbounded loops, enabling **`--overflow-mode ring`** turns each warp's record region into a **branchless device-side ring buffer** (guaranteed never to overrun into an adjacent warp's slab):
 
-1. **Three branchless wrap instructions** follow the stores and increment. [Ring wrap builder](../../aiket/standalone.py#L159)
+1. **Three branchless wrap instructions** follow the stores and increment. [Ring wrap builder](../../aiket/instrumentation/probes.py#L21)
    ```text
    1. UIADD3            ur_ring_tmp, ur_cursor_lo, -ur_base_lo, URZ   # offset = cursor - base
    2. UISETP.GE.U32.AND up_ring_tmp, UPT, ur_ring_tmp, ring_limit, UPT # offset >= 32 + 8*C ?
@@ -149,15 +149,15 @@ For very long or unbounded loops, enabling **`--overflow-mode ring`** turns each
 
 > Prerequisites: Run from the repository root with Python `>= 3.10`.
 
-Invoke the probe constructors in `aiket/standalone.py` directly across 5 representative configurations to inspect instruction counts, `Control.wait_mask` / `read_barrier` placement, and full `INIT` / `EXIT` lengths:
+Invoke the probe constructors in `aiket/instrumentation/probes.py` directly across 5 representative configurations to inspect instruction counts, `Control.wait_mask` / `read_barrier` placement, and full `INIT` / `EXIT` lengths:
 
 ```python
 from aiket.isa import Control
-from aiket.standalone import (
-    _build_exit_anchor_words,
-    _build_init_words,
-    _build_record_words,
-    _build_sync_anchor_words,
+from aiket.instrumentation.probes import (
+    build_exit_anchor_words,
+    build_init_words,
+    build_record_words,
+    build_sync_anchor_words,
 )
 
 def summarize(name: str, words: list[int]) -> None:
@@ -168,17 +168,17 @@ def summarize(name: str, words: list[int]) -> None:
     print(f"{'':24s} |       wait_masks={waits} | read_barriers={rbs}")
 
 stop_clamp = (6, 62, 6, 544)
-summarize("RECORD elide_zero",   _build_record_words(1, 4, 5, 255, 2, 0, elide_zero_payload=True, stop_clamp=stop_clamp))
-summarize("RECORD coalesced",    _build_record_words(2, 4, 6, 7,   2, 0, coalesced=True, stop_clamp=stop_clamp))
-summarize("RECORD pred_borrow",  _build_record_words(3, 4, 5, 255, 2, 0, elide_zero_payload=True,
+summarize("RECORD elide_zero",   build_record_words(1, 4, 5, 255, 2, 0, elide_zero_payload=True, stop_clamp=stop_clamp))
+summarize("RECORD coalesced",    build_record_words(2, 4, 6, 7,   2, 0, coalesced=True, stop_clamp=stop_clamp))
+summarize("RECORD pred_borrow",  build_record_words(3, 4, 5, 255, 2, 0, elide_zero_payload=True,
                                                     r_save_pred=8, stop_clamp=stop_clamp))
-summarize("RECORD ring_wrap",    _build_record_words(4, 4, 5, 255, 2, 0, elide_zero_payload=False, ring_wrap=(6, 10, 3, 544)))
-summarize("SYNC 16-byte",        _build_sync_anchor_words(5, 4, 8, 10, 11, 2, 1, stop_clamp=stop_clamp))
+summarize("RECORD ring_wrap",    build_record_words(4, 4, 5, 255, 2, 0, elide_zero_payload=False, ring_wrap=(6, 10, 3, 544)))
+summarize("SYNC 16-byte",        build_sync_anchor_words(5, 4, 8, 10, 11, 2, 1, stop_clamp=stop_clamp))
 
-init_3d = _build_init_words(0x160, 568, 6, 4, 8, 0, 2, 3, 0, init_1d_cta=False)
-init_1d = _build_init_words(0x160, 568, 6, 4, 8, 0, 2, 3, 0, init_1d_cta=True)
-exit_stop = _build_exit_anchor_words(6, 0, 2, 0, 1, ring_head=None)
-exit_ring = _build_exit_anchor_words(6, 0, 2, 0, 1, ring_head=(4, 10))
+init_3d = build_init_words(0x160, 568, 6, 4, 8, 0, 2, 3, 0, init_1d_cta=False)
+init_1d = build_init_words(0x160, 568, 6, 4, 8, 0, 2, 3, 0, init_1d_cta=True)
+exit_stop = build_exit_anchor_words(6, 0, 2, 0, 1, ring_head=None)
+exit_ring = build_exit_anchor_words(6, 0, 2, 0, 1, ring_head=(4, 10))
 print(f"INIT 3D={len(init_3d)} insns, INIT 1D={len(init_1d)} insns (saved {len(init_3d) - len(init_1d)})")
 print(f"EXIT stop={len(exit_stop)} insns, EXIT ring={len(exit_ring)} insns")
 ```

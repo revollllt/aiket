@@ -12,8 +12,10 @@ import struct
 from typing import BinaryIO, cast
 
 from .async_trace import Analysis
-from .decode import (Buffer, Capture, Dimensions, Interval, StandaloneScan, captures_from_dir, dimensions,
-                     summarize_captures)
+from .decode import summarize_captures
+from .timeline.capture import Capture, captures_from_dir
+from .timeline.scan import Buffer, StandaloneScan, dimensions
+from .trace_format import Dimensions, Interval
 
 
 def varint(value: int) -> bytes:
@@ -337,8 +339,8 @@ def write_aligned_captures(captures: Sequence[Capture], summary: Mapping[str, ob
         writer = TrackWriter(stream)
         for capture, rank in zip(captures, cast(list[dict[str, object]], summary['ranks'])):
             with capture.scan() as scan:
-                writer.scan(scan, cta, sms, None, int(rank['offset_applied_ns']),
-                            int(rank['rank']) if rank['rank'] is not None else int(rank['index']))
+                label = rank['rank'] if rank['rank'] is not None else rank['index']
+                writer.scan(scan, cta, sms, None, int(cast(int, rank['offset_applied_ns'])), int(cast(int, label)))
 
 
 def write_merged_pftrace(rank_dirs_or_captures: Sequence[str | Path | Capture], output_path: str | Path,

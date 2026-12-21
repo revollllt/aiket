@@ -67,6 +67,41 @@ aiket show OUT --pipeline --cta 0,0,0 --warps 0,1,2,3,4,5,6,7,8,9,10,11 --window
 
 ---
 
+## Following one observation
+
+Start with the question that is hard to answer from a kernel-wide profile.
+For example, which instructions ran between two recorded events on warp 4?
+
+| Step | Where to look | Evidence to follow |
+| --- | --- | --- |
+| Select original instructions | [Site resolution](../aiket/placement/plan.py), [payloads](../aiket/placement/payload.py), [range audits](../aiket/placement/ranges.py) | Offline and intercepted cubins use the same plan schema. The original listing is lazy and shared within one request. A marked image has its own listing. |
+| Place and encode probes | [Splicer](../aiket/standalone.py), [scratch registers](../aiket/instrumentation/scratch.py), [encoders](../aiket/instrumentation/probes.py) | Follow `requested_pc` to the actual `original_pc`. Liveness, register budgets and outstanding reads and writes all constrain scratch allocation. |
+| Schedule and relocate | [Writeback](../aiket/instrumentation/schedule.py), [relocation](../aiket/instrumentation/relocation.py) | Check `probe_schedule.pairs` for clock and store PCs in the patched image. If a pair is unsafe the immediate sequence remains. |
+| Capture a launch | [Host launch](../aiket/profile.py), [CUPTI injector](../aiket/runtime/aiket_inject.cpp) | The injector supplies the full launch symbol and separate paths for its cubin and report. Match the buffer with its launch metadata and `patched.json`. |
+| Reconstruct events | [Capture selection](../aiket/timeline/capture.py), [warp scan](../aiket/timeline/scan.py), [calibration](../aiket/calibration.py) | Identify a visit by rank, CTA, local warp and event ordinal. Several visits can have the same site ID or time. |
+| Interpret and inspect | [Measurements](../aiket/analysis/fidelity.py), [selection](../aiket/analysis/selection.py), [pipeline](../aiket/views/pipeline.py), [HTML](../aiket/report.py), [Perfetto](../aiket/pftrace.py) | Compare the same selection. Detailed JSON uses the first sorted rank. Merged summaries and Perfetto include all ranks. CTA and SM filters restrict exported events. |
+
+With an automatic asynchronous capture, inspect the same CTA as the HTML
+report without rendering it. For an explicit plan, pass its path to `Plan`.
+
+```python
+from aiket.async_trace import Plan
+from aiket.decode import Capture
+from aiket.tensor import analyze_execution
+
+with Capture.from_dir("OUT").scan() as scan:
+    analysis, tensor = analyze_execution(scan, Plan(scan), (0, 0, 0))
+    print(analysis.health, analysis.findings)
+    if tensor is not None:
+        bounds, missing = tensor
+        print(len(bounds), missing)
+```
+
+Each bound refers to an observed dependency. Missing evidence stays visible in
+`missing`. A probe timestamp alone cannot separate queueing, service and result
+visibility. Compare paired whole-kernel measurements separately from record
+completeness.
+
 ## 1. Product Scope & Non-Goals
 
 ### Division of labor with NCU
@@ -154,14 +189,14 @@ L2       ──► L1 binary and ISA core
   and [sm120.py](../aiket/isa/sm120.py). For example, range discovery counts
   both warp and warpgroup MMA, while only the latter uses the SM90 group
   scoreboard. See the [ISA layout](isa_notes/README.md#where-instruction-forms-live).
-- **Layer 2 (`sites.py`, `lineinfo.py`, `markers.py`, `lines.py`, `auto_sites.py`, `async_sites.py`, `match.py`)**
+- **Layer 2 (`placement/`, `sites.py`, `lineinfo.py`, `markers.py`, `lines.py`, `auto_sites.py`, `async_sites.py`, `match.py`)**
   Resolves automatic, marker, line and sentinel inputs into site plans.
   Includes static SASS range audits and placement previews.
-- **Layer 3 (`standalone.py`, `source.py`, `profile.py`, `runtime/`)**:
+- **Layer 3 (`instrumentation/`, `standalone.py`, `source.py`, `profile.py`, `runtime/`)**
   Produces runnable instrumented binaries (`sass` zero-intrusion splicing or
   explicit `source` nvcc recording) and captures traces via the zero-trampoline
   CUPTI injector (`libaiket_inject.so`).
-- **Layer 4 (`trace_format.py`, `calibration.py`, `decode.py`, `async_trace.py`, `tensor.py`, `diagnostics.py`)**:
+- **Layer 4 (`timeline/`, `analysis/`, `trace_format.py`, `calibration.py`, `decode.py`, `async_trace.py`, `tensor.py`, `diagnostics.py`)**
   Owns decoded records, clock calibration, launch tails, repeated visits,
   warp-peer comparison and async wait analysis. It combines optional
   `async_bindings` from `patched.json` with per-CTA evidence or uses an
@@ -173,15 +208,15 @@ L2       ──► L1 binary and ISA core
   lists apply only to explicitly declared TMA transfers. Summary schema 2
   adds `fidelity`, `cta_work` and register counts. The pipeline uses unwrapped
   SM clocks and recorded cycle lengths. Cross-SM comparisons use launch time
-  in nanoseconds. For the HTML report, [tensor.py](../aiket/tensor.py)
-  resolves dense BF16 work from the original SASS with L2 and applies
+  in nanoseconds. [tensor.py](../aiket/tensor.py) resolves dense BF16 work
+  from [SM90 WGMMA instructions](../aiket/isa/wgmma.py) and applies
   SM capacity constraints to confirmed WGMMA groups. These conditional
   completion bounds reuse the measured event references. They cannot add
   dependency edges or identify actual arbitration order. At report export,
-  [Capture.machine_fields](../aiket/decode.py) resolves saved words through
+  [Capture.machine_fields](../aiket/timeline/capture.py) resolves saved words through
   [lineinfo.py](../aiket/lineinfo.py) and the [generated SASS tables](DENVDIS_PLAN.md).
   The HTML stores these operand layouts separately from the original SASS.
-- **Layer 5 (`__main__.py`, `show.py`, `compare.py`, `report.py`, `pftrace.py`)**
+- **Layer 5 (`__main__.py`, `views/`, `show.py`, `compare.py`, `report.py`, `pftrace.py`)**
   Coordinates commands and renders terminal, HTML and Perfetto output from
   the shared decode and diagnostic results. The offline report indexes
   placement and launch statistics up front. Each CTA block stores its events

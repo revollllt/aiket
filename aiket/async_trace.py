@@ -10,7 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
 
-from .decode import Dimensions, StandaloneScan, Warp
+from .timeline.scan import StandaloneScan
+from .trace_format import Dimensions, Warp
 
 
 @dataclass(frozen=True)
@@ -128,7 +129,7 @@ class Plan:
 
     def __init__(self, scan: StandaloneScan, path: Path | None = None) -> None:
         self.automatic = path is None
-        self.origin = min((h[0] for h in scan.headers if h[0]), default=0)
+        self.origin = scan.time_origin
         self.roles: dict[int, str] = {}
         self.actions: dict[int, list[tuple[str, int]]] = defaultdict(list)
         self.transfers: list[DeclaredTransfer] = []
@@ -680,7 +681,7 @@ def summarize_async_waits(analysis: Analysis) -> list[dict[str, object]]:
              if v.generation is not None and v.releases and v.next_acquire is not None}
     samples: dict[tuple[str, int], dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
     for visit in analysis.visits:
-        acquire = reuse.get((visit.track, visit.slot, visit.generation))
+        acquire = reuse.get((visit.track, visit.slot, visit.generation)) if visit.generation is not None else None
         # The last confirmed group can have four different commit clocks.
         marker = max(p.cycle for p in visit.confirmed[-1]) if visit.confirmed else None
         for wait in visit.waits:

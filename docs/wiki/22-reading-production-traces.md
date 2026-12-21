@@ -78,7 +78,7 @@ Before attributing performance to any phase, answer a more fundamental question 
 
 ### Step 1: Pre-Capture Deterministic Audit (Code) — `--dry-run` Static SASS Range Check
 
-Regardless of whether sites come from `--range`, `--source`, `--marked`, or a manually/Agent-edited `--sites sites.json`, running `--dry-run` executes `audit_site_ranges()` ([aiket/lines.py](../../aiket/lines.py#L627-L679)) and prints `Static SASS ranges [start_pc, end_pc)` at the bottom of the preview:
+Regardless of whether sites come from `--range`, `--source`, `--marked`, or a manually/Agent-edited `--sites sites.json`, running `--dry-run` executes `audit_site_ranges()` ([aiket/placement/ranges.py](../../aiket/placement/ranges.py#L38)) and prints `Static SASS ranges [start_pc, end_pc)` at the bottom of the preview:
 
 ```text
 Static SASS ranges [start_pc, end_pc)
@@ -129,7 +129,8 @@ Let's write a compact "marked-interval coverage & inter-round gap diagnostic scr
 
 ```python
 import statistics
-from aiket.decode import HEADER, RECORD, StandaloneScan, collect_trace
+from aiket.decode import collect_trace
+from aiket.timeline.scan import HEADER, RECORD, StandaloneScan
 
 def tag(clk: int, site_id: int) -> int:
     return ((clk << 6) & 0xFFFFFFFF) | site_id

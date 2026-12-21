@@ -561,7 +561,10 @@ def decode_predicate_instruction(pc: int, word: int, text: str) -> PredicateInst
         else:
             pass
         if opcode in {'BSSY', 'BSYNC'}:
-            barrier = int(re.fullmatch(r'B(\d+)', operands[0]).group(1))
+            barrier_match = re.fullmatch(r'B(\d+)', operands[0]) if operands else None
+            if barrier_match is None:
+                raise ValueError(f'Unsupported {opcode} barrier at {pc:#x}: {assembly}')
+            barrier = int(barrier_match[1])
             flow = 'reconverge'
         elif opcode == 'BRA':
             flow = 'branch'
@@ -586,7 +589,8 @@ def decode_predicate_instruction(pc: int, word: int, text: str) -> PredicateInst
             raise UnsupportedStaticDecodeError(f'Unqualified cluster/cache form at {pc:#x}: {assembly}')
     elif mnemonic in GLOBAL_ADD_ATOMICS or mnemonic == 'QSPC.E.S':
         address = GLOBAL_ADDRESS if mnemonic in GLOBAL_ADD_ATOMICS else r'\[R\d+(?:[+-]0x[0-9a-fA-F]+)?\]'
-        layout = (PRED, GPR, address, VALUE_GPR) if mnemonic in GLOBAL_ADD_ATOMICS else (PRED, GPR, address)
+        layout: tuple[str, ...] = ((PRED, GPR, address, VALUE_GPR) if mnemonic in GLOBAL_ADD_ATOMICS
+                                   else (PRED, GPR, address))
         if len(operands) != len(layout) or not all(re.fullmatch(pattern, op) for pattern, op in zip(layout, operands)):
             raise UnsupportedStaticDecodeError(f'Unqualified predicate/data result at {pc:#x}: {assembly}')
         writes.update(re.findall(predicate_pattern, operands[0]))

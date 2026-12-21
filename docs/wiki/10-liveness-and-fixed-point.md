@@ -122,13 +122,13 @@ Now contrast the key outcome:
 
 ## 10.4 Two Real-World Engineering Details in AIKET
 
-Beyond the textbook fixed point, [aiket/standalone.py](../../aiket/standalone.py#L869-L928) handles two production details that directly determine correctness on real GPUs:
+Beyond the textbook fixed point, [aiket/instrumentation/scratch.py](../../aiket/instrumentation/scratch.py#L198) handles two production details that directly determine correctness on real GPUs:
 
 ### Detail 1: Inject Site `payload_reads` *Before* Running Liveness
 
 Suppose you place a probe at `0x30` recording `payload_register = R14`, and the kernel itself never reads `R14` after `0x30`. Running `register_liveness()` on the raw kernel would omit `R14` from `live[0x30]`—and the probe's scratch allocator could then pick `R14` as `r_clk`, clobbering the payload with the timestamp before recording it!
 
-Accordingly, [aiket/standalone.py](../../aiket/standalone.py#L886-L888) unions each site's `payload_register` / `payload_ur` into `row.reads` before calling `register_liveness()`:
+Accordingly, [aiket/instrumentation/scratch.py](../../aiket/instrumentation/scratch.py#L198) unions each site's `payload_register` / `payload_ur` into `row.reads` before calling `register_liveness()`:
 
 ```python
 live = register_liveness([
@@ -147,7 +147,7 @@ When that happens, `live[0x0]` absorbs every register live across the entire loo
 - The `INIT` probe is placed **ahead of the original kernel entry**, whereas the relocated back-edge `@P0 BRA 0x0` lands at `branch_entry_map[0]`—that is, **after `INIT` and before original `PC 0x0`** (if the user also placed an event probe at `PC 0x0`, the back-edge runs that event probe before executing the original instruction at `pc_map[0]`).
 - Therefore, **`INIT` executes exactly once at kernel launch**, before any kernel instruction has run, when no live kernel values exist in GPRs or predicates yet.
 
-[aiket/standalone.py](../../aiket/standalone.py#L854) and [L923-L926](../../aiket/standalone.py#L923-L926) explicitly check `entry_is_branch_target = any(0 in targets for targets in successors.values())`: when true, `entry_unavailable` for `INIT` is set to empty (while `ur_base_pair` and `ur_cursor_pair` remain strictly kernel-wide unused so later loop iterations can never collide with them).
+[aiket/standalone.py](../../aiket/standalone.py#L187) and [standalone.py:254](../../aiket/standalone.py#L254) explicitly check `entry_is_branch_target = any(0 in targets for targets in successors.values())`: when true, `entry_unavailable` for `INIT` is set to empty (while `ur_base_pair` and `ur_cursor_pair` remain strictly kernel-wide unused so later loop iterations can never collide with them).
 
 ---
 

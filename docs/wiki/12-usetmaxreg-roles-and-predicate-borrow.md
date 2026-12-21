@@ -25,7 +25,7 @@ Consider what happens if static analysis ignores dynamic budgets:
 
 ## 12.2 Path-Sensitive Budget State Machine: Tracking the `TRY_ALLOC` Retry Loop in `register_budgets()`
 
-Look at the real SASS sequence emitted for Hopper's `setmaxnreg.inc` (see the comments in [aiket/roles.py](../../aiket/roles.py#L36)):
+Look at the real SASS sequence emitted for Hopper's `setmaxnreg.inc` (see the comments in [aiket/roles.py](../../aiket/roles.py#L35)):
 
 ```text
   ┌──► 0x10: USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 232    # try growing to 232; UP0=True on success, False on failure
@@ -56,7 +56,7 @@ Once `guaranteed_caps[cand_pc]` is known, can the splicer freely borrow every GP
 
 **No.** Across observed SM90 and SM120 production kernel images (including H20 static `240`, H100 dynamic `160`, and SM120 RTX 6000D `238` and `255` kernels), AIKET enforces an empirically grounded conservative backend rule: **reserve the top 2 register indices below the nominal quota ceiling and never borrow them** (for example, `guaranteed_cap = 240` yields usable prefix `R0..R237`, and `255` yields `R0..R252`), avoiding faults from touching backend- or hardware-reserved tail slots.
 
-The splicer enforces the limit in [`_usable_gpr_cap()`](../../aiket/standalone.py#L186-L188).
+The splicer enforces the limit in [`usable_gpr_cap()`](../../aiket/instrumentation/scratch.py#L76).
 
 ```python
 RESERVED_TAIL_GPRS = 2
@@ -70,9 +70,9 @@ cap = max(0, min(guaranteed_cap - RESERVED_TAIL_GPRS, 255))
 
 In 240- or 255-register production kernels, even with exact dynamic budgets and the six-way hazard union, a hot PC can still hit three forms of resource exhaustion: **all 6 scoreboard slots occupied**, **all 7 predicates live**, or **zero free GPRs at that exact PC**.
 
-`splice_standalone_sm_clock()` ([aiket/standalone.py](../../aiket/standalone.py#L951-L1080)) applies three staged zero-GPR escape hatches to land probes without increasing the kernel's GPR count by even 1. If all three escape hatches are exhausted and no legal register/predicate assignment exists, the splicer **refuses to guess and raises `ValueError` (fail-closed)**:
+`splice_standalone_sm_clock()` ([aiket/instrumentation/schedule.py](../../aiket/instrumentation/schedule.py#L28)) applies three staged zero-GPR escape hatches to land probes without increasing the kernel's GPR count by even 1. If all three escape hatches are exhausted and no legal register/predicate assignment exists, the splicer **refuses to guess and raises `ValueError` (fail-closed)**:
 
-### Escape Hatch 1: Scoreboard Slot Reclamation (`_pick_free_scoreboard`)
+### Escape Hatch 1: Scoreboard Slot Reclamation (`pick_free_scoreboard`)
 
 The standalone probe's `STG.E` needs 1 scoreboard slot (`read_barrier = sb_slot`) to guard its source register until the immediately following `UIADD3.64` drains it via `wait_mask`. What if all 6 slots `SB0..SB5` are already occupied by the original kernel at that PC?
 
@@ -82,16 +82,16 @@ Rather than aborting, AIKET selects one slot `sb_slot`, marks `reclaimed = True`
 
 Every probe needs 1 predicate `p_guard` (`P0..P6`) to receive `ELECT p_guard` (electing the single writer lane per warp). What if `P0..P6` are all in `unavailable` (very common inside fused softmax/mask loops)?
 
-Look at [aiket/standalone.py](../../aiket/standalone.py#L996-L1018) and `_build_record_words()` ([L384-L428](../../aiket/standalone.py#L384-L428)):
+Look at [aiket/instrumentation/schedule.py](../../aiket/instrumentation/schedule.py#L28) and `build_record_words()` ([probes.py:177](../../aiket/instrumentation/probes.py#L177)):
 1. Filter `P0..P6` for candidates that have **no in-flight scoreboard read or write hold** (absent from both `holds.reads` and `holds.writes`). If the caller explicitly requested `preserve_predicate` and that predicate is under an active hold, that candidate PC is rejected even if another predicate is free; if all 7 predicates have active async holds, AIKET raises cleanly.
 2. Borrow 1 extra free GPR `r_save_pred` (raising an ordinary event probe's scratch requirement from 1 free GPR to 2).
 3. At probe entry, emit **`SEL r_save_pred, RZ, 0x1, !p_guard`**, losslessly saving the 1-bit boolean `p_guard` as integer `0` or `1` in `r_save_pred`.
 4. Run the normal `ELECT p_guard` + `CS2R` + `LEA` + `@p_guard STG.E` + `UIADD3.64` sequence.
 5. At probe exit, emit **`ISETP.NE.AND p_guard, PT, r_save_pred, RZ, PT`**, restoring `0`/`1` back into `p_guard` untouched.
 
-### Escape Hatch 3: Observation-Safe `±3`-Instruction Local Window Shift (`_observation_safe_window_pcs`)
+### Escape Hatch 3: Observation-Safe `±3`-Instruction Local Window Shift (`observation_safe_window_pcs`)
 
-If `requested_pc` lands right on a local register-pressure spike (not even 1 or 2 free GPRs exist there), AIKET tries nearby offsets `0, +1, -1, +2, -2, +3, -3` (default `window_shift = 3`, expanding outward symmetrically) before failing ([aiket/standalone.py](../../aiket/standalone.py#L738-L788)).
+If `requested_pc` lands right on a local register-pressure spike (not even 1 or 2 free GPRs exist there), AIKET tries nearby offsets `0, +1, -1, +2, -2, +3, -3` (default `window_shift = 3`, expanding outward symmetrically) before failing ([aiket/instrumentation/scratch.py](../../aiket/instrumentation/scratch.py#L151)).
 
 Shifting is **never arbitrary**—exploration in either direction halts immediately upon hitting any of four hard red lines:
 1. **Never cross a branch target or non-`fallthrough` control-flow instruction** (preserving exact execution count into and out of the site).

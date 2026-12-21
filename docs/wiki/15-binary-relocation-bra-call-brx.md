@@ -24,7 +24,7 @@ New .text layout (matching the worked example in Section 15.4: 21-insn INIT befo
   new_pc = 0x860          : [NOP padding to .text section alignment]
 ```
 
-Compare what each address map governs (see [aiket/standalone.py](../../aiket/standalone.py#L1202-L1220) and [aiket/elf.py](../../aiket/elf.py#L336-L390)):
+Compare what each address map governs (see [aiket/instrumentation/relocation.py](../../aiket/instrumentation/relocation.py#L262) and [aiket/elf.py](../../aiket/elf.py#L418)):
 
 | Map | Address Pointed To | Who Must Consult It? |
 | :--- | :--- | :--- |
@@ -35,7 +35,7 @@ Compare what each address map governs (see [aiket/standalone.py](../../aiket/sta
 
 Consider why jump targets must consult `branch_entry_map` instead of `pc_map`:
 1. If a loop back-edge jumps to `0x40` and an event probe is attached at `0x40`, consulting `branch_entry_map[0x40]` ensures **every iteration jumping back to `0x40` hits the probe first before executing the original instruction**; erroneously using `pc_map[0x40]` would fire the probe only on initial fall-through and miss every subsequent iteration!
-2. Conversely, if a loop back-edge jumps directly to `0x00`, `entry_map[0]` points to `0x000` (the start of `INIT`)—jumping back to `0x000` would reset `ur_cursor` on every iteration and wipe out all previously recorded events! That is why [standalone.py:1218-1219](../../aiket/standalone.py#L1218-L1219) explicitly constructs **`branch_entry_map[0] = 16 * len(init_words)`**: back-edges cleanly skip `INIT` without resetting the cursor while still hitting any event probe attached at `0x00`!
+2. Conversely, if a loop back-edge jumps directly to `0x00`, `entry_map[0]` points to `0x000` (the start of `INIT`)—jumping back to `0x000` would reset `ur_cursor` on every iteration and wipe out all previously recorded events! That is why [relocation.py:285](../../aiket/instrumentation/relocation.py#L285) explicitly constructs **`branch_entry_map[0] = 16 * len(init_words)`**: back-edges cleanly skip `INIT` without resetting the cursor while still hitting any event probe attached at `0x00`!
 
 ---
 
@@ -77,14 +77,14 @@ In large CUDA kernels that cannot be fully inlined, the compiler emits **PC-rela
 
 When splicing stretches the instruction stream, all three instructions must be relocated in **strict lockstep**:
 1. **`CALL.REL.NOINC` (`0x944`)**: Relocated via `relocate_call_rel(word, old_pc, new_pc, branch_entry_map[target])` (using the same 56-bit split displacement encoding as `BRA`, with built-in round-trip verification);
-2. **`MOV Rd, imm32` (`0x802`)**: `_plan_call_rel_returns()` ([standalone.py:678-726](../../aiket/standalone.py#L678-L726)) currently performs **local same-block pattern matching**—scanning back up to 16 instructions before each `CALL.REL.NOINC` (stopping on non-`fallthrough` instructions or non-sequential `branch_targets`), requiring **exactly 1** unpredicated `MOV imm32` whose immediate equals `row.pc + 16` (failing closed on 0 or multiple matches), and then calling `relocate_mov_imm32()` to replace bits `32..63` with **`branch_entry_map[old_ret_pc]`** (note: this relies on `nvcc`'s standard adjacent-immediate materialization idiom rather than a full interprocedural def-use proof to `RET`'s source register);
+2. **`MOV Rd, imm32` (`0x802`)**: `plan_call_rel_returns()` ([relocation.py:116](../../aiket/instrumentation/relocation.py#L116)) currently performs **local same-block pattern matching**—scanning back up to 16 instructions before each `CALL.REL.NOINC` (stopping on non-`fallthrough` instructions or non-sequential `branch_targets`), requiring **exactly 1** unpredicated `MOV imm32` whose immediate equals `row.pc + 16` (failing closed on 0 or multiple matches), and then calling `relocate_mov_imm32()` to replace bits `32..63` with **`branch_entry_map[old_ret_pc]`** (note: this relies on `nvcc`'s standard adjacent-immediate materialization idiom rather than a full interprocedural def-use proof to `RET`'s source register);
 3. **`RET.REL.NODEC` (`0x950`)**: Relocated via `relocate_ret_rel(word, old_pc, new_pc, 0)` (pre-checking that the original `RET` base is `0` with round-trip verification) so its PC-relative base still points cleanly back to kernel start **`0x0`**, making `0x0 + R10 = branch_entry_map[old_ret_pc]` land on the exact return target at runtime!
 
 ### Family 3: Indirect Branch `BRX` (`0x949`) + `.nv.constant2.<kernel>` Jump-Table Rewriting
 
 `switch-case` statements and state machines compile in SASS to indirect branches `BRX R_off, base`: at runtime hardware computes `target = runtime_base + R_off`, where `R_off` was just loaded from the kernel's constant section `.nv.constant2.<kernel>` via `LDC R_off, c[0x2][Ridx + table_off]`!
 
-Relocating `BRX` blindly can easily send execution off the rails, so `_plan_brx_jump_tables()` ([standalone.py:591-665](../../aiket/standalone.py#L591-L665)) enforces **6 static admission checks** before touching anything:
+Relocating `BRX` blindly can easily send execution off the rails, so `plan_brx_jump_tables()` ([relocation.py:45](../../aiket/instrumentation/relocation.py#L45)) enforces **6 static admission checks** before touching anything:
 1. **Instruction Form Whitelist**: `brx_base()` ([common.py](../../aiket/isa/common.py)) accepts only standard `BRX` with opcode `0x949`, bits `32..33 == 0`, bits `85..86 == 0`, bits `87..90 == 7` (unpredicated), and an even index source register `< 254` (`BRXU`, `JMX`, `JMXU`, and `CAL` are all rejected);
 2. **Clean `.nv.constant2.<kernel>` Section**: The section must exist and carry no ELF relocation table (`not container.constant2_has_relocations`);
 3. **Declared `EIATTR_INDIRECT_BRANCH_TARGETS` (`0x34`)**: ELF metadata must explicitly enumerate every legal target PC for this `BRX`;
@@ -96,7 +96,7 @@ Relocating `BRX` blindly can easily send execution off the rails, so `_plan_brx_
 
 ## 15.3 ELF Shell Finalization: Alignment, `replace_text()`, and `EIATTR_REGCOUNT`
 
-After relocating every instruction and appending cold `EXIT` stubs, [aiket/standalone.py](../../aiket/standalone.py#L1266-L1297) executes 4 finalization steps—missing any one of them causes the CUDA driver to reject the cubin:
+After relocating every instruction and appending cold `EXIT` stubs, [aiket/instrumentation/relocation.py](../../aiket/instrumentation/relocation.py#L339) executes 4 finalization steps—missing any one of them causes the CUDA driver to reject the cubin:
 
 1. **Pad `.text` to Input Section `alignment` with `NOP`**: Computes `text_align_slots = max(1, alignment // 16)` from the input `.text.<kernel>` section's `alignment` (typically 128 bytes = `8` 16-byte instructions on SM90/SM120), appending `encode_nop(Control(stall=1, yield_flag=False))` after the cold stubs until aligned;
 2. **Update Static Register Count (Only When `extra_registers > 0`)**: Locates the `EIATTR_REGCOUNT (0x2F)` record in the global `.nv.info` section matching this kernel's symbol index and updates it to `target_register_count` (with the ELF section header's `sh_info` high byte kept in sync by `container`, as covered in Chapter 04);

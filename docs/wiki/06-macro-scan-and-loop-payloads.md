@@ -57,7 +57,7 @@ When you run `aiket trace --cubin U.cubin --source kernel.cu` (or omit `--source
   Emits LineRangeSpec[] + LinePointSpec[] (origin='source_macro', file_hint = basename)
 ```
 
-Five implementation boundaries in [aiket/lines.py](../../aiket/lines.py#L826-L1075) govern real-world behavior:
+Five implementation boundaries in [aiket/lines.py](../../aiket/lines.py#L540) govern real-world behavior:
 
 1. **Auto-discovery has no file-extension filter**: `discover_source_files_from_listing()` checks `Path(full_path).is_file()` and skips only paths containing `/cuda/`, paths starting with `/usr/`, or files whose basename is exactly `aiket_markers.cuh`, `aiket_iket_compat.cuh`, or `iket.cuh`. If no readable files are found, it raises `ValueError` instructing you to pass `--source` or `--range` explicitly.
 2. **Comment-stripping details**: `_strip_c_comments()` maintains an `in_str` / `in_chr` state machine so `"http://..."` or `"/*...*/"` inside ordinary string literals are left intact; `/* ... */` block comments are replaced with equal-length spaces while preserving internal `\n` characters, whereas `//` line comments drop the `//` characters, replace the rest of the line with spaces, and keep the trailing `\n` (line numbers remain strictly invariant).
@@ -65,7 +65,7 @@ Five implementation boundaries in [aiket/lines.py](../../aiket/lines.py#L826-L10
    - **Supported forms**: each macro invocation sits on a **single line**, and the payload argument contains **no nested closing parentheses `)`** (because the invocation regex `([^)]+?)` stops at the first `)`);
    - **Known boundaries (counterexamples)**: macros inside `#if 0` blocks or C++ `R"(...)"` raw strings are still scanned; multi-line wrapped macro calls are missed; writing `AIKET_START("p", f(x) + y)` truncates the payload to `f(x`.
 4. **Declarations span files, but pairing is per-file**: Pass 1 declaration tables are shared across all passed source files (later entries overwrite earlier ones on the same key), whereas Pass 2's `open_named` (FIFO) and `open_push_stack` (LIFO) are **reset for every file**, so splitting `START` and `END` across two different files is not supported. Putting `AIKET_START("a"); work(); AIKET_END("a");` on one line pairs cleanly by column, but downstream `-lineinfo` resolves only at **line granularity** and cannot isolate `work()` in the middle.
-5. **Unclosed and unmatched end errors**: any recognized macro with an extra `END`/`POP` or an unclosed `START`/`PUSH` at EOF raises `ValueError` immediately; scanning zero macros across all files also raises `ValueError`. In addition, `_clean_payload_expr()` normalizes `0`, `0u`, and `0UL` to `None` (default zero payload).
+5. **Unclosed and unmatched end errors**: any recognized macro with an extra `END`/`POP` or an unclosed `START`/`PUSH` at EOF raises `ValueError` immediately; scanning zero macros across all files also raises `ValueError`. In addition, `clean_payload_expr()` normalizes `0`, `0u`, and `0UL` to `None` (default zero payload).
 
 ---
 
@@ -96,7 +96,7 @@ In Chapter 02's live SM120 preview, `AIKET_START("qk_gemm", kv)` vanished before
 - `softmax start (0x0660)` → **`Payload : UR4 -1 (inc@0x210)`**
 - `pv_gemm start (0x0730)` → **`Payload : UR4 -1 (inc@0x210)`**
 
-Here are the **five heuristic steps** inside `_infer_loop_payload_register()` and `_infer_single_loop_payload_register()` ([aiket/lines.py](../../aiket/lines.py#L349-L556)):
+Here are the **five heuristic steps** inside `infer_loop_payload_register()` and `infer_single_loop_payload_register()` ([aiket/placement/payload.py](../../aiket/placement/payload.py#L125)):
 
 ### Step 1: Try Enclosing Loops from Innermost to Outermost
 
@@ -104,7 +104,7 @@ Enclosing loop intervals around `site_pc` are sorted by `tail - head` ascending 
 
 ### Step 2: Find `for (... <var> = <int_init>; ...)` in Referenced Source Lines
 
-`_find_for_loop_init_line()` scans the loop body first (excluding `inner_loops`), then a linear `12 × 16`-byte window before the loop header, reads the disk source lines referenced by `row.frames`, and requires a **single-line regex match for an integer-literal initializer followed by a semicolon** (such as `for (int kv = 0;`).
+`find_for_loop_init_line()` scans the loop body first (excluding `inner_loops`), then a linear `12 × 16`-byte window before the loop header, reads the disk source lines referenced by `row.frames`, and requires a **single-line regex match for an integer-literal initializer followed by a semicolon** (such as `for (int kv = 0;`).
 
 ### Step 3: Collect Initialized Registers in the Pre-Header `12 × 16`-Byte Linear Window
 
@@ -121,7 +121,7 @@ The register's Step 3 pre-header initial value must equal `init_val`. Candidates
 
 ### Step 5: Why It Derives `UR4 - 1`—and When That Holds vs. Breaks
 
-The core delta calculation is a single line ([aiket/lines.py](../../aiket/lines.py#L532)):
+The core delta calculation is a single line ([aiket/placement/payload.py](../../aiket/placement/payload.py#L223)):
 
 ```python
 kind, reg_num, inc_pc, step = chosen_pool[0]
@@ -150,7 +150,7 @@ This avoids emitting an extra runtime arithmetic instruction on the GPU to subtr
 
 ## 6.5 Two Other Payload Paths: Integer Literals and `--payload` Overrides
 
-In `_apply_payload_binding()` ([aiket/lines.py](../../aiket/lines.py#L562-L614)) and `resolve_line_sites_from_listing()` ([L697-L789](../../aiket/lines.py#L697-L789)), priority runs from highest to lowest:
+In `apply_payload_binding()` ([aiket/placement/payload.py](../../aiket/placement/payload.py#L254)) and `resolve_line_sites_from_listing()` ([lines.py:388](../../aiket/lines.py#L388)), priority runs from highest to lowest:
 
 1. **Explicit CLI override `--payload NAME=UR4-1` / `NAME=R12+0`**: overrides by site `name` (if the same `name` is passed multiple times, the last one wins), applying to both `start`/`end` endpoints of a range and to non-`sync` single points; validates register encodability via `validate_register(arch)` (SM90 `UR0..UR62`, SM120 `UR0..UR79`, GPR `R0..R254`);
 2. **Pure integer literal (e.g., `AIKET_POINT("done", 99)`)**: sets `payload_register=None, payload_ur=None, payload_addend=99`, reads no GPU register, and decodes offline as `0 + 99` (note: whether the device-side probe can omit storing the payload word also depends on whether the entire plan satisfies `stop` mode, zero `sync` sites, and zero register payloads across all sites—see Chapter 14);

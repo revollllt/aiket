@@ -57,7 +57,7 @@
   产出 LineRangeSpec[] + LinePointSpec[]（origin='source_macro'，file_hint 为 basename）
 ```
 
-精读 [aiket/lines.py](../../aiket/lines.py#L826-L1075) 时，有五条决定实际行为的边界必须记牢：
+精读 [aiket/lines.py](../../aiket/lines.py#L540) 时，有五条决定实际行为的边界必须记牢：
 
 1. **自动发现没有扩展名筛选**：`discover_source_files_from_listing()` 只检查 `Path(full_path).is_file()`，并跳过路径含 `/cuda/`、以 `/usr/` 开头、或 basename 恰好为 `aiket_markers.cuh` / `aiket_iket_compat.cuh` / `iket.cuh` 的文件。找不到任何可读文件时抛 `ValueError` 提示显式传 `--source` 或 `--range`。
 2. **注释剥离的细节**：`_strip_c_comments()` 会维护 `in_str` / `in_chr` 状态机以避开普通字符串里的 `"http://..."` 或 `"/*...*/"`；对 `/* ... */` 块注释用等长空格替代并保留其中的 `\n`，而对 `//` 行注释会删掉 `//` 这两个字符、把后续内容换为空格并保留行尾 `\n`（行号仍绝对不变）。
@@ -65,7 +65,7 @@
    - **支持的写法**：每个宏调用写在**单行内**，且 payload 参数里**不含嵌套圆括号 `)`**（因为调用正则 `([^)]+?)` 会在第一个 `)` 处截断）；
    - **已知边界（反例）**：`#if 0` 条件编译块里的宏和 C++ `R"(...)"` raw string 里的文本仍会被扫到；跨行折行的宏调用会被漏掉；写 `AIKET_START("p", f(x) + y)` 时 payload 会被截断成 `f(x`。
 4. **声明跨文件、配对按文件独立**：Pass 1 声明表跨所有传入源码文件共享（同键后者覆盖），而 Pass 2 的 `open_named`（FIFO）与 `open_push_stack`（LIFO）**每个文件都会重建**，因此不支持把 `START` 和 `END` 拆在两个不同文件里。如果同一行写了 `AIKET_START("a"); work(); AIKET_END("a");`，扫描器虽能按列号配对，但后续 `-lineinfo` 只能按**行号**解析，无法保证只夹住中间的 `work()`。
-5. **未闭合与多余结束报错**：已识别到的宏如果出现多余 `END`/`POP` 或文件末尾仍有未闭合的 `START`/`PUSH`，立刻抛 `ValueError`；全部文件一个宏都没扫到也会抛 `ValueError`。同时 `_clean_payload_expr()` 会把 `0`、`0u`、`0UL` 归为 `None`（默认零载荷）。
+5. **未闭合与多余结束报错**：已识别到的宏如果出现多余 `END`/`POP` 或文件末尾仍有未闭合的 `START`/`PUSH`，立刻抛 `ValueError`；全部文件一个宏都没扫到也会抛 `ValueError`。同时 `clean_payload_expr()` 会把 `0`、`0u`、`0UL` 归为 `None`（默认零载荷）。
 
 ---
 
@@ -96,7 +96,7 @@ for (int kv = 0; kv < num_kv_blocks; ++kv) {     // 第 23 行
 - `softmax start (0x0660)` → **`Payload : UR4 -1 (inc@0x210)`**
 - `pv_gemm start (0x0730)` → **`Payload : UR4 -1 (inc@0x210)`**
 
-下面拆解 `_infer_loop_payload_register()` 与 `_infer_single_loop_payload_register()`（[aiket/lines.py](../../aiket/lines.py#L349-L556)）的**五步启发式推导**：
+下面拆解 `infer_loop_payload_register()` 与 `infer_single_loop_payload_register()`（[aiket/placement/payload.py](../../aiket/placement/payload.py#L125)）的**五步启发式推导**：
 
 ### 第一步：由内向外尝试包围循环
 
@@ -104,7 +104,7 @@ for (int kv = 0; kv < num_kv_blocks; ++kv) {     // 第 23 行
 
 ### 第二步：在引用到的源码行里找 `for (... <var> = <int_init>; ...)`
 
-`_find_for_loop_init_line()` 优先遍历循环体（排除 `inner_loops`），再遍历循环头前的 `12 × 16` 字节线性窗口，读出 `row.frames` 指向的磁盘源码行，要求**同一行内能正则匹配到整型字面量初值加分号**（如 `for (int kv = 0;`）。
+`find_for_loop_init_line()` 优先遍历循环体（排除 `inner_loops`），再遍历循环头前的 `12 × 16` 字节线性窗口，读出 `row.frames` 指向的磁盘源码行，要求**同一行内能正则匹配到整型字面量初值加分号**（如 `for (int kv = 0;`）。
 
 ### 第三步：在循环头前 `12 × 16` 字节线性窗口收集初始化寄存器
 
@@ -121,7 +121,7 @@ for (int kv = 0; kv < num_kv_blocks; ++kv) {     // 第 23 行
 
 ### 第五步：为什么推出 `UR4 - 1`——以及它何时成立、何时失准？
 
-核心计算只有一行（[aiket/lines.py](../../aiket/lines.py#L532)）：
+核心计算只有一行（[aiket/placement/payload.py](../../aiket/placement/payload.py#L223)）：
 
 ```python
 kind, reg_num, inc_pc, step = chosen_pool[0]
@@ -150,7 +150,7 @@ addend = -step if site_pc > inc_pc else 0
 
 ## 6.5 另外两种 Payload 路径：字面量与 `--payload` 覆写
 
-在 `_apply_payload_binding()`（[aiket/lines.py](../../aiket/lines.py#L562-L614)）与 `resolve_line_sites_from_listing()`（[L697-L789](../../aiket/lines.py#L697-L789)）中，优先级从高到低为：
+在 `apply_payload_binding()`（[aiket/placement/payload.py](../../aiket/placement/payload.py#L254)）与 `resolve_line_sites_from_listing()`（[lines.py:388](../../aiket/lines.py#L388)）中，优先级从高到低为：
 
 1. **CLI 显式覆写 `--payload NAME=UR4-1` / `NAME=R12+0`**：按站点 `name` 覆写（同一个 `name` 传多次时最后一项生效），同时作用于范围的 `start`/`end` 两个端点以及非 `sync` 单点；并通过 `validate_register(arch)` 校验寄存器可编码范围（SM90 `UR0..UR62`，SM120 `UR0..UR79`，GPR `R0..R254`）；
 2. **纯整型字面量（如 `AIKET_POINT("done", 99)`）**：设置 `payload_register=None, payload_ur=None, payload_addend=99`，不读任何寄存器，离线解码按 `0 + 99` 还原（注：设备端是否能省掉写载荷字的 store，还取决于整份计划是否同时满足 `stop` 模式、无 `sync` 与全站点无寄存器载荷，见第 14 章）；

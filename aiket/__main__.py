@@ -12,32 +12,25 @@ import sys
 from typing import cast
 
 from .async_trace import Plan, select_cta, summarize_async_waits
-from .auto_sites import discover_auto_sites
 from .calibration import DEFAULT_SM_CLOCK_MHZ
 from .compare import compare_traces, format_comparison
-from .decode import (
-    Capture, Dimensions, captures_from_dir, collect_trace, dimensions, load_trace, summarize_captures, write_json,
-)
-from .diagnostics import build_pipeline_view, describe_probe_schedule, observation_filters
-from .lineinfo import line_info_listing, parse_source_rows
-from .lines import (
-    RangeAudit,
-    audit_site_ranges,
-    format_line_site_preview,
-    parse_point_spec,
-    parse_range_spec,
-    resolve_line_sites,
-    resolve_source_marker_sites,
-)
+from .decode import collect_trace, summarize_captures, write_json
+from .analysis.fidelity import describe_probe_schedule, observation_filters, paired_timings
+from .analysis.selection import read_selection
+from .timeline.capture import Capture, captures_from_dir, read_capture
+from .timeline.scan import dimensions
+from .trace_format import Dimensions
+from .views.pipeline import build_pipeline_view
+from .lineinfo import parse_source_rows
+from .placement.plan import resolve_sites, validate_sources
+from .placement.ranges import RangeAudit, audit_site_ranges, format_line_site_preview
 from .match import match_cubin_files
 from .pftrace import TrackWriter, packet_stream, write_aligned_captures
-from .profile import (
-    SpliceConfig, default_trace_capacity, execute_runtime_splice, run_runtime_trace, run_standalone_profile,
-)
-from .report import export_report, paired_timings, read_selection
+from .profile import execute_runtime_splice, run_runtime_trace, run_standalone_profile
+from .report import export_report
 from .show import format_merged_summary, format_pipeline_ascii, format_trace_summary, load_decoded_or_raw
-from .sites import MAX_STANDALONE_SITES
-from .standalone import PROBE_SCHEDULES, optimize_standalone, recover_instruction_table
+from .sites import MAX_STANDALONE_SITES, SpliceConfig, default_trace_capacity
+from .standalone import PROBE_SCHEDULES, recover_instruction_table, splice_plan
 
 
 def collect_and_write_outputs(out_dir: Path, *, emit_pftrace: bool = False) -> dict[str, object]:
@@ -102,33 +95,29 @@ def export_capture(options: argparse.Namespace) -> None:
         raise SystemExit('export requires -o FILE or --json FILE')
     cluster = tuple(options.cluster) if options.cluster is not None else None
     if path.is_dir():
-        captures = captures_from_dir(path)
-        for capture in captures:
-            capture.cluster_override = cluster
-        multi_rank = len(captures) > 1
-        if multi_rank and options.sm_clock_mhz is not None:
-            raise SystemExit('Select one rank buffer with --meta and --launch for a clock override')
-        if multi_rank:
+        captures = captures_from_dir(path, cluster=cluster)
+        capture = captures[0]
+        if len(captures) > 1:
+            if options.sm_clock_mhz is not None:
+                raise SystemExit('Select one rank buffer with --meta and --launch for a clock override')
+            # Detailed JSON describes one launch. Summary and Perfetto include all ranks.
             if options.json is not None:
-                write_json(options.json, load_trace(path, cluster=cluster, cta=options.cta, sm=options.sm,
-                                                    include_events=options.include_events))
-                print(f'Wrote debug JSON for {captures[0].path} to {options.json}')
+                with capture.scan() as scan:
+                    detail = collect_trace(scan, detailed=True, include_events=options.include_events,
+                                           launch_meta=capture.launch, cta_filter=options.cta, sm_filter=sms)
+                write_json(options.json, detail)
+                print(f'Wrote debug JSON for {capture.path} to {options.json}')
             if options.command == 'decode' or options.pftrace is not None:
                 merge_outputs(captures, 'auto', options.pftrace, options.summary, cta=options.cta, sms=sms)
             return
-        capture = captures[0]
     elif options.command == 'export':
         raise SystemExit(f'Expected a binary capture directory: {path}')
     else:
-        meta = options.meta or options.positional_meta or path.with_name('patched.json')
-        launch_path = options.launch or path.with_name('launch.json')
-        launch = json.loads(launch_path.read_text()) if launch_path.exists() or options.launch else {}
-        for key, value in (('grid', options.grid), ('block', options.block)):
-            if value is not None:
-                launch[key] = value
-            elif key not in launch:
+        capture = read_capture(path, meta=options.meta or options.positional_meta, launch_path=options.launch,
+                               grid=options.grid, block=options.block, cluster=cluster)
+        for key in ('grid', 'block'):
+            if key not in capture.launch:
                 raise SystemExit(f'Provide --launch FILE or --{key} for {path}')
-        capture = Capture(path, json.loads(meta.read_text()), launch, cluster)
 
     clock_mhz = DEFAULT_SM_CLOCK_MHZ if options.sm_clock_mhz is None else options.sm_clock_mhz
     need_trace = options.command != 'export' or options.json is not None or options.summary is not None
@@ -149,6 +138,134 @@ def export_capture(options: argparse.Namespace) -> None:
         print(format_trace_summary(trace))
 
 
+def instrument(options: argparse.Namespace) -> None:
+    """Dispatch splice and trace after parsing the recorder options once."""
+    capacity = options.capacity if options.capacity is not None else default_trace_capacity(options.auto)
+    if capacity < 1:
+        raise SystemExit('--capacity must be a positive integer')
+    config: SpliceConfig = dict(
+        capacity=capacity, overflow_mode=options.overflow_mode, extra_registers=options.extra_registers,
+        native_effects=True if options.native_effects else None, pack_entry_warpid=options.hw_warpid,
+        probe_schedule=options.probe_schedule, sites=str(options.sites.resolve()) if options.sites is not None else None,
+    )
+    if options.command == 'splice':
+        image, plan = resolve_sites(options.original, None, config)
+        report = splice_plan(image, plan, config, options.output, options.output.with_suffix('.json'))
+        print(json.dumps({
+            'backend': 'standalone',
+            'output': str(options.output),
+            'original_slots': report['original_slots'],
+            'new_slots': report['new_slots'],
+            'original_register_count': report['original_register_count'],
+            'candidate_register_count': report['candidate_register_count'],
+            'warp_slab_bytes': report['warp_slab_bytes'],
+            'cold_exit_stub_count': report['cold_exit_stub_count'],
+            **({'probe_schedule': report['probe_schedule']} if 'probe_schedule' in report else {}),
+        }))
+        return
+
+    config.update(SpliceConfig(auto_mode=options.auto, sources=[str(path) for path in options.sources],
+                               ranges=options.ranges, marks=options.marks, syncs=options.syncs, payloads=options.payloads))
+    validate_sources(config, marked=options.marked, source_backend=options.backend == 'source')
+    if options.max_auto_ranges is None:
+        config['max_auto_ranges'] = 8
+    elif options.auto != 'skeleton':
+        raise SystemExit('--max-auto-ranges requires --auto skeleton')
+    elif not 1 <= options.max_auto_ranges <= MAX_STANDALONE_SITES // 2:
+        raise SystemExit(f'--max-auto-ranges must be in 1..{MAX_STANDALONE_SITES // 2}')
+    else:
+        config['max_auto_ranges'] = options.max_auto_ranges
+
+    output = options.out_dir / 'patched.cubin'
+    metadata_path = output.with_suffix('.json')
+    if options.backend == 'source':
+        from .source import build_source_trace
+
+        if options.cubin is None or len(options.sources) != 1:
+            raise SystemExit('--backend source requires --cubin U.cubin and one --source kernel.cu')
+        if (options.overflow_mode != 'stop' or options.extra_registers or options.native_effects
+                or options.hw_warpid or options.payloads or options.allow_review or options.probe_schedule != 'immediate'):
+            raise SystemExit('Source recording supports stop mode and CUDA payload expressions only. '
+                             'Remove SASS-specific options.')
+        if not options.dry_run and not options.target_cmd:
+            raise SystemExit('Provide a target command after --')
+        if output.resolve() == options.cubin.resolve():
+            raise SystemExit('Choose an output directory separate from the input cubin')
+        options.out_dir.mkdir(parents=True, exist_ok=True)
+        print('Backend: source')
+        try:
+            report = build_source_trace(options.cubin, options.sources[0], output, kernel=options.kernel,
+                                        capacity=capacity, nvcc_command=options.nvcc_command,
+                                        database=options.compile_commands)
+        except OSError as error:
+            raise SystemExit(str(error)) from error
+        write_json(metadata_path, report, readable=True)
+        if options.dry_run:
+            return
+    else:
+        if options.nvcc_command or options.compile_commands:
+            raise SystemExit('Build options require --backend source')
+        print(f'Backend: sass (capacity={capacity}, overflow={options.overflow_mode})')
+        if options.cubin is None:
+            if options.dry_run:
+                raise SystemExit('--dry-run requires --cubin U.cubin (runtime auto-splice intercepts cubins during execution)')
+            if options.marked is not None:
+                raise SystemExit('--marked M.cubin requires --cubin U.cubin')
+            if not options.kernel:
+                raise SystemExit('Specify --cubin U.cubin (offline splice) or --kernel NAME '
+                                 '(exact or substring for runtime auto-splice)')
+            if not options.target_cmd:
+                raise SystemExit('Provide a target command after --')
+            config['sources'] = [str(path.resolve()) for path in options.sources]
+            run_runtime_trace(options.kernel, options.target_cmd, splice_config=config, out_dir=options.out_dir,
+                              cache_dir=options.cache_dir)
+            collect_and_write_outputs(options.out_dir, emit_pftrace=options.pftrace)
+            return
+
+        image, plan = resolve_sites(options.cubin, options.kernel, config, marked=options.marked, audit=options.dry_run)
+        options.out_dir.mkdir(parents=True, exist_ok=True)
+        sites_path = options.out_dir / 'sites.json'
+        if options.sites is None:
+            write_json(sites_path, plan, readable=True)
+        if options.marked is not None:
+            print(f'AIKET Matched Sites: {json.dumps(plan["matching_summary"])}')
+            matched = cast(list[dict[str, object]], plan['sites'])
+            review = [site for site in matched if cast(dict[str, object], site['matching'])['needs_review']]
+            for site in review:
+                print(f'Site needs review: {json.dumps(site)}')
+            if options.dry_run:
+                print(format_line_site_preview(plan))
+            if review and not options.allow_review:
+                raise SystemExit(f'Inspect/edit {sites_path} and re-run with --sites {sites_path}, '
+                                 'or pass --allow-review to splice the candidate sites.')
+        elif options.sites is None:
+            print(format_line_site_preview(plan))
+        elif options.dry_run:
+            preview = plan.copy()
+            audit_site_ranges(preview, parse_source_rows(image.listing, image.symbol))
+            print(format_line_site_preview(preview))
+        report = splice_plan(image, plan, config, output, metadata_path)
+        print(
+            f'\nSpliced {output} '
+            f'(mode={report.get("analysis_mode", "standard")}, '
+            f'slots={report["original_slots"]}->{report["new_slots"]}, '
+            f'GPR={report["original_register_count"]}->{report["candidate_register_count"]}, '
+            f'slab={report["warp_slab_bytes"]}B)'
+        )
+        if options.dry_run:
+            for warning in cast(Sequence[str], report.get('warnings', ())):
+                if warning not in cast(Sequence[str], plan.get('warnings', ())):
+                    print(f'WARNING: {warning}', file=sys.stderr)
+            if 'probe_schedule' in report:
+                print(describe_probe_schedule(report))
+            return
+        if not options.target_cmd:
+            raise SystemExit('Provide a target command after -- (or pass --dry-run to inspect placement only)')
+
+    run_standalone_profile(output, metadata_path, options.target_cmd, out_dir=options.out_dir, cache_dir=options.cache_dir)
+    collect_and_write_outputs(options.out_dir, emit_pftrace=options.pftrace)
+
+
 def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(
@@ -167,15 +284,6 @@ def main(argv: list[str] | None = None) -> None:
     p_splice.add_argument('sites', type=Path, help='sites.json generated by aiket match or authored manually')
     p_splice.add_argument('-o', '--output', type=Path, required=True, help='Output patched cubin')
     p_splice.add_argument('--capacity', type=int, default=64, help='Records per warp')
-    p_splice.add_argument('--overflow-mode', choices=('stop', 'ring'), default='stop',
-                          help='Slab overflow policy: stop (linear) or ring (circular tail buffer)')
-    p_splice.add_argument('--extra-registers', type=int, default=0, help='Optional static GPR increase')
-    p_splice.add_argument('--native-effects', action='store_true', help='Use nvdisasm --print-life-ranges 4-bank table')
-    p_splice.add_argument(
-        '--hw-warpid', action='store_true',
-        help='Pack SM90 entry hardware %%warpid (SR_VIRTID) into warp header (+0 GPRs)',
-    )
-
     p_match = sub.add_parser('match', help='Deterministically match marker sites from M.cubin onto U.cubin')
     p_match.add_argument('original', type=Path, help='Unmarked clean cubin U')
     p_match.add_argument('marked', type=Path, help='Marked cubin M (aiket_markers.cuh)')
@@ -288,15 +396,6 @@ def main(argv: list[str] | None = None) -> None:
     p_trace.add_argument('--sites', type=Path, default=None, help='Existing sites.json plan')
     p_trace.add_argument('--capacity', type=int, default=None,
                          help='Records per warp (default: 1024 for --auto skeleton/async, 128 otherwise)')
-    p_trace.add_argument('--overflow-mode', choices=('stop', 'ring'), default='stop',
-                         help='Slab overflow policy: stop (linear) or ring (circular tail buffer)')
-    p_trace.add_argument('--extra-registers', type=int, default=0, help='Optional static GPR increase')
-    p_trace.add_argument('--native-effects', action='store_true',
-                         help='Force nvdisasm --print-life-ranges (auto-enabled on fallback if omitted)')
-    p_trace.add_argument(
-        '--hw-warpid', action='store_true',
-        help='Pack SM90 entry hardware %%warpid (SR_VIRTID) into warp header (+0 GPRs)',
-    )
     p_trace.add_argument('--cache-dir', type=Path, default=None,
                          help='Optional cache directory for libaiket_inject.so and runtime auto-spliced cubins')
     p_trace.add_argument('--out-dir', '--out', '-o', dest='out_dir', type=Path,
@@ -304,6 +403,15 @@ def main(argv: list[str] | None = None) -> None:
     p_trace.add_argument('--dry-run', action='store_true',
                          help='Resolve sites, print Source<->SASS preview, verify splice, and exit without running GPU')
     for command in (p_trace, p_splice):
+        command.add_argument('--overflow-mode', choices=('stop', 'ring'), default='stop',
+                             help='Slab overflow policy: stop (linear) or ring (circular tail buffer)')
+        command.add_argument('--extra-registers', type=int, default=0, help='Optional static GPR increase')
+        command.add_argument('--native-effects', action='store_true',
+                             help='Force nvdisasm --print-life-ranges (auto-enabled on fallback if omitted)')
+        command.add_argument(
+            '--hw-warpid', action='store_true',
+            help='Pack SM90 entry hardware %%warpid (SR_VIRTID) into warp header (+0 GPRs)',
+        )
         command.add_argument('--probe-schedule', choices=PROBE_SCHEDULES, default='immediate',
                              help='Experimental SM90 writeback scheduling for eligible arithmetic and BF16 SS HGMMA intervals')
     for command in (p_trace, p_prof):
@@ -318,6 +426,8 @@ def main(argv: list[str] | None = None) -> None:
     p_rt.add_argument('--out-meta', type=Path, required=True)
 
     options = parser.parse_args(argv or ['--help'])
+    if options.command in ('trace', 'profile') and options.target_cmd[:1] == ['--']:
+        options.target_cmd = options.target_cmd[1:]
     if options.command == 'compare':
         try:
             diff = compare_traces(load_decoded_or_raw(options.baseline), load_decoded_or_raw(options.candidate),
@@ -353,11 +463,12 @@ def main(argv: list[str] | None = None) -> None:
                 cached = json.loads(saved.read_text()) if saved.is_file() and not options.cluster else {}
                 reusable = 'cta_work' in cached and not observation_filters(cached)
                 summary = cached if reusable else collect_trace(scan, launch_meta=capture.launch)
-                work = summary['cta_work']
+                work = cast(dict[str, object], summary['cta_work'])
                 if options.cta == 'tail':
-                    selected_cta = work['equal_work_tail'][0]['cta_id'] if work['equal_work_tail'] else None
+                    tail = cast(list[dict[str, Dimensions]], work['equal_work_tail'])
+                    selected_cta = tail[0]['cta_id'] if tail else None
                 else:
-                    selected_cta = options.cta or work['median_active_cta']
+                    selected_cta = options.cta or cast(Dimensions | None, work['median_active_cta'])
                 if selected_cta is None:
                     parser.error('No active CTA with recorded ranges')
                 view = build_pipeline_view(scan, dimensions(selected_cta), warps, window,
@@ -426,31 +537,11 @@ def main(argv: list[str] | None = None) -> None:
             parser.error(str(error))
     elif options.command == 'show' and (options.cta is not None or options.visit is not None):
         parser.error('--cta and --visit on show require --async or --async-plan')
-    elif options.command == 'splice':
-        if options.capacity < 1:
-            raise SystemExit('--capacity must be a positive integer')
-        report = optimize_standalone(
-            options.original,
-            options.sites,
-            options.output,
-            capacity=options.capacity,
-            extra_registers=options.extra_registers,
-            native_effects=True if options.native_effects else None,
-            overflow_mode=options.overflow_mode,
-            pack_entry_warpid=bool(options.hw_warpid),
-            probe_schedule=options.probe_schedule,
-        )
-        print(json.dumps({
-            'backend': 'standalone',
-            'output': str(options.output),
-            'original_slots': report['original_slots'],
-            'new_slots': report['new_slots'],
-            'original_register_count': report['original_register_count'],
-            'candidate_register_count': report['candidate_register_count'],
-            'warp_slab_bytes': report['warp_slab_bytes'],
-            'cold_exit_stub_count': report['cold_exit_stub_count'],
-            **({'probe_schedule': report['probe_schedule']} if 'probe_schedule' in report else {}),
-        }))
+    elif options.command in ('splice', 'trace'):
+        try:
+            instrument(options)
+        except ValueError as error:
+            raise SystemExit(str(error)) from error
     elif options.command == 'match':
         plan = match_cubin_files(options.original, options.marked, options.output, kernel=options.kernel)
         print(json.dumps({
@@ -487,15 +578,7 @@ def main(argv: list[str] | None = None) -> None:
                 captures.extend(captures_from_dir(path))
         merge_outputs(captures, options.align, options.pftrace, options.summary)
     elif options.command == 'profile':
-        cmd = list(options.target_cmd)
-        if cmd and cmd[0] == '--':
-            cmd = cmd[1:]
-        run_standalone_profile(
-            options.cubin,
-            options.meta,
-            cmd,
-            out_dir=options.out_dir,
-        )
+        run_standalone_profile(options.cubin, options.meta, options.target_cmd, out_dir=options.out_dir)
         collect_and_write_outputs(options.out_dir, emit_pftrace=options.pftrace)
     elif options.command == '_runtime_splice':
         execute_runtime_splice(
@@ -505,189 +588,6 @@ def main(argv: list[str] | None = None) -> None:
             options.out_cubin,
             options.out_meta,
         )
-    elif options.command == 'trace':
-        options.capacity = default_trace_capacity(options.auto) if options.capacity is None else options.capacity
-        if options.capacity < 1:
-            raise SystemExit('--capacity must be a positive integer')
-        has_line_specs = bool(options.ranges or options.marks or options.syncs)
-        has_sources = bool(options.sources)
-        explicit_modes = (
-            int(has_sources) + int(has_line_specs) + int(options.marked is not None) + int(options.sites is not None)
-        )
-        if options.auto and (explicit_modes or options.backend == 'source' or options.payloads):
-            raise SystemExit('--auto cannot be combined with --source, --range, --mark, --sync, --marked, '
-                             '--sites, --payload or --backend source')
-        if options.max_auto_ranges is None:
-            options.max_auto_ranges = 8
-        elif options.auto != 'skeleton':
-            raise SystemExit('--max-auto-ranges requires --auto skeleton')
-        elif not 1 <= options.max_auto_ranges <= MAX_STANDALONE_SITES // 2:
-            raise SystemExit(f'--max-auto-ranges must be in 1..{MAX_STANDALONE_SITES // 2}')
-        if explicit_modes > 1:
-            raise SystemExit(
-                'Specify at most one site source: --source FILE (AIKET_* macros), '
-                '--range/--mark/--sync (e.g. --range NAME=FILE:START-END or --mark NAME=FILE:LINE), '
-                '--marked M.cubin, or --sites sites.json'
-            )
-        if options.backend == 'source':
-            from .source import build_source_trace
-
-            if options.cubin is None or len(options.sources) != 1:
-                raise SystemExit('--backend source requires --cubin U.cubin and one --source kernel.cu')
-            if (options.overflow_mode != 'stop' or options.extra_registers or options.native_effects
-                    or options.hw_warpid or options.payloads or options.allow_review or options.probe_schedule != 'immediate'):
-                raise SystemExit('Source recording supports stop mode and CUDA payload expressions only. '
-                                 'Remove SASS-specific options.')
-            command = options.target_cmd[1:] if options.target_cmd[:1] == ['--'] else options.target_cmd
-            if not options.dry_run and not command:
-                raise SystemExit('Provide a target command after --')
-            output = options.out_dir / 'patched.cubin'
-            if output.resolve() == options.cubin.resolve():
-                raise SystemExit('Choose an output directory separate from the input cubin')
-            options.out_dir.mkdir(parents=True, exist_ok=True)
-            print('Backend: source')
-            try:
-                report = build_source_trace(options.cubin, options.sources[0], output, kernel=options.kernel,
-                                            capacity=options.capacity, nvcc_command=options.nvcc_command,
-                                            database=options.compile_commands)
-            except (OSError, ValueError) as error:
-                raise SystemExit(str(error)) from error
-            metadata_path = output.with_suffix('.json')
-            write_json(metadata_path, report, readable=True)
-            if options.dry_run:
-                return
-            run_standalone_profile(output, metadata_path, command, out_dir=options.out_dir,
-                                   cache_dir=options.cache_dir)
-            collect_and_write_outputs(options.out_dir, emit_pftrace=options.pftrace)
-            return
-        if options.nvcc_command or options.compile_commands:
-            raise SystemExit('Build options require --backend source')
-        print(f'Backend: sass (capacity={options.capacity}, overflow={options.overflow_mode})')
-        if options.cubin is None:
-            if options.dry_run:
-                raise SystemExit('--dry-run requires --cubin U.cubin (runtime auto-splice intercepts cubins during execution)')
-            elif options.marked is not None:
-                raise SystemExit('--marked M.cubin requires --cubin U.cubin')
-            elif not options.kernel:
-                raise SystemExit('Specify --cubin U.cubin (offline splice) or --kernel NAME '
-                                 '(exact or substring for runtime auto-splice)')
-            cmd = list(options.target_cmd)
-            if cmd and cmd[0] == '--':
-                cmd = cmd[1:]
-            if not cmd:
-                raise SystemExit('Provide a target command after --')
-            splice_config: SpliceConfig = {
-                'auto_mode': options.auto,
-                'max_auto_ranges': options.max_auto_ranges,
-                'sources': [str(p.resolve()) for p in options.sources],
-                'ranges': list(options.ranges),
-                'marks': list(options.marks),
-                'syncs': list(options.syncs),
-                'payloads': list(options.payloads),
-                'sites': str(options.sites.resolve()) if options.sites is not None else None,
-                'capacity': options.capacity,
-                'overflow_mode': options.overflow_mode,
-                'extra_registers': options.extra_registers,
-                'native_effects': True if options.native_effects else None,
-                'pack_entry_warpid': bool(options.hw_warpid),
-                'probe_schedule': options.probe_schedule,
-            }
-            run_runtime_trace(
-                options.kernel,
-                cmd,
-                splice_config=splice_config,
-                out_dir=options.out_dir,
-                cache_dir=options.cache_dir,
-            )
-            collect_and_write_outputs(options.out_dir, emit_pftrace=options.pftrace)
-            return
-        options.out_dir.mkdir(parents=True, exist_ok=True)
-        sites_path = options.out_dir / 'sites.json'
-        if has_sources or has_line_specs or explicit_modes == 0:
-            try:
-                if options.auto:
-                    plan = discover_auto_sites(options.cubin, mode=options.auto, max_ranges=options.max_auto_ranges,
-                                               kernel=options.kernel)
-                elif has_line_specs:
-                    plan = resolve_line_sites(
-                        options.cubin,
-                        ranges=[parse_range_spec(spec) for spec in options.ranges],
-                        points=([parse_point_spec(spec, 'mark') for spec in options.marks]
-                                + [parse_point_spec(spec, 'sync') for spec in options.syncs]),
-                        payload_overrides=options.payloads,
-                        kernel=options.kernel,
-                    )
-                else:
-                    plan = resolve_source_marker_sites(options.cubin, sources=options.sources,
-                                                        payload_overrides=options.payloads, kernel=options.kernel)
-            except ValueError as error:
-                raise SystemExit(str(error)) from error
-            sites_path.write_text(json.dumps(plan, indent=2) + '\n')
-            print(format_line_site_preview(plan))
-        elif options.marked is not None:
-            plan = match_cubin_files(options.cubin, options.marked, sites_path, kernel=options.kernel,
-                                     audit_ranges=options.dry_run)
-            summary = plan['matching_summary']
-            print(f'AIKET Matched Sites: {json.dumps(summary)}')
-            matched_sites = cast(list[dict[str, object]], plan['sites'])
-            review_sites = [
-                site for site in matched_sites if cast(dict[str, object], site['matching'])['needs_review']
-            ]
-            for site in review_sites:
-                print(f'Site needs review: {json.dumps(site)}')
-            if options.dry_run:
-                print(format_line_site_preview(plan))
-            if review_sites and not options.allow_review:
-                raise SystemExit(f'Inspect/edit {sites_path} and re-run with --sites {sites_path}, '
-                                 'or pass --allow-review to splice the candidate sites.')
-        else:
-            sites_path = options.sites
-            if options.dry_run:
-                plan = json.loads(sites_path.read_text())
-                rows = parse_source_rows(line_info_listing(options.cubin), str(plan['kernel']))
-                audit_site_ranges(plan, rows)
-                print(format_line_site_preview(plan))
-        patched_cubin = options.out_dir / 'patched.cubin'
-        patched_meta = patched_cubin.with_suffix('.json')
-        report = optimize_standalone(
-            options.cubin,
-            sites_path,
-            patched_cubin,
-            capacity=options.capacity,
-            extra_registers=options.extra_registers,
-            native_effects=True if options.native_effects else None,
-            overflow_mode=options.overflow_mode,
-            pack_entry_warpid=bool(options.hw_warpid),
-            probe_schedule=options.probe_schedule,
-        )
-        print(
-            f'\nSpliced {patched_cubin} '
-            f'(mode={report.get("analysis_mode", "standard")}, '
-            f'slots={report["original_slots"]}->{report["new_slots"]}, '
-            f'GPR={report["original_register_count"]}->{report["candidate_register_count"]}, '
-            f'slab={report["warp_slab_bytes"]}B)'
-        )
-        if options.dry_run:
-            for warning in cast(Sequence[str], report.get('warnings', ())):
-                if warning not in plan.get('warnings', ()):
-                    print(f'WARNING: {warning}', file=sys.stderr)
-            if 'probe_schedule' not in report:
-                return
-            print(describe_probe_schedule(report))
-            return
-        cmd = list(options.target_cmd)
-        if cmd and cmd[0] == '--':
-            cmd = cmd[1:]
-        if not cmd:
-            raise SystemExit('Provide a target command after -- (or pass --dry-run to inspect placement only)')
-        run_standalone_profile(
-            patched_cubin,
-            patched_meta,
-            cmd,
-            out_dir=options.out_dir,
-            cache_dir=options.cache_dir,
-        )
-        collect_and_write_outputs(options.out_dir, emit_pftrace=options.pftrace)
     else:
         raise SystemExit(f'Unknown subcommand: {options.command}')
 

@@ -10,10 +10,9 @@ import math
 from pathlib import Path
 import re
 
-from .elf import Cubin, discover_single_kernel
 from .isa.opcodes import HIGH_SIGNAL_FAMILIES
-from .lineinfo import line_info_listing, parse_source_rows
-from .lines import audit_site_ranges
+from .lineinfo import KernelImage, parse_source_rows
+from .placement.ranges import audit_site_ranges
 from .markers import AIKET_SITE_META_RE
 
 AIKET_PMTRIG_BASE = 0x100
@@ -635,18 +634,15 @@ def match_cubin_files(
     audit_ranges: bool = False,
 ) -> dict[str, object]:
     """Run nvdisasm on U and M, match all sites, and write sites.json."""
-    u_bytes = u_cubin.read_bytes()
-    m_bytes = m_cubin.read_bytes()
-    kernel_name = kernel if kernel is not None else discover_single_kernel(u_bytes)
-    # Validate both cubins parse cleanly for kernel_name.
-    Cubin.parse(u_bytes, kernel_name)
-    Cubin.parse(m_bytes, kernel_name)
-    u_listing = line_info_listing(u_cubin)
-    m_listing = line_info_listing(m_cubin)
-    plan = match_sites_between_cubins(u_listing, m_listing, m_bytes, kernel_name)
-    if audit_ranges:
-        audit_site_ranges(plan, parse_source_rows(u_listing, kernel_name))
-    else:
-        pass
+    plan = match_marked(KernelImage(u_cubin, kernel), m_cubin, audit_ranges)
     output.write_text(json.dumps(plan, indent=2) + '\n')
+    return plan
+
+
+def match_marked(original: KernelImage, marked: Path, audit_ranges: bool) -> dict[str, object]:
+    """Each image has its own text and listing for the same symbol."""
+    annotated = KernelImage(marked, original.symbol)
+    plan = match_sites_between_cubins(original.listing, annotated.listing, annotated.cubin.original, original.symbol)
+    if audit_ranges:
+        audit_site_ranges(plan, parse_source_rows(original.listing, original.symbol))
     return plan

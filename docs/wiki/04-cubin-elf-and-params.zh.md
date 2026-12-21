@@ -68,7 +68,7 @@ raw_word    = image[0x980:0x990]              （16 字节 = 128-bit 小端机�
 
 ## 4.3 沿 ELF64 文件头查目录：ABI v7 与 v8 的隐藏分叉
 
-打开 [aiket/elf.py](../../aiket/elf.py#L129-L183)，`Cubin.parse(image, kernel)` 用 `struct.unpack_from("<16sHHIQQQIHHHHHH", image)` 解析 64 字节 ELF64 文件头。注意区分哪些字段在 `parse()` 时立刻校验，哪些字段留到发生修改后的 `to_bytes()` 才校验：
+打开 [aiket/elf.py](../../aiket/elf.py#L155)，`Cubin.parse(image, kernel)` 用 `struct.unpack_from("<16sHHIQQQIHHHHHH", image)` 解析 64 字节 ELF64 文件头。注意区分哪些字段在 `parse()` 时立刻校验，哪些字段留到发生修改后的 `to_bytes()` 才校验：
 
 ```text
 解包下标  字节偏移  格式   字段名         校验时机与含义
@@ -94,7 +94,7 @@ header[13] 0x3E      u16   e_shstrndx     parse(): 节名字符串表 .shstrtab 
 
 ### 为什么 CUDA ABI v7 和 v8 读 `e_flags` 的位域不同？
 
-这是一个在真实 CUDA 13.1 输入中同时出现过、不看规范很难猜到的细节（见 [aiket/elf.py](../../aiket/elf.py#L172-L180)，引用 LLVM `BinaryFormat/ELF.h` 中的 `ELFABIVERSION_CUDA_V1=7` 与 `V2=8`）：
+这是一个在真实 CUDA 13.1 输入中同时出现过、不看规范很难猜到的细节（见 [aiket/elf.py](../../aiket/elf.py#L184)，引用 LLVM `BinaryFormat/ELF.h` 中的 `ELFABIVERSION_CUDA_V1=7` 与 `V2=8`）：
 
 ```python
 if header[0][8] == 8:
@@ -127,7 +127,7 @@ e_shstrndx ──► .shstrtab（节名字符串表）
                   └──► .nv.shared.<kernel>    (若存在，取 sh_size 作为静态共享内存大小)
 ```
 
-这里有一个经典陷阱：**`SHT_NOBITS`（`sh_type == 8`）**。静态共享内存节 `.nv.shared.<kernel>` 在运行期由硬件在 SMEM 里分配，在磁盘 `.cubin` 文件里**不占任何实体字节**，但它的 `sh_size` 非零。如果不区分 `sh_type == 8`，直接拿 `values[4] + values[5] > len(image)` 做边界检查就会误判截断（而在 Python 里切片超出文件末尾又会静默截短）。因此 [aiket/elf.py](../../aiket/elf.py#L139-L145) 专门对 `values[1] == 8` 把 `body` 设为 `b""`，同时保留 `Section.size`。
+这里有一个经典陷阱：**`SHT_NOBITS`（`sh_type == 8`）**。静态共享内存节 `.nv.shared.<kernel>` 在运行期由硬件在 SMEM 里分配，在磁盘 `.cubin` 文件里**不占任何实体字节**，但它的 `sh_size` 非零。如果不区分 `sh_type == 8`，直接拿 `values[4] + values[5] > len(image)` 做边界检查就会误判截断（而在 Python 里切片超出文件末尾又会静默截短）。因此 [aiket/elf.py](../../aiket/elf.py#L165) 专门对 `values[1] == 8` 把 `body` 设为 `b""`，同时保留 `Section.size`。
 
 ---
 
@@ -143,7 +143,7 @@ e_shstrndx ──► .shstrtab（节名字符串表）
          |<------------ 固定 4 字节头 (<BBH) --------->|<---- 仅 format == 4 ---->|
 ```
 
-看清规范含义与 `decode_attributes()`（[aiket/elf.py](../../aiket/elf.py#L59-L78)）当前解码行为的对应关系：
+看清规范含义与 `decode_attributes()`（[aiket/elf.py](../../aiket/elf.py#L63)）当前解码行为的对应关系：
 - `format == 4`（`EIFMT_SVAL`）：头里第 2–3 字节是后续载荷的字节长度 `value_size`，解码结果 `NvAttribute.value` 为 `bytes`；
 - `format in (1, 2, 3)`（规范分别对应无值 `NVAL`、1 字节 `BVAL`、2 字节 `HVAL`）：`decode_attributes()` 统一把头里的完整 16-bit 无符号整数原样交给调用方（`NvAttribute.value` 为 `int`），由上层按 `kind` 解释。例如 `parse()` 对 `0x19` 只校验 `isinstance(parameter_size, int)` 且与 `0x0A` 内的 `bank_size` 相等。
 
@@ -190,7 +190,7 @@ Standalone 后端需要在内核运行时把事件写进设备显存 `trace_buf`
 // arg 0 (0x00..0x0F, 16 B) + arg 1 (0x10..0x13, 4 B)
 ```
 
-[aiket/elf.py](../../aiket/elf.py#L242-L309) 的 `append_u64_parameter()` 直接改写 `.cubin` 的参数元数据与常量 bank 0，把内核变成原生多出 1 个 8 字节对齐 `uint64_t` 参数的函数：
+[aiket/elf.py](../../aiket/elf.py#L349) 的 `append_u64_parameter()` 直接改写 `.cubin` 的参数元数据与常量 bank 0，把内核变成原生多出 1 个 8 字节对齐 `uint64_t` 参数的函数：
 
 ```text
 追加前（c[0x0] 参数区，parameter_base = 0x160，old_size = 20 = 0x14）：
@@ -202,7 +202,7 @@ Standalone 后端需要在内核运行时把事件写进设备显存 `trace_buf`
   0x178..0x17F  arg 2 (trace_buf, 8 B)  ◄── c0_offset = 0x160 + 0x18 = 0x178
 ```
 
-精读 [aiket/elf.py](../../aiket/elf.py#L250-L309) 的核心逻辑：
+精读 [aiket/elf.py](../../aiket/elf.py#L349) 的核心逻辑：
 
 ```python
 constant_symbol, parameter_base, old_size = struct.unpack('<IHH', bank_payload)
@@ -244,7 +244,7 @@ if old_sym_size < len(c0_section.data):
 
 ## 4.6 代码变长后，到底「谁改什么」？
 
-很多读者容易把「机器码分支重定位」和「ELF 容器改写」混为一谈。下面这张分工表清楚标出三方各自的精确职责（见 [aiket/elf.py](../../aiket/elf.py#L311-L485) 与 [aiket/standalone.py](../../aiket/standalone.py#L1243)）：
+很多读者容易把「机器码分支重定位」和「ELF 容器改写」混为一谈。下面这张分工表清楚标出三方各自的精确职责（见 [aiket/elf.py](../../aiket/elf.py#L418) 与 [aiket/instrumentation/relocation.py](../../aiket/instrumentation/relocation.py#L262)）：
 
 | 阶段 / 负责方 | 改写什么 | 关键边界与拒绝条件 |
 | :--- | :--- | :--- |

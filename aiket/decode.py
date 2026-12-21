@@ -1,357 +1,21 @@
-"""Read standalone warp slabs, calibrate clocks, pair ranges and export traces."""
+"""Decode single launches and aggregate measurements from ordered rank captures."""
 from __future__ import annotations
 
-from collections import Counter, defaultdict, deque
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass
-import gzip
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
 import heapq
-from itertools import chain
 import json
-from mmap import ACCESS_READ, mmap
 from pathlib import Path
-import statistics
-import struct
 from typing import cast
 
-from .calibration import (
-    AnchorCalibrator, ClockAnchor, DEFAULT_SM_CLOCK_MHZ,
-    MAX_NS_PER_CYCLE, MIN_NS_PER_CYCLE, u32_delta,
-)
+from .calibration import DEFAULT_SM_CLOCK_MHZ, MAX_NS_PER_CYCLE, MIN_NS_PER_CYCLE
 from .diagnostics import (
-    VisitDynamics, WarpLifetime, resolve_cluster, summarize_clock_coverage, summarize_launch_tail,
-    TraceWork, summarize_cta_work, summarize_fidelity, summarize_visit_dynamics,
+    VisitDynamics, WarpLifetime, summarize_clock_coverage, summarize_launch_tail, TraceWork,
+    summarize_visit_dynamics,
 )
-from .site_format import SITE_ID_BITS, SITE_ID_MASK, WARP_HEADER_BYTES, WARP_RECORD_BYTES, infer_phase_and_name
-from .trace_format import Dimensions, Event, Interval, Site, Warp
-
-MASK26 = (1 << (32 - SITE_ID_BITS)) - 1
-Buffer = bytes | bytearray | memoryview | mmap
-HEADER = struct.Struct('<QIIQII')
-RECORD = struct.Struct('<II')
-
-
-def dimensions(values: Sequence[int]) -> Dimensions:
-    x, y, z = values
-    return int(x), int(y), int(z)
-
-
-class StandaloneScan:
-    """Calibrate once across the device, then visit only selected slabs."""
-
-    def __init__(self, raw: Buffer, report: Mapping[str, object], grid: Dimensions,
-                 block: Dimensions, sm_clock_mhz: float = DEFAULT_SM_CLOCK_MHZ, *,
-                 cluster: Sequence[int] | None = None, launch_cluster: Sequence[int] | None = None) -> None:
-        self.raw = raw
-        self.grid = grid
-        self.block = block
-        self.cluster, self.cluster_source = resolve_cluster(grid, cluster, launch_cluster,
-                                                           cast(Sequence[int] | None, report.get('static_cluster')))
-        self.report = report
-        self.kernel = str(report['kernel'])
-        self.capacity = int(report['capacity_per_warp'])
-        self.slab = int(report['warp_slab_bytes'])
-        self.mode = str(report.get('overflow_mode', 'stop'))
-        self.header_smid_encoding = str(report.get('header_smid_encoding', 'smid32'))
-        if self.header_smid_encoding not in ('smid32', 'smid16_warpid16'):
-            raise ValueError(f'Unsupported header_smid_encoding: {self.header_smid_encoding!r}')
-        else:
-            pass
-        if (int(report['warp_header_bytes']), int(report['warp_record_bytes'])) != (WARP_HEADER_BYTES, WARP_RECORD_BYTES):
-            raise ValueError('Unexpected standalone layout')
-        threads = block[0] * block[1] * block[2]
-        total_threads = grid[0] * grid[1] * grid[2] * threads
-        if threads <= 0 or threads % 32 or total_threads <= 0:
-            raise ValueError('Block thread count must be a positive multiple of 32')
-        self.warps_per_cta = threads // 32
-        self.num_warps = total_threads // 32
-        if len(raw) < self.num_warps * self.slab:
-            raise ValueError(f'Trace buffer too short: got {len(raw)} bytes, need {self.num_warps * self.slab}')
-        sites = report['sites']
-        if not isinstance(sites, list):
-            raise ValueError('Report missing sites list')
-        self.sites: dict[int, Site] = {}
-        self.backend = str(report.get('backend', 'unknown'))
-        for info in sites:
-            if not isinstance(info, Mapping):
-                raise ValueError('Invalid site entry in report')
-            site_id = int(info['site_id'])
-            range_name, phase = infer_phase_and_name(info)
-            name = str(info.get('name', range_name or f'site_{site_id}'))
-            addend = int(info.get('payload_addend', 0))
-            # Older SASS reports serialized zero even for unbound sites. Explicit
-            # zero literals are distinguished by has_payload on new captures.
-            bound = self.backend != 'source_sm_clock' and (
-                info.get('payload_register') is not None or info.get('payload_ur') is not None or addend != 0
-            )
-            has_payload = info.get('has_payload', bound)
-            if type(has_payload) is not bool:
-                raise ValueError(f'Invalid has_payload for site {site_id}')
-            self.sites[site_id] = Site(name, phase, range_name or name, addend, has_payload)
-        self.sync_ids = {i for i, site in self.sites.items() if site.phase == 'sync'}
-        self.site_table = [self.sites.get(i) for i in range(SITE_ID_MASK + 1)]
-        anchors: dict[int, list[ClockAnchor]] = defaultdict(list)
-        raw_headers = [HEADER.unpack_from(raw, i * self.slab) for i in range(self.num_warps)]
-        if self.header_smid_encoding == 'smid16_warpid16':
-            self.headers = [
-                (entry, clock, raw_sm & 0xFFFF, exit_ns, exit_clock, head)
-                for entry, clock, raw_sm, exit_ns, exit_clock, head in raw_headers
-            ]
-            self.entry_hw_warp_ids: list[int | None] = [
-                ((raw_sm >> 16) & 0xFFFF) if entry else None
-                for entry, _clock, raw_sm, _exit_ns, _exit_clock, _head in raw_headers
-            ]
-        else:
-            self.headers = raw_headers
-            self.entry_hw_warp_ids = [None] * self.num_warps
-        self.sync_count = 0
-        self.truncated_sync_warps: set[int] = set()
-        self.missing_headers = 0
-        self.ambiguous_clock_warps: set[int] = set()
-        self.mixed_sm_ctas: set[Dimensions] = set()
-        first_sm: dict[int, int] = {}
-        gx, gy, _ = grid
-        for i, (entry, clock, sm, exit_ns, exit_clock, head) in enumerate(self.headers):
-            self.missing_headers += entry == 0 or exit_ns < entry
-            if exit_ns:
-                anchors[sm].append(ClockAnchor(exit_clock, exit_ns))
-            if not entry:
-                continue
-            cta = i // self.warps_per_cta
-            if first_sm.setdefault(cta, sm) != sm:
-                self.mixed_sm_ctas.add((cta % gx, cta // gx % gy, cta // (gx * gy)))
-            anchors[sm].append(ClockAnchor(clock, entry))
-            if not self.sites:
-                continue
-            # Only this warp's full-width SYNC records disambiguate its 26-bit event epochs.
-            previous_clock, previous_ns = clock, entry
-            ambiguous = False
-            if self.sync_ids or exit_ns < entry:
-                spans, wrapped = self.slot_spans(i, head)
-                for word, payload, sync_clock, sync_hi in self.records(i, spans):
-                    global_ns = (sync_hi << 32) | payload
-                    if sync_clock is None:
-                        ambiguous |= exit_ns < entry
-                        continue
-                    if not global_ns:
-                        continue
-                    anchors[sm].append(ClockAnchor(sync_clock, global_ns))
-                    self.sync_count += 1
-                    ambiguous |= (u32_delta(previous_clock, sync_clock) > MASK26
-                                  or global_ns - previous_ns >= MASK26 * MIN_NS_PER_CYCLE)
-                    previous_clock, previous_ns = sync_clock, global_ns
-            if ambiguous or (exit_ns >= entry and (u32_delta(previous_clock, exit_clock) > MASK26
-                                                   or exit_ns - previous_ns >= MASK26 * MIN_NS_PER_CYCLE)):
-                self.ambiguous_clock_warps.add(i)
-        nominal = 1000.0 / sm_clock_mhz
-        self.calibrators = {sm: AnchorCalibrator(samples, fallback_ns_per_cycle=nominal)
-                            for sm, samples in anchors.items()}
-        rates = [rate for cal in self.calibrators.values() if (rate := cal.measured_ns_per_cycle) is not None]
-        fallback = statistics.median(rates) if rates else nominal
-        self.mhz = round(1000.0 / fallback, 3)
-        if fallback != nominal:
-            for sm, cal in self.calibrators.items():
-                if cal.fallback_segments == 0:
-                    cal.fallback_rate = fallback
-                else:
-                    self.calibrators[sm] = AnchorCalibrator(anchors[sm], fallback_ns_per_cycle=fallback)
-        else:
-            pass
-
-    def sm_max_concurrent_ctas(self, work: TraceWork) -> dict[int, int]:
-        """Sweep the half-open CTA windows already reduced from complete lifetimes."""
-        changes: dict[int, Counter[int]] = defaultdict(Counter)
-        for start, end, sm in work.windows.values():
-            changes[sm][start] += 1
-            changes[sm][end] -= 1
-        peaks = {}
-        for sm, deltas in changes.items():
-            live = peak = 0
-            for time in sorted(deltas):
-                live += deltas[time]
-                peak = max(peak, live)
-            peaks[sm] = peak
-        return peaks
-
-    def diagnostics(self, work: TraceWork, *, filtered: bool = False) -> dict[str, object]:
-        mixed_sm_ctas = len(self.mixed_sm_ctas)
-        peaks = None if filtered or self.missing_headers or mixed_sm_ctas else self.sm_max_concurrent_ctas(work)
-        fidelity = summarize_fidelity(
-            self.report, missing_warp_lifetimes=self.missing_headers, overflow_warps=work.overflow,
-            ring_wrapped_warps=work.wrapped, unmatched_events=work.unmatched,
-            truncated_sync_warps=len(self.truncated_sync_warps), mixed_sm_ctas=mixed_sm_ctas,
-            ambiguous_clock_warps=len(self.ambiguous_clock_warps),
-            fallback_calibration_segments=sum(cal.fallback_segments for cal in self.calibrators.values()),
-            fallback_sms=sum(cal.measured_ns_per_cycle is None for cal in self.calibrators.values()),
-        )
-        cta_work = summarize_cta_work(work, self.grid, peaks, self.mixed_sm_ctas, filtered=filtered,
-                                      lifetime_only=self.capacity == 0)
-        return dict(fidelity=fidelity, cta_work=cta_work)
-
-    def slot_spans(self, index: int, head: int) -> tuple[tuple[range, ...], bool]:
-        head_slot = (head - HEADER.size) // RECORD.size
-        if self.mode == 'ring' and 0 <= head_slot < self.capacity:
-            word, _payload = RECORD.unpack_from(self.raw, index * self.slab + HEADER.size + head_slot * RECORD.size)
-            if word:
-                return (range(head_slot, self.capacity), range(head_slot)), True
-            else:
-                return (range(head_slot),), False
-        else:
-            return (range(self.capacity),), False
-
-    def records(self, index: int, spans: tuple[range, ...]) -> Iterator[tuple[int, int, int | None, int]]:
-        base = index * self.slab + HEADER.size
-        with memoryview(self.raw) as view:
-            skip_next = False
-            for span in spans:
-                for slot, (word, payload) in zip(span, RECORD.iter_unpack(
-                    view[base + span.start * RECORD.size:base + span.stop * RECORD.size]
-                )):
-                    if skip_next:
-                        skip_next = False
-                        continue
-                    elif word == 0:
-                        if self.mode == 'ring':
-                            continue
-                        else:
-                            return
-                    elif word & SITE_ID_MASK in self.sync_ids:
-                        offset = base + (slot + 1) * RECORD.size
-                        if offset + RECORD.size > (index + 1) * self.slab:
-                            self.truncated_sync_warps.add(index)
-                            return
-                        clock, high = RECORD.unpack_from(view, offset)
-                        yield word, payload, clock, high
-                        skip_next = slot != self.capacity - 1
-                    else:
-                        yield word, payload, None, 0
-
-    def warps(self, cta_filter: Dimensions | None = None, sm_filter: set[int] | None = None,
-              warp_filter: set[int] | None = None, *, include_events: bool = False,
-              marks_only: bool = False, visit_order: bool = False) -> Iterator[Warp]:
-        site_table = self.site_table
-        has_sync = bool(self.sync_ids)
-        ring = self.mode == 'ring'
-        gx, gy, gz = self.grid
-        if cta_filter is None:
-            indices = range(self.num_warps)
-        else:
-            x, y, z = cta_filter
-            if not (0 <= x < gx and 0 <= y < gy and 0 <= z < gz):
-                return
-            start = ((z * gy + y) * gx + x) * self.warps_per_cta
-            indices = range(start, start + self.warps_per_cta)
-        for index in indices:
-            entry, clock, sm, exit_ns, _, head = self.headers[index]
-            if not entry or (sm_filter is not None and sm not in sm_filter):
-                continue
-            else:
-                cta_index, local = divmod(index, self.warps_per_cta)
-            if warp_filter is not None and local not in warp_filter:
-                continue
-            else:
-                cta = (cta_index % gx, cta_index // gx % gy, cta_index // (gx * gy))
-            cal = self.calibrators[sm]
-            previous = cal.unwrap_entry(clock, entry)
-            seg_idx, seg_start, seg_end, gt_start, gt_cap, rate = cal.monotonic_segment(previous)
-            named: dict[str, deque[tuple[int, int, int, int, int]]] = defaultdict(deque)
-            stack: list[tuple[str, int, int, int, int, int]] = []
-            events: list[Event] = []
-            intervals: list[Interval] = []
-            start_order: list[int] = []
-            end_order: list[int] = []
-            count = unmatched = used = 0
-            first = min(entry, exit_ns) if exit_ns else None
-            last = max(entry, exit_ns) if exit_ns else None
-            spans, wrapped = self.slot_spans(index, head)
-            slot = self.entry_hw_warp_ids[index]
-            base = index * self.slab + HEADER.size
-            # Release the per-warp view before yielding to the caller.
-            with memoryview(self.raw) as raw_view:
-                for record in (
-                    self.records(index, spans) if has_sync else chain.from_iterable(
-                        RECORD.iter_unpack(raw_view[base + span.start * RECORD.size:base + span.stop * RECORD.size])
-                        for span in spans
-                    )
-                ):
-                    if len(record) == 4:
-                        word, raw_payload, sync_clock, sync_hi = record
-                    else:
-                        word, raw_payload = record
-                        sync_clock, sync_hi = None, 0
-                        if word:
-                            pass
-                        elif ring:
-                            continue
-                        else:
-                            break
-                    site_id = word & SITE_ID_MASK
-                    site = site_table[site_id]
-                    if site is None:
-                        raise ValueError(f'Unknown site_id {site_id} at warp {index}')
-                    if sync_clock is None:
-                        previous += ((word >> SITE_ID_BITS) - previous) & MASK26
-                        if seg_end is not None and previous >= seg_end:
-                            seg_idx, seg_start, seg_end, gt_start, gt_cap, rate = cal.monotonic_segment(previous, seg_idx)
-                        else:
-                            pass
-                        ns = gt_start + round((previous - seg_start) * rate)
-                        if gt_cap is not None and ns > gt_cap:
-                            ns = gt_cap
-                        else:
-                            pass
-                    else:
-                        previous += (sync_clock - previous) & 0xffffffff
-                        ns = (sync_hi << 32) | raw_payload
-                    if sync_clock is not None:
-                        used += 2
-                        continue
-                    else:
-                        pass
-                    payload = ((raw_payload if site.has_payload else 0) + site.addend) & 0xffffffff
-                    count += 1
-                    used += 1
-                    first = ns if first is None or ns < first else first
-                    last = ns if last is None or ns > last else last
-                    if include_events or (marks_only and site.phase in ('mark', 'point')):
-                        events.append(Event(site_id, ns, previous, payload, raw_payload))
-                    else:
-                        pass
-                    name = site.range_name
-                    if site.phase == 'start':
-                        named[name].append((ns, previous, payload, site_id, count))
-                        continue
-                    elif site.phase == 'push':
-                        stack.append((name, ns, previous, payload, site_id, count))
-                        continue
-                    elif site.phase == 'end' and named[name]:
-                        start_ns, start_clock, start_payload, start_sid, ordinal = named[name].popleft()
-                    elif site.phase == 'pop' and stack:
-                        name, start_ns, start_clock, start_payload, start_sid, ordinal = stack.pop()
-                    else:
-                        unmatched += site.phase in ('end', 'pop')
-                        continue
-                    intervals.append(Interval(name, start_ns, ns, previous - start_clock, start_payload, start_sid, site_id))
-                    if not visit_order:
-                        continue
-                    start_order.append(ordinal)
-                    end_order.append(count)
-            unmatched += len(stack) + sum(map(len, named.values()))
-            if self.mode == 'stop' and self.capacity:
-                limit_bytes = HEADER.size + self.capacity * RECORD.size
-                # A retained sync can occupy one slot beyond the logical capacity.
-                sink_offset = HEADER.size + max(self.capacity, used) * RECORD.size
-                if index in self.truncated_sync_warps:
-                    overflow = True
-                elif self.slab > limit_bytes and sink_offset + 4 <= self.slab:
-                    overflow = used >= self.capacity and struct.unpack_from('<I', self.raw, index * self.slab + sink_offset)[0] != 0
-                else:
-                    overflow = used >= self.capacity
-            else:
-                overflow = False
-            yield Warp(index, cta, local, sm, entry, exit_ns, events, intervals, count, unmatched,
-                       overflow, wrapped, first, last, slot, start_order, end_order)
+from .trace_format import Dimensions, Event as Event, Interval, Site, Warp as Warp
+from .timeline.capture import Capture, rank_captures as rank_captures, captures_from_dir as captures_from_dir
+from .timeline.scan import Buffer, HEADER as HEADER, MASK26 as MASK26, RECORD as RECORD, StandaloneScan, dimensions, resolve_cluster
 
 
 def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_events: bool = False,
@@ -460,7 +124,9 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
                          median_sm=windows[n // 2][2] if n else None),
         warp_lifetime_summary=lifetime_stats,
     )
-    result.update(scan.diagnostics(work, filtered=any(f is not None for f in (cta_filter, sm_filter, warp_filter))))
+    filtered = any(value is not None for value in (cta_filter, sm_filter, warp_filter))
+    diagnostics, _ = work.diagnostics(scan, filtered=filtered)
+    result.update(diagnostics)
     missing_headers = scan.missing_headers
     reasons = [reason for reason, applies in (
         ('cta_filtered', cta_filter is not None), ('sm_filtered', sm_filter is not None),
@@ -501,88 +167,11 @@ def summarize_standalone_buffer(raw: Buffer, report: Mapping[str, object], *, gr
     return collect_trace(scan, launch_meta=launch_meta, top_k=top_k)
 
 
-@dataclass
-class Capture:
-    path: Path
-    report: Mapping[str, object]
-    launch: Mapping[str, object]
-    cluster_override: Dimensions | None = None
-
-    @classmethod
-    def from_dir(cls, directory: str | Path) -> Capture:
-        return captures_from_dir(Path(directory))[0]
-
-    def machine_fields(self, table: Mapping[str, object] | None) -> dict[str, object] | None:
-        """Share generated operand layouts in the HTML without changing saved SASS or dependency links."""
-        arch = self.report.get('arch')
-        if not table or table.get('version') != 1 or not isinstance(arch, int):
-            return None
-        encoding = cast(Mapping[str, object] | None, table.get('encoding'))
-        if not encoding or encoding.get('version') != 1:
-            return None
-        from .lineinfo import instruction_form
-
-        instructions = cast(Mapping[str | int, str], table['instructions'])
-        words = cast(Mapping[str | int, tuple[str, int]], encoding['words'])
-        forms: dict[tuple[str, tuple[tuple[int, str], ...]], int] = {}
-        indices = {}
-        for pc, word in words.items():
-            form = instruction_form(arch, int(word[0], 16), instructions[pc])
-            if form[0] == 'unmatched':
-                continue
-            indices[pc] = forms.setdefault(form, len(forms))
-        return dict(arch=arch, indices=indices, forms=list(forms))
-
-    @contextmanager
-    def buffer(self) -> Iterator[Buffer]:
-        if self.path.suffix == '.gz':
-            with gzip.open(self.path, 'rb') as compressed:
-                yield compressed.read()
-        else:
-            with self.path.open('rb') as stream:
-                if self.path.stat().st_size == 0:
-                    yield b''
-                else:
-                    with mmap(stream.fileno(), 0, access=ACCESS_READ) as raw:
-                        yield raw
-
-    @contextmanager
-    def scan(self, sm_clock_mhz: float = DEFAULT_SM_CLOCK_MHZ) -> Iterator[StandaloneScan]:
-        if not self.launch.get('grid') or not self.launch.get('block'):
-            raise ValueError('Raw trace decoding requires launch grid and block dimensions')
-        with self.buffer() as raw:
-            yield StandaloneScan(raw, self.report, dimensions(cast(Sequence[int], self.launch['grid'])),
-                                 dimensions(cast(Sequence[int], self.launch['block'])), sm_clock_mhz,
-                                 cluster=self.cluster_override, launch_cluster=cast(Sequence[int] | None, self.launch.get('cluster')))
-
-
 def write_json(path: Path, obj: dict[str, object], *, readable: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('w') as output:
         json.dump(obj, output, indent=2 if readable else None, separators=None if readable else (',', ':'))
         output.write('\n')
-
-
-def rank_captures(directory: Path, report: Mapping[str, object]) -> list[Capture]:
-    captures: list[Capture] = []
-    for path in sorted(directory.glob('trace_*.bin')):
-        launch_path = directory / f'launch_{path.stem[6:]}.json'
-        captures.append(Capture(path, report, json.loads(launch_path.read_text())))
-    for path in directory.glob('launch_*.json'):
-        if not (directory / f'trace_{path.stem[7:]}.bin').is_file():
-            raise FileNotFoundError(f'Missing rank buffer for {path}')
-        else:
-            continue
-    captures.sort(key=lambda c: (int(c.launch['rank']) if c.launch.get('rank') is not None else 10**9,
-                                 int(c.launch.get('device', 0))))
-    return captures
-
-
-def captures_from_dir(directory: Path) -> list[Capture]:
-    report = json.loads((directory / 'patched.json').read_text())
-    return rank_captures(directory / 'ranks', report) or [
-        Capture(directory / 'trace.bin', report, json.loads((directory / 'launch.json').read_text()))
-    ]
 
 
 def load_trace(trace_dir: str | Path, *, cluster: Dimensions | None = None, cta: Sequence[int] | None = None,
@@ -716,10 +305,6 @@ def combined_phase_statistics(combined_durs: Mapping[str, list[int]], traces: Se
             for pname, pstat in phase_stats.items():
                 if isinstance(pstat, Mapping) and isinstance(pstat.get('median_ns'), int):
                     per_rank_medians[str(pname)].append(int(pstat['median_ns']))
-                else:
-                    pass
-        else:
-            pass
 
     combined_phase_stats: dict[str, dict[str, object]] = {}
     for name, durs in sorted(combined_durs.items()):

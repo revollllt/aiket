@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from . import sm90, sm120
 
+ARITHMETIC = {'FADD', 'FFMA', 'FMUL', 'FMNMX', 'HADD2', 'HFMA2', 'HMUL2', 'IADD', 'IADD3', 'IMAD'}
+
 # ---------------------------------------------------------------------------
 # 13-bit control/relocation opcodes: bit 91 || bits 11..0
 # ---------------------------------------------------------------------------

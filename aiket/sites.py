@@ -1,10 +1,18 @@
 """Standalone splice requests and public site format exports."""
 from dataclasses import dataclass
+from pathlib import Path
+from typing import TypedDict
 
 from .site_format import (
     MAX_STANDALONE_SITES, SITE_ID_BITS, SITE_ID_MASK, WARP_HEADER_BYTES, WARP_RECORD_BYTES,
     WARP_SYNC_RECORD_BYTES, infer_phase_and_name,
 )
+
+__all__ = [
+    'MAX_STANDALONE_SITES', 'SITE_ID_BITS', 'SITE_ID_MASK', 'WARP_HEADER_BYTES', 'WARP_RECORD_BYTES',
+    'WARP_SYNC_RECORD_BYTES', 'infer_phase_and_name', 'StandaloneSite', 'SpliceConfig',
+    'default_trace_capacity', 'check_plan_output',
+]
 
 
 @dataclass(frozen=True)
@@ -17,3 +25,46 @@ class StandaloneSite:
     payload_ur: int | None = None
     payload_addend: int | None = None
     preserve_predicate: int | None = None
+
+
+    @property
+    def payload_name(self) -> str | None:
+        if self.payload_ur is not None:
+            if self.payload_register is not None:
+                raise ValueError(f'Site at {self.original_pc:#x} cannot specify both payload_register and payload_ur')
+            return f'UR{self.payload_ur}'
+        if self.payload_register is not None and self.payload_register < 255:
+            return f'R{self.payload_register}'
+        return None
+
+
+class SpliceConfig(TypedDict, total=False):
+    auto_mode: str | None
+    max_auto_ranges: int
+    sources: list[str]
+    sites: str | None
+    ranges: list[str]
+    marks: list[str]
+    syncs: list[str]
+    payloads: list[str]
+    capacity: int
+    overflow_mode: str
+    extra_registers: int
+    native_effects: bool | None
+    pack_entry_warpid: bool
+    probe_schedule: str
+
+
+def default_trace_capacity(auto_mode: str | None) -> int:
+    return 1024 if auto_mode in ('skeleton', 'async') else 128
+
+
+def check_plan_output(sites: str | None, *outputs: Path) -> None:
+    """An explicitly supplied plan is read-only, including when reusing a capture directory."""
+    if sites is None:
+        return
+    plan = Path(sites).resolve()
+    for output in outputs:
+        target = output.resolve()
+        if plan == target or target in plan.parents:
+            raise ValueError(f'Output {output} would overwrite the supplied --sites plan {plan}')

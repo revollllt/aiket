@@ -60,6 +60,13 @@ async issues without a wait. Check the actual placement in `patched.json`
 if the splicer shifted a requested site. Static counts describe the code
 between endpoints. Executed paths and completion depend on the workload.
 
+AIKET reads a supplied plan without rewriting it. Offline, omit `--kernel` to
+use the plan's symbol or supply the exact same symbol. During runtime capture,
+`--kernel` may be a substring. AIKET checks the full intercepted symbol against
+the plan before splicing. Use `--payload` with line or macro selection. For
+`--sites` or `--marked`, specify bindings in the reviewed plan instead.
+Use `aiket match U.cubin M.cubin -o sites.json` to generate one for review.
+
 ---
 
 ### Automatic tracing

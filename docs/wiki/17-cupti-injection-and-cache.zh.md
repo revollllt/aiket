@@ -12,7 +12,7 @@
 
 NVIDIA CUDA 驱动内建了一个官方扩展入口：只要进程启动时环境变量 **`CUDA_INJECTION64_PATH`** 指向一个动态库，CUDA Driver 在初始化阶段就会自动 `dlopen` 该库并调用其导出的 `extern "C" int InitializeInjection(void)`。
 
-[`build_injector_library()`](../../aiket/profile.py#L57-L114) 解析编译器、CUDA 和 CUPTI 头文件目录及库目录的实际路径，编译命令和缓存键使用同一组路径。缓存键还包含注入器源码、按文件名排序的运行时头文件、[链接器版本脚本](../../aiket/runtime/aiket_inject.map) 和 `libstdc++.a` 的实际路径（缺失时为空字符串）。SHA-256 摘要的前 12 个十六进制字符决定缓存文件名 `~/.cache/aiket/libaiket_inject_<digest>.so`。
+[`build_injector_library()`](../../aiket/profile.py#L51) 解析编译器、CUDA 和 CUPTI 头文件目录及库目录的实际路径，编译命令和缓存键使用同一组路径。缓存键还包含注入器源码、按文件名排序的运行时头文件、[链接器版本脚本](../../aiket/runtime/aiket_inject.map) 和 `libstdc++.a` 的实际路径（缺失时为空字符串）。SHA-256 摘要的前 12 个十六进制字符决定缓存文件名 `~/.cache/aiket/libaiket_inject_<digest>.so`。
 
 缓存未命中时，每次构建都在缓存目录中创建独立的临时文件。Python 在编译成功后用 `os.replace` 原子发布动态库，失败时清理临时文件。注入器仅导出 `InitializeInjection`。若编译器能找到 `libstdc++.a`，注入器会静态链接 C++ 运行库，避免与应用已加载的旧版运行库发生 ABI 冲突。否则使用动态链接。
 

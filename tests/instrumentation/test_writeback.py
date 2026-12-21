@@ -1,0 +1,262 @@
+from __future__ import annotations
+
+from aiket.isa import Control, encode_nop
+from aiket.isa.emit import encode_bra, encode_cs2r_clock32, encode_exit, encode_lea_imm, encode_stg_ur
+from aiket.site_format import SITE_ID_BITS
+from aiket.sites import StandaloneSite
+from tests.fixtures.cubin import SpliceTestCase
+
+
+class WritebackTests(SpliceTestCase):
+    def test_deferred_samples_survive_the_original_arithmetic(self) -> None:
+        ctrl = Control(stall=1)
+        math = [('FADD R0, R1, R2', ctrl.apply(0)), ('FFMA R4, R1, R0, R2', ctrl.apply(1))]
+        body = [*math, ('EXIT', encode_exit(7, False, ctrl))]
+        sites = [StandaloneSite(32, 'end'), StandaloneSite(0, 'begin')]
+        ordinary, _ = self.splice_kernel(90, body, sites)
+        words, report = self.splice_kernel(90, body, sites, probe_schedule='deferred')
+        self.assertEqual(len(words), len(ordinary))
+        pair, = report['probe_schedule']['pairs']
+        self.assertEqual(pair['site_ids'], [2, 1])
+        begin, end = (pc // 16 for pc in pair['clock_pcs'])
+        self.assertEqual(words[begin + 1:end - 1], [w for _, w in math])
+        self.assertEqual(begin, report['init_instruction_count'] + 1)
+        for pc, site in zip(pair['clock_pcs'], reversed(report['sites']), strict=True):
+            self.assertNotIn(site['scratch_gpr'], (0, 1, 2, 4))
+            self.assertEqual(words[pc // 16], encode_cs2r_clock32(site['scratch_gpr'], Control(stall=6, yield_flag=False)))
+        self.assertEqual(len({s['scratch_gpr'] for s in report['sites']}), 2)
+        self.assertEqual(len({s['guard_predicate'] for s in report['sites']}), 2)
+        self.assertGreater(pair['store_pcs'][0], pair['clock_pcs'][1])
+        self.assertLess(*pair['store_pcs'])
+        interleaved, schedule = self.splice_kernel(90, body, sites, probe_schedule='interleaved')
+        self.assertEqual(schedule['probe_schedule']['pairs'], [pair])
+        first_store, second_store = (pc // 16 for pc in pair['store_pcs'])
+        # Only B's tag moves. A's retire and cursor advance still precede B's offset.
+        expected = words.copy()
+        expected.insert(first_store + 1, expected.pop(first_store + 3))
+        self.assertEqual(interleaved, expected)
+        self.assertEqual(interleaved[first_store + 1], encode_lea_imm(
+            report['sites'][0]['scratch_gpr'], report['sites'][0]['scratch_gpr'], 1, SITE_ID_BITS,
+            Control(stall=1, yield_flag=False)))
+        for store, wait in ((first_store, first_store + 2), (second_store, second_store + 1)):
+            slot = Control.from_word(interleaved[store]).read_barrier
+            self.assertEqual(Control.from_word(interleaved[wait]).wait_mask, 1 << slot)
+
+    def test_hgmma_clocks_survive_both_accumulators_until_the_commit(self) -> None:
+        ctrl = Control(stall=2)
+        body = [
+            ('WARPGROUP.ARRIVE', ctrl.apply(0)),
+            ('HGMMA.64x64x16.F32.BF16 R0, gdesc[UR4], RZ, !UPT', ctrl.apply(1)),
+            ('NOP', encode_nop(ctrl)),
+            ('HGMMA.64x64x16.F32.BF16 R32, gdesc[UR4], RZ, !UPT, gsb0', ctrl.apply(2)),
+            ('WARPGROUP.DEPBAR.LE gsb0, 0x0', ctrl.apply(3)),
+            ('EXIT', encode_exit(7, False, ctrl)),
+        ]
+        sites = [StandaloneSite(16, 'first'), StandaloneSite(64, 'commit')]
+        for schedule in ('deferred', 'interleaved'):
+            words, report = self.splice_kernel(90, body, sites, register_count=68, probe_schedule=schedule)
+            pair, = report['probe_schedule']['pairs']
+            first, second = [pc // 16 for pc in pair['clock_pcs']]
+            self.assertEqual(words[first + 1:second - 1], [word for _, word in body[1:4]])
+            self.assertEqual([site['scratch_gpr'] for site in report['sites']], [64, 65])
+            self.assertEqual(len({site['guard_predicate'] for site in report['sites']}), 2)
+            self.assertTrue(16 * second < min(pair['store_pcs']) < max(pair['store_pcs']))
+            self.assertEqual(words[second + 11], body[4][1])
+        _, rejected = self.splice_kernel(90, body, sites, register_count=67, probe_schedule='deferred')
+        self.assertIn('scratch', rejected['probe_schedule']['fallback'][1])
+
+    def test_two_pre_hgmma_clocks_write_after_the_last_instruction_without_a_new_site(self) -> None:
+        ctrl = Control(stall=2)
+        body = [
+            ('HGMMA.64x64x16.F32.BF16 R0, gdesc[UR4], RZ, !UPT', ctrl.apply(1)),
+            ('HGMMA.64x64x16.F32.BF16 R32, gdesc[UR4], RZ, !UPT, gsb0', ctrl.apply(2)),
+            ('WARPGROUP.DEPBAR.LE gsb0, 0x0', Control(stall=2, wait_mask=1).apply(3)),
+            ('EXIT', encode_exit(7, False, ctrl)),
+        ]
+        sites = [StandaloneSite(0, 'first'), StandaloneSite(16, 'last'), StandaloneSite(48, 'return')]
+        for schedule in ('deferred', 'interleaved'):
+            words, report = self.splice_kernel(90, body, sites, register_count=68, probe_schedule=schedule)
+            pair, = report['probe_schedule']['pairs']
+            self.assertEqual(pair['site_ids'], [1, 2])
+            self.assertEqual([s['original_pc'] for s in report['sites']], [0, 16, 48])
+            first, last = (pc // 16 for pc in pair['clock_pcs'])
+            self.assertEqual(last, first + 3)
+            self.assertEqual([words[first + 1], words[last + 1], words[last + 12]], [w for _, w in body[:3]])
+            for pc, site in zip(pair['store_pcs'], report['sites'][:2], strict=True):
+                self.assertTrue(last + 1 < pc // 16 < last + 12)
+                self.assertGreaterEqual(site['scratch_gpr'], 64)
+                self.assertEqual(site['scoreboard_slot'], 1)
+                self.assertEqual(words[pc // 16], encode_stg_ur(
+                    site['scratch_gpr'], report['ur_cursor_pair'][0], 0, site['guard_predicate'], 32,
+                    Control(stall=4, yield_flag=False, read_barrier=1)))
+
+    def test_hgmma_writeback_skips_an_interior_observation(self) -> None:
+        ctrl = Control(stall=2)
+        mma = 'HGMMA.64x64x16.F32.BF16 R0, gdesc[UR4], R0'
+        sites = [StandaloneSite(0, 'first'), StandaloneSite(16, 'second'), StandaloneSite(32, 'commit')]
+        for suffix in ('', ', gsb0'):
+            body = [(mma + suffix, ctrl.apply(1)), (mma + ', gsb0', ctrl.apply(2)),
+                    ('WARPGROUP.DEPBAR.LE gsb0, 0x0', ctrl.apply(3)), ('EXIT', encode_exit(7, False, ctrl))]
+            words, report = self.splice_kernel(90, body, sites, register_count=48, probe_schedule='deferred')
+            pair, = report['probe_schedule']['pairs']
+            self.assertEqual(pair['site_ids'], [2, 3])
+            self.assertEqual(words[pair['clock_pcs'][0] // 16 + 1], body[1][1])
+            self.assertIn(1, report['probe_schedule']['fallback'])
+
+    def test_hgmma_pair_respects_partial_wait_and_live_predicate(self) -> None:
+        ctrl = Control(stall=2)
+        body = [
+            ('WARPGROUP.ARRIVE', ctrl.apply(0)),
+            ('HGMMA.64x64x16.F32.BF16 R0, gdesc[UR4], RZ, !UPT, gsb0', ctrl.apply(1)),
+            ('WARPGROUP.DEPBAR.LE gsb0, 0x1', ctrl.apply(2)),
+            ('HGMMA.64x64x16.F32.BF16 R32, gdesc[UR4], RZ, !UPT, gsb0', ctrl.apply(3)),
+            ('WARPGROUP.DEPBAR.LE gsb0, 0x0', ctrl.apply(4)),
+            ('@P0 MOV R66, RZ', ctrl.apply(5)),
+            ('EXIT', encode_exit(7, False, ctrl)),
+        ]
+        sites = [StandaloneSite(48, 'last'), StandaloneSite(64, 'drain')]
+        _, report = self.splice_kernel(90, body, sites, register_count=72, probe_schedule='deferred')
+        self.assertEqual(report['probe_schedule']['pairs'][0]['site_ids'], [1, 2])
+        self.assertEqual([s['scratch_gpr'] for s in report['sites']], [64, 65])
+        self.assertEqual([s['guard_predicate'] for s in report['sites']], [1, 2])
+
+    def test_hgmma_commit_with_padding_is_not_a_writeback_gap(self) -> None:
+        ctrl = Control(stall=2)
+        mma = 'HGMMA.64x64x16.F32.BF16 R0, gdesc[UR4], R0, gsb0'
+        body = [(mma, ctrl.apply(1)), ('NOP', encode_nop(ctrl)), ('FADD R32, R32, R33', ctrl.apply(2)),
+                (mma, ctrl.apply(3)), ('WARPGROUP.DEPBAR.LE gsb0, 0x0', ctrl.apply(4)),
+                ('EXIT', encode_exit(7, False, ctrl))]
+        first = StandaloneSite(0, 'first')
+        _, skipped = self.splice_kernel(90, body, [first, StandaloneSite(16, 'commit1')],
+                                        register_count=48, probe_schedule='deferred')
+        self.assertIn('another MMA', skipped['probe_schedule']['fallback'][1])
+        words, report = self.splice_kernel(90, body, [first, StandaloneSite(64, 'commit2')],
+                                           register_count=48, probe_schedule='deferred')
+        pair, = report['probe_schedule']['pairs']
+        start, end = [pc // 16 for pc in pair['clock_pcs']]
+        self.assertEqual(words[start + 1:end - 1], [op for _, op in body[:4]])
+        self.assertTrue(all(s['scratch_gpr'] >= 34 for s in report['sites']))
+
+    def test_unsupported_hgmma_spans_keep_immediate_records(self) -> None:
+        ctrl = Control(stall=2)
+        mma = 'HGMMA.64x64x16.F32.BF16 R0, gdesc[UR4], R0, gsb0'
+        wait = 'WARPGROUP.DEPBAR.LE gsb0, 0x0'
+        for sequence in [
+            ['@P0 ' + mma], [mma.replace('gdesc', 'R32, gdesc')], [mma.removesuffix(', gsb0')],
+            [mma.replace('.BF16', '')], [mma, 'WARPGROUP.DEPBAR.LE gsb0, 0x1', mma],
+            [mma.removesuffix(', gsb0'), 'LDS R40, [R42]', mma],
+        ]:
+            body = [(op, ctrl.apply(i)) for i, op in enumerate([*sequence, wait])]
+            body.append(('EXIT', encode_exit(7, False, ctrl)))
+            sites = [StandaloneSite(0, 'begin'), StandaloneSite(len(sequence) * 16, 'end')]
+            ordinary, _ = self.splice_kernel(90, body, sites, register_count=64)
+            deferred, report = self.splice_kernel(90, body, sites, register_count=64, probe_schedule='deferred')
+            self.assertEqual(report['probe_schedule']['pairs'], [], sequence)
+            self.assertEqual(deferred, ordinary)
+
+    def test_deferred_fallback_keeps_the_immediate_binary(self) -> None:
+        ctrl = Control(stall=1)
+        add = ('FADD R0, R1, R2', ctrl.apply(0))
+        mma = ('HGMMA.64x64x16.F32.BF16 R0, gdesc[UR4], R0, gsb0', ctrl.apply(1))
+        end = ('EXIT', encode_exit(7, False, ctrl))
+        sites = [StandaloneSite(16, 'a'), StandaloneSite(32, 'b')]
+        for body, options in [
+            ([('@P0 BRA 0x20', encode_bra(0, False, 0, 32, ctrl)), add, end], {}),
+            # A branch to the unmarked writeback PC would store two unsampled clocks.
+            ([('@P0 BRA 0x30', encode_bra(0, False, 0, 48, ctrl)), mma, mma,
+              ('WARPGROUP.DEPBAR.LE gsb0, 0x0', ctrl.apply(2)), end], {'register_count': 48}),
+            ([add, ('@P0 FADD R0, R1, R2', ctrl.apply(0)), end], {}),
+            ([add, ('BAR.SYNC.DEFER_BLOCKING 0x0', ctrl.apply(0)), end], {}),
+            ([add, add, end], {'overflow_mode': 'ring'}),
+        ]:
+            expected, _ = self.splice_kernel(90, body, sites, **options)
+            actual, meta = self.splice_kernel(90, body, sites, probe_schedule='deferred', **options)
+            self.assertEqual(actual, expected)
+            self.assertEqual(meta['probe_schedule']['pairs'], [])
+            self.assertTrue(meta['probe_schedule']['fallback'][1])
+
+    def test_pair_requires_resources_across_the_whole_span(self) -> None:
+        ctrl = Control(stall=1)
+        end = ('EXIT', encode_exit(7, False, ctrl))
+        sites = [StandaloneSite(0, 'first'), StandaloneSite(48, 'second')]
+        # Each endpoint has room, but the interval touches R0:R3.
+        body = [('FADD R0, R1, R1', ctrl.apply(0)), ('FADD R2, R0, R0', ctrl.apply(0)),
+                ('FADD R3, R2, R2', ctrl.apply(0)), end]
+        _, meta = self.splice_kernel(90, body, sites, register_count=7, probe_schedule='interleaved')
+        self.assertIn('scratch', meta['probe_schedule']['fallback'][1])
+        producers = [(f'MUFU.EX2 R{i}, R6', Control(write_barrier=i).apply(0)) for i in range(6)]
+        _, meta = self.splice_kernel(90, [*producers, end], [sites[0], StandaloneSite(96, 'last')],
+                                     register_count=14, probe_schedule='deferred')
+        self.assertIn('barrier', meta['probe_schedule']['fallback'][1])
+        self.assertTrue(meta['sites'][1]['reclaimed_scoreboard'])
+
+    def test_schedule_skips_ineligible_sites_and_whole_plan_payload(self) -> None:
+        ctrl = Control(stall=1)
+        body = [('NOP', encode_nop(ctrl)), ('FADD R1, R2, R3', ctrl.apply(0)),
+                ('EXIT', encode_exit(7, False, ctrl))]
+        sites = [StandaloneSite(0, 'outer'), StandaloneSite(16, 'begin'), StandaloneSite(32, 'end')]
+        _, meta = self.splice_kernel(90, body, sites, probe_schedule='deferred')
+        self.assertEqual(meta['probe_schedule']['pairs'][0]['site_ids'], [2, 3])
+        for arch, plan in [(120, sites), (90, [StandaloneSite(0, 'outer', payload_ur=3), *sites[1:]])]:
+            ordinary, _ = self.splice_kernel(arch, body, plan)
+            actual, meta = self.splice_kernel(arch, body, plan, probe_schedule='interleaved')
+            self.assertEqual(ordinary, actual)
+            self.assertFalse(meta['probe_schedule']['pairs'])
+
+    def test_first_hgmma_probe_exposes_only_stores_before_the_barrier_drains(self) -> None:
+        ctrl = Control(stall=2)
+        body = [('BAR.SYNC.DEFER_BLOCKING 0x2, 0x100', 0x000fe200000100000084000000007b1d),
+                ('WARPGROUP.ARRIVE', ctrl.apply(0)),
+                ('HGMMA.64x64x16.F32.BF16 R0, gdesc[UR4], RZ, !UPT, gsb0', ctrl.apply(1)),
+                ('WARPGROUP.DEPBAR.LE gsb0, 0x0', ctrl.apply(2)),
+                ('EXIT', encode_exit(7, False, ctrl))]
+        sites = [StandaloneSite(32, 'mma'), StandaloneSite(48, 'committed')]
+        for mode, store in [('immediate', 1), ('deferred', None), ('interleaved', None)]:
+            words, report = self.splice_kernel(90, body, sites, register_count=40, probe_schedule=mode)
+            encoding = report['sass']['encoding']
+            probes = report['probe_barriers']['boundaries']
+            self.assertEqual(probes[32], dict(pending=[0], sample=1, store=store))
+            self.assertEqual(probes[48]['pending'], [])
+            self.assertEqual(encoding['group_waits'], {48: 0})
+            prefix = words[words.index(body[1][1]) + 1:words.index(body[2][1])]
+            self.assertEqual([word & 0xfff for word in prefix].count(0x986), int(store is not None))
+
+    def test_adjacent_ranges_expose_only_the_first_store_at_the_shared_pc(self) -> None:
+        ctrl = Control(stall=4)
+        body = [('BAR.SYNC.DEFER_BLOCKING 0x2, 0x100', 0x000fe200000100000084000000007b1d),
+                ('FADD R0, R1, R2', ctrl.apply(0)), ('NOP', encode_nop(ctrl)), ('EXIT', encode_exit(7, False, ctrl))]
+        sites = [StandaloneSite(32, 'end'), StandaloneSite(16, 'begin'), StandaloneSite(32, 'next')]
+        _, report = self.splice_kernel(90, body, sites, probe_schedule='deferred')
+        probes = report['probe_barriers']['boundaries']
+        self.assertEqual(probes[16], dict(pending=[0], sample=2, store=None))
+        self.assertEqual(probes[32], dict(pending=[0], sample=1, store=2))
+
+    def test_paired_writes_follow_the_original_blocking_nop_with_unchanged_clocks(self) -> None:
+        barrier = ('BAR.SYNC.DEFER_BLOCKING 0x2, 0x100', 0x000fe200000100000084000000007b1d)
+        blocking = ('BAR.SYNC 0x2, 0x100', barrier[1] & ~(1 << 80))
+        read = ('CS2R.32 R7, SR_CLOCKLO', encode_cs2r_clock32(7, Control(6, False)))
+        nop = ('NOP', encode_nop(Control(2, False)))
+        add = ('FADD R4, R5, 0.03125', Control(4).apply(0x3d00000005047421))
+        body = [barrier, add, read, nop, add, ('EXIT', encode_exit(7, False, Control()))]
+        sites = [StandaloneSite(16, 'A'), StandaloneSite(32, 'B')]
+        for mode in ('deferred', 'interleaved'):
+            control, plain = self.splice_kernel(90, [blocking, *body[1:]], sites, probe_schedule=mode)
+            words, shifted = self.splice_kernel(90, body, sites, probe_schedule=mode)
+            before, = plain['probe_schedule']['pairs']
+            after, = shifted['probe_schedule']['pairs']
+            self.assertEqual(after['clock_pcs'], before['clock_pcs'])
+            self.assertEqual(after['store_pcs'], [pc + 32 for pc in before['store_pcs']])
+            start = after['clock_pcs'][1] // 16 + 1
+            self.assertEqual(words[start:start+12], [read[1], nop[1], *control[start:start+10]])
+            boundaries = shifted['probe_barriers']['boundaries']
+            self.assertEqual(boundaries[32], dict(pending=[0], sample=2, store=None))
+            self.assertEqual(boundaries[64], dict(pending=[], sample=None, store=1))
+
+        # An EXEMPT NOP, a clock clobbering A's GPR, or an intervening
+        # observation preserves the ordinary schedule at B.
+        exempt = ('NOP', encode_nop(Control(4, reuse=5)))
+        clobber = ('CS2R.32 R0, SR_CLOCKLO', encode_cs2r_clock32(0, Control(6, False)))
+        for clock, stop, plan in ((read, exempt, sites), (clobber, nop, sites),
+                                  (read, nop, [*sites, StandaloneSite(64, 'C')])):
+            _, report = self.splice_kernel(90, [barrier, add, clock, stop, *body[4:]], plan, probe_schedule='deferred')
+            self.assertEqual(report['probe_barriers']['boundaries'][32]['store'], 1)

@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from math import isfinite, prod
 from typing import TypedDict, cast
 
-from .diagnostics import observation_filters
+from .analysis.fidelity import observation_filters
 
 Number = int | float
 
@@ -67,6 +67,9 @@ def compare_traces(summary_a: Mapping[str, object], summary_b: Mapping[str, obje
             issues = ', '.join(cast(list[str], fidelity.get('issues', [])))
             warnings.append(f'{label} fidelity {status}' + (f' — {issues}' if issues else ''))
         filters = observation_filters(summary)
+        launch: Mapping[str, Number | None]
+        work: Mapping[str, Number | None]
+        bounds: Mapping[str, Number]
         if filters:
             warnings.append(f"{label} filtered ({', '.join(filters)}) — launch and tail measurements omitted, "
                             "phase statistics cover the selected subset")

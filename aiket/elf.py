@@ -7,8 +7,11 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 
 
+SectionHeader = tuple[int, int, int, int, int, int, int, int, int, int]  # ELF64_Shdr, <IIQQQQIIQQ
+
+
 def named_section_headers(image: bytes, offset: int, entry_size: int, count: int,
-                          names_index: int) -> Iterator[tuple[str, tuple[int, ...]]]:
+                          names_index: int) -> Iterator[tuple[str, SectionHeader]]:
     if count == 0:
         return
     sections = [struct.unpack_from('<IIQQQQIIQQ', image, offset + index * entry_size)
@@ -251,14 +254,12 @@ class Cubin:
         stream = bytearray(b'AIKET-KERNEL-v1\0' + struct.pack('<Q', len(symbol)) + symbol)
         stream.extend(self.original[7:9] + self.original[48:52])  # OSABI, ABI version, e_flags
         for prefix in owned[:4]:
-            index = sections.get(prefix + suffix)
+            owned_index = sections.get(prefix + suffix)
             if prefix in ('.nv.constant2', '.nv.shared'):
-                stream.append(int(index is not None))
-            else:
-                pass
-            if index is None:
+                stream.append(int(owned_index is not None))
+            if owned_index is None:
                 continue
-            section = self.sections[index]
+            section = self.sections[owned_index]
             if section.section_type != (8 if prefix == '.nv.shared' else 1):
                 return None
             stream.extend(struct.pack('<IQQQ', section.section_type, section.flags, section.alignment, section.size))

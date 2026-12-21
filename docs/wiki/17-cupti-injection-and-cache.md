@@ -12,7 +12,7 @@
 
 The NVIDIA CUDA Driver exposes a built-in extension hook: whenever the environment variable **`CUDA_INJECTION64_PATH`** points to a shared library at process startup, the CUDA Driver automatically `dlopen`s that library during initialization and invokes its exported `extern "C" int InitializeInjection(void)`.
 
-[`build_injector_library()`](../../aiket/profile.py#L57-L114) uses the same resolved compiler path and CUDA and CUPTI include and library directories for the build and the cache key. The key also covers the injector source, sorted runtime headers, [linker version script](../../aiket/runtime/aiket_inject.map) and resolved path to `libstdc++.a` (empty if absent). The first 12 SHA-256 hex digits select `~/.cache/aiket/libaiket_inject_<digest>.so`.
+[`build_injector_library()`](../../aiket/profile.py#L51) uses the same resolved compiler path and CUDA and CUPTI include and library directories for the build and the cache key. The key also covers the injector source, sorted runtime headers, [linker version script](../../aiket/runtime/aiket_inject.map) and resolved path to `libstdc++.a` (empty if absent). The first 12 SHA-256 hex digits select `~/.cache/aiket/libaiket_inject_<digest>.so`.
 
 On a cache miss, each build writes to a unique temporary file in the cache directory. Python publishes the completed library atomically with `os.replace` and removes partial output on failure. Only `InitializeInjection` is exported. When `libstdc++.a` is available, static linking isolates the injector from an older C++ runtime already loaded by the application. Otherwise the injector links dynamically.
 

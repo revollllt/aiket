@@ -208,8 +208,8 @@ PV service at 797 and 925 while satisfying the same recorded boundaries.
    Include marker-only groups when deriving the cycle extent. Keep the
    current capture files and lazy CTA parsing. The browser only renders
    results. Keep the dependency and timing calculations in Python.
-5. **Verify the interaction.** Extend [automatic binding](../tests/test_async_auto.py),
-   [collective](../tests/test_async_trace.py) and [report](../tests/test_pftrace_and_summary.py)
+5. **Verify the interaction.** Extend [automatic binding](../tests/analysis/test_async_auto.py),
+   [collective](../tests/analysis/test_async_trace.py) and [report](../tests/views/test_report.py)
    fixtures. Exercise repeated groups, shared commit/wait sites, partial waits,
    missing members, clock wrap, subsets and multiple ranks. In the browser,
    follow a group to its wait and back at two zoom levels. Compare the exact

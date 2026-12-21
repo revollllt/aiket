@@ -9,8 +9,10 @@ from pathlib import Path
 from typing import cast
 import warnings
 
-from .decode import Capture, collect_trace, rank_captures, summarize_captures
-from .diagnostics import PipelineView, observation_filters
+from .decode import collect_trace, summarize_captures
+from .timeline.capture import InvalidLaunch, captures_from_dir, read_capture
+from .analysis.fidelity import observation_filters
+from .views.pipeline import PipelineView
 
 
 def trace_int(value: object) -> int:
@@ -301,6 +303,11 @@ def load_decoded_or_raw(
     cluster: tuple[int, int, int] | None = None,
 ) -> dict[str, object]:
     """Load a pre-decoded JSON file, or decode a raw .bin/.bin.gz trace on the fly."""
+    if primary.suffix == '.json' and not primary.is_dir():
+        if cluster is not None:
+            raise ValueError('A cluster override requires a raw capture')
+        return json.loads(primary.read_text())
+
     saved = None
     if primary.is_dir():
         summary = primary / 'summary.json'
@@ -311,36 +318,24 @@ def load_decoded_or_raw(
             if ('fidelity' in saved or 'ranks' in saved or observation_filters(saved)
                     or not (primary / 'trace.bin').is_file()):
                 return saved
-        if (primary / 'ranks').is_dir():
-            report = json.loads((meta or primary / 'patched.json').read_text())
-            captures = rank_captures(primary / 'ranks', report)
-            for capture in captures:
-                capture.cluster_override = cluster
-            if captures:
-                return summarize_captures(captures)
-        primary = primary / 'trace.bin'
-    if primary.suffix == '.json' and cluster is not None:
-        raise ValueError('A cluster override requires a raw capture')
-    elif primary.suffix == '.json':
-        return json.loads(primary.read_text())
-    launch_path = primary.with_name('launch.json')
-    try:
-        launch = json.loads(launch_path.read_text()) if launch_path.exists() else {}
-    except json.JSONDecodeError as error:
-        if saved is None:
-            raise
-        warnings.warn(f'Using saved summary because {launch_path} is invalid: {error}', stacklevel=2)
-        return saved
+        try:
+            captures = captures_from_dir(primary, meta=meta, grid=grid, block=block, cluster=cluster)
+        except InvalidLaunch as error:
+            if saved is None:
+                raise
+            warnings.warn(f'Using saved summary because {error}', stacklevel=2)
+            return saved
+        capture = captures[0]
+        if capture.path.parent == primary / 'ranks':
+            return summarize_captures(captures)
+    else:
+        capture = read_capture(primary, meta=meta, grid=grid, block=block, cluster=cluster)
+    launch = capture.launch
     if saved is not None and (not isinstance(launch, dict) or any(
-            not isinstance(shape, list) or len(shape) != 3 or any(type(n) is not int or n <= 0 for n in shape)
+            not isinstance(shape, (tuple, list)) or len(shape) != 3 or any(type(n) is not int or n <= 0 for n in shape)
             for shape in (launch.get('grid'), launch.get('block')))):
         return saved
-    report = json.loads((meta or primary.with_name('patched.json')).read_text())
-    if grid is not None:
-        launch['grid'] = grid
-    if block is not None:
-        launch['block'] = block
-    with Capture(primary, report, launch, cluster).scan() as scan:
+    with capture.scan() as scan:
         return collect_trace(scan, launch_meta=launch)
 
 

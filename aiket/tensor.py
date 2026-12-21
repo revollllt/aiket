@@ -6,10 +6,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple, cast
 
-from .async_sites import wgmma_wait, wgmma_work
-from .async_trace import Analysis, Plan
-from .decode import StandaloneScan
-from .trace_format import Warp
+from .async_trace import Analysis, Plan, analyze_cta
+from .timeline.scan import StandaloneScan
+from .trace_format import Dimensions, Warp
 
 
 class TensorLayout:
@@ -23,6 +22,8 @@ class TensorLayout:
         if not sass or sass.get('version') != 1:
             self.reason = 'Original SASS unavailable.'
             return
+        from .isa.wgmma import wgmma_wait, wgmma_work
+
         code = {int(pc): text for pc, text in cast(Mapping[str, str], sass['instructions']).items()}
         sites = cast(list[dict[str, int]], report['sites'])
         pcs = {site['site_id']: site['original_pc'] for site in sites}
@@ -170,3 +171,23 @@ def tensor_bounds(analysis: Analysis, records: Sequence[Warp], layout: TensorLay
         start = stop
     missing[f'Inconsistent capacity and return bounds. Largest shortfall {worst} cycles.'] = conflicts
     return result, +missing
+
+
+def analyze_execution(
+    scan: StandaloneScan, plan: Plan, cta: Dimensions, *, records: Sequence[Warp] | None = None,
+    layout: TensorLayout | None = None,
+) -> tuple[Analysis, tuple[list[Completion], Counter[str]] | None]:
+    """Query dependencies and conditional completion bounds from the same CTA event order.
+
+    A single query reads one CTA. Streaming callers can reuse their decoded rows and
+    the launch's static layout. A plan with no WGMMA actions has no tensor result.
+    """
+    if records is None:
+        records = list(scan.warps(cta, include_events=True, visit_order=True))
+    analysis = analyze_cta(scan, plan, cta, records=records)
+    if not plan.actions:
+        return analysis, None
+    if layout is None:
+        sass = cast(Mapping[str, object] | None, scan.report.get('sass'))
+        layout = TensorLayout(plan, scan.report, sass)
+    return analysis, tensor_bounds(analysis, records, layout, scan)

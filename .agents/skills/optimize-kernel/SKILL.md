@@ -33,7 +33,7 @@ Start at the lowest-friction level that answers your question:
   ```
   Default `--backend sass` preserves unmodified `U.cubin` (`+0` GPR) and skips compiler-hoisted pre-barrier setup on straight-line paths. If you need complex C++ payload expressions or fast exploratory tracing, opt into `--backend source` (with `--nvcc-command` or `--compile-commands`) and note its recompiled-schedule perturbation. For template-heavy builds needing deterministic anchoring on clean `U.cubin`, compile a companion `M.cubin` with `-DAIKET_ENABLE=1 -lineinfo` and pass `--marked M.cubin`.
 - **Level 2 — Explicit sites & line ranges** (surgical inspection):
-  Use `--range NAME=[FILE:]START[@OCC]-END[@OCC]` on its own or with `--mark` and `--sync`. Do not combine these flags with `--source`. A reviewed `--sites sites.json` is also a standalone option.
+  Use `--range NAME=[FILE:]START[@OCC]-END[@OCC]` on its own or with `--mark` and `--sync`. Do not combine these flags with `--source`. A reviewed `--sites sites.json` is read-only. Offline, omit `--kernel` or match its symbol exactly. JIT checks the full intercepted symbol. With `--sites` or `--marked`, put payload bindings in the reviewed plan and omit `--payload`.
 
 ## 3. Read, Visualize, and Compare
 

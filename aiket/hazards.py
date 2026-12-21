@@ -10,15 +10,22 @@ register budgets and qualified fixed-latency boundary padding.
 """
 from __future__ import annotations
 
+import re
 from collections import deque
 from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass
 
+from .flow import ScoreboardHolds, control_flow, scoreboard_holds
 from .isa import Instruction, UnsupportedStaticDecodeError
 from .isa.common import DISABLED_GUARDS
-from .isa.opcodes import ASYNC_TENSOR_FAMILIES, ORDINARY_HAZARD_FAMILIES, QUALIFIED_ASYNC_OPCODES
+from .isa.opcodes import (
+    ASYNC_TENSOR_FAMILIES,
+    ORDINARY_HAZARD_FAMILIES,
+    QUALIFIED_ASYNC_OPCODES,
+    UNBARRIERED_ASYNC_LOAD_FAMILIES,
+    UNBARRIERED_MEM_FAMILIES,
+)
 from .isa.sm90 import WARPGROUP_ARRIVE, WARPGROUP_WAIT, WGMMA_COMMIT
-from .flow import ScoreboardHolds, control_flow, scoreboard_holds
 
 
 @dataclass(frozen=True)
@@ -106,7 +113,7 @@ def tensor_fence_uses(
     not establish this ordering; guarded fences retain the skipped path.
     """
     cfg = control_flow(instructions) if successors is None else successors
-    future = {instruction.pc: frozenset() for instruction in instructions}
+    future: dict[int, frozenset[str]] = {instruction.pc: frozenset() for instruction in instructions}
     changed = True
     while changed:
         changed = False
@@ -156,3 +163,93 @@ def pending_register_holds(
         else:
             continue
     return scoreboard_holds(instructions, successors=successors)
+
+
+def propagate_register_holds(
+    entry: int, successors: Mapping[int, set[int]],
+    transfers: Mapping[int, tuple[frozenset[str], frozenset[str]]],
+) -> dict[int, frozenset[str]]:
+    """Return may-held registers on entry to each original instruction."""
+    pending: dict[int, frozenset[str]] = {pc: frozenset() for pc in successors}
+    reached = {entry}
+    queue = deque([entry])
+    queued = {entry}
+    while queue:
+        pc = queue.popleft()
+        queued.remove(pc)
+        kill, gen = transfers[pc]
+        outgoing = (pending[pc] - kill) | gen
+        for target in successors[pc]:
+            if target in reached and outgoing <= pending[target]:
+                continue
+            reached.add(target)
+            pending[target] |= outgoing
+            if target in queued:
+                continue
+            queue.append(target)
+            queued.add(target)
+    return pending
+
+
+def unbarriered_async_writes(
+    rows: Sequence[Instruction], successors: Mapping[int, set[int]],
+) -> dict[int, frozenset[str]]:
+    """Keep slotless load destinations unavailable until an unguarded original read."""
+    transfers = {}
+    for row in rows:
+        family = row.family
+        slotless = family in UNBARRIERED_ASYNC_LOAD_FAMILIES and row.control.write_barrier >= 6
+        transfers[row.pc] = (row.reads if row.predicate is None else frozenset(),
+                             row.writes if slotless and row.predicate not in DISABLED_GUARDS else frozenset())
+    return propagate_register_holds(rows[0].pc, successors, transfers)
+
+
+def unbarriered_async_reads(
+    rows: Sequence[Instruction], successors: Mapping[int, set[int]],
+) -> dict[int, frozenset[str]]:
+    """Protect late-captured memory operands, including through branches and CTA barriers."""
+    fixed_writers = {
+        'MOV', 'UMOV', 'SEL', 'USEL', 'FSEL', 'PRMT', 'UPRMT', 'IADD', 'IADD3', 'UIADD3',
+        'IMAD', 'UIMAD', 'LEA', 'ULEA', 'SHF', 'USHF', 'LOP3', 'ULOP3', 'FFMA', 'FADD',
+        'FMUL', 'FMNMX', 'ISETP', 'FSETP', 'UISETP', 'UFSETP', 'PLOP3', 'UPLOP3',
+    }
+    transfers = {}
+    for row in rows:
+        kill: frozenset[str] = frozenset()
+        gen: frozenset[str] = frozenset()
+        if row.predicate in DISABLED_GUARDS:
+            transfers[row.pc] = kill, gen
+            continue
+        family = row.family
+        ctrl = row.control
+        if family in UNBARRIERED_MEM_FAMILIES and ctrl.read_barrier >= 6:
+            gen = row.reads - {'RZ', 'URZ', 'PT', 'UPT'}
+        # Retire explicit whole destinations only. The native SM120 life reader
+        # can mark a high UR source as both read and written. A masked MOV or a
+        # subregister destination also isn't evidence of a full overwrite.
+        # For delayed writes, the slot, slotless-load or tensor pass continues
+        # to protect the destination. Keep unqualified slotless writers held.
+        ordered = (family in fixed_writers or ctrl.write_barrier < 6
+                   or family in UNBARRIERED_ASYNC_LOAD_FAMILIES or family in ASYNC_TENSOR_FAMILIES)
+        if row.predicate is not None or not row.writes or not ordered:
+            transfers[row.pc] = kill, gen
+            continue
+        operands = row.operands
+        if (family in {'MOV', 'UMOV'}
+                and (row.opcode not in {'MOV', 'UMOV', 'MOV.64', 'UMOV.64'} or len(operands) != 2)):
+            transfers[row.pc] = kill, gen
+            continue
+        destinations: set[str] = set()
+        for register in operands:
+            if register in {'PT', 'UPT'}:
+                continue
+            if register not in row.writes or not re.fullmatch(r'U?[RP][0-9]+', register):
+                break
+            destinations.add(register)
+            if register.startswith(('R', 'UR')):
+                break
+            else:
+                continue
+        kill = frozenset(destinations)
+        transfers[row.pc] = kill, gen
+    return propagate_register_holds(rows[0].pc, successors, transfers)

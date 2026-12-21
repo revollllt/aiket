@@ -21,7 +21,7 @@ AIKET 的紧凑二进制架构（[aiket/decode.py](../../aiket/decode.py) + [aik
 
 ## 20.2 `StandaloneScan`：两遍扫描、环形展开与双模式区间配对
 
-打开 [aiket/decode.py](../../aiket/decode.py#L75-L260)，`StandaloneScan` 的核心流程分为两遍：
+打开 [aiket/timeline/scan.py](../../aiket/timeline/scan.py#L48)，`StandaloneScan` 的核心流程分为两遍：
 
 ### 第一遍：全设备校准扫描（`__init__`，`L118-L153`）
 用预编译的 `HEADER = struct.Struct('<QIIQII')`（32 字节）解出**全设备所有 warp** 的 `(entry, clock, sm, exit_ns, exit_clock, head)`，把所有非零 `entry` / `exit_ns` 汇入 `anchors[sm]`；如果配置中存在 `sync` 站点，还会扫描所有有 `entry` 的 warp 记录以收集内联 16 字节 `SYNC` 锚点（因此其他 CTA 在同一 SM 上的锚点也会参与构建该 SM 的 `AnchorCalibrator`，从而影响选中 CTA 的时间戳校准）。
@@ -46,7 +46,7 @@ AIKET 的紧凑二进制架构（[aiket/decode.py](../../aiket/decode.py) + [aik
 
 很多开发者一想到生成 `.pftrace`（Perfetto 原生 Protobuf 格式）就头疼——要装 `protoc`、编 `.proto`、拉一堆 `protobuf` 依赖包，版本还老冲突。
 
-AIKET 证明了其实根本不需要！翻开 [aiket/pftrace.py](../../aiket/pftrace.py#L16-L33)，**仅仅 3 个函数（18 行纯 Python）**就实现了 Perfetto `Trace.packet (field 1)` 所需的全部 Protobuf wire encoding：
+AIKET 证明了其实根本不需要！翻开 [aiket/pftrace.py](../../aiket/pftrace.py#L21)，**仅仅 3 个函数（18 行纯 Python）**就实现了 Perfetto `Trace.packet (field 1)` 所需的全部 Protobuf wire encoding：
 
 ```python
 def varint(value: int) -> bytes: ...                      # Base-128 无符号变长整数
@@ -56,7 +56,7 @@ def message(field: int, contents: bytes) -> bytes:        # wire_type = 2 (lengt
     return varint(field << 3 | 2) + varint(len(contents)) + contents
 ```
 
-对照 Perfetto `TracePacket` / `TrackEvent` schema，[pftrace.py:47-151](../../aiket/pftrace.py#L47-L151) 的 `TrackWriter` 写入的精确字段编号如下：外层为 `Trace.packet(1)`，包内 `timestamp(8)`（写入 `ts + offset`，未发显式 `ClockSnapshot`）、`trusted_packet_sequence_id(10)`、`track_event(11)`、`interned_data(12)`、`sequence_flags(13)`、`track_descriptor(60)`。在此之上，两招同时压缩体积并保证轨道合法性：
+对照 Perfetto `TracePacket` / `TrackEvent` schema，[pftrace.py:63](../../aiket/pftrace.py#L63) 的 `TrackWriter` 写入的精确字段编号如下：外层为 `Trace.packet(1)`，包内 `timestamp(8)`（写入 `ts + offset`，未发显式 `ClockSnapshot`）、`trusted_packet_sequence_id(10)`、`track_event(11)`、`interned_data(12)`、`sequence_flags(13)`、`track_descriptor(60)`。在此之上，两招同时压缩体积并保证轨道合法性：
 
 1. **序列级 Interned String Table（`begin_rank()`）**：
    每个 rank 分配独立序列号，开场先发 `sequence_flags = 1`（`SEQ_INCREMENTAL_STATE_CLEARED`）加 `InternedData`，把 `'aiket'`、`payload`、`cycles`、`warp_lifetime` 以及全部阶段/站点名映射成极短的整型 `iid`；后续事件包使用 `sequence_flags = 2`（`SEQ_NEEDS_INCREMENTAL_STATE`）只引用 `iid`；且 `SLICE_END (2)` 省略名称与类别，零值 `payload` 省略注解；
@@ -70,10 +70,10 @@ def message(field: int, contents: bytes) -> bytes:        # wire_type = 2 (lengt
 ## 20.4 Python API 与 CLI 全家桶的无缝协作
 
 所有这些底层组件最终汇聚为四个极简用户接口：
-- **`aiket.load_trace(trace_dir, cta=..., sm=..., warps=..., include_events=...)`**（[decode.py:444-453](../../aiket/decode.py#L444-L453)）：从首个 capture 按需加载校准后明细，其中 `warps` 是 **CTA 内局部 warp 编号**；
-- **`aiket show <trace_dir | file>`**（[show.py:116-236](../../aiket/show.py#L116-L236)）：传入目录时优先读 `summary.json`，其次扫 `ranks/`，最后回退到 `trace.bin`（也支持显式传入原始 `.bin` / `.bin.gz` 配合元数据解码），输出终端分位数表、`Top K Slowest Instances` 与 2 的幂推荐 `--capacity`；
-- **`aiket export <trace_dir> -o out.pftrace[.gz]`**（[__main__.py:201-225](../../aiket/__main__.py#L201-L225)）：按需导出完整或按 `--cta` / `--sm` / `--warps` 过滤后的 Perfetto 时间线；
-- **`aiket merge <dir0> <dir1> ... -o merged.pftrace [--summary FILE]`**（[pftrace.py:184-195](../../aiket/pftrace.py#L184-L195) & [__main__.py:77-90](../../aiket/__main__.py#L77-L90)）：汇总多卡目录，调用 `align_trace_clocks()` 输出单份联合时间线并在终端打印跨卡 `straggler_ratio` 报表（加 `--summary FILE` 才把合并 JSON 落盘）。
+- **`aiket.load_trace(trace_dir, cta=..., sm=..., warps=..., include_events=...)`**（[decode.py:177](../../aiket/decode.py#L177)）：从首个 capture 按需加载校准后明细，其中 `warps` 是 **CTA 内局部 warp 编号**；
+- **`aiket show <trace_dir | file>`**（[show.py:218](../../aiket/show.py#L218)）：传入目录时优先读 `summary.json`，其次扫 `ranks/`，最后回退到 `trace.bin`（也支持显式传入原始 `.bin` / `.bin.gz` 配合元数据解码），输出终端分位数表、`Top K Slowest Instances` 与 2 的幂推荐 `--capacity`；
+- **`aiket export <trace_dir> -o out.pftrace[.gz]`**（[__main__.py:91](../../aiket/__main__.py#L91)）：按需导出完整或按 `--cta` / `--sm` / `--warps` 过滤后的 Perfetto 时间线；
+- **`aiket merge <dir0> <dir1> ... -o merged.pftrace [--summary FILE]`**（[pftrace.py:346](../../aiket/pftrace.py#L346) & [__main__.py:81](../../aiket/__main__.py#L81)）：汇总多卡目录，调用 `align_trace_clocks()` 输出单份联合时间线并在终端打印跨卡 `straggler_ratio` 报表（加 `--summary FILE` 才把合并 JSON 落盘）。
 
 ---
 
@@ -90,7 +90,8 @@ import struct
 import tempfile
 from pathlib import Path
 
-from aiket.decode import HEADER, RECORD, StandaloneScan, collect_trace
+from aiket.decode import collect_trace
+from aiket.timeline.scan import HEADER, RECORD, StandaloneScan
 from aiket.pftrace import write_pftrace_from_buffer
 from aiket.show import format_trace_summary
 

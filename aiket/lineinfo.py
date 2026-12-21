@@ -1,12 +1,29 @@
 """Acquire nvdisasm listings and retain raw instruction fields and inline frames."""
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 import re
 import shutil
 import subprocess
 
+from .elf import Cubin, discover_single_kernel
+
 LINE_INFO_RE = re.compile(r'//##\s+File\s+"([^"]+)",\s+line\s+(\d+)(?:\s+inlined\s+at\s+"([^"]+)",\s+line\s+(\d+))?')
 INSN_RE = re.compile(r'/\*([0-9a-fA-F]+)\*/\s+(?:(@!?U?P[0-6]|@!?U?PT)\s+)?([A-Z][A-Za-z0-9_.]*)(?:\s+(.*?))?\s*;')
+
+
+class KernelImage:
+    """One selected kernel. Reuse its original listing within this request only."""
+
+    def __init__(self, path: Path, kernel: str | None) -> None:
+        self.path = path
+        binary = path.read_bytes()
+        self.symbol = kernel if kernel is not None else discover_single_kernel(binary)
+        self.cubin = Cubin.parse(binary, self.symbol)
+
+    @cached_property
+    def listing(self) -> str:
+        return line_info_listing(self.path)
 
 
 @dataclass(frozen=True)
@@ -74,16 +91,12 @@ def parse_source_rows(listing: str, kernel: str) -> list[SourceRow]:
             if new_location:
                 frames = []
                 new_location = False
-            else:
-                pass
             for path, number in ((location[1], location[2]), (location[3], location[4])):
                 if path is None:
                     continue
                 frame = (path, int(number))
                 if not frames or frame != frames[-1]:
                     frames.append(frame)
-                else:
-                    pass
             continue
         instruction = INSN_RE.search(line)
         if instruction is None:

@@ -28,7 +28,7 @@ Keep this chapter's core intuition in mind:
 
 ## 5.2 Reading `nvdisasm --print-line-info-inline` Line by Line
 
-When AIKET calls `line_info_listing(cubin_path)`, the underlying command is a single invocation (see [aiket/lineinfo.py](../../aiket/lineinfo.py#L27-L34)):
+When AIKET calls `line_info_listing(cubin_path)`, the underlying command is a single invocation (see [aiket/lineinfo.py](../../aiket/lineinfo.py#L60)):
 
 ```bash
 nvdisasm --print-line-info-inline mla_decode.cubin
@@ -47,7 +47,7 @@ mla_decode_kernel:
         /*01a0*/               @P0 LDG.E.64 R8, [R4.64] ;
 ```
 
-Once you understand the two regular expressions and 30-line state machine in [aiket/lineinfo.py](../../aiket/lineinfo.py#L8-L79), you know the entire line-table parser:
+Once you understand the two regular expressions and 30-line state machine in [aiket/lineinfo.py](../../aiket/lineinfo.py#L11), you know the entire line-table parser:
 
 ```python
 LINE_INFO_RE = re.compile(
@@ -60,7 +60,7 @@ INSN_RE = re.compile(
 
 > Note two important details in `INSN_RE`: predicates cover both thread predicates (`@P0`/`@!PT`) and uniform predicates (`@UP0`/`@!UPT`), and the opcode pattern `[A-Z][A-Za-z0-9_.]*` intentionally permits lowercase letters so it matches real Hopper/Blackwell SASS mnemonics with lowercase modifiers such as `HGMMA.64x64x16.F32.BF16`, `QGMMA.64x128x32.F32.E4M3.E4M3`, and `SYNCS.PHASECHK.TRANS64.tryWait`.
 
-Study the four boundary rules of `parse_source_rows()` ([aiket/lineinfo.py](../../aiket/lineinfo.py#L37-L80)):
+Study the four boundary rules of `parse_source_rows()` ([aiket/lineinfo.py](../../aiket/lineinfo.py#L70)):
 
 1. **Resetting and inheriting frame stacks via `new_location`**:
    - Multiple consecutive `//## File ...` lines together describe the complete inline stack of the instruction below them, with adjacent duplicate frames deduplicated automatically;
@@ -68,9 +68,9 @@ Study the four boundary rules of `parse_source_rows()` ([aiket/lineinfo.py](../.
    - If the next instruction has **no new `//##`** preceding it, it inherits the previous instruction's `frames`; if the very first instruction in the kernel has no `//##` above it, its `frames` is the empty tuple `()`;
    - The next time a `//##` appears while `new_location == True`, the parser clears the old `frames` first and starts collecting a fresh stack.
 2. **Preserving listing file paths verbatim**:
-   `SourceRow.frames` retains the exact path string emitted by `nvdisasm` (whether absolute or relative) without premature truncation. Downstream in `_matching_indices()` ([aiket/lines.py](../../aiket/lines.py#L155-L180)):
+   `SourceRow.frames` retains the exact path string emitted by `nvdisasm` (whether absolute or relative) without premature truncation. Downstream in `matching_indices()` ([aiket/lines.py](../../aiket/lines.py#L128)):
    - If the user **omits `file_hint`** (e.g., `--range foo=42-50`) and that line number hits multiple distinct paths, AIKET raises `ValueError` asking for an explicit `FILE:42` qualifier;
-   - If the user passes a bare filename like `utils.h`, `_frame_matches_file()` matches by basename (note: if two directories both contain a `utils.h`, both are merged—to distinguish them strictly, pass a directory suffix like `dir_a/utils.h:42`).
+   - If the user passes a bare filename like `utils.h`, `frame_matches_file()` matches by basename (note: if two directories both contain a `utils.h`, both are merged—to distinguish them strictly, pass a directory suffix like `dir_a/utils.h:42`).
 3. **Strict scoping to `.text.<kernel>`**:
    Parsing starts only after matching the exact `.text.<kernel>:` or `.section .text.<kernel>` header, and stops immediately at `//---------------------` or the next `.section`.
 4. **Two explicit error messages**: missing `.text.<kernel>` raises `Could not locate .text.<kernel>`; finding the section with zero parsed instructions raises `No instructions parsed from .text.<kernel>`.
@@ -96,7 +96,7 @@ Index  PC     Source Line  Actual SASS
 20    0x240   line 25      LDG R14, [R12]    ◄── gap of 16 instructions → next region @2
 ```
 
-`_group_runs()` ([aiket/lines.py](../../aiket/lines.py#L28) & [L183-L198](../../aiket/lines.py#L183-L198)) compares **adjacent matched instruction indices** against `RUN_MERGE_GAP = 3`:
+`group_runs()` ([aiket/lines.py](../../aiket/lines.py#L31) & [lines.py:148](../../aiket/lines.py#L148)) compares **adjacent matched instruction indices** against `RUN_MERGE_GAP = 3`:
 
 ```python
 RUN_MERGE_GAP = 3  # Tolerate up to 3 interleaved instructions between consecutive hits
@@ -114,7 +114,7 @@ Keep two subtleties in mind: first, merging is **pairwise transitive**—matched
 
 ### Deformation 2: Multiple Code Regions → Independent `START[@OCC]-END[@OCC]` Selection
 
-When a single source line splits into multiple regions, `parse_range_spec()` ([aiket/lines.py](../../aiket/lines.py#L68-L84)) lets you specify **`@OCC` independently for start and end** using `NAME=[FILE:]START[@OCC]-END[@OCC]`:
+When a single source line splits into multiple regions, `parse_range_spec()` ([aiket/lines.py](../../aiket/lines.py#L61)) lets you specify **`@OCC` independently for start and end** using `NAME=[FILE:]START[@OCC]-END[@OCC]`:
 - For example, `gating_norm=kernel.py:324-446@4` selects **default `@1` for start line 324 and `@4` for end line 446**; each endpoint is grouped independently and can land in different regions.
 - If `@OCC` is omitted and more than one region exists, AIKET defaults to `@1` and lists every candidate range in `warnings` (`@1=0x...`, `@2=0x...`). Note that the preview body expands `Prev`/`At PC` only for the selected site while listing other candidates as PC ranges. Requesting an `@OCC` larger than the total number of regions raises `ValueError` immediately.
 
@@ -143,11 +143,11 @@ At bottom, `--range foo=25-33` selects **two static instrumentation anchors** in
 > - Run `aiket trace --dry-run` before touching the GPU, inspect `Prev` and `At PC` SASS lines, and confirm that the core instructions you care about (`HGMMA`, `MUFU.EX2`, `UTMALDG`, etc.) actually sit between `start` and `end` with no `reordered` or `loop_mismatch` warnings;
 > - After capture, check that `Unmatched` in `aiket show` is `0`; if it is `> 0`, move both endpoints inside the same branch or after the reconvergence point (or fine-tune PCs with `--sites`).
 
-In addition, when `place_after=True`, if `run_last` is `EXIT` or **is itself the very last parsed instruction** (`run_last + 1 >= len(rows)`, even if it is not `EXIT`), [aiket/lines.py](../../aiket/lines.py#L303-L310) falls back to placing `end` *before* `run_last` with a warning, preventing out-of-bounds placement or splicing after exit.
+In addition, when `place_after=True`, if `run_last` is `EXIT` or **is itself the very last parsed instruction** (`run_last + 1 >= len(rows)`, even if it is not `EXIT`), [aiket/lines.py](../../aiket/lines.py#L228) falls back to placing `end` *before* `run_last` with a warning, preventing out-of-bounds placement or splicing after exit.
 
 ### Deformation 4: Blank / Comment / Macro Lines with No SASS → Bounded Directional Snapping (`snap_bounds`)
 
-`_resolve_single_anchor()` ([aiket/lines.py](../../aiket/lines.py#L254-L287)) applies distinct snapping rules depending on where an anchor originated:
+`resolve_single_anchor()` ([aiket/lines.py](../../aiket/lines.py#L228)) applies distinct snapping rules depending on where an anchor originated:
 - **`start` of `--range` or a range macro**: `snap_direction = +1`, searching forward within `[start_line + 1 .. end_line]` for the first line that has SASS;
 - **`end` of `--range` or a range macro**: `snap_direction = -1`, searching backward within `[start_line .. end_line - 1]` for the last line that has SASS;
 - **Single-point source macros (`AIKET_POINT` / `AIKET_SYNC`)**: `snap_direction = 0`, **exhausting the entire forward window `L+1 .. L+6` first, and only searching backward `L-1 .. L-6` if all forward lines are empty** (note: if both `L+6` and `L-1` have SASS, this picks `L+6` rather than the closer `L-1`!);
@@ -158,7 +158,7 @@ In addition, when `place_after=True`, if `run_last` is `EXIT` or **is itself the
 
 ## 5.4 Three Deterministic Warning Radars: `reordered`, `loop_mismatch`, and Static SASS Range Auditing
 
-After picking `start_pc` and `end_pc`, `resolve_line_sites_from_listing()` ([aiket/lines.py](../../aiket/lines.py#L750-L799)) automatically runs three deterministic checks:
+After picking `start_pc` and `end_pc`, `resolve_line_sites_from_listing()` ([aiket/lines.py](../../aiket/lines.py#L388)) automatically runs three deterministic checks:
 
 1. **Reordered inversion (`end_pc <= start_pc`)**: reports `reordered under -O3: end PC (...) <= start PC (...); check SASS placement or pick @occ`;
 2. **Cross-loop mismatch (`loop_mismatch`)**: the classic case where LICM hoists a loop-invariant instruction from the `start` line outside the loop header while `end` stays inside the loop body:
@@ -172,24 +172,24 @@ After picking `start_pc` and `end_pc`, `resolve_line_sites_from_listing()` ([aik
   └───── 0x970  @P0 BRA 0x180  (backedge)
 ```
 
-`detect_natural_loops()` ([aiket/lines.py](../../aiket/lines.py#L125-L143)) performs a fast approximate loop check as follows:
+`detect_natural_loops()` ([aiket/lines.py](../../aiket/lines.py#L100)) performs a fast approximate loop check as follows:
 - It requires the listing row's opcode family to be `BRA`, a full 16-byte word to be readable from `text_bytes`, and the word's low 12 bits to equal `0x947` or `0x547` (SM90/SM120 relative `BRA` encodings);
 - It decodes the branch target directly from the machine word via `target = branch_target(word, row.pc)` (because disassembly text only prints labels like `.L_x_1`, whereas the true PC offset lives in the 16-byte instruction word);
 - Any backward branch with `target <= row.pc` records the closed interval `(target, row.pc)`; whenever the enclosing interval lists for `start_pc` and `end_pc` differ, it emits a `loop_mismatch` warning.
 
-3. **Static SASS range opcode audit & async-without-wait warning (`audit_site_ranges()`, [aiket/lines.py](../../aiket/lines.py#L627-L679))**:
-   AIKET pairs ranges in declaration order (`start`/`end` FIFO by name, `push`/`pop` LIFO), scans the original `U` SASS inside each static half-open interval `[start_pc, end_pc)`, and renders `Static SASS ranges [start_pc, end_pc)` at the end of the preview ([aiket/lines.py](../../aiket/lines.py#L1109-L1120)):
+3. **Static SASS range opcode audit & async-without-wait warning (`audit_site_ranges()`, [aiket/placement/ranges.py](../../aiket/placement/ranges.py#L38))**:
+   AIKET pairs ranges in declaration order (`start`/`end` FIFO by name, `push`/`pop` LIFO), scans the original `U` SASS inside each static half-open interval `[start_pc, end_pc)`, and renders `Static SASS ranges [start_pc, end_pc)` at the end of the preview ([aiket/placement/ranges.py](../../aiket/placement/ranges.py#L143)):
    - Reports total instruction count `instructions=<N>` (flagging `end_pc <= start_pc` as `(non-increasing, empty) instructions=0`);
    - Tallies key hardware opcode families inside the span:
      - **Async issue families**: `HGMMA`, `QGMMA`, `UTMALDG`, `UTMASTG`, `UTMAREDG`, `UBLKCP`, `UBLKRED`, `LDGSTS`;
      - **Sync/wait families**: `WARPGROUP.DEPBAR*` (preserving full opcode such as `WARPGROUP.DEPBAR.LE`), `BAR`, `BSYNC`, `WARPSYNC`, `SYNCS`, `DEPBAR`, `LDGDEPBAR`, `MEMBAR`, `FENCE`, `UCGABAR_WAIT`, `ACQBULK`;
      - **Other key compute opcodes**: `MUFU.<op>` (e.g., `MUFU.EX2`, `MUFU.RCP`), `QMMA`, `HMMA`;
    - **Async-without-wait warning**: whenever a range contains any async issue instruction but **zero** synchronization or wait instructions, it emits `Static range contains async issue instructions with no synchronization or wait. Timing may capture only issue latency, before the operations complete.`, helping prevent mistaking issue latency for completion time.
-   - **Shared across all frontends**: in addition to `--range` and `--source`, both `--marked --dry-run` ([aiket/match.py](../../aiket/match.py#L653-L654)) and `--sites --dry-run` ([aiket/__main__.py](../../aiket/__main__.py#L527-L531)) run the exact same `audit_site_ranges()` check.
+   - **Shared across all frontends**: in addition to `--range` and `--source`, both `--marked --dry-run` ([aiket/match.py](../../aiket/match.py#L642)) and `--sites --dry-run` ([aiket/__main__.py](../../aiket/__main__.py#L244)) run the exact same `audit_site_ranges()` check.
 
 > **Important caveats (known enforcement boundaries)**:
 > 1. Loop containment here is a fast approximation based on `head <= pc <= tail` closed intervals, and static range auditing similarly inspects the linear PC span `[start_pc, end_pc)` without full CFG dominator-tree or dynamic branch-frequency analysis (full CFG and control-flow analysis are covered in Chapter 09). In particular, the async-without-wait check is an opcode-presence heuristic: any recognized sync-family opcode inside `[start_pc, end_pc)` (even an unrelated or predicated `FENCE`) suppresses the warning without proving ordering or completion of a specific async op, and point-only plans emit no `Static SASS ranges` block;
-> 2. Unlike Chapter 07's dual-build `needs_review` gate, `reordered`, `loop_mismatch`, and static async-without-wait hints **only record warnings and print them in the preview—they do not abort splicing automatically** (see [aiket/__main__.py](../../aiket/__main__.py#L401-L444)). Always run `--dry-run` first to inspect `Static SASS ranges` and warnings before capturing on GPU, then cross-check measured cycles against hardware throughput floors after capture (see [Chapter 22](22-reading-production-traces.md) and [Chapter 23](23-agent-optimization-loop.md)).
+> 2. Unlike Chapter 07's dual-build `needs_review` gate, `reordered`, `loop_mismatch`, and static async-without-wait hints **only record warnings and print them in the preview—they do not abort splicing automatically** (see [aiket/placement/plan.py](../../aiket/placement/plan.py#L34)). Always run `--dry-run` first to inspect `Static SASS ranges` and warnings before capturing on GPU, then cross-check measured cycles against hardware throughput floors after capture (see [Chapter 22](22-reading-production-traces.md) and [Chapter 23](23-agent-optimization-loop.md)).
 
 ---
 

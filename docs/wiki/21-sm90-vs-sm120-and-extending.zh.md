@@ -45,7 +45,7 @@ SM90 和 SM120 共用 [指令模型](../../aiket/isa/common.py) 和 [指令族�
 
 ### 冒险 C：无写屏障的死加载 `LDC R1, c[0x0][0x37c]`
 - **现象**：在 SM120 隔离样本中观察到 `nvcc` 在内核序言发射从未被读过的 `LDC R1, c[0x0][0x37c]`（栈指针 `0x00fffc00`）且 `write_barrier = 7`；常量缓存未命中时（该样本中约 `0.25%` 的 warp），异步返回的数据会砸毁中途借用 `R1` 的探针寄存器。该风险机理同样适用于 SM90。
-- **代码不变量**：[第 11 章](11-opex-scoreboard-and-wgmma-hazards.zh.md) 的 `_unbarriered_async_writes()` 前向锁定所有未设写屏障的异步加载目的寄存器，**直到遇到一条无谓词的原指令读取该寄存器为止**；SM120 实测错误率清零至 `0 / 62,400`。
+- **代码不变量**：[第 11 章](11-opex-scoreboard-and-wgmma-hazards.zh.md) 的 `unbarriered_async_writes()` 前向锁定所有未设写屏障的异步加载目的寄存器，**直到遇到一条无谓词的原指令读取该寄存器为止**；SM120 实测错误率清零至 `0 / 62,400`。
 
 > **顺带一提 SM120 的惊喜实证**：虽然 `nvcc -arch=sm_120` 自己生成的全局写全用的是 `STG.E desc[URx][R.64]`，但真卡测试证实 SM120 硬件**依然原生支持无描述符的 `@P STG.E[.64] [RZ.U32+URbase+offset], Rval`**（零额外 GPR，且 `max_err = 0.0`）！这让 Standalone 探针在 SM120 上同样保住了静态 `+0 GPR` 极限。
 
@@ -60,7 +60,7 @@ SM90 和 SM120 共用 [指令模型](../../aiket/isa/common.py) 和 [指令族�
 3. **验证控制流重定位、7/7 谓词借用与 `ring` 回绕**：测试 `BRA`/`BSSY`/`BRX`/`CALL.REL`/`RET.REL` 位移公式，以及真卡上全 7 谓词存活时的 `SEL`/`ISETP` 保存还原与 `ring` 模式 3 指令回绕；
 4. **实测硬件尾保留 GPR 与 `nvdisasm` 工具链上限**：在 `regs=240`/`255` 生产核上确认 `RESERVED_TAIL_GPRS` 数量，以及 `nvdisasm --print-life-ranges` 的 `UGPR` 列上限与高寄存器数兼容边界；
 5. **按目标设备能力跑大覆盖微架构冒险压测**：针对 `LDCU` `write_barrier` 布防间隔、`STG` `read_barrier` 对 `UIADD3.64` 的布防间隔以及无屏障死加载跑跨全卡 SM 的高覆盖零错写测试（例如 RTX 6000D 既有样本在 156 SM 上覆盖 `62,400` warp 达到 `0` 错写）；
-6. **把抽象收敛进 `ArchSpec`、回归单测与跨代支持矩阵**：将实证常数集中放进 `aiket/isa/arch.py` 的新 `ArchSpec` 实例，在 `tests/test_standalone.py` 固化机器字往返单测，并同步更新 `docs/isa_notes/README.md` 的跨代矩阵，绝不在业务代码里到处写 `if arch == ...` 补丁！
+6. **把抽象收敛进 `ArchSpec`、回归单测与跨代支持矩阵**：将实证常数集中放进 `aiket/isa/arch.py` 的新 `ArchSpec` 实例，在 `tests/isa/test_encoding.py` 固化机器字往返单测，并同步更新 `docs/isa_notes/README.md` 的跨代矩阵，绝不在业务代码里到处写 `if arch == ...` 补丁！
 
 ---
 
@@ -75,7 +75,7 @@ from dataclasses import asdict
 from aiket.isa.arch import SM90, SM120, arch_spec
 from aiket.isa.emit import check_ur, encode_bra
 from aiket.isa import Control, decode_predicate_instruction
-from aiket.standalone import _select_unused_ur_pairs
+from aiket.instrumentation.scratch import select_unused_ur_pairs
 
 print("ArchSpec deltas (SM90 vs SM120):")
 hopper, blackwell = asdict(SM90), asdict(SM120)
@@ -95,7 +95,7 @@ print("UR65 on SM90 :", sm90_ur65)
 
 # 2. 即使在 SM120 上，AIKET 自身分配的持久化 UR 对依然严格落在 <= 62 追踪区间内
 used_low = {f"UR{i}" for i in range(56)}  # 占满 UR0..UR55
-base_p, cursor_p, tmp_u = _select_unused_ur_pairs(used_low, max_scratch_ur=SM120.max_scratch_ur)
+base_p, cursor_p, tmp_u = select_unused_ur_pairs(used_low, max_scratch_ur=SM120.max_scratch_ur)
 print(f"SM120 allocated UR pairs: cursor=UR{cursor_p}:UR{cursor_p+1}, base=UR{base_p}:UR{base_p+1}, init_tmp=UR{tmp_u}")
 
 # 3. 合成 SM120 取反统一谓词分支 BRA.U !UP0, target（opcode 0x1547）验证解码投影

@@ -1,48 +1,18 @@
 """Resolve SM90 asynchronous instruction boundaries on the original SASS CFG."""
 from __future__ import annotations
 
-from collections.abc import Mapping
 import re
 
 from .isa import PredicateInstruction
 from .isa.arch import SM90
-from .isa.common import DISABLED_GUARDS, split_instruction_guard
-from .isa.opcodes import ASYNC_TENSOR_FAMILIES, FALLTHROUGH_FAMILIES
-from .isa.sm90 import HGMMA_F32, WARPGROUP_WAIT, WGMMA_COMMIT, commit_only, wgmma_keep
+from .isa.common import DISABLED_GUARDS
+from .isa.opcodes import ASYNC_TENSOR_FAMILIES
+from .isa.sm90 import WARPGROUP_WAIT, WGMMA_COMMIT, wgmma_keep
+from .isa.wgmma import wgmma_wait as wgmma_wait, wgmma_work as wgmma_work
 from .lineinfo import SourceRow
 from .operands import decode_register_instruction
 
 CHECKS = {'SYNCS.PHASECHK.TRANS64', 'SYNCS.PHASECHK.TRANS64.TRYWAIT'}
-
-
-def wgmma_wait(instructions: Mapping[int, str], begin: int, end: int) -> int | None:
-    """A confirming pair must bracket a single unconditional wait."""
-    guard, text = split_instruction_guard(instructions.get(begin, ''))
-    return wgmma_keep(text) if not guard and end == begin + 16 else None
-
-
-def wgmma_work(instructions: Mapping[int, str], start: int, commit: int) -> dict[int, int]:
-    """Dense BF16 FLOPs by original PC between the first MMA and post-commit markers."""
-    work = {}
-    for pc in range(start, commit, 16):
-        guard, text = split_instruction_guard(instructions.get(pc, ''))
-        opcode, _, args = text.partition(' ')
-        family = opcode.partition('.')[0]
-        if family not in FALLTHROUGH_FAMILIES or family in ('WARPSYNC', 'WARPGROUP'):
-            return {}
-        if family not in ASYNC_TENSOR_FAMILIES:
-            if pc == start or pc + 16 == commit:
-                return {}
-            continue
-        if guard or bool(WGMMA_COMMIT.search(text)) != (pc + 16 == commit):
-            return {}
-        if commit_only(opcode, [operand.strip() for operand in args.split(',')]):
-            continue
-        shape = HGMMA_F32.fullmatch(opcode)
-        if not shape or not opcode.endswith('.BF16') or 'gdesc[URZ]' in args:
-            return {}
-        work[pc] = 2 * 64 * int(shape[1]) * 16
-    return work
 
 
 def successful_wait(check: SourceRow, rows: list[SourceRow], instructions: list[PredicateInstruction],
@@ -76,7 +46,7 @@ def successful_wait(check: SourceRow, rows: list[SourceRow], instructions: list[
     back = instructions[retry // 16]
     if (back.opcode == 'BRA' and back.predicate is None and back.target == check.pc
             and predecessors[retry] == {pc} and retry not in convergence):
-        latch = retry
+        latch: int | None = retry
     else:
         latch = pc if retry == check.pc else None
     if latch is not None:

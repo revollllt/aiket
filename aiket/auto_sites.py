@@ -7,13 +7,13 @@ from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 from .async_sites import discover_async_sites
-from .elf import Cubin, discover_single_kernel
 from .flow import control_flow as build_cfg
 from .isa import PredicateInstruction, arch_spec, decode_predicate_instruction
 from .isa.common import DISABLED_GUARDS, split_instruction_guard
-from .isa.opcodes import FALLTHROUGH_FAMILIES, MMA_FAMILIES, TMA_TRANSFER_FAMILIES
-from .lineinfo import SourceRow, line_info_listing, parse_source_rows
-from .lines import audit_site_ranges, detect_natural_loops, sync_family
+from .isa.opcodes import ARITHMETIC, FALLTHROUGH_FAMILIES, MMA_FAMILIES, TMA_TRANSFER_FAMILIES
+from .lineinfo import KernelImage, SourceRow, parse_source_rows
+from .lines import detect_natural_loops
+from .placement.ranges import audit_site_ranges, sync_family
 from .sites import MAX_STANDALONE_SITES
 
 WORK_FAMILIES = {
@@ -21,7 +21,6 @@ WORK_FAMILIES = {
     **dict.fromkeys(TMA_TRANSFER_FAMILIES, 'tma'),
     'LDGSTS': 'copy', 'LDSM': 'ldsm', 'MUFU': 'sfu', 'LDG': 'mem', 'STG': 'mem', 'LDS': 'mem', 'STS': 'mem',
 }
-ARITHMETIC = {'FADD', 'FFMA', 'FMUL', 'FMNMX', 'HADD2', 'HFMA2', 'HMUL2', 'IADD', 'IADD3', 'IMAD'}
 LIFETIME_HINT = 'CTA lifetimes only. Try explicit markers for phase timing or NCU for throughput.'
 
 
@@ -208,19 +207,20 @@ def discover_auto_sites_from_listing(
             block_start = end
             continue
         opcode = instruction.opcode.partition('.')[0]
+        work_family: str | None
         if not pipeline and opcode in ARITHMETIC and not instruction.opcode.startswith('IMAD.MOV'):
-            family = 'arith'
+            work_family = 'arith'
         else:
-            family = sync_family(instruction.opcode) or WORK_FAMILIES.get(opcode)
-        if family is None:
+            work_family = sync_family(instruction.opcode) or WORK_FAMILIES.get(opcode)
+        if work_family is None:
             continue
         # Include interleaved address arithmetic within one work family.
-        if (spans and spans[-1].start >= block_start and spans[-1].family == family
-                and family not in ('bar', 'wait') and (family != 'arith' or spans[-1].end == pc)):
+        if (spans and spans[-1].start >= block_start and spans[-1].family == work_family
+                and work_family not in ('bar', 'wait') and (work_family != 'arith' or spans[-1].end == pc)):
             previous = spans.pop()
-            spans.append(Span(previous.start, end, family, previous.count + 1))
+            spans.append(Span(previous.start, end, work_family, previous.count + 1))
         else:
-            spans.append(Span(pc, end, family, 1))
+            spans.append(Span(pc, end, work_family, 1))
 
     # Give each span to its innermost loop. An outer wrapper cannot
     # claim both roles just because it contains their backedges.
@@ -240,8 +240,8 @@ def discover_auto_sites_from_listing(
     # never make compare match two different ranges under the same name.
     ranked: list[tuple[int, int, int, int, Span]] = []
     groups: dict[int, tuple[str, list[int]]] = {}
-    for index, (head, candidates) in enumerate(selected.items()):
-        prefix, bounds = ('body', []) if head is None else (f'L{index}', [head, tails[head]])
+    for index, (loop_head, candidates) in enumerate(selected.items()):
+        prefix, bounds = ('body', []) if loop_head is None else (f'L{index}', [loop_head, tails[loop_head]])
         counts: Counter[str] = Counter()
         for span in candidates:
             name = f'{prefix}_{span.family}_{counts[span.family]}'
@@ -285,9 +285,8 @@ def discover_auto_sites_from_listing(
 def discover_auto_sites(
     cubin_path: Path, *, mode: str = 'skeleton', max_ranges: int = 8, kernel: str | None = None,
 ) -> dict[str, object]:
-    image = cubin_path.read_bytes()
-    selected = kernel if kernel is not None else discover_single_kernel(image)
-    cubin = Cubin.parse(image, selected)
-    listing = '' if mode == 'cta' else line_info_listing(cubin_path)
-    return discover_auto_sites_from_listing(listing, selected, cubin.text, mode=mode, max_ranges=max_ranges,
-                                            arch=cubin.arch)
+    image = KernelImage(cubin_path, kernel)
+    return discover_auto_sites_from_listing(
+        '' if mode == 'cta' else image.listing, image.symbol, image.cubin.text,
+        mode=mode, max_ranges=max_ranges, arch=image.cubin.arch,
+    )

@@ -24,7 +24,7 @@
   new_pc = 0x860          : [NOP 填充至 .text 节 alignment 倍数]
 ```
 
-对照看这两张映射表各自管什么（见 [aiket/standalone.py](../../aiket/standalone.py#L1202-L1220) 与 [aiket/elf.py](../../aiket/elf.py#L336-L390)）：
+对照看这两张映射表各自管什么（见 [aiket/instrumentation/relocation.py](../../aiket/instrumentation/relocation.py#L262) 与 [aiket/elf.py](../../aiket/elf.py#L418)）：
 
 | 映射表 | 指向的位置 | 谁必须查这张表？ |
 | :--- | :--- | :--- |
@@ -35,7 +35,7 @@
 
 想一想为什么跳转目标必须查 `branch_entry_map` 而不是 `pc_map`：
 1. 如果循环回边跳往 `0x40`，而 `0x40` 处插了一个事件探针，查 `branch_entry_map[0x40]` 就能保证**每次循环跳回 `0x40` 都会先踩中探针，再执行原指令**；若误查 `pc_map[0x40]`，探针就只会被首次顺序进入时踩中一次，后面全漏掉了！
-2. 反过来，如果循环回边直接跳往 `0x00`，`entry_map[0]` 指的是 `0x000`（`INIT` 开头）——如果跳回 `0x000`，每次循环都会把 `ur_cursor` 重新归零，把之前录的事件全冲掉！所以 [standalone.py:1218-1219](../../aiket/standalone.py#L1218-L1219) 专门构造 **`branch_entry_map[0] = 16 * len(init_words)`**：回边精准跳过 `INIT`，既不重置游标，又不错过 `0x00` 上可能挂载的事件探针！
+2. 反过来，如果循环回边直接跳往 `0x00`，`entry_map[0]` 指的是 `0x000`（`INIT` 开头）——如果跳回 `0x000`，每次循环都会把 `ur_cursor` 重新归零，把之前录的事件全冲掉！所以 [relocation.py:285](../../aiket/instrumentation/relocation.py#L285) 专门构造 **`branch_entry_map[0] = 16 * len(init_words)`**：回边精准跳过 `INIT`，既不重置游标，又不错过 `0x00` 上可能挂载的事件探针！
 
 ---
 
@@ -77,14 +77,14 @@ $$\text{displacement} = \text{new\_target} - \text{new\_pc} - 16$$
 
 把整段指令拉长后，这三条必须**步调完全一致**地重定位：
 1. **`CALL.REL.NOINC`（`0x944`）**：调用 `relocate_call_rel(word, old_pc, new_pc, branch_entry_map[target])`（与 `BRA` 同样的 56-bit 拆分位移编码，并自带往返校验）；
-2. **`MOV Rd, imm32`（`0x802`）**：当前 `_plan_call_rel_returns()`（[standalone.py:678-726](../../aiket/standalone.py#L678-L726)）采用的是**局部同块模式匹配**——在每条 `CALL.REL.NOINC` 之前最多回扫 16 条指令（遇到非 `fallthrough` 或非顺序 `branch_targets` 即停），要求找到且仅找到 1 条无谓词 `MOV imm32` 且立即数正好等于 `row.pc + 16`（找到 0 条或多条则直接 fail-closed 报错），随后调用 `relocate_mov_imm32()` 把 bits `32..63` 替换成 **`branch_entry_map[old_ret_pc]`**（注：这基于 `nvcc` 标准的紧邻立即数物化惯例，未做跨函数到 `RET` 源寄存器的完整定值流证明）；
+2. **`MOV Rd, imm32`（`0x802`）**：当前 `plan_call_rel_returns()`（[relocation.py:116](../../aiket/instrumentation/relocation.py#L116)）采用的是**局部同块模式匹配**——在每条 `CALL.REL.NOINC` 之前最多回扫 16 条指令（遇到非 `fallthrough` 或非顺序 `branch_targets` 即停），要求找到且仅找到 1 条无谓词 `MOV imm32` 且立即数正好等于 `row.pc + 16`（找到 0 条或多条则直接 fail-closed 报错），随后调用 `relocate_mov_imm32()` 把 bits `32..63` 替换成 **`branch_entry_map[old_ret_pc]`**（注：这基于 `nvcc` 标准的紧邻立即数物化惯例，未做跨函数到 `RET` 源寄存器的完整定值流证明）；
 3. **`RET.REL.NODEC`（`0x950`）**：调用 `relocate_ret_rel(word, old_pc, new_pc, 0)`（前置检查原 `RET` 基址为 `0` 且自带往返校验），使其 PC 相对基址依然准确指回内核起点 **`0x0`**，于是运行期 `0x0 + R10 = branch_entry_map[old_ret_pc]` 精确返回！
 
 ### 类别 3：间接跳转 `BRX`（`0x949`）+ `.nv.constant2.<kernel>` 跳转表重写
 
 `switch-case` 或状态机在 SASS 里会编译成间接跳转 `BRX R_off, base`：硬件运行期算出目标 `target = runtime_base + R_off`，而 `R_off` 往往刚从内核专属的常量段 `.nv.constant2.<kernel>` 里通过 `LDC R_off, c[0x2][Ridx + table_off]` 查表读出！
 
-盲目重定位 `BRX` 极易把内核跳飞，因此 `_plan_brx_jump_tables()`（[standalone.py:591-665](../../aiket/standalone.py#L591-L665)）在动刀前执行了 **6 项静态准入核验**：
+盲目重定位 `BRX` 极易把内核跳飞，因此 `plan_brx_jump_tables()`（[relocation.py:45](../../aiket/instrumentation/relocation.py#L45)）在动刀前执行了 **6 项静态准入核验**：
 1. **指令形态白名单**：`brx_base()`（[common.py](../../aiket/isa/common.py)）只放行 opcode `0x949`、bits `32..33 == 0`、bits `85..86 == 0`、bits `87..90 == 7`（无显式谓词）、且索引源寄存器为偶号且 `< 254` 的常规 `BRX`（`BRXU`/`JMX`/`JMXU`/`CAL` 全部拒绝）；
 2. **存在干净的 `.nv.constant2.<kernel>` 段**：段必须存在且不含任何 ELF 重定位表（`not container.constant2_has_relocations`）；
 3. **存在 `EIATTR_INDIRECT_BRANCH_TARGETS`（`0x34`）声明**：ELF 元数据必须明确列出该 `BRX` 的全部合法目标 PC；
@@ -96,7 +96,7 @@ $$\text{displacement} = \text{new\_target} - \text{new\_pc} - 16$$
 
 ## 15.3 别忘了 ELF 躯壳收尾：对齐、`replace_text()` 与 `EIATTR_REGCOUNT`
 
-指令流全部重定位完毕并追加冷 `EXIT` 桩之后，[aiket/standalone.py](../../aiket/standalone.py#L1266-L1297) 还要做最后 4 步收尾，缺一步都会被 CUDA 驱动拒载：
+指令流全部重定位完毕并追加冷 `EXIT` 桩之后，[aiket/instrumentation/relocation.py](../../aiket/instrumentation/relocation.py#L339) 还要做最后 4 步收尾，缺一步都会被 CUDA 驱动拒载：
 
 1. **`.text` 按输入节 `alignment` 补齐 `NOP`**：按输入 `.text.<kernel>` 节的 `alignment`（SM90 / SM120 通常为 128 字节 = `8` 条 16 字节指令）计算 `text_align_slots = max(1, alignment // 16)`，追加冷桩后若不足整数倍则末尾补足 `encode_nop(Control(stall=1, yield_flag=False))`；
 2. **静态寄存器数更新（仅当 `extra_registers > 0`）**：在全局 `.nv.info` 段里定位 `EIATTR_REGCOUNT (0x2F)` 且符号索引匹配本内核的记录，更新为 `target_register_count`（同时第 04 章提过的 ELF 节头 `sh_info` 高 8 位同步由 `container` 处理）；

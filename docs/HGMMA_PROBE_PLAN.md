@@ -113,7 +113,7 @@ descriptor updates, outside the first SS experiment.
    on the resolved sites. Count requested intervals, whole-sequence
    coverage, dynamic visits and rejection reasons. Verify both immediate
    endpoints are safe first. The screen above does not prove emission.
-2. **Qualify the span.** Extend [`pair_resources`](../aiket/standalone.py)
+2. **Qualify the span.** Extend [`pair_resources`](../aiket/instrumentation/schedule.py)
    only for positively decoded, unpredicated dense BF16 SS HGMMA in the
    first experiment. Reuse [operand tuples](../aiket/operands.py), group
    boundaries and the current arithmetic checks. Test inert padding in
@@ -159,9 +159,9 @@ in the research workspace.
 Check final loaded SASS, original instruction order and controls, clock and
 store positions, numerical outputs, exact per-warp event order, wrap and
 overflow, unchanged register count, spills and residency. Extend the
-[splicer tests](../tests/test_standalone.py) with tensor tuple and predicate
+[splicer tests](../tests/instrumentation/test_writeback.py) with tensor tuple and predicate
 conflicts, live descriptors, partial waits, missing resources and an
-intermediate commit. Preserve [offline/runtime parity](../tests/test_cli.py).
+intermediate commit. Preserve [offline/runtime parity](../tests/placement/test_site_plan.py).
 
 Run 32 shuffled paired rounds per GPU. Swap physical assignments and arrival
 directions. Keep graph nodes in the same round together. Compare every

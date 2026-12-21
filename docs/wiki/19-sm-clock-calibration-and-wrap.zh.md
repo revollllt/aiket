@@ -37,7 +37,7 @@ def s32_delta(reference: int, sample: int) -> int:
     return ((sample - reference + HALF32) & MASK32) - HALF32
 ```
 
-而在 Standalone 模式（[aiket/decode.py](../../aiket/decode.py#L214-L234)）里，事件槽位里的 `tag` 把 `SR_CLOCKLO` 左移了 6 位，实际保留了低 **26 位**（`MASK26 = (1 << 26) - 1`）。同一个 warp 内的事件按时间单调写入，解码器维护一个 64-bit 单调绝对周期游标 `previous`：
+而在 Standalone 模式（[aiket/timeline/scan.py](../../aiket/timeline/scan.py#L209)）里，事件槽位里的 `tag` 把 `SR_CLOCKLO` 左移了 6 位，实际保留了低 **26 位**（`MASK26 = (1 << 26) - 1`）。同一个 warp 内的事件按时间单调写入，解码器维护一个 64-bit 单调绝对周期游标 `previous`：
 1. 进入 warp 时，先用头部完整的 32-bit `entry_sm_clock` 初始化 `previous = cal.unwrap_sample(entry_sm_clock)`；
 2. 每扫到一条普通事件 `word`，用 **26-bit 无符号前向模差**向前推进：
    ```python
@@ -67,7 +67,7 @@ $$\text{rate} = \frac{\text{gt}_1 - \text{gt}_0}{\text{sm}_1 - \text{sm}_0} \qua
 - **长跨度合并与周期加权中位数（`MIN_RATE_SPAN_NS = 1000`）**：对于 `delta_gt >= 1000 ns` 的长段直接独立采样（避免邻近入口/出口头锚点污染主体段）；较短的相邻段则向后累加合并，直到跨度达到 `min_span_ns = min(1000, total_gt_span)`（总跨度不足 `1000 ns` 的短内核合并为整条 SM 全跨度）。所有合法合并跨度 `rate_spans` 用 **`cycle_weighted_median_exact()`**（精确 `Fraction` 按 SM 周期数加权的中位数）算出 `measured_ns_per_cycle`；
 - **单刻度量化段一致性限幅（`GLOBALTIMER_TICK_NS = 32`）**：对连续单刻度段块（`delta_gt == 32 ns`、`cycles > 0` 且不快于物理上限 `0.1 ns/cycle`），使用精确 `Fraction` 前缀势能在 $O(n)$ 内校验块内全部连续子窗口均符合 `min(5.0, 1.5 * body_rate)` 与单刻度量化不确定性。校验通过时，仅将斜率慢于 `body_rate` 的段向下替换为 `measured_ns_per_cycle` 并记为 `quantized=True`（清除 `fallback` 标记，计入 `clock_summary.quantized_calibration_segments`）；校验不通过（如连续异常 32 ns 段）或多刻度异常段保留 `fallback=True` 并触发 `fidelity: caution`。
 
-在 `StandaloneScan.__init__()`（[decode.py:140-153](../../aiket/decode.py#L140-L153)）里，实现了**三级斜率回退**：
+在 `StandaloneScan.__init__()`（[scan.py:154](../../aiket/timeline/scan.py#L154)）里，实现了**三级斜率回退**：
 1. 优先用本 SM 自己测得的 `measured_ns_per_cycle` 与分段斜率；
 2. 取全部存在有效 `measured_ns_per_cycle` 的 SM 的中位数作为全 Launch 回退斜率 `fallback`：当 `fallback != nominal` 时，所有段均有效（包括无分段的单锚点 SM）的校准器会直接就地更新 `cal.fallback_rate = fallback`，含退化段的 SM 则用 `fallback` 重建校准器；
 3. 若整个 Launch 都没有有效实测段，才退回调用方传入的 `sm_clock_mhz`（默认 `DEFAULT_SM_CLOCK_MHZ = 1800.0`）。
@@ -90,7 +90,7 @@ $$\text{rate} = \frac{\text{gt}_1 - \text{gt}_0}{\text{sm}_1 - \text{sm}_0} \qua
 
 单张 GPU 上，`SR_GLOBALTIMER` 是全卡统一的；但到了 **8 卡 NVLink 或多机分布式推理**场景，不同 GPU 各自拥有独立的硬件 `globaltimer` 晶体振荡器，彼此之间存在固定偏置。
 
-[aiket/decode.py](../../aiket/decode.py#L456-L559) 的 `align_trace_clocks()` 用注入器在 CPU 侧采到的宿主锚点（`host_launch_*_ns` 与 `host_sync_*_ns`），把多张卡的 trace 统一到同一条时间轴上（通过 `aiket merge --align auto|global_timer|none` 控制）：
+[aiket/decode.py](../../aiket/decode.py#L190) 的 `align_trace_clocks()` 用注入器在 CPU 侧采到的宿主锚点（`host_launch_*_ns` 与 `host_sync_*_ns`），把多张卡的 trace 统一到同一条时间轴上（通过 `aiket merge --align auto|global_timer|none` 控制）：
 
 | 模式 / 解析结果 | 触发条件 | 偏移量公式与含义 |
 | :--- | :--- | :--- |
@@ -99,7 +99,7 @@ $$\text{rate} = \frac{\text{gt}_1 - \text{gt}_0}{\text{sm}_1 - \text{sm}_0} \qua
 | **`global_timer`** | 用户显式指定 `--align global_timer` | 所有 rank 统一减去全局最小 `lo_ns`（仅适用于已硬件同步 `globaltimer` 的系统） |
 | **`none`** | 用户显式指定 `--align none` | 偏移量全为 `0`，原样保留设备原始纳秒值 |
 
-同时 `combined_phase_statistics()`（[decode.py:562-596](../../aiket/decode.py#L562-L596)）仅在包含该阶段的 rank 上汇总，且当最小 rank 中位数 `> 0` 时计算保留 3 位小数的跨卡慢节点比 **`straggler_ratio = round(max(rank_median_ns) / min(rank_median_ns), 3)`**，一眼揪出拖慢整场 AllReduce / MoE Dispatch 的木桶 GPU！
+同时 `combined_phase_statistics()`（[decode.py:299](../../aiket/decode.py#L299)）仅在包含该阶段的 rank 上汇总，且当最小 rank 中位数 `> 0` 时计算保留 3 位小数的跨卡慢节点比 **`straggler_ratio = round(max(rank_median_ns) / min(rank_median_ns), 3)`**，一眼揪出拖慢整场 AllReduce / MoE Dispatch 的木桶 GPU！
 
 ---
 

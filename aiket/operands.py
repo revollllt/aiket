@@ -213,7 +213,7 @@ def parse_life_listing(image: Cubin, listing: str) -> list[Instruction]:
     Logical accesses combine nvdisasm annotations with masked predicate-bank
     operands. Raw words retain controls and control transfers.
     """
-    section_marker = re.search(r'\n\s*\.section\s+\.text\.' + re.escape(image.kernel) + r',', listing)
+    section_marker = re.search(r'^[ \t]*\.section\s+\.text\.' + re.escape(image.kernel) + r',', listing, re.MULTILINE)
     if section_marker is None:
         raise ValueError('Native life listing does not contain the selected function')
     else:
@@ -244,7 +244,7 @@ def parse_life_listing(image: Cubin, listing: str) -> list[Instruction]:
         default=-1,
     )
     declared = image.indirect_targets()
-    rows = []
+    rows: list[Instruction] = []
     for line in lines:
         match = re.match(r'\s*/\*([0-9a-f]+)\*/\s+([^;]+);\s+//(.*)$', line)
         if match is None:
