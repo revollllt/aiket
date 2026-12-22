@@ -16,23 +16,23 @@ Keep the uninstrumented production binary (`U.cubin`). Check correctness and ben
 
 ## 2. Start with one automatic capture
 
-If a matching capture exists, start with `aiket show OUT --brief`. For a new capture, use the target symbol and the existing workload command, preserving its arguments, launch geometry, routing and working directory. Choose a fresh output directory. Do not ask the user to select PCs, site IDs, warps, roles, capacity or register counts. Respect explicit markers or a requested plan. A capture needs an authorized GPU environment. A JIT launch cannot be previewed without a cubin.
+If a matching capture exists, start with `aiket show OUT --agent` (or `--brief`). For a new capture, use the target symbol and the existing workload command, preserving its arguments, launch geometry, routing and working directory. Pass `--pm` when you also want single-pass 1 MHz CUPTI PM Sampling (`Tensor Active %`, `SM Active %`, `DRAM Throughput %`) aligned to the warp timeline with utilization dip attribution. Choose a fresh output directory. Do not ask the user to select PCs, site IDs, warps, roles, capacity or register counts. Respect explicit markers or a requested plan. A capture needs an authorized GPU environment. A JIT launch cannot be previewed without a cubin.
 
 ```bash
 out=$(mktemp -d "${TMPDIR:-/tmp}/aiket.XXXXXXXX") &&
-  python3 -m aiket trace --kernel "$kernel" -o "$out" -- "${workload[@]}"
+  python3 -m aiket trace --kernel "$kernel" --pm -o "$out" -- "${workload[@]}"
 ```
 
 Here `kernel` is the target symbol and `workload` is the original Bash argument array, including the executable. Use the workload's Python environment with the intended AIKET checkout importable. The examples below abbreviate `python3 -m aiket` as `aiket`. The trace already prints the summary. Return the capture path. Check the actual symbol, rank, grid and coverage. If the caller wants a plan only, use the offline preview when a cubin is available. Do not launch a workload for that request.
 
 ### When to add detail
 
-1. Check `placement`, `fidelity`, `work_groups.coverage` and `launch_tail` for each rank. The default honors discoverable AIKET macros, then uses a SASS skeleton if none exist. Only implicit skeleton placement can drop conflicting record probes before launch. Check `patched.json` for final IDs, PCs, reasons and missing evidence. A zero-capacity result gives lifetimes only. Insufficient URs for cursor bounds cannot be fixed by adding GPRs or changing the site budget.
+1. Check `placement`, `fidelity`, `work_groups.coverage` and `launch_tail` for each rank. The default honors discoverable AIKET macros, then uses a SASS skeleton if none exist. Only implicit skeleton placement can drop conflicting record probes before launch. Check `patched.json` for final IDs, PCs, reasons and missing evidence. High-UR / 7-UP saturated kernels (such as MegaMoE) automatically use the compact 2-UR / 0-UP power-of-2 aligned slab (`slab_mode: compact`) instead of degrading to lifetimes only.
 2. Use `work_groups.tail` and `work_groups.last_exit_ctas` separately. Check the number of CTAs used for exits (`launch_tail.exit_ctas`) against those observed. Compare entry lag and duration against other CTAs with the same observed site counts per local warp. Matching counts do not prove equal tasks. If retry visits obscure a useful grouping, rerun only the analysis with `aiket show OUT --brief --work-sites IDS` on one raw capture. Pass comma-separated IDs from that capture.
 3. For Attention, inspect `aiket show OUT --async --brief` and repeat with `--cta X,Y,Z` for a peer and a late CTA. Check the actual same-visit boundaries in the existing events before adding clocks. WGMMA waits and EX2 windows alone cannot identify a full Softmax. If the budget omitted TMA or first MMA boundaries and they would decide the next edit, use a separate `--auto async` capture. A missing role or iteration may need a targeted source range or payload.
 4. For MegaMoE, report late exits, ties and participation independently per rank. Obtain the routing and task counts for this input before attributing a tail to expert imbalance. If a final barrier could hide the cause, measure arrivals or task IDs with a safe targeted layout. For a templated C++ kernel, check for an opt-in recorder in the library. AIKET's `--backend source` requires a C-linkage kernel. Treat recompiled instrumentation as a separate experiment.
 
-For a multi-rank capture, select a single `OUT/ranks/trace_TAG.bin` or `.bin.gz` by its paired `launch_TAG.json` before using `--work-sites` or `--async`. Pass the actual file as the input to `show`. Verify the rank and kernel. Do not pool clocks or combine evidence from different binaries.
+For a multi-rank capture, `aiket show OUT --agent`, `--pipeline`, and `--async` automatically focus on the slowest rank (override with `--rank N`). For `--work-sites`, select a single `OUT/ranks/trace_TAG.bin` or `.bin.gz` by its paired `launch_TAG.json`. Do not pool clocks or combine evidence from different binaries.
 
 Stop if the required evidence cannot be obtained safely. Do not silently replay a workload, escalate register budgets or infer performance from the instrumented span.
 
@@ -50,14 +50,15 @@ Stop if the required evidence cannot be obtained safely. Do not silently replay 
   aiket trace --cubin U.cubin --source kernel.cu --out-dir OUT -- ./workload
   ```
   Default `--backend sass` preserves unmodified `U.cubin` (`+0` GPR) and skips compiler-hoisted pre-barrier setup on straight-line paths. If you need complex C++ payload expressions or fast exploratory tracing, opt into `--backend source` (with `--nvcc-command` or `--compile-commands`) and note its recompiled-schedule perturbation. For template-heavy builds needing deterministic anchoring on clean `U.cubin`, compile a companion `M.cubin` with `-DAIKET_ENABLE=1 -lineinfo` and pass `--marked M.cubin`.
-- **Level 2 — Explicit sites & line ranges** (surgical inspection):
-  Use `--range NAME=[FILE:]START[@OCC]-END[@OCC]` on its own or with `--mark` and `--sync`. Do not combine these flags with `--source`. A reviewed `--sites sites.json` is read-only. Offline, omit `--kernel` or match its symbol exactly. JIT checks the full intercepted symbol. With `--sites` or `--marked`, put payload bindings in the reviewed plan and omit `--payload`.
+- **Level 2 — Explicit sites, line ranges, and SASS register/address payloads** (surgical inspection):
+  Use `--range NAME=[FILE:]START[@OCC]-END[@OCC]`, `--mark NAME=[FILE:]LINE[@OCC][@addr|@reg=EXPR]`, `--mark NAME=0xPC[@addr|@reg=EXPR]`, `--sync`, or `--payload NAME=R<n>|UR<n>|R<e>:R<o>|UR<e>:UR<o>|mem_addr`. Do not combine these flags with `--source`. A reviewed `--sites sites.json` is read-only (and supports `payload_expr` / `payload_width: 64`). Offline, omit `--kernel` or match its symbol exactly. JIT checks the full intercepted symbol. With `--sites` or `--marked`, put payload bindings in the reviewed plan and omit `--payload`.
 
 ## 3. Read, Visualize, and Compare
 
 ```bash
-aiket show OUT                                   # Fidelity banner + phase latencies + CTA work + tail
-aiket show OUT --pipeline                        # Measured SM-cycle ASCII pipeline (--cta X,Y,Z|tail)
+aiket show OUT --agent                           # Compact ~1.5-2.5 KB Agent summary (PM dips, bubbles, Top-5 bottlenecks + source snippets)
+aiket show OUT                                   # Fidelity banner + phase latencies + PM utilization + CTA work + tail
+aiket show OUT --pipeline                        # Measured SM-cycle ASCII pipeline (--cta X,Y,Z|tail, --rank N)
 aiket compare BASELINE_OUT CANDIDATE_OUT         # Side-by-side diff (or --json for structured diff)
 aiket report OUT -o OUT/report.html              # GPU → SM → CTA → warp → original SASS
 aiket export OUT -o OUT/trace.pftrace            # Perfetto binary timeline

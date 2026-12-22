@@ -19,8 +19,8 @@ current milestones.
   coarse hardware counters (NCU) cannot observe.
 - **Explicit non-goals**: Do not re-add microarchitecture simulation,
   hardware-unit FIFO replay (`aiket/hw/`), SASS rewriting / Lean verification,
-  legacy official IKET compatibility (`run-iket` / `U + M -> A`), or bundled
-  CUPTI PM counter replacements for NCU. Keep exploratory prototypes, raw
+  legacy official IKET compatibility (`run-iket` / `U + M -> A`), or multi-pass
+  CUPTI range-profiler replacements for NCU. Keep exploratory prototypes, raw
   traces, and experiment journals outside this repository.
 - **Code-as-Policy**: Agents choose what to observe and make optimization edits;
   deterministic, CPU-tested code proves safety, resolves sites, splices probes,
@@ -33,9 +33,10 @@ current milestones.
 
 - AIKET owns the site interface (`sites.json`, `--auto`, `--source`, `--range`,
   `--mark`, `--sync`, `--marked`), the CUPTI injector (`aiket/runtime/`), the
-  capture record (`trace.bin`, `launch.json`, `patched.json`), the compact agent
-  summary (`summary.json`), and exported views (`show`, `compare`, `report`,
-  `.pftrace`). Treat them as product contracts and change them deliberately.
+  capture record (`trace.bin`, `launch.json`, `patched.json`, optional `pm.json`),
+  the compact agent summary (`summary.json`, `show --agent`), and exported views
+  (`show`, `compare`, `report`, `.pftrace`). Treat them as product contracts and
+  change them deliberately.
 - Capture record schema changes are additive and versioned; readers degrade
   explicitly (reporting `unknown` or a warning) rather than failing or guessing.
 - `sites.json` is the single contract between every frontend and the splicer.
@@ -71,6 +72,7 @@ current milestones.
 - Maintain English product documentation. Keep
   `.agents/skills/optimize-kernel/SKILL.md` in step with the shipped CLI and
   capture record.
-- Use `codex/` task branches and preserve existing Git history.
+- Use conventional task branch names (`feat/`, `fix/`, `refactor/`, `docs/`) and
+  preserve existing Git history.
 - Remote GPU access, Slurm, and resource limits come from the authorized current
   task.
