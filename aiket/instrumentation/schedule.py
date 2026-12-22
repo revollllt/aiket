@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from collections import deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from ..isa.opcodes import ARITHMETIC, ASYNC_TENSOR_FAMILIES, OBSERVATION_CUT_FAMILIES
 from ..isa.sm90 import HGMMA_F32, WGMMA_COMMIT
@@ -16,6 +16,9 @@ from .scratch import (
 )
 
 PROBE_SCHEDULES = ('immediate', 'deferred', 'interleaved')
+GPR_SHORTAGE = 'insufficient scratch GPRs across interval'
+PREDICATE_SHORTAGE = 'insufficient scratch predicates across interval'
+PENDING_WAIT = 'automatic pairing would move a store past a pending scoreboard wait'
 
 
 @dataclass
@@ -86,9 +89,34 @@ class Writeback:
     pc: int  # Original instruction boundary at which both stores are inserted.
 
 
+@dataclass(frozen=True)
+class ProbeSchedule:
+    records: list[RecordProbe]
+    pairs: list[Writeback]
+    fallback: dict[int, str]
+    growth: int = 0  # Beyond the cap already used for immediate placement.
+
+
+def sample_registers(
+    bank: str, busy_a: set[str], cap_a: int, busy_b: set[str], cap_b: int,
+) -> tuple[int, int] | None:
+    """Keep the original allocation if possible. B may reuse a value that dies before B."""
+    shared = [index for index in range(cap_a) if f'{bank}{index}' not in busy_a]
+    if len(shared) >= 2:
+        return shared[0], shared[1]
+    if not shared:
+        return None
+    first = shared[0]
+    for second in range(cap_b):
+        if second != first and f'{bank}{second}' not in busy_b:
+            return first, second
+    return None
+
+
 def schedule_writebacks(
-    records: Sequence[RecordProbe], scratch: Scratch, *, arch: int, extra_registers: int,
+    records: Sequence[RecordProbe], scratch: Scratch, *, arch: int, growth: int,
     elide_zero_payload: bool, barrier_origins: Mapping[int, list[int]], text_size: int,
+    previous: ProbeSchedule | None, guard_waits: bool,
 ) -> tuple[list[Writeback], dict[int, str]]:
     """Choose store boundaries and resources without moving clocks or renumbering events."""
     by_pc = scratch.by_pc
@@ -97,8 +125,8 @@ def schedule_writebacks(
     arithmetic = ARITHMETIC | {'MUFU', 'F2FP'}
 
     def pair_resources(start: int, sample: int, end: int) -> tuple[ProbeResources, ProbeResources] | str:
-        if arch != 90 or extra_registers:
-            return 'requires SM90 with no extra registers'
+        if arch != 90:
+            return 'requires SM90'
         if not elide_zero_payload:
             return 'requires stop mode without SYNC or stored payloads'
         if start == sample:
@@ -118,8 +146,11 @@ def schedule_writebacks(
             if family in OBSERVATION_CUT_FAMILIES:
                 break
             cursor += 16
-        busy, _ = scratch.unavailable_at(end)
-        cap = usable_gpr_cap(scratch.caps[end])
+        # The first clock spans [start, end), the second only [sample, end).
+        # Both remain live at the store boundary, even when sample == end.
+        busy_b, _ = scratch.unavailable_at(end)
+        busy_a: set[str] = set()
+        cap_a = cap_b = usable_gpr_cap(scratch.caps[end])
         for pc in range(start, end, 16):
             row = by_pc[pc]
             if row.flow != 'fallthrough' or scratch.successors[pc] != {pc + 16} or pc + 16 in scratch.branch_targets:
@@ -135,12 +166,20 @@ def schedule_writebacks(
             if row.predicate is not None or not allowed:
                 return 'outside unpredicated register arithmetic or SS HGMMA'
             unavailable, _ = scratch.unavailable_at(pc)
-            busy.update(unavailable, row.reads, row.writes)
-            cap = min(cap, usable_gpr_cap(scratch.caps[pc]))
-        gprs = [r for r in range(cap) if f'R{r}' not in busy]
-        preds = [p for p in range(7) if f'P{p}' not in busy]
-        if len(gprs) < 2 or len(preds) < 2:
-            return 'insufficient scratch across interval'
+            if pc < sample:
+                busy_a.update(unavailable, row.reads, row.writes)
+                cap_a = min(cap_a, usable_gpr_cap(scratch.caps[pc]))
+            else:
+                busy_b.update(unavailable, row.reads, row.writes)
+                cap_b = min(cap_b, usable_gpr_cap(scratch.caps[pc]))
+        busy_a.update(busy_b)
+        cap_a = min(cap_a, cap_b)
+        # Reserve common-lifetime pairs before considering overlapping alternatives.
+        if previous is None:
+            busy_b, cap_b = busy_a, cap_a
+        preds = sample_registers('P', busy_a, 7, busy_b, 7)
+        if preds is None:
+            return PREDICATE_SHORTAGE
         # Both stores use the slot at the actual writeback PC. Their source
         # reads retire serially before the cursor can be advanced.
         occupied = scratch.occupied_slots(end)
@@ -150,10 +189,21 @@ def schedule_writebacks(
         slot, reclaim = pick_free_scoreboard(occupied)
         if reclaim:
             return 'no free store barrier at writeback'
+        if growth and any(pc in barrier_origins for pc in (start, sample, end)):
+            return 'automatic growth at a pending CTA barrier'
+        # Only a static cap can grow, uniformly across the span.
+        gprs = sample_registers('R', busy_a, cap_a + growth, busy_b, cap_b + growth)
+        if gprs is None:
+            return GPR_SHORTAGE
+        # Even at +0 a new pair can lose overlap between A's store and a wait.
+        if guard_waits and any(scratch.occupied_slots(pc).intersection(by_pc[pc].control.wait_slots)
+                               for pc in range(start, end, 16)):
+            return PENDING_WAIT
         return ProbeResources(gprs[0], preds[0], slot), ProbeResources(gprs[1], preds[1], slot)
 
     # Stable order matters for adjacent ranges that share a PC. Only the last
     # record at A and the first at B can straddle application instructions.
+    fixed = {p.first.site_id: p for p in previous.pairs} if previous else {}
     pending = deque(sorted(records, key=lambda record: record.pc))
     while pending:
         first = pending.popleft()
@@ -161,6 +211,18 @@ def schedule_writebacks(
             fallback[first.site_id] = 'no following site'
             break
         second = pending[0]
+        if first.site_id in fixed:
+            pair = fixed[first.site_id]
+            first.resources, second.resources = pair.first.resources, pair.second.resources
+            pending.popleft()
+            pairs.append(Writeback(first, second, pair.pc))
+            continue
+        if previous is not None:
+            reason = previous.fallback[first.site_id]
+            retry = reason == GPR_SHORTAGE or (not growth and reason == PREDICATE_SHORTAGE)
+            if not retry or second.site_id in fixed:
+                fallback[first.site_id] = reason
+                continue
         begin, sample = first.pc, second.pc
         # Two pre-MMA clocks can both survive the last instruction. If a
         # post-MMA site exists, leave it to pair with the last pre-MMA clock.
@@ -192,6 +254,35 @@ def schedule_writebacks(
         first.resources, second.resources = resources
         pairs.append(Writeback(first, second, writeback))
     return pairs, fallback
+
+
+def writeback_candidates(
+    records: list[RecordProbe], scratch: Scratch, *, arch: int, max_growth: int,
+    elide_zero_payload: bool, barrier_origins: Mapping[int, list[int]], text_size: int,
+    automatic: bool,
+) -> list[ProbeSchedule]:
+    """Try distinct improvements in order of pair coverage, with the original plan last."""
+    choices: dict[int, ProbeSchedule] = {}
+    previous = None
+    # Preserve existing pairs, then try separate lifetimes at +0 before
+    # spending any extra registers. Only distinct schedules need encoding.
+    for growth in (0, *range(max_growth + 1)):
+        if previous is not None:
+            reasons = previous.fallback.values()
+            if GPR_SHORTAGE not in reasons and (growth or PREDICATE_SHORTAGE not in reasons):
+                break
+        trial = [replace(record) for record in records] if growth else records
+        pairs, fallback = schedule_writebacks(
+            trial, scratch, arch=arch, growth=growth, elide_zero_payload=elide_zero_payload,
+            barrier_origins=barrier_origins, text_size=text_size, previous=previous,
+            guard_waits=automatic and previous is not None,
+        )
+        if growth and previous is not None and len(pairs) == len(previous.pairs):
+            previous.fallback.update(fallback)
+            continue
+        previous = ProbeSchedule(trial, pairs, fallback, growth)
+        choices[growth] = previous
+    return list(reversed(choices.values()))
 
 
 def encode_records(

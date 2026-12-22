@@ -142,18 +142,28 @@ stores until after the original blocking `NOP`. This requires a
 straight-line continuation with unchanged scratch registers, predicates
 and store slot. See the [controlled H100 measurements](docs/LOW_PERTURBATION_PLAN.md#deferred-cta-barriers).
 
-The splicer pairs adjacent sites in original PC order when it can reuse
-two free registers and two predicates across the interval. Besides
+The splicer pairs adjacent sites in original PC order. Each clock and its
+guard need a free GPR and predicate from that sample through writeback.
+The second clock can reuse a register released after the first sample.
+Both values must coexist at writeback. Besides
 straight-line register arithmetic, SM90 can carry a timestamp from a dense
 BF16 HGMMA with both operands in shared memory (SS) through the final
 commit of a straight-line sequence. If the second clock is just before
 the last HGMMA and the next boundary is unmarked, both writes can go
 there without adding a clock. A commit alone does not release the
 accumulator registers. The splicer preserves all requested observations.
-Pairs cannot cross branches, side entries, waits, fences or ordinary
-memory operations. A payload register, SYNC, ring recording, a register
-increase or SM120 keeps the entire capture on immediate stores. The source
+Pairs cannot cross branches, side entries, explicit wait instructions,
+fences or ordinary memory operations. A stored payload, SYNC, ring
+recording or SM120 keeps the entire capture on immediate stores. The source
 backend does not accept these experimental schedules.
+
+The default is still `+0` GPR. A numeric `--extra-registers N` applies to
+the entire static kernel and can be combined with either schedule. Check
+occupancy separately for this manual override. For ordinary direct launches,
+the [experimental Python API](docs/PROBE_REGISTER_PLAN.md#direct-launch-api)
+can select an increase only after checking the loaded kernel's CTA capacity.
+It also avoids adding a pair that moves a store past a potentially pending
+scoreboard wait. The CLI accepts integers only.
 
 For consecutive HGMMA instructions, first compare clocks before the first
 and after the last instruction. This choice of sites is explicit. Keep

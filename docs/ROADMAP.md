@@ -9,6 +9,10 @@ navigation, instruction and dependency inspection, and evaluation.
 The [low-perturbation instrumentation plan](LOW_PERTURBATION_PLAN.md)
 describes the experimental SM90 writeback schedules and how to test
 whether local execution and optimization decisions remain stable.
+The [probe register experiments](PROBE_REGISTER_PLAN.md#h100-results)
+compare separate scratch lifetimes with small register increases at equal
+CTA capacity. Automatic growth is experimental and limited to direct
+launches with an occupancy query. Immediate +0 remains the default.
 
 The [WGMMA execution plan](WGMMA_EXECUTION_PLAN.md) describes how to test
 Tensor Core timing estimates against hardware activity and show execution

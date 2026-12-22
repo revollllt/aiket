@@ -9,6 +9,10 @@ that led an engineer to choose an optimization.
 For SM90 Tensor Core work, see the [HGMMA results](HGMMA_PROBE_PLAN.md#5-h100-results).
 The same scheduler now supports dense BF16 SS HGMMA. Compare write
 placement at fixed sites and the effect of removing interior clocks separately.
+The [register budget experiment](PROBE_REGISTER_PLAN.md#h100-results)
+recovered 82 of 168 scratch-limited pairs at +0. Moving a store across
+a pending scoreboard wait could increase the enclosing interval even when
+the loaded kernels had equal CTA capacity.
 
 **First test case.** In an archived H100 FA3 capture, a straight-line
 225-instruction arithmetic region has no interior entry or observation cut.
@@ -33,7 +37,7 @@ Interleaved  sample A             [ application ]   sample B   encode A   store 
 
 The last row illustrates one opportunity for instruction-level parallelism
 (ILP). The actual order must respect the following dependencies in
-[`build_record_words`](../aiket/standalone.py).
+[`build_record_words`](../aiket/instrumentation/probes.py).
 
 - **Sample.** Keep `ELECT` and `CS2R` at each resolved site. Preserve each
   clock value until encoding, then its tag and elected predicate through
@@ -68,15 +72,15 @@ to make a measurement look shorter.
 Resolve the immediate probes first, including any existing legal window
 shift. Hold their observation boundaries fixed for the experiment. Scan in
 original PC order. Try the next two sites together and consume both on
-success. Otherwise emit the first immediately and advance one site. Carry
-at most one timestamp across application instructions. Use two distinct
-scratch GPRs and two free predicates.
+success. Preserve existing pairs before retrying scratch shortages with
+separate lifetimes. Both timestamps can span the final HGMMA or a blocking
+NOP. Use distinct scratch GPRs and predicates until the stores consume them.
 
 | Existing code | Check for a deferred pair |
 | --- | --- |
 | [Instruction effects](../aiket/operands.py), [control flow and liveness](../aiket/flow.py) | Require a unique fallthrough path from A through the boundary before B. No side entry into the interior or B. Check all original reads, writes and guards across the extended lifetime, including tuple operands. Use the splicer's payload-aware liveness. The report's register links alone cannot prove safety. |
 | [Instruction families](../aiket/isa/opcodes.py) and [placement](../aiket/standalone.py) | Reuse the observation cuts and branch targets. Initially cross only qualified straight-line arithmetic without predication, control transfers, memory operations, synchronization, register allocation changes or intervening sites. A window that permits moving a site does not by itself permit carrying a timestamp. |
-| [Register budgets](../aiket/roles.py) and [hazards](../aiket/hazards.py) | Intersect available registers across the entire interval using the guaranteed cap, ordinary scoreboard holds, pending tensor operands, future fence uses and existing slotless read/write holds. Check the saved timestamp and predicate against B's sample and both tails. Keep +0 GPR and avoid predicate spills. |
+| [Register budgets](../aiket/roles.py) and [hazards](../aiket/hazards.py) | Intersect available registers separately from A and B through writeback using the guaranteed cap, ordinary scoreboard holds, pending tensor operands, future fence uses and existing slotless read/write holds. Preserve both clocks and predicates through the stores. Try +0 first and avoid predicate spills. |
 | [Scoreboards](../aiket/flow.py) and [control fields](../aiket/isa/common.py) | Allocate the store barrier where the store actually issues. Check read/write slots and wait masks there. Retire A's source reads before reuse. Exclude slot reclamation in the pilot. Preserve fixed-latency spacing, predicate readiness and the original instruction after the pair. |
 
 **First implementation.** Restrict the experiment to ordinary records for

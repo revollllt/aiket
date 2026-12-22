@@ -23,14 +23,17 @@ import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
-from .elf import Cubin, decode_attributes
+from .elf import Cubin
 from .flow import ScoreboardHolds, control_flow, issue_constraints, register_definitions, scoreboard_holds
+from .instrumentation.occupancy import OccupancyQuery, check_residency, register_headroom
 from .instrumentation.probes import build_init_words
 from .instrumentation.probes import init_slab_bytes as init_slab_bytes
 from .instrumentation.relocation import place_exits, plan_brx_jump_tables, plan_call_rel_returns, relocate
-from .instrumentation.schedule import PROBE_SCHEDULES, Writeback, encode_records, place_records, schedule_writebacks
+from .instrumentation.schedule import (
+    PENDING_WAIT, PROBE_SCHEDULES, ProbeSchedule, encode_records, place_records, writeback_candidates,
+)
 from .instrumentation.scratch import Scratch, allocate_warp_slab, pick_free_gprs, usable_gpr_cap
 from .isa import Instruction, UnsupportedStaticDecodeError, arch_spec
 from .isa.common import DISABLED_GUARDS
@@ -129,14 +132,19 @@ def splice_standalone_sm_clock(
     *,
     site_plan: Mapping[str, object] | None = None,
     capacity: int = 64,
-    extra_registers: int = 0,
+    extra_registers: int | Literal['auto'] = 0,
+    occupancy: OccupancyQuery | None = None,
     native_effects: bool = False,
     window_shift: int = DEFAULT_WINDOW_SHIFT,
     overflow_mode: str = 'stop',
     pack_entry_warpid: bool = False,
     probe_schedule: str = 'immediate',
 ) -> tuple[bytes, dict[str, object]]:
-    """Splice standalone SM-clock + guarded globaltimer-anchor tracer into unmarked U."""
+    """Splice the SM-clock recorder. Automatic growth requires an ordinary launch preflight.
+
+    The occupancy query must describe this exact launch in its owning CUDA context.
+    Without that evidence the automatic path retains the original register count.
+    """
     spec = arch_spec(original.arch)
     arch = spec.arch
     if pack_entry_warpid and arch != 90:
@@ -145,8 +153,8 @@ def splice_standalone_sm_clock(
         raise ValueError(f'Expected 0..{MAX_STANDALONE_SITES} standalone sites; got {len(sites)}')
     if type(capacity) is not int or capacity < 1:
         raise ValueError('capacity must be a positive integer')
-    if type(extra_registers) is not int or extra_registers < 0:
-        raise ValueError('extra_registers must be a nonnegative integer')
+    if extra_registers != 'auto' and (type(extra_registers) is not int or extra_registers < 0):
+        raise ValueError('extra_registers must be a nonnegative integer or auto')
     if overflow_mode not in {'stop', 'ring'}:
         raise ValueError(f'overflow_mode must be "stop" or "ring"; got {overflow_mode!r}')
     if probe_schedule not in PROBE_SCHEDULES:
@@ -154,15 +162,26 @@ def splice_standalone_sm_clock(
     reader = parse_life_listing if native_effects else parse_listing
     rows = reader(original, original_listing)
 
-    target_register_count = original.register_count + extra_registers
+    # Explicit increases apply to the full splice. Auto first places every
+    # probe at +0 and only borrows additional GPRs for a new deferred pair.
+    initial_growth = 0 if extra_registers == 'auto' else extra_registers
+    target_register_count = original.register_count + initial_growth
+    max_growth = 0
+    selection: dict[str, object] = {}
     if extra_registers:
-        if any(row.family == 'USETMAXREG' for row in rows):
-            raise ValueError('extra_registers requires static allocation; U contains USETMAXREG')
-        else:
-            limit = next((attr.value for attr in decode_attributes(original.sections[original.info_index].data)
-                          if attr.kind == 0x1B), None)
-        if not isinstance(limit, int) or target_register_count > min(limit, 255):
-            raise ValueError(f'Requested register count {target_register_count} exceeds static MAXREG_COUNT/{limit!r}')
+        headroom, reason = register_headroom(original, any(row.family == 'USETMAXREG' for row in rows))
+        if extra_registers == 'auto':
+            if arch != 90 or probe_schedule == 'immediate':
+                reason = 'requires SM90 paired writeback'
+            elif original.required_cluster_dims() or original.has_explicit_cluster():
+                reason = 'cluster launch'
+            elif headroom and occupancy is None:
+                reason = 'launch occupancy unknown'
+            else:
+                max_growth = min(headroom, 4)
+            selection = dict(version=1, reason=reason or 'no additional eligible pairs')
+        elif extra_registers > headroom:
+            raise ValueError(reason or f'Requested register count {target_register_count} exceeds static MAXREG_COUNT')
 
     site_pcs = {site.original_pc for site in sites}
     missing = sorted(site_pcs.difference(row.pc for row in rows))
@@ -200,9 +219,7 @@ def splice_standalone_sm_clock(
     entry_live = frozenset() if entry_is_branch_target else scratch.live[entry_pc]
     slab = allocate_warp_slab(rows, sites, entry_live, capacity=capacity, overflow_mode=overflow_mode,
                               max_scratch_ur=spec.max_scratch_ur)
-    container = Cubin.parse(original.original, original.kernel)
-    brx_plans = plan_brx_jump_tables(container, rows, successors)
-    param_ordinal, c0_param_offset = container.append_u64_parameter()
+    brx_plans = plan_brx_jump_tables(original, rows, successors)
 
     # INIT runs once at kernel entry, before any backedge targeting PC 0.
     entry_cap = usable_gpr_cap(scratch.caps[entry_pc])
@@ -217,36 +234,54 @@ def splice_standalone_sm_clock(
         raise ValueError('No free predicate at kernel entry PC 0x0 for INIT probe')
     required_dims = original.required_cta_dims()
     init_1d_cta = required_dims is not None and required_dims[0] > 0 and required_dims[1:] == (1, 1)
-    init_words = build_init_words(
-        c0_param_offset, slab.size_bytes, slab.base_pair, slab.cursor_pair, slab.init_ur,
-        entry_gprs[0], entry_gprs[2], entry_gprs[3], entry_preds[0],
-        init_1d_cta=init_1d_cta, arch=arch, pack_entry_warpid=pack_entry_warpid,
-    )
-
-    records = place_records(sites, scratch, window_shift)
-    constraints = issue_constraints(rows, successors, arch) if records else None
+    placed = place_records(sites, scratch, window_shift)
+    constraints = issue_constraints(rows, successors, arch) if placed else None
     barrier_origins = constraints[0] if constraints else {}
     if probe_schedule == 'immediate':
-        pairs: list[Writeback] = []
-        fallback: dict[int, str] = {}
+        plans = [ProbeSchedule(placed, [], {})]
     else:
-        pairs, fallback = schedule_writebacks(
-            records, scratch, arch=arch, extra_registers=extra_registers, elide_zero_payload=slab.elide_zero_payload,
-            barrier_origins=barrier_origins, text_size=len(original.text),
+        plans = writeback_candidates(
+            placed, scratch, arch=arch, max_growth=max_growth, elide_zero_payload=slab.elide_zero_payload,
+            barrier_origins=barrier_origins, text_size=len(original.text), automatic=extra_registers == 'auto',
+        )
+        if max_growth and len(plans) == 1 and PENDING_WAIT in plans[0].fallback.values():
+            selection['reason'] = PENDING_WAIT
+
+    # Each trial owns its cubin, probe offsets and relocation maps. The
+    # original +0 plan is always the final fallback during automatic selection.
+    for plan in plans:
+        records, pairs, fallback = plan.records, plan.pairs, plan.fallback
+        container = Cubin.parse(original.original, original.kernel)
+        param_ordinal, c0_param_offset = container.append_u64_parameter()
+        init_words = build_init_words(
+            c0_param_offset, slab.size_bytes, slab.base_pair, slab.cursor_pair, slab.init_ur,
+            entry_gprs[0], entry_gprs[2], entry_gprs[3], entry_preds[0],
+            init_1d_cta=init_1d_cta, arch=arch, pack_entry_warpid=pack_entry_warpid,
         )
 
-    insertion = {entry_pc: init_words.copy()}
-    encode_records(records, pairs, insertion, arch=arch, slab=slab, interleaved=probe_schedule == 'interleaved')
-    ring_head = (slab.cursor_pair, slab.ring_wrap.offset_ur) if slab.ring_wrap else None
-    exits = place_exits(scratch, insertion, arch=arch, ur_base_pair=slab.base_pair, ring_head=ring_head)
-    entry_map, relocated_branches, relocated_calls = relocate(
-        container, rows, insertion, exits, init_bytes=16 * len(init_words), target_register_count=target_register_count,
-        brx_plans=brx_plans, call_return_movs=call_return_movs,
-    )
+        insertion = {entry_pc: init_words.copy()}
+        encode_records(records, pairs, insertion, arch=arch, slab=slab, interleaved=probe_schedule == 'interleaved')
+        ring_head = (slab.cursor_pair, slab.ring_wrap.offset_ur) if slab.ring_wrap else None
+        exits = place_exits(scratch, insertion, arch=arch, ur_base_pair=slab.base_pair, ring_head=ring_head)
+        entry_map, relocated_branches, relocated_calls = relocate(
+            container, rows, insertion, exits, init_bytes=16 * len(init_words),
+            target_register_count=target_register_count + plan.growth, brx_plans=brx_plans,
+            call_return_movs=call_return_movs,
+        )
+        output_bytes = container.to_bytes()
+        emitted_cubin = Cubin.parse(output_bytes, original.kernel)
+        if emitted_cubin.register_count != target_register_count + plan.growth:
+            raise ValueError('Emitted kernel has a different register count from the selected allocation')
+        if not plan.growth:
+            break
+        assert occupancy is not None
+        accepted, evidence = check_residency(original, emitted_cubin, occupancy)
+        selection = dict(version=1, **evidence)
+        if accepted:
+            break
+
     site_reports = [record.to_report() for record in records]
     window_shifted_sites = sum(record.pc != record.site.original_pc for record in records)
-    output_bytes = container.to_bytes()
-    emitted_cubin = Cubin.parse(output_bytes, original.kernel)
 
     # Only banks whose contents are in the canonical ELF stream can match across modules.
     bank_operand = re.compile(r'\bc(x?)\s*\[\s*([^\]]+?)\s*\]\s*\[', re.IGNORECASE)
@@ -284,7 +319,8 @@ def splice_standalone_sm_clock(
         'net_slot_growth': len(emitted_cubin.text) // 16 - len(rows),
         'original_register_count': original.register_count,
         'candidate_register_count': emitted_cubin.register_count,
-        'extra_registers': extra_registers,
+        'extra_registers': initial_growth + plan.growth,
+        **({'register_selection': selection} if selection else {}),
         'appended_param_ordinal': param_ordinal,
         'appended_param_offset': container.parameter_size - 8,
         'appended_param_c0_offset': c0_param_offset,
@@ -359,7 +395,8 @@ def optimize_standalone(
     output: Path,
     *,
     capacity: int = 64,
-    extra_registers: int = 0,
+    extra_registers: int | Literal['auto'] = 0,
+    occupancy: OccupancyQuery | None = None,
     native_effects: bool | None = None,
     overflow_mode: str = 'stop',
     pack_entry_warpid: bool = False,
@@ -371,11 +408,13 @@ def optimize_standalone(
                                 native_effects=native_effects,
                                 overflow_mode=overflow_mode, pack_entry_warpid=pack_entry_warpid,
                                 probe_schedule=probe_schedule)
-    return splice_plan(KernelImage(original, plan['kernel']), plan, config, output, output.with_suffix('.json'))
+    return splice_plan(KernelImage(original, plan['kernel']), plan, config, output, output.with_suffix('.json'),
+                       occupancy=occupancy)
 
 
 def splice_plan(
     image: KernelImage, plan: dict[str, object], config: SpliceConfig, output: Path, metadata: Path,
+    *, occupancy: OccupancyQuery | None = None,
 ) -> dict[str, object]:
     """Validate the candidate before writing the cubin and its one caller-selected report."""
     check_plan_output(config.get('sites'), output, metadata)
@@ -412,7 +451,7 @@ def splice_plan(
             image.cubin, listing, standalone_sites,
             site_plan=plan,
             capacity=config.get('capacity', default_trace_capacity(config.get('auto_mode'))),
-            extra_registers=config.get('extra_registers', 0),
+            extra_registers=config.get('extra_registers', 0), occupancy=occupancy,
             native_effects=native_mode,
             # The CFG proof applies to the selected endpoints only.
             window_shift=0 if plan.get('resolution_mode') in ('auto_skeleton', 'auto_async') else DEFAULT_WINDOW_SHIFT,

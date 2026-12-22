@@ -3,8 +3,10 @@ import hashlib
 import struct
 import unittest
 from dataclasses import replace
+from typing import Literal
 
 from aiket.elf import Cubin, NvAttribute, Section, encode_attributes
+from aiket.instrumentation.occupancy import OccupancyQuery
 from aiket.isa import Control, encode_nop
 from aiket.isa.emit import encode_exit
 from aiket.sites import StandaloneSite
@@ -93,7 +95,8 @@ class SpliceTestCase(unittest.TestCase):
         self, arch: int, body: list[tuple[str, int]], sites: list[StandaloneSite], *,
         attributes: tuple[NvAttribute, ...] = (), register_count: int = 10, overflow_mode: str = 'stop', window_shift: int = 0,
         native_listing: str | None = None, capacity: int = 64, site_plan: dict[str, object] | None = None,
-        probe_schedule: str = 'immediate',
+        probe_schedule: str = 'immediate', extra_registers: int | Literal['auto'] = 0,
+        occupancy: OccupancyQuery | None = None,
     ) -> tuple[list[int], dict[str, object]]:
         """Splice a small ELF with real parameter metadata and reparse its emitted text."""
         names = b'\0.strtab\0.symtab\0.text.k\0.nv.info.k\0.nv.constant0.k\0.nv.info\0k\0'
@@ -127,10 +130,14 @@ class SpliceTestCase(unittest.TestCase):
             original, listing if native_listing is None else native_listing, sites,
             window_shift=window_shift, overflow_mode=overflow_mode, native_effects=native_listing is not None,
             capacity=capacity, site_plan=site_plan, probe_schedule=probe_schedule,
+            extra_registers=extra_registers, occupancy=occupancy,
         )
         self.assertEqual(report['original_cubin_sha256'], hashlib.sha256(original.original).hexdigest())
         emitted = Cubin.parse(candidate, 'k')
-        self.assertEqual(emitted.register_count, register_count)
+        delta = report['extra_registers'] if extra_registers == 'auto' else extra_registers
+        assert isinstance(delta, int)
+        self.assertEqual(emitted.register_count, register_count + delta)
+        self.assertEqual(emitted.register_count, report['candidate_register_count'])
         if window_shift == 0:
             self.assertEqual(report['window_shifted_sites'], 0)
         return [int.from_bytes(emitted.text[i:i + 16], 'little') for i in range(0, len(emitted.text), 16)], report

@@ -1,7 +1,7 @@
 """Standalone splice requests and public site format exports."""
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 from .site_format import (
     MAX_STANDALONE_SITES, SITE_ID_BITS, SITE_ID_MASK, WARP_HEADER_BYTES, WARP_RECORD_BYTES,
@@ -49,7 +49,7 @@ class SpliceConfig(TypedDict, total=False):
     payloads: list[str]
     capacity: int
     overflow_mode: str
-    extra_registers: int
+    extra_registers: int | Literal['auto']
     native_effects: bool | None
     pack_entry_warpid: bool
     probe_schedule: str

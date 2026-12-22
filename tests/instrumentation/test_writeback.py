@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from aiket.elf import NvAttribute
 from aiket.isa import Control, encode_nop
 from aiket.isa.emit import encode_bra, encode_cs2r_clock32, encode_exit, encode_lea_imm, encode_stg_ur
 from aiket.site_format import SITE_ID_BITS
@@ -175,20 +176,62 @@ class WritebackTests(SpliceTestCase):
             self.assertEqual(meta['probe_schedule']['pairs'], [])
             self.assertTrue(meta['probe_schedule']['fallback'][1])
 
-    def test_pair_requires_resources_across_the_whole_span(self) -> None:
+    def test_second_clock_can_borrow_a_register_after_its_last_use(self) -> None:
         ctrl = Control(stall=1)
         end = ('EXIT', encode_exit(7, False, ctrl))
         sites = [StandaloneSite(0, 'first'), StandaloneSite(48, 'second')]
-        # Each endpoint has room, but the interval touches R0:R3.
+        # Only R4 survives the whole interval. R0 is dead by the second sample.
         body = [('FADD R0, R1, R1', ctrl.apply(0)), ('FADD R2, R0, R0', ctrl.apply(0)),
                 ('FADD R3, R2, R2', ctrl.apply(0)), end]
         _, meta = self.splice_kernel(90, body, sites, register_count=7, probe_schedule='interleaved')
-        self.assertIn('scratch', meta['probe_schedule']['fallback'][1])
+        self.assertEqual([s['scratch_gpr'] for s in meta['sites']], [4, 0])
+        self.assertEqual(meta['probe_schedule']['pairs'][0]['site_ids'], [1, 2])
+
+        # A pending hardware read of R0 still prevents borrowing that register.
+        body[1] = ('FADD R2, R0, R0', Control(read_barrier=2).apply(0))
+        _, held = self.splice_kernel(90, body, sites, register_count=7, probe_schedule='deferred')
+        self.assertEqual([s['scratch_gpr'] for s in held['sites']], [4, 1])
+        self.assertEqual(held['probe_schedule']['pairs'][0]['site_ids'], [1, 2])
+
+    def test_first_clock_still_needs_a_register_through_writeback(self) -> None:
+        ctrl = Control(stall=1)
+        body = [(f'FADD R{i}, RZ, RZ', ctrl.apply(i)) for i in range(5)]
+        body.append(('EXIT', encode_exit(7, False, ctrl)))
+        sites = [StandaloneSite(0, 'first'), StandaloneSite(80, 'second')]
+        _, report = self.splice_kernel(90, body, sites, register_count=7, probe_schedule='deferred')
+        self.assertIn('GPR', report['probe_schedule']['fallback'][1])
+        self.assertEqual(report['probe_schedule']['pairs'], [])
+
+    def test_second_predicate_can_die_between_samples(self) -> None:
+        ctrl = Control(stall=1)
+        body = [(f'IADD3 R0, P{i}, RZ, RZ, RZ', ctrl.apply(i)) for i in range(6)]
+        body.append(('EXIT', encode_exit(7, False, ctrl)))
+        sites = [StandaloneSite(0, 'first'), StandaloneSite(96, 'second')]
+        _, report = self.splice_kernel(90, body, sites, probe_schedule='deferred')
+        self.assertEqual(report['probe_schedule']['pairs'][0]['site_ids'], [1, 2])
+        self.assertEqual([s['guard_predicate'] for s in report['sites']], [6, 0])
+
+    def test_reusing_dead_registers_keeps_an_existing_pair(self) -> None:
+        ctrl = Control(stall=1)
+        body = [(f'FADD R{i}, RZ, RZ', ctrl.apply(i)) for i in range(5)]
+        body.append(('EXIT', encode_exit(7, False, ctrl)))
+        # Only R4 crosses the first interval. The last two clocks already pair using R0 and R1.
+        sites = [StandaloneSite(pc, 'mark') for pc in (0, 64, 80)]
+        _, report = self.splice_kernel(90, body, sites, register_count=7, probe_schedule='deferred')
+        self.assertEqual([p['site_ids'] for p in report['probe_schedule']['pairs']], [[2, 3]])
+        self.assertEqual([s['scratch_gpr'] for s in report['sites'][1:]], [0, 1])
+
+    def test_pair_needs_a_free_store_barrier(self) -> None:
+        end = ('EXIT', encode_exit(7, False, Control(stall=1)))
+        sites = [StandaloneSite(0, 'first'), StandaloneSite(96, 'last')]
         producers = [(f'MUFU.EX2 R{i}, R6', Control(write_barrier=i).apply(0)) for i in range(6)]
-        _, meta = self.splice_kernel(90, [*producers, end], [sites[0], StandaloneSite(96, 'last')],
-                                     register_count=14, probe_schedule='deferred')
-        self.assertIn('barrier', meta['probe_schedule']['fallback'][1])
-        self.assertTrue(meta['sites'][1]['reclaimed_scoreboard'])
+        for growth in (0, 4):
+            with self.subTest(extra_registers=growth):
+                _, meta = self.splice_kernel(90, [*producers, end], sites, register_count=14,
+                                             attributes=(NvAttribute(3, 0x1B, 18),),
+                                             extra_registers=growth, probe_schedule='deferred')
+                self.assertIn('barrier', meta['probe_schedule']['fallback'][1])
+                self.assertTrue(meta['sites'][1]['reclaimed_scoreboard'])
 
     def test_schedule_skips_ineligible_sites_and_whole_plan_payload(self) -> None:
         ctrl = Control(stall=1)
