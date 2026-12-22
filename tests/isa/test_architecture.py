@@ -127,6 +127,17 @@ class ArchitectureTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'out of range'):
                     parse_payload_override(f'x={register}', arch=arch)
 
+    def test_truncated_life_table_cannot_prove_a_register_is_free(self) -> None:
+        image = Mock(spec=Cubin, arch=90, text=bytes(16), kernel='kernel')
+        image.indirect_targets.return_value = {}
+        banks = '\n.section .text.kernel,\n// | GPR | PRED |\n'
+        header = '// | # 0 1| # 0|\n'
+        row = '/*0000*/ MOV R0, R1; // |   ^|    |\n'
+        with self.assertRaisesRegex(ValueError, 'missing bank columns'):
+            parse_life_listing(image, banks + row)
+        with self.assertRaisesRegex(ValueError, 'Truncated native life table bank at 0x0'):
+            parse_life_listing(image, banks + header + row)
+
     def test_sm120_high_ur_effects_follow_the_visible_life_columns(self) -> None:
         ugpr_header = ' # ' + ' '.join(str(index) for index in range(63))
         listing = ('\n.section .text.kernel,\n// | GPR | UGPR |\n'
@@ -186,10 +197,10 @@ class ArchitectureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '4-byte aligned'):
             branch_target((1 << 32) | 0x7945, 0x100)
         # Qualified 13-bit direct branches (BRA.U 0x1947, BRA.U UPq 0x1547, WARPSYNC.COLLECTIVE imm 0x948) round-trip.
-        for opcode13, asm in (
-            (0x1947, 'BRA.U `(.L_0)'),
-            (0x1547, 'BRA.U !UP0, `(.L_0)'),
-            (0x948, 'WARPSYNC.COLLECTIVE 0x180'),
+        for opcode13, asm, flow, predicate in (
+            (0x1947, 'BRA.U `(.L_0)', 'branch', None),
+            (0x1547, 'BRA.U !UP0, `(.L_0)', 'branch', '!UP0'),
+            (0x948, 'WARPSYNC.COLLECTIVE 0x180', 'warpsync', None),
         ):
             base = (((opcode13 >> 12) & 1) << 91) | (7 << 12) | (opcode13 & 0xFFF)
             word = relocate_branch(base, 0x100, 0x100, 0x180)
@@ -197,7 +208,7 @@ class ArchitectureTests(unittest.TestCase):
             moved = relocate_branch(word, 0x100, 0x140, 0x200)
             self.assertEqual(branch_target(moved, 0x140), 0x200)
             proj = decode_predicate_instruction(0x140, moved, asm)
-            self.assertEqual(proj.target, 0x200)
+            self.assertEqual((proj.target, proj.flow, proj.predicate), (0x200, flow, predicate))
 
     def test_sm120_compute_and_tensor_families_in_native_life_and_hazards(self) -> None:
         header = '\n.section .text.kernel,\n// | GPR | UGPR |\n// | # 0 1 2 3| # 0 1|\n'

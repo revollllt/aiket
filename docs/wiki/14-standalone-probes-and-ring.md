@@ -59,7 +59,7 @@ How does the first 32-bit word `tag` of each event slot carry both a timestamp a
 
 - **`site_id == 0` Is Reserved as the Empty-Slot Sentinel**: The host zero-fills `trace_buf` before launch, so whenever the decoder encounters `tag == 0` it knows the slot was never written. Consequently, a single kernel supports up to `MAX_STANDALONE_SITES = 63` distinct sites (1-based `1..63`);
 - **26-Bit Timestamp Wrap and Unwrapping Boundary**: `sm_clock32 << 6` retains the low **26 bits** of `SR_CLOCKLO` (`2^26 = 67,108,864` cycles, roughly **44.7 ms** per wrap at 1.5 GHz). The decoder anchors on the 32-bit `entry_sm_clock` in the header and advances monotonically using 26-bit unsigned modular differences—as long as the gap between consecutive records or anchors is strictly less than one full wrap (`< 2^26` cycles), the timeline is uniquely recoverable (if two adjacent records span a full wrap or more, the wrap count itself becomes ambiguous, in which case inline `SYNC` anchors should be inserted to re-lock the 32-bit phase; see [Chapter 19](19-sm-clock-calibration-and-wrap.md));
-- **Inline `SYNC` anchor**. An anchor refreshes the `(globaltimer64, sm_clock32)` calibration and occupies 16 contiguous bytes. [Sync probe builder](../../aiket/instrumentation/probes.py#L250)
+- **Inline `SYNC` anchor**. An anchor refreshes the `(globaltimer64, sm_clock32)` calibration and occupies 16 contiguous bytes. [Sync probe builder](../../aiket/instrumentation/probes.py#L270)
   - `+0x00`: `(sm_clock32 << 6) | site_id` (non-zero tag identifying this as a sync site)
   - `+0x04`: `globaltimer_lo` (low 32 bits)
   - `+0x08`: `sm_clock32` (full 32-bit SM cycle counter)
@@ -69,17 +69,17 @@ How does the first 32-bit word `tag` of each event slot carry both a timestamp a
 
 ## 14.3 Global Uniform Register Selection
 
-Because `ur_base_pair` and `ur_cursor_pair` must survive the entire kernel without being clobbered by workload instructions, [aiket/instrumentation/scratch.py](../../aiket/instrumentation/scratch.py#L19) enforces a strict UR selection hierarchy:
+Because `ur_base_pair` and `ur_cursor_pair` must survive the entire kernel without being clobbered by workload instructions, [aiket/instrumentation/scratch.py](../../aiket/instrumentation/scratch.py#L21) enforces a strict UR selection hierarchy:
 
 1. **Two Persistent Even Pairs**: Scans `0, 2, 4, ..., max_scratch_ur - 2` (capped at `62`) for two even pairs that **never appear anywhere** in the original kernel (`not in used_registers`)—assigning the lower pair to `ur_cursor_pair` and the next-lower pair to `ur_base_pair` (failing closed if fewer than 2 pairs exist);
 2. **One-Shot `INIT` Scratch `ur_init_tmp`**: Needed only during `INIT` and discarded afterward, so it searches downward from the top: first preferring a globally unused UR, and falling back to any UR that is **not live at kernel entry `PC 0x0`**;
-3. **Bounds-check temporaries**. `select_bounds_temps()` requires one globally untouched UR and one globally untouched predicate from `UP0..UP6` in both modes. The scratch UR must be outside the base and cursor pairs and cannot be a declared payload UR.
+3. **Bounds checks**. For plans with record sites, [`allocate_warp_slab()`](../../aiket/instrumentation/scratch.py#L63) reserves an unused UR and one of `UP0..UP6` in both `stop` and `ring` modes. The offset can reuse the `INIT` temporary only when neither the kernel nor a payload uses it.
 
 ---
 
 ## 14.4 Instruction-by-Instruction Dissection of the Four Probes
 
-### 1. `INIT` Entry Probe ([`build_init_words`](../../aiket/instrumentation/probes.py#L45))
+### 1. `INIT` Entry Probe ([`build_init_words`](../../aiket/instrumentation/probes.py#L82))
 
 `INIT` is prepended before original `PC 0x0` and executes once when each warp enters the kernel (loop back-edges skip `INIT` via `branch_entry_map[0]`). It performs three jobs:
 1. **Compute 3D `global_tid` via Horner's Scheme** (`((((ctaid.z * gridDim.y + ctaid.y) * gridDim.x + ctaid.x) * blockDim.z + tid.z) * blockDim.y + tid.y) * blockDim.x + tid.x`), then `SHF.R.U32.HI >> 5` to obtain `global_warp_id`;
@@ -89,7 +89,7 @@ Because `ur_base_pair` and `ur_cursor_pair` must survive the entire kernel witho
 
 ### 2. `RECORD` Hot-Path Event Probe
 
-The minimal Variant A schedule applies to a `stop` plan with all-zero payloads and no `SYNC` sites. [Record probe builder](../../aiket/instrumentation/probes.py#L177)
+The minimal Variant A schedule applies to a `stop` plan with all-zero payloads and no `SYNC` sites. [Record probe builder](../../aiket/instrumentation/probes.py#L214)
 
 ```text
   ELECT p_guard                                          2N
@@ -113,7 +113,7 @@ Other record paths handle payloads and predicate preservation.
 
 ### 3. `SYNC` Cycle Calibration Anchor Probe
 
-An inline `phase='sync'` probe reads `globaltimer64` and `sm_clock32`, packs the tag, and issues four `STG.E.32` stores across 16 bytes. In `stop` mode it uses the same bounds check and advances by 16 bytes when the starting cursor is below `L`. The probe uses 11 instructions, or 13 when it saves and restores a predicate. [Sync probe builder](../../aiket/instrumentation/probes.py#L250)
+An inline `phase='sync'` probe reads `globaltimer64` and `sm_clock32`, packs the tag, and issues four `STG.E.32` stores across 16 bytes. In `stop` mode it uses the same bounds check and advances by 16 bytes when the starting cursor is below `L`. The probe uses 11 instructions, or 13 when it saves and restores a predicate. [Sync probe builder](../../aiket/instrumentation/probes.py#L270)
 
 ### 4. `EXIT` Anchor and Cold-Stub Deduplication ([Exit handling](../../aiket/instrumentation/relocation.py#L175))
 
@@ -134,7 +134,7 @@ The decoder scans event starts within the logical capacity and reads the continu
 
 For very long or unbounded loops, enabling **`--overflow-mode ring`** turns each warp's record region into a **branchless device-side ring buffer** (guaranteed never to overrun into an adjacent warp's slab):
 
-1. **Three branchless wrap instructions** follow the stores and increment. [Ring wrap builder](../../aiket/instrumentation/probes.py#L21)
+1. **Three branchless wrap instructions** follow the stores and increment. [Ring wrap builder](../../aiket/instrumentation/probes.py#L22)
    ```text
    1. UIADD3            ur_ring_tmp, ur_cursor_lo, -ur_base_lo, URZ   # offset = cursor - base
    2. UISETP.GE.U32.AND up_ring_tmp, UPT, ur_ring_tmp, ring_limit, UPT # offset >= 32 + 8*C ?

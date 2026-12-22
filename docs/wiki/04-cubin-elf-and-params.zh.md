@@ -190,7 +190,7 @@ Standalone 后端需要在内核运行时把事件写进设备显存 `trace_buf`
 // arg 0 (0x00..0x0F, 16 B) + arg 1 (0x10..0x13, 4 B)
 ```
 
-[aiket/elf.py](../../aiket/elf.py#L349) 的 `append_u64_parameter()` 直接改写 `.cubin` 的参数元数据与常量 bank 0，把内核变成原生多出 1 个 8 字节对齐 `uint64_t` 参数的函数：
+[aiket/elf.py](../../aiket/elf.py#L347) 的 `append_u64_parameter()` 直接改写 `.cubin` 的参数元数据与常量 bank 0，把内核变成原生多出 1 个 8 字节对齐 `uint64_t` 参数的函数：
 
 ```text
 追加前（c[0x0] 参数区，parameter_base = 0x160，old_size = 20 = 0x14）：
@@ -202,7 +202,7 @@ Standalone 后端需要在内核运行时把事件写进设备显存 `trace_buf`
   0x178..0x17F  arg 2 (trace_buf, 8 B)  ◄── c0_offset = 0x160 + 0x18 = 0x178
 ```
 
-精读 [aiket/elf.py](../../aiket/elf.py#L349) 的核心逻辑：
+精读 [aiket/elf.py](../../aiket/elf.py#L347) 的核心逻辑：
 
 ```python
 constant_symbol, parameter_base, old_size = struct.unpack('<IHH', bank_payload)
@@ -244,7 +244,7 @@ if old_sym_size < len(c0_section.data):
 
 ## 4.6 代码变长后，到底「谁改什么」？
 
-很多读者容易把「机器码分支重定位」和「ELF 容器改写」混为一谈。下面这张分工表清楚标出三方各自的精确职责（见 [aiket/elf.py](../../aiket/elf.py#L418) 与 [aiket/instrumentation/relocation.py](../../aiket/instrumentation/relocation.py#L262)）：
+很多读者容易把「机器码分支重定位」和「ELF 容器改写」混为一谈。下面这张分工表清楚标出三方各自的精确职责（见 [aiket/elf.py](../../aiket/elf.py#L406) 与 [aiket/instrumentation/relocation.py](../../aiket/instrumentation/relocation.py#L262)）：
 
 | 阶段 / 负责方 | 改写什么 | 关键边界与拒绝条件 |
 | :--- | :--- | :--- |

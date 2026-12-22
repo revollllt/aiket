@@ -6,13 +6,11 @@ import re
 from .isa import PredicateInstruction
 from .isa.arch import SM90
 from .isa.common import DISABLED_GUARDS
-from .isa.opcodes import ASYNC_TENSOR_FAMILIES
+from .isa.opcodes import ASYNC_TENSOR_FAMILIES, PHASE_CHECK_OPCODES
 from .isa.sm90 import WARPGROUP_WAIT, WGMMA_COMMIT, wgmma_keep
 from .isa.wgmma import wgmma_wait as wgmma_wait, wgmma_work as wgmma_work
 from .lineinfo import SourceRow
 from .operands import decode_register_instruction
-
-CHECKS = {'SYNCS.PHASECHK.TRANS64', 'SYNCS.PHASECHK.TRANS64.TRYWAIT'}
 
 
 def successful_wait(check: SourceRow, rows: list[SourceRow], instructions: list[PredicateInstruction],
@@ -60,7 +58,7 @@ def successful_wait(check: SourceRow, rows: list[SourceRow], instructions: list[
 
     # Hot success jumps over an optional second check to the same return.
     entering = {pc}
-    if (retry not in convergence and rows[retry // 16].opcode in CHECKS
+    if (retry not in convergence and rows[retry // 16].opcode in PHASE_CHECK_OPCODES
             and rows[retry // 16].operands == check.operands):
         branch = instructions[retry // 16 + 1] if retry + 16 in predecessors else None
         if (branch and branch.opcode == 'BRA' and branch.predicate == '!' + pred and
@@ -82,7 +80,7 @@ def successful_wait(check: SourceRow, rows: list[SourceRow], instructions: list[
             if not copy or copy[1] == phase:
                 return None
             alias = copy[1]
-        elif row.opcode in CHECKS and op.predicate in ((None, '!' + pred) if polled else (None,)):
+        elif row.opcode in PHASE_CHECK_OPCODES and op.predicate in ((None, '!' + pred) if polled else (None,)):
             address = check.operands.replace(f'[UR{base}', f'[{alias}+URZ') if alias else check.operands
             if row.operands != address:
                 return None
@@ -172,7 +170,7 @@ def discover_async_sites(rows: list[SourceRow], instructions: list[PredicateInst
             continue
         if not has_load:
             continue
-        if row.opcode in CHECKS:
+        if row.opcode in PHASE_CHECK_OPCODES:
             span = successful_wait(row, rows, instructions, predecessors, convergence)
             if span is not None:
                 polls.append(span)

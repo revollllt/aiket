@@ -112,8 +112,6 @@ def parse_line_info_listing(listing: str, kernel: str) -> list[LineRow]:
             frame = (Path(path).name, line_no)
             if not frames or frames[-1] != frame:
                 frames.append(frame)
-            else:
-                pass
         family = opcode.split('.')[0]
         sig = f'{opcode}|{_normalize_operands(operands)}'
         call_stack = tuple(frames)
@@ -157,13 +155,9 @@ def _trace_affine_payload(rows: Sequence[LineRow], reg_m: int, up_to_idx: int) -
         row = rows[idx]
         if row.family in ('BRA', 'RET', 'EXIT', 'BSSY', 'BSYNC', 'JMP', 'CALL'):
             break
-        else:
-            pass
         parts = [p.strip() for p in row.operands.split(',')]
         if not parts or parts[0] != reg_token:
             continue
-        else:
-            pass
         if row.family == 'VIADD' and len(parts) == 3:
             src = parts[1].replace('.reuse', '')
             imm = _parse_int_literal(parts[2])
@@ -199,15 +193,11 @@ def _reg_read_after(rows: Sequence[LineRow], reg_m: int, start_idx: int, limit: 
         parts = [p.strip().replace('.reuse', '') for p in row.operands.split(',')]
         if not parts:
             continue
-        else:
-            pass
         reads = parts[1:] if row.family not in ('STG', 'STS', 'STL', 'ST') else parts
         if any(GPR_RE.search(tok) is not None and reg_token in tok for tok in reads):
             return True
         elif row.family not in ('STG', 'STS', 'STL', 'ST') and parts[0] == reg_token and row.predicate is None:
             return False
-        else:
-            pass
     return False
 
 
@@ -223,13 +213,9 @@ def detect_markers_in_m(
     for idx, row in enumerate(rows_m):
         if row.family != 'PMTRIG':
             continue
-        else:
-            pass
         imm = _parse_int_literal(row.operands)
         if imm is None or not (AIKET_PMTRIG_BASE + 1 <= imm <= AIKET_PMTRIG_BASE + 63):
             continue
-        else:
-            pass
         marker_id = imm - AIKET_PMTRIG_BASE
         expected_magic = AIKET_PAYLOAD_MAGIC_BASE | marker_id
         span_indices = [idx]
@@ -254,19 +240,7 @@ def detect_markers_in_m(
                                 payload_addend = addend
                                 if def_idx is not None and not _reg_read_after(rows_m, payload_reg_m, back + 1):
                                     span_indices.append(def_idx)
-                                else:
-                                    pass
-                            else:
-                                pass
                             break
-                        else:
-                            pass
-                    else:
-                        pass
-                else:
-                    pass
-        else:
-            pass
         marker_indices.update(span_indices)
         phase, name = meta_by_id.get(marker_id, ('point', f'site_{marker_id}'))
         start_idx = min(span_indices)
@@ -338,8 +312,6 @@ def _window_similarity(
             u_idx = u_start + direction * (step + slack)
             if not (0 <= u_idx < len(u_rows)) or u_idx in used_u:
                 continue
-            else:
-                pass
             u_row = u_rows[u_idx]
             penalty = 1.0 - 0.12 * abs(slack)
             if u_row.structural_sig == m_row.structural_sig:
@@ -353,13 +325,9 @@ def _window_similarity(
             if sim > best_local:
                 best_local = sim
                 best_u = u_idx
-            else:
-                pass
         if best_u is not None and best_local > 0.0:
             used_u.add(best_u)
             matched_w += w * best_local
-        else:
-            pass
     return matched_w / total_w if total_w > 0.0 else 0.0
 
 
@@ -373,13 +341,9 @@ def _build_coarse_anchor_map(m_clean: Sequence[LineRow], u_rows: Sequence[LineRo
         if block.size >= 2:
             anchors.append((block.a, block.b))
             anchors.append((block.a + block.size - 1, block.b + block.size - 1))
-        else:
-            pass
     if not anchors:
         scale = len(u_rows) / max(1, len(m_clean))
         return [i * scale for i in range(len(m_clean))]
-    else:
-        pass
     expected: list[float] = []
     a_ptr = 0
     for i in range(len(m_clean)):
@@ -413,8 +377,6 @@ def _infer_u_payload_register(
         m_row = m_clean[m_idx]
         if payload_base_reg_m not in m_row.gpr_operands:
             continue
-        else:
-            pass
         positions = [pos for pos, reg in enumerate(m_row.gpr_operands) if reg == payload_base_reg_m]
         rel = m_idx - m_clean_anchor
         best_u: LineRow | None = None
@@ -423,22 +385,16 @@ def _infer_u_payload_register(
             u_row = u_rows[u_idx]
             if u_row.opcode != m_row.opcode or len(u_row.gpr_operands) != len(m_row.gpr_operands):
                 continue
-            else:
-                pass
             sim = 0.55 if u_row.structural_sig == m_row.structural_sig else 0.35
             sim += 0.30 * _call_stack_similarity(m_row.user_stack, u_row.user_stack)
             sim += 0.15 * math.exp(-abs((u_idx - u_anchor) - rel) / 10.0)
             if sim > best_sim:
                 best_sim = sim
                 best_u = u_row
-            else:
-                pass
         if best_u is not None and best_sim >= 0.65:
             weight = max(1, int(round(best_sim * 10)))
             for pos in positions:
                 votes[best_u.gpr_operands[pos]] += weight
-        else:
-            pass
     if not votes:
         return None
     else:
@@ -468,8 +424,6 @@ def match_sites_between_cubins(
         if orig_idx not in marker_indices:
             m_to_clean[orig_idx] = len(m_clean)
             m_clean.append(row)
-        else:
-            pass
 
     expected_u_map = _build_coarse_anchor_map(m_clean, u_rows)
     radius = max(32.0, 0.05 * len(u_rows))
@@ -482,12 +436,8 @@ def match_sites_between_cubins(
             if probe_idx in m_to_clean:
                 clean_after = m_to_clean[probe_idx]
                 break
-            else:
-                pass
         if clean_after is None:
             clean_after = len(m_clean) - 1
-        else:
-            pass
 
         after_window = m_clean[clean_after:min(len(m_clean), clean_after + 8)]
         before_window = list(reversed(m_clean[max(0, clean_after - 8):clean_after]))
@@ -511,12 +461,6 @@ def match_sites_between_cubins(
                 if u_before_stack[0][0] == m_file and u_after_stack[0][0] == m_file:
                     if u_before_stack[0][1] <= m_line <= u_after_stack[0][1]:
                         boundary_bonus = 0.08
-                    else:
-                        pass
-                else:
-                    pass
-            else:
-                pass
             line_score = min(0.35, 0.20 * stack_after_sim + 0.12 * stack_before_sim + boundary_bonus)
             prox_score = 0.10 * math.exp(-abs(u_idx - expected_u) / radius)
             total = sass_score + line_score + prox_score
@@ -535,24 +479,14 @@ def match_sites_between_cubins(
             )
             if u_payload_reg is None:
                 needs_review = True
-            else:
-                pass
-        else:
-            pass
 
         reason_parts: list[str] = []
         if best_score < confidence_threshold:
             reason_parts.append(f'low confidence ({best_score:.3f} < {confidence_threshold:.2f})')
-        else:
-            pass
         if margin < margin_threshold:
             reason_parts.append(f'narrow margin ({margin:.3f} < {margin_threshold:.2f})')
-        else:
-            pass
         if marker.payload_base_reg_m is not None and u_payload_reg is None:
             reason_parts.append(f'unresolved payload register R{marker.payload_base_reg_m}')
-        else:
-            pass
         reason = '; '.join(reason_parts) if reason_parts else 'deterministic unique match'
 
         top_candidates = tuple(

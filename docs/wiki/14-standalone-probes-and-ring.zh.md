@@ -52,7 +52,7 @@ warp_id 的 slab 基址 = trace_buf + warp_id * slab_bytes
 
 - **`site_id == 0` 保留为空槽哨兵**：宿主机分配的 `trace_buf` 启动前整块清零，解码器扫到 `tag == 0` 即知该槽位未被写入；因此单个内核最多支持 `MAX_STANDALONE_SITES = 63` 个独立站点（1-based `1..63`）；
 - **26-bit 时间戳回绕与解卷边界**：`sm_clock32 << 6` 相当于保留了 `SR_CLOCKLO` 的低 **26 位**（`2^26 = 67,108,864` 周期，在 1.5 GHz 下约 **44.7 ms** 一圈）；解码器利用头部 32-bit `entry_sm_clock` 锚点并按 26-bit 无符号模差单调推进——只要相邻记录或锚点间隔小于一整圈（`< 2^26` 周期），即可唯一还原时间线（若两次相邻记录之间跨过一整圈以上，模数圈数本身存在歧义，此时应插内联 `SYNC` 锚点重新锁定 32-bit 相位，详见 [第 19 章](19-sm-clock-calibration-and-wrap.zh.md)）；
-- **那内联 `SYNC` 锚点（16 字节 = 2 槽）怎么装？** `SYNC` 用来在长内核中途刷新 `(globaltimer64, sm_clock32)` 锚点，占连续 16 字节（见 [probes.py:250](../../aiket/instrumentation/probes.py#L250)）：
+- **那内联 `SYNC` 锚点（16 字节 = 2 槽）怎么装？** `SYNC` 用来在长内核中途刷新 `(globaltimer64, sm_clock32)` 锚点，占连续 16 字节（见 [probes.py:270](../../aiket/instrumentation/probes.py#L270)）：
   - `+0x00`：`(sm_clock32 << 6) | site_id`（非零 tag，标识这是 sync 站点）
   - `+0x04`：`globaltimer_lo`（低 32 位）
   - `+0x08`：`sm_clock32`（完整的 32-bit SM 周期数）
@@ -60,19 +60,19 @@ warp_id 的 slab 基址 = trace_buf + warp_id * slab_bytes
 
 ---
 
-## 14.3 全局统一寄存器选型（`select_unused_ur_pairs` & `select_bounds_temps`）
+## 14.3 统一寄存器分配
 
-因为 `ur_base_pair` 和 `ur_cursor_pair` 必须在整个内核运行期间保持不被业务指令覆盖，[aiket/instrumentation/scratch.py](../../aiket/instrumentation/scratch.py#L19) 制定了严格的 UR 挑选优先级：
+因为 `ur_base_pair` 和 `ur_cursor_pair` 必须在整个内核运行期间保持不被业务指令覆盖，[aiket/instrumentation/scratch.py](../../aiket/instrumentation/scratch.py#L21) 制定了严格的 UR 挑选优先级：
 
 1. **两个持久偶数对**：在 `0, 2, 4, ..., max_scratch_ur - 2`（上限 `62`）里找两个原内核**完全未出现过**（`not in used_registers`）的偶对——低号给 `ur_cursor_pair`，次低号给 `ur_base_pair`（少于 2 对则 fail-closed 报错）；
 2. **一次性 `INIT` 临时 `ur_init_tmp`**：只在 `INIT` 阶段用完就扔，因此从高号往下找：优先挑全局未使用的 UR，找不到则退而求其次挑任何**在内核入口 `PC 0x0` 不活**的 UR；
-3. **`ring` 模式专属临时寄存器**：`select_bounds_temps()` 额外需要 1 个全局未使用的 **`ur_ring_tmp`** 与 1 个全局未使用的统一谓词 **`up_ring_tmp`（`UP0..UP6`）**；若内核把 `UP0..UP6` 全用完了，直接提示改用 `--overflow-mode stop`。
+3. **边界检查**。只要存在记录站点，[`allocate_warp_slab()`](../../aiket/instrumentation/scratch.py#L63) 就会为 `stop` 和 `ring` 两种模式保留一个全程未用的 UR 和一个统一谓词（`UP0..UP6`）。偏移量可以复用 `INIT` 的临时 UR，前提是原内核和所有站点的载荷都不使用它。
 
 ---
 
 ## 14.4 四大探针逐指令拆解
 
-### 1. `INIT` 入口探针（`build_init_words`，[probes.py:45](../../aiket/instrumentation/probes.py#L45)）
+### 1. `INIT` 入口探针（`build_init_words`，[probes.py:82](../../aiket/instrumentation/probes.py#L82)）
 
 `INIT` 插在原内核 `PC 0x0` 之前，每个进入该内核的 warp 启动时各执行一次（循环回边经 `branch_entry_map[0]` 跳过 `INIT`），做三件事：
 1. **用 Horner 展开算 3D `global_tid`**（`((((ctaid.z * gridDim.y + ctaid.y) * gridDim.x + ctaid.x) * blockDim.z + tid.z) * blockDim.y + tid.y) * blockDim.x + tid.x`），再 `SHF.R.U32.HI >> 5` 得到 `global_warp_id`；
@@ -80,7 +80,7 @@ warp_id 的 slab 基址 = trace_buf + warp_id * slab_bytes
 2. **算 `ur_base_pair` 与 `ur_cursor_pair`**：`R2UR` 把 `warp_id` 搬进 `ur_tmp`，`ULDC.64`/`LDCU.64` 读入追加参数 `trace_buf`，`UIMAD.WIDE.U32` 一步算出 64-bit `ur_base = trace_buf + warp_id * slab_bytes`，`UIADD3.64` 加 `32` 得到 `ur_cursor`；
 3. **写 16 字节入口锚点并退休**：`ELECT` → `CS2R`（`globaltimer64`）→ `CS2R.32`（`sm_clock`）→ `S2R`（`SR_VIRTUALSMID`）→ 写出 `+0x00`（64-bit）与 `+0x08..+0x0C`（若 `r_acc, r_tmp` 恰好是连续偶对，合并成单条 `STG.E.64` 省 1 条指令！）→ 最后 1 条 `NOP` 带 `wait_mask = 1 << sb_stg` 确保所有 `STG` 源操作数捕获完毕，才把控制权交回原内核！
 
-### 2. `RECORD` 热路径事件探针（`build_record_words`，[probes.py:177](../../aiket/instrumentation/probes.py#L177)）
+### 2. `RECORD` 热路径事件探针（`build_record_words`，[probes.py:214](../../aiket/instrumentation/probes.py#L214)）
 
 这是影响观测开销的核心路径，根据 payload 类型有 **4 种精简形态**：
 
@@ -101,7 +101,7 @@ warp_id 的 slab 基址 = trace_buf + warp_id * slab_bytes
 - **7 谓词全活借用（`r_save_pred`）**：入口插 `SEL r_save_pred, RZ, 0x1, !p_guard`，末尾插 `ISETP.NE.AND p_guard, PT, r_save_pred, RZ, PT`（见第 12 章）。
 - **自包含退休**：注意 `wait_mask = 1 << sb_slot` 始终打在探针自己的 `UIADD3.64` 上，**完全不修改原内核的任何一条后续指令**！
 
-### 3. `SYNC` 周期校准锚点探针（`build_sync_anchor_words`，[probes.py:250](../../aiket/instrumentation/probes.py#L250)）
+### 3. `SYNC` 周期校准锚点探针（`build_sync_anchor_words`，[probes.py:270](../../aiket/instrumentation/probes.py#L270)）
 
 当单个长内核运行超过数十毫秒、SM 频率可能动态漂移（DVFS）时，除了头尾锚点，还可以在循环中插入 `phase='sync'` 的内联锚点：连读 `globaltimer64`（偶对 `r_gt_pair`）与 `sm_clock32`（`r_clk`），发 4 条 `STG.E.32` 写入 16 字节，最后 `UIADD3.64` 推进 `ur_cursor += 16`。
 
@@ -124,13 +124,13 @@ AIKET 的解法漂亮得像编译器后端教科书：
 
 对于迭代次数极长或未知的循环，启用 **`--overflow-mode ring`** 后，每个 warp 的记录区变成一个**设备端无分支环形缓冲区**（绝不写穿相邻 warp 的 slab）：
 
-1. **每条 `RECORD` / `SYNC` 末尾追加 3 条零分支回绕指令**（`build_ring_wrap_words`，[probes.py:21](../../aiket/instrumentation/probes.py#L21)）：
+1. **每条 `RECORD` / `SYNC` 末尾追加 3 条零分支回绕指令**（`build_ring_wrap_words`，[probes.py:22](../../aiket/instrumentation/probes.py#L22)）：
    ```text
    1. UIADD3            ur_ring_tmp, ur_cursor_lo, -ur_base_lo, URZ   # offset = cursor - base
    2. UISETP.GE.U32.AND up_ring_tmp, UPT, ur_ring_tmp, ring_limit, UPT # offset >= 32 + 8*C ?
    3. @up_ring_tmp UIADD3.64 ur_cursor, ur_base, 32, URZ              # 若满，游标无分支复位回 +0x20！
    ```
-2. **关于 1-slot 护栏与 `ring` + `SYNC` 混用边界**：当 `overflow_mode == 'ring'` 且存在 `SYNC` 站点时，[standalone.py:208](../../aiket/standalone.py#L208) 会把 `slab_bytes = ring_limit_bytes + WARP_RECORD_BYTES`（多留 1 个 8 字节护栏槽），防止从末槽 `capacity - 1` 起写的 16 字节 `SYNC` 越过 slab 尾部。**但请注意当前格式的一条重要边界**：由于 1 槽 `RECORD` 与 2 槽 `SYNC` 长度不等，若在同一环形缓冲中混用两者且发生回绕覆盖，新的 1 槽 `RECORD` 可能只覆写掉旧 `SYNC` 的前半槽而留下孤立的后半槽，导致解码器把该残留字误当成普通 tag（引发伪事件或 `Unknown site_id`）。因此，**`ring` 模式推荐仅用于全 1-slot `RECORD` 追踪；若需内联 `SYNC` 锚点，请配合足够 `--capacity` 的 `stop` 模式**！
+2. **关于 1-slot 护栏与 `ring` + `SYNC` 混用边界**：当 `overflow_mode == 'ring'` 且存在 `SYNC` 站点时，[`allocate_warp_slab()`](../../aiket/instrumentation/scratch.py#L63) 会把 `slab_bytes = ring_limit_bytes + WARP_RECORD_BYTES`（多留 1 个 8 字节护栏槽），防止从末槽 `capacity - 1` 起写的 16 字节 `SYNC` 越过 slab 尾部。**但请注意当前格式的一条重要边界**：由于 1 槽 `RECORD` 与 2 槽 `SYNC` 长度不等，若在同一环形缓冲中混用两者且发生回绕覆盖，新的 1 槽 `RECORD` 可能只覆写掉旧 `SYNC` 的前半槽而留下孤立的后半槽，导致解码器把该残留字误当成普通 tag（引发伪事件或 `Unknown site_id`）。因此，**`ring` 模式推荐仅用于全 1-slot `RECORD` 追踪；若需内联 `SYNC` 锚点，请配合足够 `--capacity` 的 `stop` 模式**！
 3. **`EXIT` 写出 `ring_head_offset`**：退出锚点多发 3 条指令（`UIADD3` 算偏移 → `MOV` 进 `r_clk` → `STG.E.32` 写入 header `+0x1C`），宿主机解码器读到 `+0x1C` 即可从最旧槽位起按两段顺序把纯 1-slot 环状数组展开回时间序（详见 [第 20 章](20-compact-binary-pftrace-and-merge.zh.md)）。
 
 ---

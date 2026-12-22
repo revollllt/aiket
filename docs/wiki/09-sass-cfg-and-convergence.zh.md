@@ -19,13 +19,13 @@
 
 只要控制流图（CFG）**漏画了哪怕一条合法的后继边**，后续所有分析都会全盘崩塌：活性分析会以为某个分支后面的寄存器再也没人读，探针借来一写，刚好走那条分支的线程数据全毁！反之，如果图里**多画了不存在的虚假回边**，又会把原本已经死掉的寄存器永久拖活，导致根本找不到空闲寄存器。
 
-`control_flow(instructions)`（[aiket/flow.py](../../aiket/flow.py#L14-L133)）的核心任务，就是产出既**绝不漏边（保守完备）**、又**不乱造假环**的映射 `successors: dict[int, set[int]]`。
+`control_flow(instructions)`（[aiket/flow.py](../../aiket/flow.py#L53-L174)）的核心任务，就是产出既**绝不漏边（保守完备）**、又**不乱造假环**的映射 `successors: dict[int, set[int]]`。
 
 ---
 
 ## 9.2 七类 SASS 指令的后继连边规则
 
-先记 `next_pc = instruction.pc + 16`，`fallthrough = {next_pc}`（若 `next_pc` 落在当前代码节内，否则为空集）。精读 [aiket/flow.py](../../aiket/flow.py#L21-L60)，每一类控制指令的连边一目了然：
+先记 `next_pc = instruction.pc + 16`，`fallthrough = {next_pc}`（若 `next_pc` 落在当前代码节内，否则为空集）。精读 [aiket/flow.py](../../aiket/flow.py#L53-L103)，每一类控制指令的连边一目了然：
 
 | 指令类别 | `flow` 字段 | 后继集合 `targets` | 关键细节与容易忽略的坑 |
 | :--- | :--- | :--- | :--- |
@@ -48,17 +48,17 @@
 
 难点在于：**同一份子函数代码可能在主函数里被 3 个不同位置（`0x100`、`0x300`、`0x500`）调用！** 子函数结尾的那条 `RET.REL.NODEC` 究竟能返回到哪里？
 
-[aiket/flow.py](../../aiket/flow.py#L61-L88) 用一个极其干净的 BFS 解决了它：
+[`callee_effects()`](../../aiket/flow.py#L15-L50) 从每个被调函数入口出发，收集可达的返回指令和涉及的汇合屏障。同一条返回指令可以对应多个调用点。
 
 ```text
   主函数调用点 A (0x100: CALL.REL 0x800) ──► 返回点 0x110 ──┐
-  主函数调用点 B (0x300: CALL.REL 0x800) ──► 返回点 0x310 ──┼──► 从 callee_pc=0x800 做 BFS
+  主函数调用点 B (0x300: CALL.REL 0x800) ──► 返回点 0x310 ──┼──► 从 callee_pc=0x800 出发
                                                             │    到达 0x860: RET.REL.NODEC
                                                             ▼
                                             successors[0x860] |= {0x110, 0x310}
 ```
 
-如果在全函数里发现了某个 `RET.REL.NODEC` 未被解析（`unresolved = ret_pcs - resolved_rets` 非空），立刻抛 `ValueError: Unresolved RET.REL` 拒绝分析。注意当前实现的两条边界（见 [aiket/flow.py](../../aiket/flow.py#L61-L86)）：第一，该 BFS 执行在 `BSYNC` 补边之前；第二，BFS 沿某条路径遇到第一条 `RET.REL.NODEC` 就停止继续向下探索（即便它带了 `@P0` 谓词且后面还紧跟着第二条 `RET`——这种串联条件返回形态会被明确以 `Unresolved RET.REL` 拒绝，不会静默漏边）。
+[`control_flow()`](../../aiket/flow.py#L155-L164) 会在补齐 `BSYNC` 边后重新检查被调函数的可达返回点。带谓词的 `RET` 保留顺序执行路径。如果仍有 `RET.REL` 找不到对应调用点，分析就会报错。
 
 ---
 
@@ -97,7 +97,7 @@
 
 ### 核心源码精读：`flow.py` 的前向可达绑定数据流（Reaching Bindings）
 
-打开 [aiket/flow.py](../../aiket/flow.py#L89-L133)，看 AIKET 如何用短短 40 行前向不动点算法精准追踪每个 PC 上 `B0..B15` 当前到底绑定了哪个目标：
+打开 [aiket/flow.py](../../aiket/flow.py#L107-L169)，看 AIKET 如何用短短 40 行前向不动点算法精准追踪每个 PC 上 `B0..B15` 当前到底绑定了哪个目标：
 
 ```python
 bindings: dict[int, frozenset[tuple[int, int]]] = {pc: frozenset() for pc in by_pc}

@@ -75,8 +75,9 @@ For example, which instructions ran between two recorded events on warp 4?
 | Step | Where to look | Evidence to follow |
 | --- | --- | --- |
 | Select original instructions | [Site resolution](../aiket/placement/plan.py), [payloads](../aiket/placement/payload.py), [range audits](../aiket/placement/ranges.py) | Offline and intercepted cubins use the same plan schema. The original listing is lazy and shared within one request. A marked image has its own listing. |
-| Place and encode probes | [Splicer](../aiket/standalone.py), [scratch registers](../aiket/instrumentation/scratch.py), [encoders](../aiket/instrumentation/probes.py) | Follow `requested_pc` to the actual `original_pc`. Liveness, register budgets and outstanding reads and writes all constrain scratch allocation. |
-| Schedule and relocate | [Writeback](../aiket/instrumentation/schedule.py), [relocation](../aiket/instrumentation/relocation.py) | Check `probe_schedule.pairs` for clock and store PCs in the patched image. If a pair is unsafe the immediate sequence remains. |
+| Allocate probe resources | [Splicer](../aiket/standalone.py), [scratch registers](../aiket/instrumentation/scratch.py) | `allocate_warp_slab` reserves the uniform registers. `place_records` selects each observation PC using liveness, register budgets and pending accesses. Only resource exhaustion can move a sample to another safe PC. |
+| Schedule stores | [Writeback](../aiket/instrumentation/schedule.py) | By default each probe writes immediately. An optional pair shares a writeback boundary only if both clocks and predicates survive the entire interval. Both clocks stay at the selected PCs. |
+| Encode and relocate | [Probe words](../aiket/instrumentation/probes.py), [relocation](../aiket/instrumentation/relocation.py) | Encode each final allocation once. Encoding errors stop the splice. Compare `requested_pc` with `original_pc` in the original image and check `probe_schedule.pairs` for clock and store PCs in the patched image. |
 | Capture a launch | [Host launch](../aiket/profile.py), [CUPTI injector](../aiket/runtime/aiket_inject.cpp) | The injector supplies the full launch symbol and separate paths for its cubin and report. Match the buffer with its launch metadata and `patched.json`. |
 | Reconstruct events | [Capture selection](../aiket/timeline/capture.py), [warp scan](../aiket/timeline/scan.py), [calibration](../aiket/calibration.py) | Identify a visit by rank, CTA, local warp and event ordinal. Several visits can have the same site ID or time. |
 | Interpret and inspect | [Measurements](../aiket/analysis/fidelity.py), [selection](../aiket/analysis/selection.py), [pipeline](../aiket/views/pipeline.py), [HTML](../aiket/report.py), [Perfetto](../aiket/pftrace.py) | Compare the same selection. Detailed JSON uses the first sorted rank. Merged summaries and Perfetto include all ranks. CTA and SM filters restrict exported events. |
@@ -181,7 +182,10 @@ L2       ──► L1 binary and ISA core
   Deterministic SM90/SM120 SASS decoding, CFG/liveness, `USETMAXREG` role
   register budgets, scoreboard & async WGMMA hazards, 128-bit encoding, and ELF
   relocation. [Instruction](../aiket/isa/common.py) carries the original
-  word and register effects. Its control fields and execution class feed
+  word and register effects. The [operand decoder](../aiket/operands.py)
+  uses the destination index and register widths of each qualified form.
+  An unsupported static form can request native life ranges. A malformed
+  life table stops analysis. The control fields and execution class feed
   [the CFG analysis](../aiket/flow.py) of possible deferred CTA barriers
   and priority on entry. These annotations cannot release register holds
   or qualify an otherwise unsafe insertion. The [opcode catalog](../aiket/isa/opcodes.py)

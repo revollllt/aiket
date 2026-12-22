@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import unittest
 
-from aiket.isa import Control, branch_target, decode_predicate_instruction
+from aiket.isa import Control, branch_target
 from aiket.isa.emit import (
     SR_CTAID_Z, SR_VIRTUALSMID, encode_bra, encode_cs2r_clock32, encode_cs2r_globaltimer64, encode_elect,
-    encode_exit, encode_imad_ru, encode_isetp_pred_from_gpr, encode_lea_imm, encode_r2ur, encode_s2r,
-    encode_sel_save_pred, encode_shf_r_u32_hi, encode_stg_ur, encode_uiadd3_64_imm, encode_uimad_wide_u32_imm,
-    encode_uldc_u32, encode_uldc_u64,
+    encode_exit, encode_imad_ru, encode_isetp_pred_from_gpr, encode_lea_imm, encode_mov_r_ur, encode_r2ur, encode_s2r,
+    encode_sel_save_pred, encode_shf_r_u32_hi, encode_stg_ur, encode_uiadd3_64_imm, encode_uiadd3_sub_ur,
+    encode_uimad_wide_u32_imm, encode_uisetp_ge_u32_imm, encode_uldc_u32, encode_uldc_u64,
 )
 
 
@@ -73,14 +73,7 @@ class EncodingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bad.apply(0)
 
-    def test_sm120_encoders_and_init_offsets(self) -> None:
-        """Verify SM120 Blackwell ISA deltas: LDCU, ELECT, URZ=0xFF, UR>62, and c[0x0] dim offsets."""
-        from aiket.instrumentation.probes import C0_DIM_OFFSETS, build_init_words, build_record_words
-        from aiket.isa.emit import (
-            encode_elect, encode_mov_r_ur, encode_uiadd3_64_imm, encode_uiadd3_sub_ur, encode_uldc_u32,
-            encode_uldc_u64,
-        )
-
+    def test_sm120_ldcu_elect_and_uniform_register_encodings(self) -> None:
         ctrl = Control(stall=2, yield_flag=False)
         # LDCU UR6, c[0x0][0x388] and LDCU.64 UR6, c[0x0][0x380] match CUDA 13.2 nvdisasm -b SM120.
         self.assertEqual(
@@ -112,39 +105,8 @@ class EncodingTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             encode_mov_r_ur(5, 68, ctrl, arch=90)
-        # SM120 INIT loads blockDim/gridDim from c[0x0][0x360..0x374] via LDCU (0x77AC),
-        # and keeps >= 6 stall cycles from every LDCU write_barrier to its first wait_mask
-        # consumer (SM120 LDCU write_barrier arming latency hazard).
-        init120 = build_init_words(0x390, 544, 2, 0, 62, 4, 6, 7, 0, arch=120)
-        self.assertEqual(len(init120), 28)
-        self.assertEqual(init120[0] & 0xFFFF, 0x77AC)
-        self.assertEqual((init120[0] >> 39) & 0x3FFF, C0_DIM_OFFSETS[120][4] >> 2)
-        for idx, word in enumerate(init120):
-            if (word & 0xFFFF) != 0x77AC:
-                continue
-            ctrl_ldcu = Control.from_word(word)
-            self.assertLess(ctrl_ldcu.write_barrier, 6)
-            cycles = ctrl_ldcu.stall
-            for consumer in init120[idx + 1:]:
-                ctrl_c = Control.from_word(consumer)
-                if ctrl_c.wait_mask & (1 << ctrl_ldcu.write_barrier):
-                    self.assertGreaterEqual(cycles, 6)
-                    break
-                else:
-                    cycles += ctrl_c.stall
-        rec120 = build_record_words(1, 0, 4, 255, 0, 0, payload_ur=68, arch=120)
-        self.assertEqual(len(rec120), 7)
-        # Negated explicit-UP branch (`BRA.U !UP0, ...`, 13-bit opcode 0x1547) decodes cleanly.
-        bra_u_word = (0x000FE2000B800000 << 64) | 0x547
-        proj = decode_predicate_instruction(0x60, bra_u_word, 'BRA.U !UP0, `(.L_x_0)')
-        self.assertEqual(proj.flow, 'branch')
-        self.assertEqual(proj.predicate, '!UP0')
 
     def test_ring_cursor_instruction_words(self) -> None:
-        from aiket.isa.emit import (
-            encode_mov_r_ur, encode_uiadd3_64_imm, encode_uiadd3_sub_ur, encode_uisetp_ge_u32_imm,
-        )
-
         ctrl = Control(stall=2, yield_flag=False)
         self.assertEqual(
             encode_uiadd3_sub_ur(10, 8, 6, ctrl),

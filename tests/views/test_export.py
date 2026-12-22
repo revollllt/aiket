@@ -201,8 +201,6 @@ class ExportTests(unittest.TestCase):
                     elif isinstance(failure, BlockingIOError):
                         if partial:
                             write(data[:partial])
-                        else:
-                            pass
                         raise failure
                     elif isinstance(failure, OSError):
                         raise failure

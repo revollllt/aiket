@@ -23,13 +23,9 @@ def identity_fixture(bank_symbol: int, sibling: str, mutation: str = '', *, arch
         section_names[-1] = '.nv.constant3.kernel'
     elif mutation == 'reloc_info':
         section_names[-2] = '.rela.sibling'
-    else:
-        pass
     duplicate = mutation.startswith('duplicate_rela_')
     if duplicate:
         section_names[-2] = '.rela.' + mutation.removeprefix('duplicate_rela_') + '.kernel'
-    else:
-        pass
     elf_names = ('\0'.join([*section_names, 'kernel', sibling]) + '\0').encode()
     symbol = struct.Struct('<IBBHQQ')
     symbols = bytearray(24 * (bank_symbol + 1))
@@ -65,8 +61,6 @@ def identity_fixture(bank_symbol: int, sibling: str, mutation: str = '', *, arch
     ]
     if duplicate:
         sections.append(sections[-2])
-    else:
-        pass
     header = struct.pack('<16sHHIQQQIHHHHHH', b'\x7fELF\x02\x01\x01\x33\x07', 2, 190, 1, 0, 0, 0,
                          0x5a0d00 | arch, 64, 0, 0, 64, len(sections), 1)
     return Cubin(header, 'kernel', sections, 3, 4, 5, 2, entry, arch, 31, 0, 8, 1024, changed=True).to_bytes()
@@ -139,6 +133,4 @@ class SpliceTestCase(unittest.TestCase):
         self.assertEqual(emitted.register_count, register_count)
         if window_shift == 0:
             self.assertEqual(report['window_shifted_sites'], 0)
-        else:
-            pass
         return [int.from_bytes(emitted.text[i:i + 16], 'little') for i in range(0, len(emitted.text), 16)], report

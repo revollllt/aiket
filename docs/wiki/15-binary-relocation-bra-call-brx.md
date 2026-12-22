@@ -24,7 +24,7 @@ New .text layout (matching the worked example in Section 15.4: 21-insn INIT befo
   new_pc = 0x860          : [NOP padding to .text section alignment]
 ```
 
-Compare what each address map governs (see [aiket/instrumentation/relocation.py](../../aiket/instrumentation/relocation.py#L262) and [aiket/elf.py](../../aiket/elf.py#L418)):
+Compare what each address map governs (see [aiket/instrumentation/relocation.py](../../aiket/instrumentation/relocation.py#L262) and [aiket/elf.py](../../aiket/elf.py#L406)):
 
 | Map | Address Pointed To | Who Must Consult It? |
 | :--- | :--- | :--- |

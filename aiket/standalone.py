@@ -30,10 +30,8 @@ from .flow import ScoreboardHolds, control_flow, issue_constraints, register_def
 from .instrumentation.probes import build_init_words
 from .instrumentation.probes import init_slab_bytes as init_slab_bytes
 from .instrumentation.relocation import place_exits, plan_brx_jump_tables, plan_call_rel_returns, relocate
-from .instrumentation.schedule import PROBE_SCHEDULES, Writeback, place_records, schedule_writebacks
-from .instrumentation.scratch import (
-    Scratch, pick_free_gprs, select_bounds_temps, select_unused_ur_pairs, usable_gpr_cap,
-)
+from .instrumentation.schedule import PROBE_SCHEDULES, Writeback, encode_records, place_records, schedule_writebacks
+from .instrumentation.scratch import Scratch, allocate_warp_slab, pick_free_gprs, usable_gpr_cap
 from .isa import Instruction, UnsupportedStaticDecodeError, arch_spec
 from .isa.common import DISABLED_GUARDS
 from .isa.opcodes import QUALIFIED_CALL_RET_OPCODES, UNSUPPORTED_CONTROL_OPCODES
@@ -47,7 +45,6 @@ from .sites import (
 )
 
 DEFAULT_WINDOW_SHIFT = 3
-UR_DESC_RE = re.compile(r'g?desc\[UR(\d+)\]')
 
 
 def life_listing(original: Path, image: Cubin) -> str:
@@ -187,13 +184,6 @@ def splice_standalone_sm_clock(
     entry_is_branch_target = any(0 in targets for targets in successors.values())
     call_return_movs = plan_call_rel_returns(rows, successors)
 
-    used_registers = {reg for row in rows for reg in row.reads | row.writes}
-    for row in rows:
-        for match in UR_DESC_RE.finditer(row.text):
-            base_ur = int(match.group(1))
-            used_registers.add(f'UR{base_ur}')
-            used_registers.add(f'UR{base_ur + 1}')
-
     budgets = register_budgets(rows, target_register_count, successors=successors)
     # The listing CFG includes paths ruled out by correlated TRY_ALLOC
     # results. Only here do we have the actual entry quota and full effects.
@@ -205,57 +195,22 @@ def splice_standalone_sm_clock(
         skipped = {site.name for site in sites if site.original_pc in unavailable_pcs}
         sites = [site for site in sites if site.name not in skipped]
 
-    limit_bytes = WARP_HEADER_BYTES + capacity * WARP_RECORD_BYTES
-    has_sync = any(site.phase == 'sync' for site in sites)
-    if not sites:
-        slab_bytes = WARP_HEADER_BYTES
-    elif overflow_mode == 'ring':
-        # Leave room for a retained sync's continuation past the logical capacity.
-        slab_bytes = limit_bytes + (WARP_RECORD_BYTES if has_sync else 0)
-    else:
-        # A retained sync can straddle the boundary, followed by a two-slot dropped sync.
-        slab_bytes = limit_bytes + (3 * WARP_RECORD_BYTES if has_sync else WARP_RECORD_BYTES)
-    if slab_bytes >= (1 << 31):
-        raise ValueError(f'{overflow_mode} mode warp slab size must be less than 2^31 bytes; got {slab_bytes}')
-
-    used_registers.update(f'UR{site.payload_ur}' for site in sites if site.payload_ur is not None)
     scratch = Scratch(rows, successors, budgets.guaranteed_caps, sites)
     entry_pc = rows[0].pc
-    entry_live_for_ur = frozenset() if entry_is_branch_target else scratch.live[entry_pc]
-    ur_base_pair, ur_cursor_pair, ur_init_tmp = select_unused_ur_pairs(
-        used_registers, entry_live_for_ur, max_scratch_ur=spec.max_scratch_ur,
-    )
-
+    entry_live = frozenset() if entry_is_branch_target else scratch.live[entry_pc]
+    slab = allocate_warp_slab(rows, sites, entry_live, capacity=capacity, overflow_mode=overflow_mode,
+                              max_scratch_ur=spec.max_scratch_ur)
     container = Cubin.parse(original.original, original.kernel)
     brx_plans = plan_brx_jump_tables(container, rows, successors)
     param_ordinal, c0_param_offset = container.append_u64_parameter()
-    # The entire slab starts zeroed. Only these plans leave every record's
-    # payload word zero across all visits and replays.
-    elide_zero_payload = overflow_mode == 'stop' and not has_sync and all(
-        site.payload_register is None and site.payload_ur is None for site in sites
-    )
-    if sites:
-        ur_tmp, up_tmp = select_bounds_temps(
-            used_registers,
-            {ur_base_pair, ur_base_pair + 1, ur_cursor_pair, ur_cursor_pair + 1},
-            overflow_mode,
-            max_scratch_ur=spec.max_scratch_ur,
-        )
-        bounds = (ur_base_pair, ur_tmp, up_tmp, limit_bytes)
-        ring_wrap = bounds if overflow_mode == 'ring' else None
-        ring_head = (ur_cursor_pair, ur_tmp) if ring_wrap else None
-        stop_clamp = bounds if overflow_mode == 'stop' else None
-    else:
-        ring_wrap = ring_head = stop_clamp = None
 
-    # 1. Build INIT probe at entry PC 0. At hardware kernel entry (prior to any
-    #    backedge targeting PC 0), no GPR or predicate carries live state yet.
+    # INIT runs once at kernel entry, before any backedge targeting PC 0.
     entry_cap = usable_gpr_cap(scratch.caps[entry_pc])
     if entry_is_branch_target:
         entry_unavailable: set[str] = set()
     else:
         entry_holds = scratch.holds[entry_pc]
-        entry_unavailable = set(entry_live_for_ur) | {reg for _, reg in entry_holds.reads | entry_holds.writes}
+        entry_unavailable = set(entry_live) | {reg for _, reg in entry_holds.reads | entry_holds.writes}
     entry_gprs = pick_free_gprs(entry_unavailable, entry_cap, 4, prefer_second_pair=True)
     entry_preds = [p for p in range(7) if f'P{p}' not in entry_unavailable]
     if not entry_preds:
@@ -263,42 +218,33 @@ def splice_standalone_sm_clock(
     required_dims = original.required_cta_dims()
     init_1d_cta = required_dims is not None and required_dims[0] > 0 and required_dims[1:] == (1, 1)
     init_words = build_init_words(
-        c0_param_offset, slab_bytes, ur_base_pair, ur_cursor_pair, ur_init_tmp,
+        c0_param_offset, slab.size_bytes, slab.base_pair, slab.cursor_pair, slab.init_ur,
         entry_gprs[0], entry_gprs[2], entry_gprs[3], entry_preds[0],
         init_1d_cta=init_1d_cta, arch=arch, pack_entry_warpid=pack_entry_warpid,
     )
 
-    # Choose physical boundaries before attempting to extend the lifetime of any sample.
-    insertion = {entry_pc: init_words.copy()}
-    records = place_records(
-        sites, scratch, arch=arch, window_shift=window_shift, ur_cursor_pair=ur_cursor_pair,
-        ring_wrap=ring_wrap, stop_clamp=stop_clamp, elide_zero_payload=elide_zero_payload,
-    )
-    constraints = issue_constraints(rows, successors, arch) if sites else None
+    records = place_records(sites, scratch, window_shift)
+    constraints = issue_constraints(rows, successors, arch) if records else None
     barrier_origins = constraints[0] if constraints else {}
     if probe_schedule == 'immediate':
         pairs: list[Writeback] = []
         fallback: dict[int, str] = {}
     else:
         pairs, fallback = schedule_writebacks(
-            records, insertion, scratch, arch=arch, extra_registers=extra_registers,
-            probe_schedule=probe_schedule, elide_zero_payload=elide_zero_payload,
-            ur_cursor_pair=ur_cursor_pair, stop_clamp=stop_clamp, barrier_origins=barrier_origins,
-            text_size=len(original.text),
+            records, scratch, arch=arch, extra_registers=extra_registers, elide_zero_payload=slab.elide_zero_payload,
+            barrier_origins=barrier_origins, text_size=len(original.text),
         )
-    for record in records:
-        prefix = insertion.setdefault(record.pc, [])
-        record.offset = 16 * len(prefix)
-        record.report['probe_instruction_count'] = len(record.words)
-        prefix.extend(record.words)
 
-    exits = place_exits(scratch, insertion, arch=arch, ur_base_pair=ur_base_pair, ring_head=ring_head)
+    insertion = {entry_pc: init_words.copy()}
+    encode_records(records, pairs, insertion, arch=arch, slab=slab, interleaved=probe_schedule == 'interleaved')
+    ring_head = (slab.cursor_pair, slab.ring_wrap.offset_ur) if slab.ring_wrap else None
+    exits = place_exits(scratch, insertion, arch=arch, ur_base_pair=slab.base_pair, ring_head=ring_head)
     entry_map, relocated_branches, relocated_calls = relocate(
         container, rows, insertion, exits, init_bytes=16 * len(init_words), target_register_count=target_register_count,
         brx_plans=brx_plans, call_return_movs=call_return_movs,
     )
-    site_reports = [record.report for record in records]
-    window_shifted_sites = sum(record.pc != site.original_pc for record, site in zip(records, sites, strict=True))
+    site_reports = [record.to_report() for record in records]
+    window_shifted_sites = sum(record.pc != record.site.original_pc for record in records)
     output_bytes = container.to_bytes()
     emitted_cubin = Cubin.parse(output_bytes, original.kernel)
 
@@ -316,10 +262,10 @@ def splice_standalone_sm_clock(
     # lower site ID. A clock alone cannot prove that a barrier has drained.
     if barrier_origins:
         first_samples: dict[int, int] = {}
-        for site_id, record in enumerate(records, 1):
-            first_samples.setdefault(record.pc, site_id)
+        for record in records:
+            first_samples.setdefault(record.pc, record.site_id)
         first_stores = {pc: sid for pc, sid in first_samples.items() if probe_schedule == 'immediate' or sid in fallback}
-        first_stores.update({pair.pc: pair.first + 1 for pair in pairs})
+        first_stores.update({pair.pc: pair.first.site_id for pair in pairs})
         origins, _ = issue_constraints(rows, successors, arch, blocking_before=first_stores.keys())
         boundaries = {
             pc: dict(pending=origins.get(pc, []), sample=first_samples.get(pc), store=first_stores.get(pc))
@@ -342,14 +288,14 @@ def splice_standalone_sm_clock(
         'appended_param_ordinal': param_ordinal,
         'appended_param_offset': container.parameter_size - 8,
         'appended_param_c0_offset': c0_param_offset,
-        'ur_base_pair': [ur_base_pair, ur_base_pair + 1],
-        'ur_cursor_pair': [ur_cursor_pair, ur_cursor_pair + 1],
+        'ur_base_pair': [slab.base_pair, slab.base_pair + 1],
+        'ur_cursor_pair': [slab.cursor_pair, slab.cursor_pair + 1],
         'warp_header_bytes': WARP_HEADER_BYTES,
         'warp_record_bytes': WARP_RECORD_BYTES,
         'header_smid_encoding': 'smid16_warpid16' if pack_entry_warpid else 'smid32',
         'capacity_per_warp': capacity if sites else 0,
         'overflow_mode': overflow_mode,
-        'warp_slab_bytes': slab_bytes,
+        'warp_slab_bytes': slab.size_bytes,
         'site_id_bits': SITE_ID_BITS,
         'relocated_branches': relocated_branches,
         'relocated_brx': len(brx_plans),
@@ -359,8 +305,8 @@ def splice_standalone_sm_clock(
         'init_instruction_count': len(init_words),
         'init_1d_cta': init_1d_cta,
         'init_coalesced_header_store': entry_gprs[2] % 2 == 0 and entry_gprs[3] == entry_gprs[2] + 1,
-        'coalesced_record_sites': sum(1 for site_report in site_reports if site_report['coalesced_record']),
-        'elided_zero_payload_sites': len(sites) if elide_zero_payload else 0,
+        'coalesced_record_sites': sum(record.resources.coalesced for record in records),
+        'elided_zero_payload_sites': len(sites) if slab.elide_zero_payload else 0,
         'cold_exit_stub_count': len(exits.stubs),
         'deduplicated_cold_exit_stubs': len(exits.redirects) - len(exits.stubs),
         'sites': site_reports,
@@ -397,10 +343,12 @@ def splice_standalone_sm_clock(
         return output_bytes, report
     scheduled = []
     for pair in pairs:
-        first, second = records[pair.first], records[pair.second]
-        clocks = [entry_map[record.pc] + record.offset + 16 for record in (first, second)]
-        stores = [entry_map[pair.pc] + offset for offset in pair.store_offsets]
-        scheduled.append(dict(site_ids=[pair.first + 1, pair.second + 1], clock_pcs=clocks, store_pcs=stores))
+        members = (pair.first, pair.second)
+        scheduled.append(dict(
+            site_ids=[record.site_id for record in members],
+            clock_pcs=[entry_map[record.pc] + record.offset + 16 for record in members],
+            store_pcs=[entry_map[pair.pc] + record.store_offset for record in members],
+        ))
     report['probe_schedule'] = dict(version=1, requested=probe_schedule, pairs=scheduled, fallback=fallback)
     return output_bytes, report
 

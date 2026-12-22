@@ -34,12 +34,16 @@ from .opcodes import (
     BRX_OPCODE,
     BSSY_OPCODE,
     CALL_REL_OPCODE,
+    CARRY_FAMILIES,
     COPY_OPCODES,
     DIRECT_BRANCH_OPCODES,
     EXECUTION_PIPELINES,
     GLOBAL_ADD_ATOMICS,
     GLOBAL_ADD_REDUCTIONS,
     MOV_IMM32_OPCODE,
+    ORDINARY_STORE_FAMILIES,
+    PHASE_CHECK_OPCODES,
+    PREDICATE_PAIR_FAMILIES,
     RET_REL_OPCODE,
     SCALAR_FAMILIES,
     STATIC_LOAD_FAMILIES,
@@ -280,6 +284,26 @@ CONTROL_FIELDS = (
 )
 
 
+def relative_displacement(word: int) -> int:
+    """Signed byte displacement for BRA, BRX, WARPSYNC, CALL.REL and RET.REL."""
+    low = (word >> 16) & 0xff               # [23:16] Low 8 bits in four-byte units.
+    high = (word >> 34) & ((1 << 48) - 1)   # [81:34] High 48 bits, including the sign.
+    units = (high << 8) | low
+    signed = units - (1 << 56) if units & (1 << 55) else units
+    return 4 * signed
+
+
+def encode_relative_target(word: int, pc: int, target: int, kind: str) -> int:
+    """Replace only the split 56-bit displacement of a qualified, aligned instruction."""
+    units = (target - pc - 16) // 4
+    if not -(1 << 55) <= units < (1 << 55):
+        raise ValueError(f'{kind} displacement exceeds its signed 56-bit field')
+    low = units & 0xff
+    high = (units >> 8) & ((1 << 48) - 1)
+    mask = (0xff << 16) | (((1 << 48) - 1) << 34)
+    return (word & ~mask) | (low << 16) | (high << 34)
+
+
 def branch_target(word: int, pc: int) -> int:
     opcode = opcode13(word)
     if opcode == BSSY_OPCODE:
@@ -290,28 +314,21 @@ def branch_target(word: int, pc: int) -> int:
         return pc + 16 + displacement
     if opcode not in DIRECT_BRANCH_OPCODES:
         raise ValueError(f"Unsupported direct-control encoding 0x{opcode:x}")
-    displacement = ((word >> 16) & 255) | (((word >> 34) & ((1 << 48) - 1)) << 8)
-    displacement -= (1 << 56) if displacement & (1 << 55) else 0
-    return pc + 16 + 4 * displacement
+    return pc + 16 + relative_displacement(word)
 
 
 def relocate_branch(word: int, old_pc: int, new_pc: int, new_target: int) -> int:
     if (old_pc | new_pc | new_target) & 15:
         raise ValueError("Instruction addresses must be 16-byte aligned")
-    displacement = new_target - new_pc - 16
     opcode = opcode13(word)
     if opcode == BSSY_OPCODE:
+        displacement = new_target - new_pc - 16
         if not -(1 << 31) <= displacement < (1 << 31):
             raise ValueError("BSSY displacement exceeds its signed 32-bit field")
         return (word & ~(0xFFFFFFFF << 32)) | ((displacement & 0xFFFFFFFF) << 32)
     if opcode not in DIRECT_BRANCH_OPCODES:
         raise ValueError(f"Unsupported direct-control encoding 0x{opcode:x}")
-    encoded = displacement // 4
-    if not -(1 << 55) <= encoded < (1 << 55):
-        raise ValueError("Direct branch displacement exceeds its signed field")
-    encoded &= (1 << 56) - 1
-    mask = (255 << 16) | (((1 << 48) - 1) << 34)
-    return (word & ~mask) | ((encoded & 255) << 16) | ((encoded >> 8) << 34)
+    return encode_relative_target(word, new_pc, new_target, 'Direct branch')
 
 
 def brx_base(word: int, pc: int) -> int:
@@ -325,11 +342,10 @@ def brx_base(word: int, pc: int) -> int:
             or (word >> 87) & 15 != 7 or (word >> 24) & 255 >= 254
             or (word >> 24) & 1):
         raise ValueError('Unsupported plain BRX encoding')
-    displacement = ((word >> 16) & 255) | (((word >> 34) & ((1 << 48) - 1)) << 8)
-    displacement -= (1 << 56) if displacement & (1 << 55) else 0
-    if pc % 16 or displacement % 4:
+    displacement = relative_displacement(word)
+    if pc % 16 or displacement % 16:
         raise ValueError('BRX requires the qualified 16-byte-aligned displacement')
-    return pc + 16 + 4 * displacement
+    return pc + 16 + displacement
 
 
 def relocate_brx(word: int, old_pc: int, new_pc: int, new_base: int) -> int:
@@ -337,13 +353,7 @@ def relocate_brx(word: int, old_pc: int, new_pc: int, new_base: int) -> int:
     brx_base(word, old_pc)
     if (old_pc | new_pc | new_base) & 15:
         raise ValueError('BRX addresses and base must be 16-byte aligned')
-    displacement = new_base - new_pc - 16
-    encoded = displacement // 4
-    if not -(1 << 55) <= encoded < (1 << 55):
-        raise ValueError('BRX base displacement exceeds its signed 56-bit field')
-    encoded &= (1 << 56) - 1
-    mask = (255 << 16) | (((1 << 48) - 1) << 34)
-    updated = (word & ~mask) | ((encoded & 255) << 16) | ((encoded >> 8) << 34)
+    updated = encode_relative_target(word, new_pc, new_base, 'BRX base')
     if brx_base(updated, new_pc) != new_base:
         raise ValueError('BRX relocation round-trip verification failed')
     return updated
@@ -354,11 +364,10 @@ def call_rel_target(word: int, pc: int) -> int:
     opcode = opcode13(word)
     if opcode != CALL_REL_OPCODE or pc % 16:
         raise ValueError(f'Unsupported CALL.REL encoding 0x{opcode:x} at {pc:#x}')
-    displacement = ((word >> 16) & 255) | (((word >> 34) & ((1 << 48) - 1)) << 8)
-    displacement -= (1 << 56) if displacement & (1 << 55) else 0
-    if displacement % 4:
+    displacement = relative_displacement(word)
+    if displacement % 16:
         raise ValueError(f'CALL.REL target is not 16-byte aligned at {pc:#x}')
-    return pc + 16 + 4 * displacement
+    return pc + 16 + displacement
 
 
 def relocate_call_rel(word: int, old_pc: int, new_pc: int, new_target: int) -> int:
@@ -366,13 +375,7 @@ def relocate_call_rel(word: int, old_pc: int, new_pc: int, new_target: int) -> i
     call_rel_target(word, old_pc)
     if (old_pc | new_pc | new_target) & 15:
         raise ValueError('CALL.REL addresses must be 16-byte aligned')
-    displacement = new_target - new_pc - 16
-    encoded = displacement // 4
-    if not -(1 << 55) <= encoded < (1 << 55):
-        raise ValueError('CALL.REL displacement exceeds its signed 56-bit field')
-    encoded &= (1 << 56) - 1
-    mask = (255 << 16) | (((1 << 48) - 1) << 34)
-    updated = (word & ~mask) | ((encoded & 255) << 16) | ((encoded >> 8) << 34)
+    updated = encode_relative_target(word, new_pc, new_target, 'CALL.REL')
     if call_rel_target(updated, new_pc) != new_target:
         raise ValueError('CALL.REL relocation round-trip verification failed')
     return updated
@@ -383,11 +386,10 @@ def ret_rel_base(word: int, pc: int) -> int:
     opcode = opcode13(word)
     if opcode != RET_REL_OPCODE or pc % 16:
         raise ValueError(f'Unsupported RET.REL encoding 0x{opcode:x} at {pc:#x}')
-    displacement = ((word >> 16) & 255) | (((word >> 34) & ((1 << 48) - 1)) << 8)
-    displacement -= (1 << 56) if displacement & (1 << 55) else 0
-    if displacement % 4:
+    displacement = relative_displacement(word)
+    if displacement % 16:
         raise ValueError(f'RET.REL base is not 16-byte aligned at {pc:#x}')
-    return pc + 16 + 4 * displacement
+    return pc + 16 + displacement
 
 
 def relocate_ret_rel(word: int, old_pc: int, new_pc: int, new_base: int) -> int:
@@ -395,13 +397,7 @@ def relocate_ret_rel(word: int, old_pc: int, new_pc: int, new_base: int) -> int:
     ret_rel_base(word, old_pc)
     if (old_pc | new_pc | new_base) & 15:
         raise ValueError('RET.REL addresses and base must be 16-byte aligned')
-    displacement = new_base - new_pc - 16
-    encoded = displacement // 4
-    if not -(1 << 55) <= encoded < (1 << 55):
-        raise ValueError('RET.REL displacement exceeds its signed 56-bit field')
-    encoded &= (1 << 56) - 1
-    mask = (255 << 16) | (((1 << 48) - 1) << 34)
-    updated = (word & ~mask) | ((encoded & 255) << 16) | ((encoded >> 8) << 34)
+    updated = encode_relative_target(word, new_pc, new_base, 'RET.REL')
     if ret_rel_base(updated, new_pc) != new_base:
         raise ValueError('RET.REL relocation round-trip verification failed')
     return updated
@@ -433,7 +429,10 @@ def operand_registers(operand: str, width: int = 1) -> set[str]:
     return registers
 
 
-LEADING_GUARD = re.compile(r'@(!?(?:UP|P)(?:[0-6]|T))\s+')
+PRED = r'P(?:[0-6]|T)'
+PREDICATE = re.compile('U?' + PRED)
+PREDICATE_REGISTER = re.compile(r'\bU?P[0-6]\b')
+LEADING_GUARD = re.compile(r'@(!?U?' + PRED + r')\s+')
 DISABLED_GUARDS = frozenset({'!PT', '!UPT'})
 
 # Only these verified layouts have qualified register effects.
@@ -441,11 +440,42 @@ GPR = r'R(?:\d+|Z)'
 VALUE_GPR = GPR + r'(?:\.reuse)?'
 SMEM_ADDRESS = r'\[R(?:\d+|Z)(?:[+-]0x[0-9a-fA-F]+)?\]'
 GLOBAL_ADDRESS = r'desc\[UR\d+\]\[R\d+\.64(?:[+-]0x[0-9a-fA-F]+)?\]'
-PRED = r'P(?:[0-6]|T)'
-PREDICATE_INPUT_FAMILIES = SCALAR_FAMILIES | STATIC_LOAD_FAMILIES | ASYNC_TENSOR_FAMILIES | {
-    'ST', 'STG', 'STL', 'STS', 'STSM', 'NOP', 'YIELD', 'ENDCOLLECTIVE', 'PMTRIG',
+MEMORY_LAYOUTS = {
+    'LD.E': (GPR, GLOBAL_ADDRESS),
+    'ATOMS.CAST.SPIN': (GPR, SMEM_ADDRESS, VALUE_GPR, VALUE_GPR),
+    **dict.fromkeys(GLOBAL_ADD_REDUCTIONS, (GLOBAL_ADDRESS, VALUE_GPR)),
+}
+
+# These forms only read predicates. PREEXIT is a launch hint with fallthrough.
+PREDICATE_INPUT_FAMILIES = SCALAR_FAMILIES | STATIC_LOAD_FAMILIES | ASYNC_TENSOR_FAMILIES | ORDINARY_STORE_FAMILIES | {
+    'NOP', 'YIELD', 'ENDCOLLECTIVE', 'PMTRIG',
     'UTMACCTL', 'UTMACMDFLUSH', 'UTMALDG', 'UTMAPF', 'UTMASTG', 'UBLKCP', 'ACQBULK',
 }
+PREDICATE_INPUT_OPCODES = sm90.WARPGROUP_OPCODES | {
+    'HMMA.16816.F32', 'HMMA.16816.F32.BF16', 'HMMA.16816.F32.F16',
+    'SGXT', 'USGXT', 'SGXT.U32', 'USGXT.U32',
+    'R2UR', 'BAR.ARV', 'BAR.SYNC', 'BAR.SYNC.DEFER_BLOCKING', 'MEMBAR.ALL.CTA', 'FENCE.VIEW.ASYNC.S',
+    'DEPBAR.LE', 'NANOSLEEP.SYNCS', 'LD.E.STRONG.SM',
+    'SYNCS.ARRIVE.TRANS64', 'SYNCS.ARRIVE.TRANS64.A1T0', 'SYNCS.ARRIVE.TRANS64.ART0', 'SYNCS.EXCH.64',
+    'USETMAXREG.DEALLOC.CTAPOOL', 'PREEXIT',
+}
+
+
+def matches_operands(operands: list[str], *patterns: str) -> bool:
+    return len(operands) == len(patterns) and all(
+        re.fullmatch(pattern, operand) for pattern, operand in zip(patterns, operands)
+    )
+
+
+def arithmetic_operands(operands: list[str]) -> tuple[int, int]:
+    """Indices of the value destination and first source, skipping carry outputs."""
+    if not operands:
+        raise ValueError('Missing arithmetic destination')
+    destination = 1 if PREDICATE.fullmatch(operands[0]) else 0
+    source = destination + 1
+    while source < len(operands) and PREDICATE.fullmatch(operands[source]):
+        source += 1
+    return destination, source
 
 
 def split_instruction_guard(assembly: str) -> tuple[str | None, str]:
@@ -468,86 +498,84 @@ def breaks_copy_sequence(opcode: str) -> bool:
     }
 
 
-def decode_predicate_instruction(pc: int, word: int, text: str) -> PredicateInstruction:
-    """Decode supported predicate effects without claiming GPR/async liveness.
+def validate_predicate_inputs(pc: int, assembly: str, mnemonic: str, operands: list[str]) -> None:
+    """Qualify forms with no predicate destination before counting predicate reads."""
+    family = mnemonic.partition('.')[0]
+    if mnemonic in COPY_OPCODES:
+        if not (matches_operands(operands, SMEM_ADDRESS, GLOBAL_ADDRESS)
+                or matches_operands(operands, SMEM_ADDRESS, GLOBAL_ADDRESS, '!?' + PRED)):
+            raise UnsupportedStaticDecodeError(f'Unqualified async copy at {pc:#x}: {assembly}')
+    elif mnemonic in {'MATCH.ANY', 'REDUX.OR'}:
+        destination = GPR if mnemonic == 'MATCH.ANY' else 'U' + GPR
+        if not matches_operands(operands, destination, VALUE_GPR):
+            raise UnsupportedStaticDecodeError(f'Unqualified warp operation at {pc:#x}: {assembly}')
+    elif mnemonic in MEMORY_LAYOUTS:
+        if not matches_operands(operands, *MEMORY_LAYOUTS[mnemonic]):
+            raise UnsupportedStaticDecodeError(f'Unqualified memory operands at {pc:#x}: {assembly}')
+    elif mnemonic in {'LDGDEPBAR', 'MEMBAR.ALL.GPU', 'ERRBAR', 'CGAERRBAR'}:
+        if operands:
+            raise UnsupportedStaticDecodeError(f'Unexpected barrier operands at {pc:#x}: {assembly}')
+    elif mnemonic == 'STAS.128':
+        if not matches_operands(operands, r'\[R\d+\.64\]', r'R\d+'):
+            raise UnsupportedStaticDecodeError(f'Unqualified cluster-store form at {pc:#x}: {assembly}')
+    elif mnemonic == 'SYNCS.ARRIVE.TRANS64.RED.A1T0':
+        if not matches_operands(operands, 'RZ', r'\[(?:R\d+\+UR(?:\d+|Z)|UR\d+)\]', 'RZ'):
+            raise UnsupportedStaticDecodeError(f'Unqualified cluster-arrive form at {pc:#x}: {assembly}')
+    elif family in {'HADD2', 'HMUL2'}:
+        # Half selectors replicate a lane within a single GPR.
+        register = r'-?' + VALUE_GPR + r'(?:\.H0_H0|\.H1_H1)?'
+        literal = r'-?(?:0x[0-9a-fA-F]+|[0-9]+(?:\.[0-9]+)?)'
+        if (mnemonic not in {'HADD2.F32', 'HMUL2.BF16_V2', 'HADD2.BF16_V2'}
+                or not (matches_operands(operands, GPR, register, register)
+                        or matches_operands(operands, GPR, register, literal, literal))):
+            raise UnsupportedStaticDecodeError(f'Unqualified packed arithmetic form at {pc:#x}: {assembly}')
+    elif family in PREDICATE_INPUT_FAMILIES or mnemonic in PREDICATE_INPUT_OPCODES:
+        if operands and PREDICATE_REGISTER.fullmatch(operands[0]):
+            raise UnsupportedStaticDecodeError(f'Unmodeled predicate output at {pc:#x}: {assembly}')
+    else:
+        raise UnsupportedStaticDecodeError(f'Unsupported predicate/control semantics at {pc:#x}: {mnemonic}')
 
-    Ordinary operand predicates are inputs. Only the explicitly handled native
-    destination forms define predicates; PR masks are expanded separately.
-    Unknown instructions/control forms fail instead of acquiring empty effects.
-    """
+
+def decode_predicate_instruction(pc: int, word: int, text: str) -> PredicateInstruction:
+    """Decode control flow and predicate effects without assuming GPR or async liveness."""
     assembly = re.sub(r'/\*.*?\*/|\(\*.*?\*\)', '', text).strip().rstrip(';').strip()
-    predicate, body = split_instruction_guard(assembly)
+    guard, body = split_instruction_guard(assembly)
     mnemonic, _, operand_text = body.partition(' ')
-    opcode = mnemonic.split('.')[0]
+    family = mnemonic.partition('.')[0]
     operands = [operand.strip() for operand in operand_text.split(',') if operand.strip()]
+    # BRA.U can carry the guard as its first explicit operand.
+    predicate: str | None
+    if family == 'BRA' and opcode13(word) == BRA_UNIFORM_PRED_OPCODE:
+        if ((guard is not None and guard not in DISABLED_GUARDS)
+                or mnemonic != 'BRA.U' or len(operands) != 2 or not re.fullmatch(r'!?UP[0-6]', operands[0])):
+            raise UnsupportedStaticDecodeError(f'Unsupported explicit-UP branch at {pc:#x}: {assembly}')
+        predicate = guard or operands[0]
+    else:
+        predicate = guard
     reads = {predicate.lstrip('!')} if predicate and predicate not in DISABLED_GUARDS else set()
     writes: set[str] = set()
     target: int | None = None
     barrier: int | None = None
     flow = 'fallthrough'
-    predicate_pattern = r'(?<![\w])(?:UP|P)[0-6](?![\w])'
     source_start = 0
-    if opcode in {'P2R', 'R2P'}:
-        expected_count, mask_index = (4, 3) if opcode == 'P2R' else (3, 2)
-        bank_index = 1 if opcode == 'P2R' else 0
-        if mnemonic != opcode or len(operands) != expected_count or operands[bank_index] != 'PR':
-            raise ValueError(f'Unsupported predicate-bank form at {pc:#x}: {assembly}')
-        mask = int(operands[mask_index], 0)
-        if not 0 <= mask <= 0x7F:
-            raise ValueError(f'Unsupported predicate-bank mask at {pc:#x}: {mask:#x}')
-        selected = {f'P{index}' for index in range(7) if mask & (1 << index)}
-        if opcode == 'P2R':
-            reads.update(selected)
-        else:
-            writes.update(selected)
-        source_start = len(operands)
-    elif opcode in {'ISETP', 'UISETP', 'FSETP', 'UFSETP', 'PLOP3'}:
-        if len(operands) < 3 or any(not re.fullmatch(r'(?:UP|P)(?:[0-6]|T)', operand) for operand in operands[:2]):
-            raise ValueError(f'Unsupported predicate destinations at {pc:#x}: {assembly}')
-        writes.update(re.findall(predicate_pattern, ','.join(operands[:2])))
-        source_start = 2
-    elif opcode == 'VOTEU':
-        if len(operands) >= 2 and re.fullmatch(r'UR(?:\d+|Z)', operands[0]):
-            if not re.fullmatch(r'(?:UP|P)(?:[0-6]|T)', operands[1]):
-                raise ValueError(f'Unsupported predicate destination at {pc:#x}: {assembly}')
-            writes.update(re.findall(predicate_pattern, operands[1]))
-            source_start = 2
-        elif operands and re.fullmatch(r'(?:UP|P)(?:[0-6]|T)', operands[0]):
-            writes.update(re.findall(predicate_pattern, operands[0]))
-            source_start = 1
-        else:
-            raise ValueError(f'Unsupported predicate destination at {pc:#x}: {assembly}')
-    elif (opcode in {'ELECT', 'SHFL'}
-          or (mnemonic in {'R2UR', 'R2UR.OR'} and re.fullmatch(r'(?:UP|P)(?:[0-6]|T)', operands[0]))
-          or mnemonic == 'USETMAXREG.TRY_ALLOC.CTAPOOL'
-          or mnemonic in {'SYNCS.PHASECHK.TRANS64', 'SYNCS.PHASECHK.TRANS64.TRYWAIT'}):
-        if not operands or not re.fullmatch(r'(?:UP|P)(?:[0-6]|T)', operands[0]):
-            raise ValueError(f'Unsupported predicate destination at {pc:#x}: {assembly}')
-        writes.update(re.findall(predicate_pattern, operands[0]))
-        source_start = 1
-    elif opcode in {'IADD3', 'UIADD3', 'IMAD', 'UIMAD', 'LEA', 'ULEA', 'LOP3', 'ULOP3'}:
-        # Native arithmetic may have carry/predicate destinations before or
-        # immediately after its GPR/UR destination, before the first value input.
-        if re.fullmatch(r'(?:UP|P)(?:[0-6]|T)', operands[0]):
-            writes.update(re.findall(predicate_pattern, operands[0]))
-            source_start = 2
-        else:
-            source_start = 1
-        while source_start < len(operands) and re.fullmatch(r'(?:UP|P)(?:[0-6]|T)', operands[source_start]):
-            writes.update(re.findall(predicate_pattern, operands[source_start]))
-            source_start += 1
-    elif opcode == 'BREAK':
-        barrier_match = re.fullmatch(r'B(\d+)', operands[0]) if len(operands) == 1 else None
-        if mnemonic != 'BREAK' or barrier_match is None:
-            raise ValueError(f'Unsupported BREAK form at {pc:#x}: {assembly}')
-        barrier = int(barrier_match.group(1))
-        flow = 'fallthrough'
-    elif opcode == 'BRX':
+
+    if family == 'BRA':
+        target = branch_target(word, pc)
+        flow = 'branch'
+    elif family == 'BRX':
         source = re.fullmatch(r'R(\d+)(?:\s+(-?0x[0-9a-fA-F]+))?', operand_text.strip())
-        if (mnemonic != 'BRX' or source is None or int(source.group(1)) != (word >> 24) & 255
-                or int(source.group(2) or '0', 0) != brx_base(word, pc) - pc - 16):
+        if (mnemonic != 'BRX' or source is None or int(source[1]) != (word >> 24) & 255
+                or int(source[2] or '0', 0) != brx_base(word, pc) - pc - 16):
             raise ValueError(f'Unsupported or inconsistent BRX at {pc:#x}: {assembly}')
         flow = 'branch'
+    elif family in {'BSSY', 'BSYNC', 'BREAK'}:
+        target = branch_target(word, pc) if family == 'BSSY' else None
+        barrier_match = re.fullmatch(r'B(\d+)', operands[0]) if operands else None
+        if barrier_match is None or (family == 'BREAK' and (mnemonic != 'BREAK' or len(operands) != 1)):
+            operand = 'form' if family == 'BREAK' else 'barrier'
+            raise ValueError(f'Unsupported {family} {operand} at {pc:#x}: {assembly}')
+        barrier = int(barrier_match[1])
+        flow = 'fallthrough' if family == 'BREAK' else 'reconverge'
     elif mnemonic == 'CALL.REL.NOINC':
         target = call_rel_target(word, pc)
         flow = 'call_rel'
@@ -555,109 +583,59 @@ def decode_predicate_instruction(pc: int, word: int, text: str) -> PredicateInst
         if ret_rel_base(word, pc) != 0:
             raise ValueError(f'Unsupported non-zero RET.REL.NODEC base at {pc:#x}: {assembly}')
         flow = 'ret_rel'
-    elif opcode in {'BRA', 'BSSY', 'BSYNC', 'EXIT'} or mnemonic in {'WARPSYNC.ALL', 'WARPSYNC.COLLECTIVE'}:
-        if opcode in {'BRA', 'BSSY'} or mnemonic == 'WARPSYNC.COLLECTIVE':
-            target = branch_target(word, pc)
-        else:
-            pass
-        if opcode in {'BSSY', 'BSYNC'}:
-            barrier_match = re.fullmatch(r'B(\d+)', operands[0]) if operands else None
-            if barrier_match is None:
-                raise ValueError(f'Unsupported {opcode} barrier at {pc:#x}: {assembly}')
-            barrier = int(barrier_match[1])
-            flow = 'reconverge'
-        elif opcode == 'BRA':
-            flow = 'branch'
-            if opcode13(word) == BRA_UNIFORM_PRED_OPCODE:
-                if ((predicate is not None and predicate not in DISABLED_GUARDS)
-                        or mnemonic != 'BRA.U' or len(operands) != 2
-                        or not re.fullmatch(r'!?UP[0-6]', operands[0])):
-                    raise UnsupportedStaticDecodeError(f'Unsupported explicit-UP branch at {pc:#x}: {assembly}')
-                predicate = predicate or operands[0]
-            else:
-                pass
-        elif opcode == 'EXIT':
-            flow = 'exit'
-        elif mnemonic == 'WARPSYNC.COLLECTIVE':
-            flow = 'warpsync'
-        else:
-            pass
+    elif family == 'EXIT':
+        flow = 'exit'
+    elif mnemonic == 'WARPSYNC.COLLECTIVE':
+        target = branch_target(word, pc)
+        flow = 'warpsync'
+    elif mnemonic == 'WARPSYNC.ALL':
+        flow = 'fallthrough'  # No collective target.
+    elif family in {'P2R', 'R2P'}:
+        count, bank = (4, 1) if family == 'P2R' else (3, 0)
+        if mnemonic != family or len(operands) != count or operands[bank] != 'PR':
+            raise ValueError(f'Unsupported predicate-bank form at {pc:#x}: {assembly}')
+        mask = int(operands[-1], 0)
+        if not 0 <= mask <= 0x7F:
+            raise ValueError(f'Unsupported predicate-bank mask at {pc:#x}: {mask:#x}')
+        selected = reads if family == 'P2R' else writes
+        selected.update(f'P{index}' for index in range(7) if mask & (1 << index))
+        source_start = count
+    elif family in PREDICATE_PAIR_FAMILIES:
+        if len(operands) < 3 or not all(PREDICATE.fullmatch(op) for op in operands[:2]):
+            raise ValueError(f'Unsupported predicate destinations at {pc:#x}: {assembly}')
+        writes.update(op for op in operands[:2] if PREDICATE_REGISTER.fullmatch(op))
+        source_start = 2
+    elif (family in {'ELECT', 'SHFL', 'VOTEU'} or mnemonic in PHASE_CHECK_OPCODES
+          or mnemonic == 'USETMAXREG.TRY_ALLOC.CTAPOOL'
+          or (mnemonic in {'R2UR', 'R2UR.OR'} and operands and PREDICATE.fullmatch(operands[0]))):
+        # VOTEU can also return a uniform vote mask before its predicate.
+        index = 1 if family == 'VOTEU' and operands and re.fullmatch('U' + GPR, operands[0]) else 0
+        if len(operands) <= index or not PREDICATE.fullmatch(operands[index]):
+            raise ValueError(f'Unsupported predicate destination at {pc:#x}: {assembly}')
+        writes.update(PREDICATE_REGISTER.findall(operands[index]))
+        source_start = index + 1
+    elif family in CARRY_FAMILIES:
+        destination, source_start = arithmetic_operands(operands)
+        writes.update(op for index, op in enumerate(operands[:source_start])
+                      if index != destination and op not in {'PT', 'UPT'})
+    elif mnemonic in GLOBAL_ADD_ATOMICS or mnemonic == 'QSPC.E.S':
+        layout = ((PRED, GPR, GLOBAL_ADDRESS, VALUE_GPR) if mnemonic in GLOBAL_ADD_ATOMICS
+                  else (PRED, GPR, r'\[R\d+(?:[+-]0x[0-9a-fA-F]+)?\]'))
+        if not matches_operands(operands, *layout):
+            raise UnsupportedStaticDecodeError(f'Unqualified predicate/data result at {pc:#x}: {assembly}')
+        writes.update(PREDICATE_REGISTER.findall(operands[0]))
+        source_start = 2
     elif mnemonic in {'UCGABAR_ARV', 'UCGABAR_WAIT', 'CCTL.IVALL'}:
-        # These exact no-operand forms retain their original ordering. They
-        # neither name register results nor imply a scoreboard/tensor release.
         if operands or (predicate is not None and predicate not in DISABLED_GUARDS):
             raise UnsupportedStaticDecodeError(f'Unqualified cluster/cache form at {pc:#x}: {assembly}')
-    elif mnemonic in GLOBAL_ADD_ATOMICS or mnemonic == 'QSPC.E.S':
-        address = GLOBAL_ADDRESS if mnemonic in GLOBAL_ADD_ATOMICS else r'\[R\d+(?:[+-]0x[0-9a-fA-F]+)?\]'
-        layout: tuple[str, ...] = ((PRED, GPR, address, VALUE_GPR) if mnemonic in GLOBAL_ADD_ATOMICS
-                                   else (PRED, GPR, address))
-        if len(operands) != len(layout) or not all(re.fullmatch(pattern, op) for pattern, op in zip(layout, operands)):
-            raise UnsupportedStaticDecodeError(f'Unqualified predicate/data result at {pc:#x}: {assembly}')
-        writes.update(re.findall(predicate_pattern, operands[0]))
-        source_start = 2
-    elif mnemonic in COPY_OPCODES:
-        if (len(operands) not in (2, 3) or not re.fullmatch(SMEM_ADDRESS, operands[0])
-                or not re.fullmatch(GLOBAL_ADDRESS, operands[1])
-                or (len(operands) == 3 and not re.fullmatch('!?' + PRED, operands[2]))):
-            raise UnsupportedStaticDecodeError(f'Unqualified async copy at {pc:#x}: {assembly}')
-    elif mnemonic in {'MATCH.ANY', 'REDUX.OR'}:
-        destination = GPR if mnemonic == 'MATCH.ANY' else 'U' + GPR
-        if len(operands) != 2 or not re.fullmatch(destination, operands[0]) or not re.fullmatch(VALUE_GPR, operands[1]):
-            raise UnsupportedStaticDecodeError(f'Unqualified warp operation at {pc:#x}: {assembly}')
-    elif mnemonic in GLOBAL_ADD_REDUCTIONS or mnemonic in {'LD.E', 'ATOMS.CAST.SPIN'}:
-        if mnemonic == 'LD.E':
-            layout = (GPR, GLOBAL_ADDRESS)
-        elif mnemonic == 'ATOMS.CAST.SPIN':
-            layout = (GPR, SMEM_ADDRESS, VALUE_GPR, VALUE_GPR)
-        else:
-            layout = (GLOBAL_ADDRESS, VALUE_GPR)
-        if len(operands) != len(layout) or not all(re.fullmatch(pattern, op) for pattern, op in zip(layout, operands)):
-            raise UnsupportedStaticDecodeError(f'Unqualified memory operands at {pc:#x}: {assembly}')
-    elif mnemonic in {'LDGDEPBAR', 'MEMBAR.ALL.GPU', 'ERRBAR', 'CGAERRBAR'}:
-        if operands:
-            raise UnsupportedStaticDecodeError(f'Unexpected barrier operands at {pc:#x}: {assembly}')
-        else:
-            pass
-    elif mnemonic == 'STAS.128':
-        if (len(operands) != 2 or not re.fullmatch(r'\[R\d+\.64\]', operands[0])
-                or not re.fullmatch(r'R\d+', operands[1])):
-            raise UnsupportedStaticDecodeError(f'Unqualified cluster-store form at {pc:#x}: {assembly}')
-    elif mnemonic == 'SYNCS.ARRIVE.TRANS64.RED.A1T0':
-        if (len(operands) != 3 or operands[0] != 'RZ' or operands[2] != 'RZ'
-                or not re.fullmatch(r'\[(?:R\d+\+UR(?:\d+|Z)|UR\d+)\]', operands[1])):
-            raise UnsupportedStaticDecodeError(f'Unqualified cluster-arrive form at {pc:#x}: {assembly}')
-    elif opcode in {'HADD2', 'HMUL2'}:
-        # Native packed register forms use one 32-bit GPR per operand. Half
-        # selectors replicate a lane within that GPR, not a neighboring GPR.
-        register_source = r'-?R(?:\d+|Z)(?:\.reuse)?(?:\.H0_H0|\.H1_H1)?'
-        packed_literals = (len(operands) == 4 and re.fullmatch(register_source, operands[1])
-                           and all(re.fullmatch(r'-?(?:0x[0-9a-fA-F]+|[0-9]+(?:\.[0-9]+)?)', part)
-                                   for part in operands[2:]))
-        registers = len(operands) == 3 and all(re.fullmatch(register_source, op) for op in operands[1:])
-        if (mnemonic not in {'HADD2.F32', 'HMUL2.BF16_V2', 'HADD2.BF16_V2'} or not (registers or packed_literals)
-                or not re.fullmatch(GPR, operands[0])):
-            raise UnsupportedStaticDecodeError(f'Unqualified packed arithmetic form at {pc:#x}: {assembly}')
-    elif opcode in PREDICATE_INPUT_FAMILIES or mnemonic in sm90.WARPGROUP_OPCODES or mnemonic in {
-        'HMMA.16816.F32', 'HMMA.16816.F32.BF16', 'HMMA.16816.F32.F16',
-        'SGXT', 'USGXT', 'SGXT.U32', 'USGXT.U32',
-        'R2UR', 'BAR.ARV', 'BAR.SYNC', 'BAR.SYNC.DEFER_BLOCKING', 'MEMBAR.ALL.CTA', 'FENCE.VIEW.ASYNC.S',
-        'DEPBAR.LE', 'NANOSLEEP.SYNCS', 'LD.E.STRONG.SM',
-        'SYNCS.ARRIVE.TRANS64', 'SYNCS.ARRIVE.TRANS64.A1T0', 'SYNCS.ARRIVE.TRANS64.ART0', 'SYNCS.EXCH.64',
-        'USETMAXREG.DEALLOC.CTAPOOL', 'PREEXIT',
-    }:
-        # PREEXIT is the dependent-task launch hint, not EXIT; keep fallthrough.
-        # These forms have no implicit predicate destination. Reject a predicate
-        # in an output position rather than treating a new form as a read.
-        if operands and re.fullmatch(r'(?:UP|P)[0-6]', operands[0]):
-            raise UnsupportedStaticDecodeError(f'Unmodeled predicate output at {pc:#x}: {assembly}')
     else:
-        raise UnsupportedStaticDecodeError(f'Unsupported predicate/control semantics at {pc:#x}: {mnemonic}')
-    reads.update(re.findall(predicate_pattern, ','.join(operands[source_start:])))
+        validate_predicate_inputs(pc, assembly, mnemonic, operands)
+
     if predicate in DISABLED_GUARDS:
         reads.clear()
         writes.clear()
     else:
-        pass
+        reads.update(PREDICATE_REGISTER.findall(','.join(operands[source_start:])))
     return PredicateInstruction(pc, word, assembly, frozenset(reads), frozenset(writes),
                                 predicate, target, flow, mnemonic, barrier)
 

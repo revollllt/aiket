@@ -56,7 +56,7 @@
 
 **不行！** 在已观测的 SM90 / SM120 实卡生产内核镜像（如 H20 静态 `240`、H100 动态 `160` 配额，以及 SM120 RTX 6000D 的 `238` 和 `255` 内核）上，AIKET 采用了一条基于实证的保守后端规则：**保留名义配额上限的末尾 2 个寄存器编号不作借用**（例如 `guaranteed_cap = 240` 时可用前缀为 `R0..R237`，`255` 时为 `R0..R252`），避免触及后端或硬件保留尾槽引发异常。
 
-拼接器用 [`usable_gpr_cap()`](../../aiket/instrumentation/scratch.py#L76) 限制可借用的寄存器编号。
+拼接器用 [`usable_gpr_cap()`](../../aiket/instrumentation/scratch.py#L107) 限制可借用的寄存器编号。
 
 ```python
 RESERVED_TAIL_GPRS = 2
@@ -70,7 +70,7 @@ cap = max(0, min(guaranteed_cap - RESERVED_TAIL_GPRS, 255))
 
 在 240 / 255 寄存器吃满的生产内核里，哪怕精确算出了配额与六路禁用集合，某些热点 PC 依然可能撞上三种极端资源枯竭：**6 块记分牌全占满**、**7 个谓词全活**、或者**当前 PC 恰好连 1 个空闲 GPR 都没有**。
 
-`splice_standalone_sm_clock()`（[aiket/instrumentation/schedule.py](../../aiket/instrumentation/schedule.py#L28)）准备了三道逐级触发的零 GPR 逃生阀，在不涨 1 个 GPR 的前提下尽量安全落地；如果三道逃生阀全部用尽后仍无法找到满足约束的寄存器或谓词，拼接器会**拒绝猜测并直接抛出 `ValueError`（fail-closed）**：
+[`place_records()`](../../aiket/instrumentation/schedule.py#L59) 按距离依次尝试安全的观测位置。[`Scratch.allocate_record()`](../../aiket/instrumentation/scratch.py#L283) 在每个候选位置分配临时寄存器、谓词和记分板槽位。只有资源不足时才会换位置。编码失败会直接报错。
 
 ### 逃生阀 1：记分牌槽位回收（`pick_free_scoreboard`）
 
@@ -82,7 +82,7 @@ AIKET 不会直接报错退出，而是挑出 1 块槽位 `sb_slot` 并标记 `r
 
 每个探针都需要 1 个空闲谓词 `p_guard`（`P0..P6`）来承接 `ELECT p_guard`（选出 warp 里唯一一个写者线程）。如果 `P0..P6` 全部在 `unavailable` 里怎么办（这在复杂 softmax/mask 循环里非常常见）？
 
-看 [aiket/instrumentation/schedule.py](../../aiket/instrumentation/schedule.py#L28) 与 `build_record_words()`（[probes.py:177](../../aiket/instrumentation/probes.py#L177)）：
+看 [`Scratch.allocate_record()`](../../aiket/instrumentation/scratch.py#L283) 与 `build_record_words()`（[probes.py:214](../../aiket/instrumentation/probes.py#L214)）：
 1. 在 `P0..P6` 中筛选出**没有正在飞行的 scoreboard 读/写 hold**（即既不在 `holds.reads` 也不在 `holds.writes` 中）的候选谓词；如果调用方显式指定了 `preserve_predicate` 且该谓词正处于 hold 中，即使另有其他候选也会拒绝该候选 PC；如果全部 7 个谓词都在异步 hold 中，同样诚实报错；
 2. 多借 1 个空闲 GPR `r_save_pred`（普通事件从需要 1 个免费 GPR 变成需要 2 个）；
 3. 探针入口先发一条 **`SEL r_save_pred, RZ, 0x1, !p_guard`**（把 1-bit 布尔值 `p_guard` 无损存成整数 `0` 或 `1` 放进 `r_save_pred`）；
@@ -91,12 +91,12 @@ AIKET 不会直接报错退出，而是挑出 1 块槽位 `sb_slot` 并标记 `r
 
 ### 逃生阀 3：保持观测语义的 ±3 指令局部窗口微移（`observation_safe_window_pcs`）
 
-万一目标 `requested_pc` 正好卡在寄存器尖峰上（连 1 个或 2 个免费 GPR 都挤不出来），AIKET 在报错前还会沿原 PC 尝试 `0, +1, -1, +2, -2, +3, -3`（默认 `window_shift = 3`，交错向外扩散）寻找相邻的安全落点（[aiket/instrumentation/scratch.py](../../aiket/instrumentation/scratch.py#L151)）。
+万一目标 `requested_pc` 正好卡在寄存器尖峰上（连 1 个或 2 个免费 GPR 都挤不出来），AIKET 在报错前还会沿原 PC 尝试 `0, +1, -1, +2, -2, +3, -3`（默认 `window_shift = 3`，交错向外扩散）寻找相邻的安全落点（[aiket/instrumentation/scratch.py](../../aiket/instrumentation/scratch.py#L197)）。
 
 但微移**绝不是随便乱挪**，只要碰到下面 4 道红线立刻停止该方向的探索：
 1. **绝不跨越任何分支目标或非 `fallthrough` 控制流**（保证进入和离开该点的执行次数绝对不变）；
 2. **绝不跨越 `OBSERVATION_CUT_FAMILIES` 里的任何关键观测边界**（`BAR`, `BSYNC`, `BSSY`, `WARPSYNC`, `WARPGROUP`, `SYNCS`, `MEMBAR`, `FENCE`, `USETMAXREG`, `UTMALDG`/`UTMASTG`, `HGMMA`/`QGMMA`, `CALL`, `RET`, `BRA`, `BRX`, `EXIT` 等——保证微移绝不会把一次 TMA/WGMMA/屏障挪进或挪出计时区间！）；
-3. **绝不撞上其他观测站点**（`other_site_pcs`）；
+3. **绝不撞上其他观测站点**（`site_pcs`）；
 4. **绝不跨越改写本站 `payload` 寄存器的指令**（防止微移后读到不同步的 payload 值！）。
 
 一旦触发微移，拼接报告 `site_reports` 会透明记录 `requested_pc`、`original_pc` 和 `window_shift_insns`，绝不暗箱操作。

@@ -185,7 +185,7 @@ for idx in indices[1:]:
      - **同步/等待族**：`WARPGROUP.DEPBAR*`（保留完整操作码，如 `WARPGROUP.DEPBAR.LE`）、`BAR`、`BSYNC`、`WARPSYNC`、`SYNCS`、`DEPBAR`、`LDGDEPBAR`、`MEMBAR`、`FENCE`、`UCGABAR_WAIT`、`ACQBULK`；
      - **其他关键算子**：`MUFU.<op>`（如 `MUFU.EX2`、`MUFU.RCP`）、`QMMA`、`HMMA`；
    - **异步发射无同步告警**：若区间内出现了任意异步发射族指令、却**不含任何同步/等待指令**，立刻输出提示 `Static range contains async issue instructions with no synchronization or wait. Timing may capture only issue latency, before the operations complete.`，防止把「发射耗时」误当成「计算/搬运完成耗时」。
-   - **全前端共用**：除 `--range` / `--source` 外，`--marked --dry-run`（[aiket/match.py](../../aiket/match.py#L642)）与 `--sites --dry-run`（[aiket/__main__.py](../../aiket/__main__.py#L244)）均复用同一套 `audit_site_ranges()` 静态核对。
+   - **全前端共用**：除 `--range` / `--source` 外，`--marked --dry-run`（[aiket/match.py](../../aiket/match.py#L576)）与 `--sites --dry-run`（[aiket/__main__.py](../../aiket/__main__.py#L244)）均复用同一套 `audit_site_ranges()` 静态核对。
 
 > **重要提醒（必须知晓的处理边界）**：
 > 1. 这里的循环包围判定是基于 `head <= pc <= tail` 闭区间的快速近似，静态指令核对同样按线性 PC 区间 `[start_pc, end_pc)` 统计，均未做完整 CFG 支配树或动态分支频次分析（完整 CFG 与控制流分析在第 09 章展开）；其中异步无等待检查属于操作码存在性启发式——只要区间内出现任意已识别同步族操作码（含无关或带谓词的 `FENCE`）就不会报警，不验证指令先后顺序或特定异步操作是否真正等待完成，纯单点计划也不输出 `Static SASS ranges` 段；

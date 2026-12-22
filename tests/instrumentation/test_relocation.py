@@ -4,8 +4,8 @@ import struct
 from typing import cast
 
 from aiket.isa import (
-    Control, Instruction, branch_target, brx_base, call_rel_target, decode_predicate_instruction, relocate_brx,
-    relocate_call_rel, relocate_mov_imm32, relocate_ret_rel, ret_rel_base,
+    Control, Instruction, branch_target, brx_base, call_rel_target, decode_predicate_instruction, encode_nop,
+    relocate_branch, relocate_brx, relocate_call_rel, relocate_mov_imm32, relocate_ret_rel, ret_rel_base,
 )
 from aiket.isa.emit import encode_bra, encode_exit
 from aiket.sites import StandaloneSite
@@ -13,6 +13,40 @@ from tests.fixtures.cubin import SpliceTestCase
 
 
 class RelocationTests(SpliceTestCase):
+    def test_native_warpsync_all_is_fallthrough(self) -> None:
+        body = [('WARPSYNC.ALL', encode_nop(Control())), ('EXIT', encode_exit(7, False, Control()))]
+        listing = ('\n.section .text.k,\n// | GPR | PRED |\n// | # 0| # 0|\n'
+                   '/*0000*/ WARPSYNC.ALL; // |    |    |\n/*0010*/ EXIT; // |    |    |')
+        _, report = self.splice_kernel(90, body, [], native_listing=listing)
+        self.assertEqual(report['exits'][0]['original_pc'], 16)
+
+    def test_backward_branch_relocation_preserves_non_address_fields(self) -> None:
+        # One observed BRA word; no external native image or SDK is required.
+        original_word = 0x000FEA000383FFFFFFFFFFD8002C0947
+        self.assertEqual(branch_target(original_word, 0x6570), 0x3E30)
+        moved = relocate_branch(original_word, 0x6570, 0x6600, 0x3F40)
+        self.assertEqual(branch_target(moved, 0x6600), 0x3F40)
+        displacement_mask = (255 << 16) | (((1 << 48) - 1) << 34)
+        self.assertEqual(original_word & ~displacement_mask, moved & ~displacement_mask)
+        with self.assertRaisesRegex(ValueError, '16-byte aligned'):
+            relocate_branch(original_word, 0x6570, 0x6600, 0x3F41)
+
+    def test_split_displacement_preserves_the_register_and_control_fields(self) -> None:
+        # PC 0x1000, next instruction 0x1010. +0x410 and -0x410 span both parts of the field.
+        for word, relocate, target in (
+            (0x7947, relocate_branch, branch_target),
+            (0x7944, relocate_call_rel, call_rel_target),
+            (0x7950, relocate_ret_rel, ret_rel_base),
+            ((7 << 87) | (4 << 24) | 0x7949, relocate_brx, brx_base),
+        ):
+            with self.subTest(opcode=hex(word & 0xfff)):
+                original = Control(stall=3, wait_mask=5).apply(word)
+                forward = relocate(original, 0x1000, 0x1000, 0x1420)
+                backward = relocate(forward, 0x1000, 0x1000, 0xc00)
+                self.assertEqual(forward, original | (0x04 << 16) | (1 << 34))
+                self.assertEqual(backward, original | (0xfc << 16) | (0xfffffffffffe << 34))
+                self.assertEqual(target(backward, 0x1000), 0xc00)
+
     def test_disabled_branch_relocated_and_disabled_exit_has_no_anchor(self) -> None:
         ctrl = Control(stall=1, yield_flag=False)
         body = [('@!PT BRA 0x20', encode_bra(7, True, 0, 32, ctrl)),

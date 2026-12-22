@@ -182,8 +182,6 @@ class EventsTests(unittest.TestCase):
                 sites = [dict(site_id=1, name='point', phase='mark', payload_register=5)]
                 if straddle:
                     sites.append(dict(site_id=2, name='anchor', phase='sync'))
-                else:
-                    pass
                 report = dict(kernel='stop', capacity_per_warp=capacity, warp_slab_bytes=slab, warp_header_bytes=32,
                               warp_record_bytes=8, overflow_mode='stop', sites=sites)
                 raw = bytearray(2 * slab)
@@ -196,16 +194,12 @@ class EventsTests(unittest.TestCase):
                     sync_ts = epoch + 80
                     struct.pack_into('<IIII', raw, limit_bytes - 8, (140 << 6) | 2,
                                      sync_ts & 0xFFFFFFFF, 140, sync_ts >> 32)
-                else:
-                    pass
                 if dropped and straddle:
                     # A dropped sync fills the last two slots after the retained continuation.
                     struct.pack_into('<IIII', raw, limit_bytes + 8, (150 << 6) | 2, 1120, 150, 1)
                 elif dropped:
                     # An unknown site ID in the sink must never be decoded as an event.
                     struct.pack_into('<I', raw, limit_bytes, (150 << 6) | 63)
-                else:
-                    pass
                 scan = StandaloneScan(raw, report, GRID, block)
                 self.assertEqual(scan.headers[1], neighbor_header)
                 full = decode_standalone_buffer(raw, report, grid=GRID, block=block)
@@ -219,15 +213,11 @@ class EventsTests(unittest.TestCase):
                 if straddle:
                     self.assertEqual(struct.unpack_from('<II', raw, limit_bytes), (140, sync_ts >> 32))
                     self.assertEqual([event['ts_ns'] for event in full['events']], [epoch + 20, epoch + 40, epoch + 60])
-                else:
-                    pass
                 if dropped:
                     with tempfile.TemporaryDirectory() as directory:
                         output = Path(directory) / 'stop.pftrace'
                         counts = write_pftrace_from_buffer(raw, report, output, grid=GRID, block=block)
                         self.assertEqual(len(messages(fields(output.read_bytes()), 1)), counts['packets'])
-                else:
-                    pass
 
     def test_legacy_stop_final_sync_without_continuation_overflows(self) -> None:
         capacity = 2

@@ -313,8 +313,6 @@ class ClockTests(unittest.TestCase):
                 for clock in (0, 99, 100, 101, 163, 164, 164, 165, 167, 168, 220, 1167, 1168, 1169, 2000):
                     if end is not None and clock >= end:
                         index, start, end, origin, cap, rate = cal.monotonic_segment(clock, index)
-                    else:
-                        pass
                     result = origin + round((clock - start) * rate)
                     self.assertEqual(min(result, cap) if cap is not None else result, cal.unwrapped_to_ns(clock))
 

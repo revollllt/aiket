@@ -1,4 +1,4 @@
-"""Constant execution guards in static and NVIDIA life-table listings."""
+"""Predicate operands and execution guards in static and NVIDIA life-table listings."""
 import unittest
 from unittest.mock import Mock
 
@@ -9,7 +9,27 @@ from aiket.isa import Control, UnsupportedStaticDecodeError, decode_predicate_in
 from aiket.operands import decode_register_instruction, parse_life_listing
 
 
-class ConstantGuardTests(unittest.TestCase):
+class PredicateTests(unittest.TestCase):
+    def test_voteu_writes_the_optional_uniform_mask_and_predicate(self) -> None:
+        for text, reads, writes in (
+            ('VOTEU.ANY UR8, UPT, PT', set(), {'UR8'}),
+            ('VOTEU.ALL UR12, UP2, P3', {'P3'}, {'UR12', 'UP2'}),
+            ('VOTEU.ANY UP1, !P4', {'P4'}, {'UP1'}),
+        ):
+            with self.subTest(text=text):
+                vote = decode_register_instruction(0, 0, text)
+                self.assertEqual((vote.reads, vote.writes), (reads, writes))
+
+    def test_carry_destinations_do_not_hide_guard_or_carry_inputs(self) -> None:
+        for text, reads, writes in (
+            ('@P0 IADD3 R57, P2, R95, R18, RZ', {'P0', 'R95', 'R18'}, {'R57', 'P2'}),
+            ('UIADD3 UR6, UP0, UR4, 0x370, URZ', {'UR4'}, {'UR6', 'UP0'}),
+            ('UIADD3.X UR7, URZ, UR5, URZ, UP0, !UPT', {'UR5', 'UP0'}, {'UR7'}),
+        ):
+            with self.subTest(text=text):
+                row = decode_register_instruction(0, 0, text)
+                self.assertEqual((row.reads, row.writes), (reads, writes))
+
     def test_signed_sgxt_static_effects(self) -> None:
         for opcode, guard, bank in [('SGXT', 'P0', 'R'), ('USGXT', 'UP0', 'UR')]:
             with self.subTest(opcode=opcode):

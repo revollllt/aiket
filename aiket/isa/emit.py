@@ -28,8 +28,6 @@ def check_gpr(reg: int, *, allow_rz: bool = False, even: bool = False) -> None:
         raise ValueError(f'GPR index out of range: R{reg}')
     if even and reg < 255 and reg % 2 != 0:
         raise ValueError(f'64-bit GPR pair must be even-aligned: R{reg}')
-    else:
-        pass
 
 
 def check_ur(reg: int, spec: ArchSpec, *, even: bool = False) -> None:
@@ -37,16 +35,12 @@ def check_ur(reg: int, spec: ArchSpec, *, even: bool = False) -> None:
         raise ValueError(f'SM{spec.arch} UR index out of range: UR{reg}')
     if even and reg % 2 != 0:
         raise ValueError(f'SM{spec.arch} 64-bit UR pair must be even-aligned: UR{reg}')
-    else:
-        pass
 
 
 def check_pred(pred: int, *, allow_pt: bool = False) -> None:
     limit = 7 if allow_pt else 6
     if not 0 <= pred <= limit:
         raise ValueError(f'Predicate index out of range: P{pred}')
-    else:
-        pass
 
 
 def encode_uldc_u32(ur_dst: int, c0_offset: int, control: Control, *, arch: int = 90) -> int:

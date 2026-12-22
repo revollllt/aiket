@@ -45,7 +45,7 @@
 
 ## 11.3 冒险模型 1：Scoreboard 6 组记分牌屏障（`pending_register_holds`）
 
-看懂了 OPEX 里的 `read_barrier`、`write_barrier` 和 `wait_mask`，[aiket/flow.py](../../aiket/flow.py#L167-L213) 的 `scoreboard_holds()` 与 [aiket/hazards.py](../../aiket/hazards.py#L136) 的 `pending_register_holds()` 逻辑就非常直观了：它是一个**前向可达数据流分析**，在每个 PC 上维护 `ScoreboardHolds(reads, writes)`，每一项都是二元组 `(sb_slot, register_name)`：
+看懂了 OPEX 里的 `read_barrier`、`write_barrier` 和 `wait_mask`，[aiket/flow.py](../../aiket/flow.py#L286-L324) 的 `scoreboard_holds()` 与 [aiket/hazards.py](../../aiket/hazards.py#L126) 的 `pending_register_holds()` 逻辑就非常直观了：它是一个**前向可达数据流分析**，在每个 PC 上维护 `ScoreboardHolds(reads, writes)`，每一项都是二元组 `(sb_slot, register_name)`：
 
 ```python
 control = Control.from_word(instruction.word)
@@ -88,7 +88,7 @@ Hopper（SM90）的 Warpgroup 异步张量指令（`HGMMA` / `QGMMA`）**不走�
 
 ### 保护 B：发射之前（`tensor_fence_uses` — 反向栅栏模型）
 
-这是真卡调优中最隐蔽的一个 Hopper 硬件规则（见 [aiket/hazards.py](../../aiket/hazards.py#L102)）：
+这是真卡调优中最隐蔽的一个 Hopper 硬件规则（见 [aiket/hazards.py](../../aiket/hazards.py#L94)）：
 
 ```text
   0x00: ... 标量指令准备寄存器 ...
@@ -109,7 +109,7 @@ AIKET 的解法干净利落——`tensor_fence_uses()` 跑一个**反向不动�
 
 ## 11.5 冒险模型 3：没有挂记分牌的「隐形异步指令」
 
-除了显式挂了 `SB0..SB5` 或 `gsb0` 的指令，在真实 `nvcc` 产出的 SM90 / SM120 二进制里还存在两类**根本没挂屏障（`barrier == 7`）但仍在异步执行的指令**，[aiket/hazards.py](../../aiket/hazards.py#L194) 为它们专门补了两道防护：
+除了显式挂了 `SB0..SB5` 或 `gsb0` 的指令，在真实 `nvcc` 产出的 SM90 / SM120 二进制里还存在两类**根本没挂屏障（`barrier == 7`）但仍在异步执行的指令**，[aiket/hazards.py](../../aiket/hazards.py#L184) 为它们专门补了两道防护：
 
 1. **无写屏障的异步加载（`unbarriered_async_writes`）**：
    编译器有时在内核序言里发出一条死加载，例如 `LDC R1, c[0x0][0x37c]`，因为后面没人读 `R1`，`ptxas` 懒得给它挂写屏障（`write_barrier = 7`）。结果逻辑活性说 `R1` 是死的、scoreboard 也说 `R1` 没锁——但真卡上如果常量缓存未命中，几百周期后回来的数据依然会异步砸进 `R1`！
@@ -121,7 +121,7 @@ AIKET 的解法干净利落——`tensor_fence_uses()` 跑一个**反向不动�
 
 ## 11.6 汇总：Standalone 拼接器的七路 `unavailable` 物理禁用并集
 
-现在打开 [aiket/instrumentation/scratch.py](../../aiket/instrumentation/scratch.py#L198)，分配器在此汇总前四章的分析结果：
+现在打开 [aiket/instrumentation/scratch.py](../../aiket/instrumentation/scratch.py#L244)，分配器在此汇总前四章的分析结果：
 
 ```python
 unavailable = (

@@ -5,7 +5,7 @@ import unittest
 from aiket.elf import Cubin, Section
 from aiket.flow import control_flow, register_liveness
 from aiket.hazards import pending_register_holds, pending_tensor_holds, tensor_fence_uses
-from aiket.isa import Control, Instruction, UnsupportedStaticDecodeError, branch_target, encode_nop, relocate_branch
+from aiket.isa import Control, Instruction, relocate_branch
 from aiket.operands import decode_register_instruction, parse_life_listing
 from aiket.roles import register_budgets
 
@@ -121,71 +121,9 @@ class AnalysisSafetyTests(unittest.TestCase):
         self.assertEqual(protected[0x00], frozenset())
         self.assertIn("R55", rows[1].writes)
 
-    def test_unmodeled_tensor_reduction_is_rejected(self) -> None:
-        # A real remaining input family, not a misspelled imaginary opcode.
-        with self.assertRaisesRegex(ValueError, 'Unsupported predicate/control semantics'):
-            instruction(0, 'UTMAREDG.4D [UR4], [UR8]')
-
-    def test_backward_branch_relocation_preserves_non_address_fields(self) -> None:
-        # One observed BRA word; no external native image or SDK is required.
-        original_word = 0x000FEA000383FFFFFFFFFFD8002C0947
-        self.assertEqual(branch_target(original_word, 0x6570), 0x3E30)
-        moved = relocate_branch(original_word, 0x6570, 0x6600, 0x3F40)
-        self.assertEqual(branch_target(moved, 0x6600), 0x3F40)
-        displacement_mask = (255 << 16) | (((1 << 48) - 1) << 34)
-        self.assertEqual(original_word & ~displacement_mask, moved & ~displacement_mask)
-        with self.assertRaisesRegex(ValueError, '16-byte aligned'):
-            relocate_branch(original_word, 0x6570, 0x6600, 0x3F41)
-
-    def test_sm120_wide_and_matrix_static_register_decoding(self) -> None:
-
-        nop_word = encode_nop(Control(stall=1, yield_flag=False))
-
-        mov64 = decode_register_instruction(0x0, nop_word, 'MOV.64 R178, UR6')
-        self.assertEqual(mov64.writes, frozenset({'R178', 'R179'}))
-        self.assertEqual(mov64.reads, frozenset({'UR6', 'UR7'}))
-
-        umov64 = decode_register_instruction(0x10, nop_word, 'UMOV.64 UR8, UR10')
-        self.assertEqual(umov64.writes, frozenset({'UR8', 'UR9'}))
-        self.assertEqual(umov64.reads, frozenset({'UR10', 'UR11'}))
-
-        iadd64 = decode_register_instruction(0x20, nop_word, 'IADD.64 R6, R6, UR32')
-        self.assertEqual(iadd64.writes, frozenset({'R6', 'R7'}))
-        self.assertEqual(iadd64.reads, frozenset({'R6', 'R7', 'UR32', 'UR33'}))
-
-        iadd32 = decode_register_instruction(0x30, nop_word, 'IADD R3, R2, -R47')
-        self.assertEqual(iadd32.writes, frozenset({'R3'}))
-        self.assertEqual(iadd32.reads, frozenset({'R2', 'R47'}))
-
-        i2fp = decode_register_instruction(0x40, nop_word, 'I2FP.F32.S32 R3, R47')
-        self.assertEqual(i2fp.writes, frozenset({'R3'}))
-        self.assertEqual(i2fp.reads, frozenset({'R47'}))
-
-        ui2fp = decode_register_instruction(0x50, nop_word, 'UI2FP.F32.U32 UR5, UR4')
-        self.assertEqual(ui2fp.writes, frozenset({'UR5'}))
-        self.assertEqual(ui2fp.reads, frozenset({'UR4'}))
-
-        ldsm1 = decode_register_instruction(0x60, nop_word, 'LDSM.16.M88 R94, [R9+UR13]')
-        self.assertEqual(ldsm1.writes, frozenset({'R94'}))
-        self.assertEqual(ldsm1.reads, frozenset({'R9', 'UR13'}))
-
-        stsm1 = decode_register_instruction(0x70, nop_word, 'STSM.16.M88 [R2], R51')
-        self.assertEqual(stsm1.writes, frozenset())
-        self.assertEqual(stsm1.reads, frozenset({'R2', 'R51'}))
-
-        with self.assertRaisesRegex(UnsupportedStaticDecodeError, 'Unqualified wide scalar form'):
-            decode_register_instruction(0, nop_word, 'FADD.F64 R0, R2, R4')
-
-    def test_voteu_ballot_and_predicate_forms(self) -> None:
-        nop_word = 0x000FC000000000000000000000007918
-        voteu_ballot = decode_register_instruction(0x80, nop_word, 'VOTEU.ANY UR8, UPT, PT')
-        self.assertEqual(voteu_ballot.writes, frozenset({'UR8'}))
-        self.assertEqual(voteu_ballot.reads, frozenset())
-
-        voteu_both = decode_register_instruction(0x90, nop_word, 'VOTEU.ALL UR12, UP2, P3')
-        self.assertEqual(voteu_both.writes, frozenset({'UR12', 'UP2'}))
-        self.assertEqual(voteu_both.reads, frozenset({'P3'}))
-
-        voteu_pred = decode_register_instruction(0xa0, nop_word, 'VOTEU.ANY UP1, !P4')
-        self.assertEqual(voteu_pred.writes, frozenset({'UP1'}))
-        self.assertEqual(voteu_pred.reads, frozenset({'P4'}))
+    def test_ui2fp_holds_the_uniform_destination_until_its_wait(self) -> None:
+        conversion = instruction(0, 'UI2FP.F32.U32 UR5, UR4', control=Control(write_barrier=3))
+        wait = instruction(16, 'NOP', control=Control(wait_mask=1 << 3))
+        holds = pending_register_holds([conversion, wait, instruction(32, 'EXIT')])
+        self.assertEqual(holds[16].writes, {(3, 'UR5')})
+        self.assertEqual(holds[32].writes, set())

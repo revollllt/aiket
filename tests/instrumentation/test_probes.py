@@ -9,7 +9,10 @@ from unittest import mock
 from unittest.mock import patch
 
 from aiket.elf import Cubin, NvAttribute
-from aiket.instrumentation.probes import C0_DIM_OFFSETS, build_exit_anchor_words, build_init_words, build_record_words
+from aiket.instrumentation.probes import (
+    C0_DIM_OFFSETS, build_exit_anchor_words, build_init_words, build_record_words, build_sync_anchor_words,
+)
+from aiket.instrumentation.scratch import CursorBounds
 from aiket.isa import Control, Instruction, UnsupportedStaticDecodeError, branch_target, encode_nop, relocate_branch
 from aiket.isa.emit import (
     SR_CTAID_X, SR_CTAID_Y, SR_CTAID_Z, SR_TID_X, SR_TID_Y, SR_TID_Z, SR_VIRTID, SR_VIRTUALSMID, encode_bra,
@@ -25,6 +28,17 @@ from tests.fixtures.cubin import SpliceTestCase
 
 
 class ProbesTests(SpliceTestCase):
+    def test_encoding_failure_does_not_shift_the_sample(self) -> None:
+        control = Control(stall=1)
+        body = [('NOP', encode_nop(control)), ('NOP', encode_nop(control)), ('EXIT', encode_exit(7, False, control))]
+        for phase, encoder in (('mark', 'build_record_words'), ('sync', 'build_sync_anchor_words')):
+            site = StandaloneSite(0, 'sample', phase=phase)
+            with self.subTest(phase=phase), patch(f'aiket.instrumentation.schedule.{encoder}') as encode:
+                encode.side_effect = ValueError('invalid encoding')
+                with self.assertRaisesRegex(ValueError, 'invalid encoding'):
+                    self.splice_kernel(90, body, [site], window_shift=1)
+                encode.assert_called_once()
+
     def test_adjacent_boundaries_keep_event_order_and_relocated_pcs(self) -> None:
         ctrl = Control(stall=1)
         body = [('FADD R1, R2, R3', ctrl.apply(0)), ('EXIT', encode_exit(7, False, ctrl))]
@@ -260,8 +274,6 @@ class ProbesTests(SpliceTestCase):
                         attrs = (NvAttribute(4, 0x05, struct.pack('<III', 128, 1, 1)),)
                         if dims is not None:
                             attrs += (NvAttribute(4, 0x10, struct.pack('<III', *dims)),)
-                        else:
-                            pass
                         # R3 and R5 are live. R2 is an isolated free single before the second pair R6:R7.
                         live_regs = (3, 5) if two_pairs else (3, 5, 7)
                         body = [(f'STG.E [RZ.U32+UR8], R{reg}', encode_stg_ur(reg, 8, 0, 7, 32, control, arch=arch))
@@ -424,8 +436,6 @@ class ProbesTests(SpliceTestCase):
                         self.assertNotIn(saved, (clk, gpr, *held))
                         if paired:
                             self.assertNotEqual(saved, clk + 1)
-                        else:
-                            pass
                         self.assertEqual(probe[0], encode_sel_save_pred(saved, guard, Control(stall=2, yield_flag=False)))
                         self.assertEqual(probe[-1], encode_isetp_pred_from_gpr(guard, saved, Control()))
                         probe = probe[1:-1]
@@ -482,8 +492,6 @@ class ProbesTests(SpliceTestCase):
                             expected = [encode_stg_ur(site['scratch_gpr'], 0, 0, 0, 32, wait_hold if elide else hold, arch=arch)]
                             if not elide:
                                 expected.append(encode_stg_ur(255, 0, 4, 0, 32, wait_hold, arch=arch))
-                            else:
-                                pass
                             self.assertEqual(stores, expected)
                             if mode == 'stop':
                                 clk = site['scratch_gpr']
@@ -501,21 +509,18 @@ class ProbesTests(SpliceTestCase):
                             else:
                                 self.assertEqual(Control.from_word(probe[-4]).wait_mask, 1)
                                 self.assertEqual((probe[-4] >> 32) & 0xFFFFFFFF, WARP_RECORD_BYTES)
-                        else:
-                            pass
                         self.assertEqual(words[start + count], nop)
                         start += count + 1
 
     def test_stop_sync_schedule_with_optional_predicate_save(self) -> None:
-        from aiket.instrumentation.probes import build_sync_anchor_words
-
         limit_bytes = WARP_HEADER_BYTES + 4 * WARP_RECORD_BYTES
+        bounds = CursorBounds(2, 62, 6, limit_bytes)
         short = Control(stall=1, yield_flag=False, read_barrier=1)
         for arch in (90, 120):
             for saved in (None, 14):
                 with self.subTest(arch=arch, saved=saved):
                     probe = build_sync_anchor_words(5, 0, 10, 12, 13, 2, 1, r_save_pred=saved,
-                                                     reclaim_entry_wait=2, stop_clamp=(2, 62, 6, limit_bytes), arch=arch)
+                                                     reclaim_entry_wait=2, stop_clamp=bounds, arch=arch)
                     self.assertEqual(len(probe), 11 if saved is None else 13)
                     prefix = [] if saved is None else [encode_sel_save_pred(saved, 2, Control(stall=2, yield_flag=False, wait_mask=2))]
                     suffix = [] if saved is None else [encode_isetp_pred_from_gpr(2, saved, Control())]
@@ -558,8 +563,6 @@ class ProbesTests(SpliceTestCase):
                             encode_uiadd3_64_imm(0, 0, 2 * WARP_RECORD_BYTES, Control(stall=6, yield_flag=False),
                                                  up_guard=6, negated=True, arch=arch),
                         ])
-                    else:
-                        pass
                     first_invalid = ((1 << 31) - WARP_HEADER_BYTES - padding) // WARP_RECORD_BYTES
                     _, largest = self.splice_kernel(arch, body, [site], capacity=first_invalid - 1, overflow_mode=mode)
                     self.assertEqual(largest['warp_slab_bytes'], (1 << 31) - WARP_RECORD_BYTES)
@@ -568,8 +571,6 @@ class ProbesTests(SpliceTestCase):
                             self.splice_kernel(arch, body, [site], capacity=invalid, overflow_mode=mode)
 
     def test_sm90_init_schedules_uniform_slab_address_dependencies(self) -> None:
-        from aiket.instrumentation.probes import build_init_words
-
         load = Control(stall=2, yield_flag=False, write_barrier=7)
         coordinate = Control(stall=4, yield_flag=False, write_barrier=0)
         multiply = Control(stall=5, yield_flag=False, wait_mask=1)
@@ -595,8 +596,9 @@ class ProbesTests(SpliceTestCase):
                 self.assertEqual(words[:len(expected)], expected)
 
     def test_uniform_register_probe_uses_seven_instructions(self) -> None:
-        rec_words = build_record_words(1, 0, 4, 255, 0, 0, payload_ur=4)
-        self.assertEqual(len(rec_words), 7)
+        for arch, payload in ((90, 4), (120, 68)):
+            words = build_record_words(1, 0, 4, 255, 0, 0, payload_ur=payload, arch=arch)
+            self.assertEqual(len(words), 7, arch)
 
     def test_native_retry_only_for_static_decode_errors_in_auto_mode(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -625,7 +627,7 @@ class ProbesTests(SpliceTestCase):
                     splice.assert_called_once()
 
     def test_ring_wrap_and_exit_store_lengths(self) -> None:
-        rec_ring = build_record_words(1, 8, 4, 255, 0, 0, ring_wrap=(6, 10, 2, 0x420))
+        rec_ring = build_record_words(1, 8, 4, 255, 0, 0, ring_wrap=CursorBounds(6, 10, 2, 0x420))
         self.assertEqual(len(rec_ring), 9)  # 6 base + 3 ring wrap words
         exit_ring = build_exit_anchor_words(6, 4, 2, 0, 0, ring_head=(8, 10))
         self.assertEqual(len(exit_ring), 8)  # 5 base + 3 ring head store words

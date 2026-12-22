@@ -24,7 +24,7 @@
 
 ## 10.2 反向数据流方程与最容易写错的「谓词陷阱」
 
-打开 [aiket/flow.py](../../aiket/flow.py#L135-L148)，整套活性分析的核心代码只有 14 行，堪称编译器教科书的典范：
+[`register_liveness()`](../../aiket/flow.py#L199-L216) 可以直接复用已有的控制流图。下面展示省略可选参数的算法。
 
 ```python
 def register_liveness(instructions: Sequence[Instruction | PredicateInstruction]) -> dict[int, frozenset[str]]:
@@ -122,13 +122,13 @@ IN(pc)   = reads(pc) ∪ (OUT(pc) - KILL(pc))           （本指令要读的，
 
 ## 10.4 AIKET 实战中的两个关键工程细节
 
-懂了标准教科书算法后，看 [aiket/instrumentation/scratch.py](../../aiket/instrumentation/scratch.py#L198) 里两个直接关系到真卡正确性的实战处理：
+懂了标准教科书算法后，看 [aiket/instrumentation/scratch.py](../../aiket/instrumentation/scratch.py#L244) 里两个直接关系到真卡正确性的实战处理：
 
 ### 细节 1：先把站点的 Payload 寄存器注入 `reads`，再算活性！
 
 假设你在 `0x30` 插了一个探针记录 `payload_register = R14`，而业务代码在 `0x30` 之后再也不读 `R14` 了。如果直接对原内核跑 `register_liveness()`，`live[0x30]` 里会不含 `R14`——随后探针选临时寄存器时就可能把 `R14` 挑出来当 `r_clk`，一写时间戳就把待记录的 payload 给覆盖了！
 
-因此 [aiket/instrumentation/scratch.py](../../aiket/instrumentation/scratch.py#L198) 在跑活性分析前，先把每个观测站点的 `payload_register` / `payload_ur` 并入对应 `row.reads`：
+因此 [aiket/instrumentation/scratch.py](../../aiket/instrumentation/scratch.py#L244) 在跑活性分析前，先把每个观测站点的 `payload_register` / `payload_ur` 并入对应 `row.reads`：
 
 ```python
 live = register_liveness([
@@ -147,7 +147,7 @@ live = register_liveness([
 - `INIT` 探针被插在**硬件内核入口之前**，而回边 `@P0 BRA 0x0` 经重定位后会跳到 `branch_entry_map[0]`——也就是 **`INIT` 之后、原 `PC 0x0` 之前**（如果用户在 `PC 0x0` 恰好还放了一个事件探针，回边会先经过该事件探针，再执行 `pc_map[0]` 处的原指令！）；
 - 也就是说，**`INIT` 在整个内核生命周期里只在最初启动那一刻执行 1 次**，此时没有任何业务指令跑过，GPR 和谓词上还不存在业务活值！
 
-因此 [aiket/standalone.py](../../aiket/standalone.py#L187) & [standalone.py:254](../../aiket/standalone.py#L254) 显式检测 `entry_is_branch_target = any(0 in targets for targets in successors.values())`：一旦为真，入口 `INIT` 的 `entry_unavailable` 设为空集（同时 `ur_base_pair`/`ur_cursor_pair` 依然严格要求全内核未使用，确保回边后绝不冲突）。
+因此 [aiket/standalone.py](../../aiket/standalone.py#L184) & [standalone.py:209](../../aiket/standalone.py#L209) 显式检测 `entry_is_branch_target = any(0 in targets for targets in successors.values())`：一旦为真，入口 `INIT` 的 `entry_unavailable` 设为空集（同时 `ur_base_pair`/`ur_cursor_pair` 依然严格要求全内核未使用，确保回边后绝不冲突）。
 
 ---
 

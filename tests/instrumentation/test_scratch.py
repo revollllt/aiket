@@ -4,6 +4,7 @@ from typing import cast
 
 from aiket.flow import control_flow, register_definitions
 from aiket.hazards import unbarriered_async_reads
+from aiket.instrumentation.scratch import CursorBounds, pick_free_gprs, usable_gpr_cap
 from aiket.isa import Control, encode_nop
 from aiket.isa.emit import (
     SR_TID_X, encode_bra, encode_elect, encode_exit, encode_isetp_pred_from_gpr, encode_s2r, encode_stg_ur,
@@ -70,7 +71,6 @@ class ScratchTests(SpliceTestCase):
 
     def test_usable_gpr_cap_reserves_sm90_tail_registers(self) -> None:
         """SM90 reserves the top two registers of nominal allocation (witnessed on H100)."""
-        from aiket.instrumentation.scratch import pick_free_gprs, usable_gpr_cap
         self.assertEqual(usable_gpr_cap(19), 17)
         self.assertEqual(usable_gpr_cap(240), 238)
         # With R0..R15 unavailable (only R16 free below cap=17), even-pair R16:R17 must be rejected.
@@ -250,7 +250,7 @@ class ScratchTests(SpliceTestCase):
 
         for arch in (90, 120):
             assert_stg_wait_spacing(build_init_words(0x390 if arch == 120 else 0x160, 544, 2, 0, 62, 4, 6, 7, 0, arch=arch))
-            bounds = (2, 62, 6, 544)
+            bounds = CursorBounds(2, 62, 6, 544)
             for mode in ('stop', 'ring'):
                 ring_wrap = bounds if mode == 'ring' else None
                 stop_clamp = bounds if mode == 'stop' else None
@@ -268,8 +268,6 @@ class ScratchTests(SpliceTestCase):
                         self.assertEqual(Control.from_word(probes[-1][0]), Control(stall=2, yield_flag=False, wait_mask=2))
                         if saved is not None:
                             self.assertEqual(Control.from_word(probes[-1][1]), Control(stall=2, yield_flag=False))
-                        else:
-                            pass
                     for probe in probes:
                         assert_stg_wait_spacing(probe)
                         if mode == 'stop':
@@ -278,8 +276,6 @@ class ScratchTests(SpliceTestCase):
                             self.assertEqual(Control.from_word(compare), Control(stall=13, yield_flag=True, wait_mask=2))
                             self.assertEqual(advance & 0xFFFF, 0xE897)
                             self.assertEqual(Control.from_word(advance), Control(stall=6, yield_flag=False))
-                        else:
-                            pass
             exit_words = build_exit_anchor_words(2, 4, 6, 0, 1, arch=arch)
             assert_stg_wait_spacing([*exit_words, encode_exit(7, False, Control(wait_mask=2))])
 

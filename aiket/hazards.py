@@ -79,10 +79,6 @@ def pending_tensor_holds(
                 raise ValueError(f'Unqualified tensor completion at {pc:#x}: {instruction.text}')
             if keep == 0 and instruction.predicate is None:
                 committed = frozenset()
-            else:
-                pass
-        else:
-            pass
         visited.add(pc)
         for target in cfg[pc]:
             merged = TensorHolds(pending[target].open | open_operands,
@@ -92,10 +88,6 @@ def pending_tensor_holds(
                 if target not in queued:
                     queue.append(target)
                     queued.add(target)
-                else:
-                    pass
-            else:
-                pass
     return pending
 
 
@@ -126,8 +118,6 @@ def tensor_fence_uses(
             elif instruction.family in ASYNC_TENSOR_FAMILIES:
                 incoming |= frozenset(register for register in instruction.reads | instruction.writes
                                       if register.startswith('R'))
-            else:
-                pass
             changed |= incoming != future[instruction.pc]
             future[instruction.pc] = incoming
     return future

@@ -79,8 +79,6 @@ def control_flow(instructions: Sequence[Instruction | PredicateInstruction]) -> 
                 raise ValueError(f'Indirect branch at {instruction.pc:#x} is unsupported')
             if instruction.predicate is not None or '.DIV' in instruction.opcode:
                 targets |= fallthrough
-            else:
-                pass
         elif instruction.flow == 'call_rel':
             if instruction.target is None or next_pc not in by_pc:
                 raise ValueError(f'Unsupported CALL.REL at {instruction.pc:#x}')
@@ -313,12 +311,8 @@ def scoreboard_holds(
         writes = {hold for hold in pending[pc].writes if not released & (1 << hold[0])}
         if control.read_barrier < 6:
             reads.update((control.read_barrier, register) for register in instruction.reads)
-        else:
-            pass
         if control.write_barrier < 6:
             writes.update((control.write_barrier, register) for register in instruction.writes)
-        else:
-            pass
         visited.add(pc)
         for target in cfg[pc]:
             merged = ScoreboardHolds(pending[target].reads | reads, pending[target].writes | writes)
@@ -327,8 +321,4 @@ def scoreboard_holds(
                 if target not in queued:
                     queue.append(target)
                     queued.add(target)
-                else:
-                    pass
-            else:
-                pass
     return pending

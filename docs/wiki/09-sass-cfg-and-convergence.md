@@ -19,13 +19,13 @@ Picture a GPU kernel as a multi-level highway interchange:
 
 If the control-flow graph (CFG) **omits even a single legal successor edge**, every downstream analysis breaks: liveness analysis will assume a register is never read again along the missing branch, the probe will borrow and overwrite it, and any thread taking that branch will silently corrupt its data. Conversely, if the CFG **fabricates spurious back-edges**, registers that are already dead get kept artificially live forever, starving the splicer of free scratch registers.
 
-`control_flow(instructions)` ([aiket/flow.py](../../aiket/flow.py#L14-L133)) exists to produce a `successors: dict[int, set[int]]` mapping that is both **conservatively complete (never misses a real edge)** and **free of fabricated cycles**.
+`control_flow(instructions)` ([aiket/flow.py](../../aiket/flow.py#L53-L174)) exists to produce a `successors: dict[int, set[int]]` mapping that is both **conservatively complete (never misses a real edge)** and **free of fabricated cycles**.
 
 ---
 
 ## 9.2 Successor-Edge Rules for the Seven SASS Instruction Classes
 
-Let `next_pc = instruction.pc + 16` and `fallthrough = {next_pc}` (when `next_pc` lies inside the current code section; otherwise the empty set). Reading [aiket/flow.py](../../aiket/flow.py#L21-L60) directly, the edge rules for every control-flow class are straightforward:
+Let `next_pc = instruction.pc + 16` and `fallthrough = {next_pc}` (when `next_pc` lies inside the current code section; otherwise the empty set). Reading [aiket/flow.py](../../aiket/flow.py#L53-L103) directly, the edge rules for every control-flow class are straightforward:
 
 | Instruction Class | `flow` Field | Successor Set `targets` | Key Details & Subtle Pitfalls |
 | :--- | :--- | :--- | :--- |
@@ -48,17 +48,17 @@ In large production kernels (such as FlashAttention or FlashMLA), the compiler s
 
 The subtlety is that **the same subroutine may be called from three different call sites (`0x100`, `0x300`, `0x500`) in the main body**. Where can the `RET.REL.NODEC` at the end of the subroutine return?
 
-[aiket/flow.py](../../aiket/flow.py#L61-L88) resolves this with a clean BFS:
+[`callee_effects()`](../../aiket/flow.py#L15-L50) tracks reachable returns and reconvergence barriers for each callee. A single return instruction can lead to several callers.
 
 ```text
   Caller site A (0x100: CALL.REL 0x800) ──► return PC 0x110 ──┐
-  Caller site B (0x300: CALL.REL 0x800) ──► return PC 0x310 ──┼──► BFS from callee_pc=0x800
+  Caller site B (0x300: CALL.REL 0x800) ──► return PC 0x310 ──┼──► from callee_pc=0x800
                                                               │    reaches 0x860: RET.REL.NODEC
                                                               ▼
                                               successors[0x860] |= {0x110, 0x310}
 ```
 
-If any `RET.REL.NODEC` in the kernel remains unresolved (`unresolved = ret_pcs - resolved_rets` is non-empty), `control_flow()` immediately raises `ValueError: Unresolved RET.REL` and refuses to analyze further. Note two deliberate boundaries in the current implementation (see [aiket/flow.py](../../aiket/flow.py#L61-L86)): first, this BFS runs *before* `BSYNC` edges are added; second, along any path the BFS stops exploring past the first `RET.REL.NODEC` it encounters (even if that `RET` is predicated with `@P0` and followed by a second `RET`—such chained conditional returns are rejected explicitly with `Unresolved RET.REL` rather than silently dropping edges).
+[`control_flow()`](../../aiket/flow.py#L155-L164) recomputes the callee summaries when `BSYNC` edges change reachability. A predicated `RET` keeps its fallthrough edge. Analysis fails if any `RET.REL` still lacks a return site.
 
 ---
 
@@ -97,7 +97,7 @@ If you lazily collect every `BSSY B0` target in the function (`{0x30, 0x70}`) an
 
 ### Code Walkthrough: Forward Reaching-Bindings Dataflow in `flow.py`
 
-Open [aiket/flow.py](../../aiket/flow.py#L89-L133) to see how AIKET tracks the exact active target(s) of `B0..B15` at every PC in roughly 40 lines of forward fixed-point iteration:
+Open [aiket/flow.py](../../aiket/flow.py#L107-L169) to see how AIKET tracks the exact active target(s) of `B0..B15` at every PC in roughly 40 lines of forward fixed-point iteration:
 
 ```python
 bindings: dict[int, frozenset[tuple[int, int]]] = {pc: frozenset() for pc in by_pc}

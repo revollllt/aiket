@@ -190,7 +190,7 @@ The standalone backend needs to write trace events into a device buffer `trace_b
 // arg 0 (0x00..0x0F, 16 B) + arg 1 (0x10..0x13, 4 B)
 ```
 
-`append_u64_parameter()` in [aiket/elf.py](../../aiket/elf.py#L349) directly edits the `.cubin`'s parameter metadata and constant bank 0, turning the kernel into one that natively takes an extra 8-byte-aligned `uint64_t` argument:
+`append_u64_parameter()` in [aiket/elf.py](../../aiket/elf.py#L347) directly edits the `.cubin`'s parameter metadata and constant bank 0, turning the kernel into one that natively takes an extra 8-byte-aligned `uint64_t` argument:
 
 ```text
 Before append (c[0x0] parameter area, parameter_base = 0x160, old_size = 20 = 0x14):
@@ -202,7 +202,7 @@ After append (aligned_offset = ((20 + 7) // 8) * 8 = 24 = 0x18, new_size = 32 = 
   0x178..0x17F  arg 2 (trace_buf, 8 B)  ◄── c0_offset = 0x160 + 0x18 = 0x178
 ```
 
-Walk through the core logic in [aiket/elf.py](../../aiket/elf.py#L349):
+Walk through the core logic in [aiket/elf.py](../../aiket/elf.py#L347):
 
 ```python
 constant_symbol, parameter_base, old_size = struct.unpack('<IHH', bank_payload)
@@ -244,7 +244,7 @@ Connecting this device-side coordinate chain to the host-side injector ([aiket_i
 
 ## 4.6 When Machine Code Grows: Who Rewrites What?
 
-It is easy to blur "machine-code branch relocation" and "ELF container rewriting." The division of responsibility below maps out all three parties precisely (see [aiket/elf.py](../../aiket/elf.py#L418) and [aiket/instrumentation/relocation.py](../../aiket/instrumentation/relocation.py#L262)):
+It is easy to blur "machine-code branch relocation" and "ELF container rewriting." The division of responsibility below maps out all three parties precisely (see [aiket/elf.py](../../aiket/elf.py#L406) and [aiket/instrumentation/relocation.py](../../aiket/instrumentation/relocation.py#L262)):
 
 | Stage / Owner | What It Rewrites | Key Boundaries & Rejection Conditions |
 | :--- | :--- | :--- |

@@ -321,8 +321,6 @@ class Cubin:
         for index, section in enumerate(self.sections):
             if section.name == target_name:
                 return index
-            else:
-                pass
         return None
 
     def constant2_has_relocations(self, section_index: int) -> bool:
@@ -363,18 +361,12 @@ class Cubin:
                     kparam_ordinals.append(ordinal)
                     if attribute.kind == 0x45:
                         uses_kparam_v2 = True
-                    else:
-                        pass
                     if first_kparam_index is None:
                         first_kparam_index = index
-                    else:
-                        pass
             elif attribute.kind == 0x0A:
                 param_bank_index = index
             elif attribute.kind == 0x19:
                 param_size_index = index
-            else:
-                pass
         if first_kparam_index is None or param_bank_index is None or param_size_index is None:
             raise ValueError('Kernel is missing parameter bank metadata')
         bank_payload = attributes[param_bank_index].value
@@ -401,16 +393,12 @@ class Cubin:
         c0_section = self.sections[self.constant_index]
         if len(c0_section.data) < needed_c0_size:
             c0_section.data = c0_section.data + bytes(needed_c0_size - len(c0_section.data))
-        else:
-            pass
         symbols = bytearray(self.sections[self.symbol_table_index].data)
         symbol_size_offset = constant_symbol * 24 + 16
         old_sym_size = struct.unpack_from('<Q', symbols, symbol_size_offset)[0]
         if old_sym_size < len(c0_section.data):
             struct.pack_into('<Q', symbols, symbol_size_offset, len(c0_section.data))
             self.sections[self.symbol_table_index].data = bytes(symbols)
-        else:
-            pass
         self.parameter_size = new_size
         self.changed = True
         return new_ordinal, c0_offset
@@ -494,14 +482,10 @@ class Cubin:
             sym_idx = sym_off // 24
             if sym_idx == self.symbol_index:
                 continue
-            else:
-                pass
             st_info = symbols[sym_off + 4]
             st_shndx = struct.unpack_from("<H", symbols, sym_off + 6)[0]
             if st_shndx != self.text_index or (st_info & 0xF) != 2:
                 continue
-            else:
-                pass
             old_val, old_sz = struct.unpack_from("<QQ", symbols, sym_off + 8)
             if old_val not in sym_entry_map:
                 raise ValueError(f"Sub-function symbol offset {old_val:#x} missing from relocation map")

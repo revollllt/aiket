@@ -24,7 +24,7 @@
   new_pc = 0x860          : [NOP 填充至 .text 节 alignment 倍数]
 ```
 
-对照看这两张映射表各自管什么（见 [aiket/instrumentation/relocation.py](../../aiket/instrumentation/relocation.py#L262) 与 [aiket/elf.py](../../aiket/elf.py#L418)）：
+对照看这两张映射表各自管什么（见 [aiket/instrumentation/relocation.py](../../aiket/instrumentation/relocation.py#L262) 与 [aiket/elf.py](../../aiket/elf.py#L406)）：
 
 | 映射表 | 指向的位置 | 谁必须查这张表？ |
 | :--- | :--- | :--- |
