@@ -130,7 +130,9 @@ def allocate_warp_slab(
         # An overflowing 2-slot record may follow a retained 2-slot record that straddles the limit.
         return lim, lim + (3 if has_wide else 1) * WARP_RECORD_BYTES
 
-    limit, raw_size = _raw_size(capacity)
+    eff_cap = (compact_fitted_capacity(capacity, overflow_mode=overflow_mode, has_wide=has_wide)
+               if auto_capacity and sites else capacity)
+    limit, raw_size = _raw_size(eff_cap)
     if raw_size >= 1 << 31:
         raise ValueError(f'{overflow_mode} mode warp slab size must be less than 2^31 bytes; got {raw_size}')
 
@@ -167,9 +169,9 @@ def allocate_warp_slab(
             bounds = CursorBounds(base_pair, init_ur, predicate, limit)
             if overflow_mode == 'ring':
                 return WarpSlab(base_pair, cursor_pair, init_ur, raw_size, elide_zero_payload=False,
-                                ring_wrap=bounds, effective_capacity=capacity)
+                                ring_wrap=bounds, effective_capacity=eff_cap)
             return WarpSlab(base_pair, cursor_pair, init_ur, raw_size, elide_zero_payload=elide,
-                            stop_clamp=bounds, effective_capacity=capacity)
+                            stop_clamp=bounds, effective_capacity=eff_cap)
 
     # Compact 2-UR + 0-UP power-of-2 aligned slab path.
     cursor_pair = pairs[0]
@@ -177,9 +179,6 @@ def allocate_warp_slab(
     if not sites:
         return WarpSlab(cursor_pair, cursor_pair, init_ur, WARP_HEADER_BYTES, elide_zero_payload=False,
                         compact=True, effective_capacity=0)
-    eff_cap = (compact_fitted_capacity(capacity, overflow_mode=overflow_mode, has_wide=has_wide)
-               if auto_capacity else capacity)
-    limit, raw_size = _raw_size(eff_cap)
     # Compact stop mode needs max_cursor_offset < size and max_written <= size (raw_size <= size).
     # Compact ring mode advances before checking, so max_new_offset == raw_size must stay strictly < size.
     size = 1 << (raw_size.bit_length() if overflow_mode == 'ring' else (raw_size - 1).bit_length())

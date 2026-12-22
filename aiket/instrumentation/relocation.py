@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 import struct
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 
 from ..isa.elf import Cubin, decode_attributes, encode_attributes
@@ -13,7 +13,7 @@ from ..isa import (
 )
 from ..isa.common import DISABLED_GUARDS
 from ..isa.emit import encode_bra, encode_exit
-from .probes import build_exit_anchor_words
+from .probes import build_exit_anchor_words, build_reg_exit_flush_words
 from .scratch import (
     Scratch, non_fallthrough_targets, pick_free_gprs, pick_free_scoreboard, try_exit_resources, usable_gpr_cap,
 )
@@ -177,6 +177,8 @@ def place_exits(
     ring_head: tuple[int, int] | None,
     compact_slab_bytes: int | None = None,
     compact_ring: bool = False,
+    reserved_gprs: Set[str] = frozenset(),
+    reg_flush_slots: Sequence[tuple[int, int, int]] = (),
 ) -> ExitProbes:
     """Keep predicated exits off the fall-through path and share compatible cold stubs."""
     exit_reports_by_pc: dict[int, dict[str, object]] = {}
@@ -185,6 +187,11 @@ def place_exits(
     replaced_exit_words: dict[int, int] = {}
     conditional_exit_stub_index: dict[int, int] = {}
     cold_groups: list[tuple[int, set[str], set[int], bool, list[tuple[int, str]]]] = []
+    has_conditional_exit = any(
+        row.flow == 'exit' and row.predicate not in DISABLED_GUARDS and row.predicate is not None
+        and row.pc in scratch.caps
+        for row in scratch.by_pc.values()
+    )
     for row in scratch.by_pc.values():
         if row.flow != 'exit' or row.predicate in DISABLED_GUARDS or row.pc not in scratch.caps:
             continue
@@ -196,7 +203,7 @@ def place_exits(
         reclaim_wait = (1 << sb_slot) if reclaimed else 0
         # No future uses on the exiting path. Outstanding accesses still matter.
         tensors = scratch.tensors[pc]
-        unavailable = scratch.held(pc) | tensors.open | tensors.committed
+        unavailable = scratch.held(pc) | tensors.open | tensors.committed | reserved_gprs
         if row.predicate is None:
             gprs = pick_free_gprs(unavailable, cap, 3)
             preds = [p for p in range(7) if f'P{p}' not in unavailable]
@@ -226,6 +233,15 @@ def place_exits(
                 reclaim_entry_wait=exit_wait, ring_head=ring_head,
                 compact_slab_bytes=compact_slab_bytes, compact_ring=compact_ring, arch=arch,
             )
+            if reg_flush_slots:
+                extra_preds = [p for p in preds if p != guard_pred]
+                if has_conditional_exit and len(reg_flush_slots) > 1 and not extra_preds:
+                    raise ValueError(f'Multi-range register-only mode needs an extra free predicate at EXIT {pc:#x}')
+                p_guard = extra_preds[0] if extra_preds else guard_pred
+                anchor_words.extend(build_reg_exit_flush_words(
+                    ur_base_pair, guard_pred, p_guard if has_conditional_exit else None, sb_slot, reg_flush_slots,
+                    conditional_exit=has_conditional_exit, arch=arch,
+                ))
             insertion.setdefault(pc, []).extend(anchor_words)
             exit_ctrl = row.control
             replaced_exit_words[pc] = replace(exit_ctrl, wait_mask=exit_ctrl.wait_mask | (1 << sb_slot)).apply(row.word)
@@ -249,7 +265,9 @@ def place_exits(
                 cand_cap = min(g_cap, cap)
                 cand_unavail = g_unavail | unavailable
                 cand_occ = g_occ | occupied_slots
-                if try_exit_resources(cand_unavail, cand_cap, cand_occ, g_reclaim, gpr_count=cold_gprs) is not None:
+                if (try_exit_resources(cand_unavail, cand_cap, cand_occ, g_reclaim, gpr_count=cold_gprs) is not None
+                        and (len(reg_flush_slots) <= 1
+                             or sum(f'P{p}' not in cand_unavail for p in range(7)) >= 2)):
                     g_members.append((pc, row.predicate))
                     cold_groups[group_idx] = (cand_cap, cand_unavail, cand_occ, g_reclaim, g_members)
                     break
@@ -268,6 +286,15 @@ def place_exits(
             compact_slab_bytes=compact_slab_bytes, compact_ring=compact_ring,
             r_save_cursor=gprs[3] if len(gprs) > 3 else None, arch=arch,
         )
+        if reg_flush_slots:
+            extra_preds = [p for p in range(7) if p != pred and f'P{p}' not in g_unavail]
+            if len(reg_flush_slots) > 1 and not extra_preds:
+                raise ValueError('Multi-range register-only mode needs an extra free predicate at conditional EXIT')
+            p_guard = extra_preds[0] if extra_preds else pred
+            stub_words.extend(build_reg_exit_flush_words(
+                ur_base_pair, pred, p_guard, sb_slot, reg_flush_slots,
+                conditional_exit=True, arch=arch,
+            ))
         stub_words.append(encode_exit(7, False, Control(stall=1, yield_flag=False, wait_mask=1 << sb_slot)))
         stub_index = cold_stubs.setdefault(tuple(stub_words), len(cold_stubs))
         for pc, orig_guard in g_members:

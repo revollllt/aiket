@@ -25,6 +25,35 @@ class OccupancyUnavailable(RuntimeError):
 OccupancyQuery = Callable[[Cubin], LaunchResources | None]
 
 
+GPR_ALLOC_QUANTUM = 8
+
+
+def occupancy_neutral_gpr_headroom(image: Cubin, dynamic: bool) -> tuple[int, str]:
+    """Return static GPRs addable without reducing theoretical SM90/SM120 warp occupancy.
+
+    SM90 (64 warps/SM = 16/sub-partition) and SM120 (48 warps/SM = 12/sub-partition) allocate
+    registers in 256-reg/warp (8-GPR/thread) quanta from 16,384 regs/sub-partition (64 quanta).
+    Any growth staying within the same `min(max_warps_subp, 64 // ceil(R / 8))` plateau yields
+    identical theoretical blocks/SM for every blockDim and dynamic SMEM size.
+    """
+    if dynamic:
+        return 0, 'dynamic register allocation via USETMAXREG'
+    attrs = decode_attributes(image.sections[image.info_index].data)
+    declared_limit = next((attr.value for attr in attrs if attr.kind == 0x1B), None)
+    limit = min(declared_limit, 255) if isinstance(declared_limit, int) else 255
+    if limit <= image.register_count:
+        return 0, 'no static register headroom'
+    max_warps_subp = 16 if image.arch == 90 else 12
+    quanta = max(1, (image.register_count + GPR_ALLOC_QUANTUM - 1) // GPR_ALLOC_QUANTUM)
+    warps_subp = min(max_warps_subp, 64 // quanta)
+    if warps_subp <= 0:
+        return 0, 'register count exceeds SM sub-partition budget'
+    max_quanta = 64 // warps_subp
+    plateau_top = min(max_quanta * GPR_ALLOC_QUANTUM, limit, 255)
+    headroom = max(0, plateau_top - image.register_count)
+    return headroom, '' if headroom else 'at SM register occupancy cliff'
+
+
 def register_headroom(image: Cubin, dynamic: bool) -> tuple[int, str]:
     """Return how many static GPRs the kernel metadata permits the splicer to add."""
     if dynamic:

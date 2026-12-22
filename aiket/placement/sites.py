@@ -54,6 +54,9 @@ class StandaloneSite:
         return ()
 
 
+RECORD_MODES = ('timeline', 'reg-sum', 'reg-last')
+
+
 class SpliceConfig(TypedDict, total=False):
     auto_mode: str | None
     max_auto_ranges: int
@@ -71,6 +74,7 @@ class SpliceConfig(TypedDict, total=False):
     pack_entry_warpid: bool
     probe_schedule: str
     force_compact: bool
+    record_mode: str
 
 
 def default_trace_capacity(auto_mode: str | None) -> int:

@@ -30,7 +30,7 @@ from .views.pftrace import TrackWriter, packet_stream, write_aligned_captures
 from .runtime.profile import execute_runtime_splice, run_runtime_trace, run_standalone_profile
 from .views.report import export_report
 from .views.show import brief_summary, format_merged_summary, format_pipeline_ascii, format_trace_summary, load_decoded_or_raw
-from .placement.sites import MAX_STANDALONE_SITES, SpliceConfig, check_plan_output, default_trace_capacity
+from .placement.sites import MAX_STANDALONE_SITES, RECORD_MODES, SpliceConfig, check_plan_output, default_trace_capacity
 from .instrumentation.standalone import PROBE_SCHEDULES, recover_instruction_table, splice_plan
 
 
@@ -150,16 +150,33 @@ def export_capture(options: argparse.Namespace) -> None:
         print(format_trace_summary(trace))
 
 
+def parse_extra_registers(value: str) -> int | str:
+    if value == 'auto':
+        return 'auto'
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("expected 'auto' or a nonnegative integer") from error
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("expected 'auto' or a nonnegative integer")
+    return parsed
+
+
 def instrument(options: argparse.Namespace) -> None:
     """Dispatch splice and trace after parsing the recorder options once."""
     capacity = options.capacity if options.capacity is not None else default_trace_capacity(options.auto)
     if capacity < 1:
         raise SystemExit('--capacity must be a positive integer')
+    extra_regs = options.extra_registers
+    if extra_regs is None:
+        extra_regs = 'auto' if (options.record_mode != 'timeline'
+                                or options.probe_schedule in ('immediate', 'sink')) else 0
     config: SpliceConfig = dict(
         capacity=capacity, auto_capacity=options.capacity is None,
-        overflow_mode=options.overflow_mode, extra_registers=options.extra_registers,
+        overflow_mode=options.overflow_mode, extra_registers=extra_regs,
         native_effects=True if options.native_effects else None, pack_entry_warpid=options.hw_warpid,
         probe_schedule=options.probe_schedule, force_compact=options.compact_slab,
+        record_mode=options.record_mode,
         sites=str(options.sites.resolve()) if options.sites is not None else None,
     )
     if options.command == 'splice':
@@ -197,9 +214,9 @@ def instrument(options: argparse.Namespace) -> None:
 
         if options.cubin is None or len(options.sources) != 1:
             raise SystemExit('--backend source requires --cubin U.cubin and one --source kernel.cu')
-        if (options.overflow_mode != 'stop' or options.extra_registers or options.native_effects
+        if (options.overflow_mode != 'stop' or options.extra_registers is not None or options.native_effects
                 or options.hw_warpid or options.payloads or options.allow_review or options.probe_schedule != 'immediate'
-                or options.compact_slab):
+                or options.compact_slab or options.record_mode != 'timeline'):
             raise SystemExit('Source recording supports stop mode and CUDA payload expressions only. '
                              'Remove SASS-specific options.')
         if not options.dry_run and not options.target_cmd:
@@ -444,7 +461,10 @@ def main(argv: list[str] | None = None) -> None:
     for command in (p_trace, p_splice):
         command.add_argument('--overflow-mode', choices=('stop', 'ring'), default='stop',
                              help='Slab overflow policy: stop (linear) or ring (circular tail buffer)')
-        command.add_argument('--extra-registers', type=int, default=0, help='Optional static GPR increase')
+        command.add_argument('--extra-registers', type=parse_extra_registers, default=None,
+                             help="Static GPR headroom: 'auto' (0-occupancy-loss plateau, default for immediate/sink/reg-*) or integer")
+        command.add_argument('--record-mode', choices=RECORD_MODES, default='timeline',
+                             help='Recording mode: timeline (default), reg-sum (0 in-loop STGs, sum_cycles+count at EXIT), or reg-last (last start/end at EXIT)')
         command.add_argument('--native-effects', action='store_true',
                              help='Force nvdisasm --print-life-ranges (auto-enabled on fallback if omitted)')
         command.add_argument(

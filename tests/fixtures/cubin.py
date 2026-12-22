@@ -98,7 +98,7 @@ class SpliceTestCase(unittest.TestCase):
         site_policy: Literal['implicit', 'auto', 'explicit'] = 'auto',
         probe_schedule: str = 'immediate', extra_registers: int | Literal['auto'] = 0,
         occupancy: OccupancyQuery | None = None,
-        auto_capacity: bool = False, force_compact: bool = False,
+        auto_capacity: bool = False, force_compact: bool = False, record_mode: str = 'timeline',
     ) -> tuple[list[int], dict[str, object]]:
         """Splice a small ELF with real parameter metadata and reparse its emitted text."""
         names = b'\0.strtab\0.symtab\0.text.k\0.nv.info.k\0.nv.constant0.k\0.nv.info\0k\0'
@@ -133,7 +133,7 @@ class SpliceTestCase(unittest.TestCase):
             window_shift=window_shift, overflow_mode=overflow_mode, native_effects=native_listing is not None,
             capacity=capacity, site_plan=site_plan, site_policy=site_policy, probe_schedule=probe_schedule,
             extra_registers=extra_registers, occupancy=occupancy,
-            auto_capacity=auto_capacity, force_compact=force_compact,
+            auto_capacity=auto_capacity, force_compact=force_compact, record_mode=record_mode,
         )
         self.assertEqual(report['original_cubin_sha256'], hashlib.sha256(original.original).hexdigest())
         emitted = Cubin.parse(candidate, 'k')

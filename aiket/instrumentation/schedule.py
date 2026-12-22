@@ -109,8 +109,10 @@ class Writeback:
 @dataclass(frozen=True)
 class SunkWriteback:
     record: RecordProbe
-    pc: int  # Writeback boundary (> record.pc) where ELECT + tag + STG + advance_cursor execute.
+    pc: int  # Writeback boundary (> record.pc) where tag + STG + advance_cursor execute.
     sample_stall: int  # Stall cycles kept on the solitary CS2R at record.pc.
+    elect_pc: int = -1  # Original PC where ELECT is placed (<= pc; defaults to pc).
+    elect_stall: int = 8  # Stall cycles on ELECT to keep >= 14 cycles before @P STG.
 
 
 @dataclass(frozen=True)
@@ -350,7 +352,7 @@ def schedule_single_sinks(
         span_busy = set(span_busy)
         span_cap = usable_gpr_cap(scratch.caps[sample_pc])
         intervening_stalls = 0
-        best: tuple[int, int, int, ProbeResources, int] | None = None  # (score, wb_pc, insns, res, sample_stall)
+        best: tuple[int, int, int, ProbeResources, int, int, int] | None = None
         stop_reason = 'no legal sink target in basic block'
 
         cur_pc = sample_pc
@@ -387,7 +389,7 @@ def schedule_single_sinks(
             unavail_cur, _ = scratch.unavailable_at(cur_pc)
             span_busy.update(unavail_cur, row.reads, row.writes)
             span_cap = min(span_cap, usable_gpr_cap(scratch.caps[cur_pc]))
-            intervening_stalls += max(1, row.control.stall)
+            intervening_stalls += row.control.stall
 
             unavail_wb, _ = scratch.unavailable_at(nxt_pc)
             wb_cap = min(span_cap, usable_gpr_cap(scratch.caps[nxt_pc]))
@@ -397,7 +399,9 @@ def schedule_single_sinks(
                 stop_reason = GPR_SHORTAGE
                 break
 
-            # Predicate and scoreboard slot are ONLY needed locally at writeback_pc (ELECT moved here!).
+            # Predicate and scoreboard slot are needed at writeback_pc; optionally hoist ELECT
+            # 1..4 original instructions earlier inside (sample_pc, nxt_pc) so ELECT's latency
+            # hides behind original instructions with zero extra stall at writeback_pc.
             free_preds = [p for p in range(7) if f'P{p}' not in unavail_wb]
             wb_row = by_pc[nxt_pc]
             wb_occ = scratch.occupied_slots(nxt_pc)
@@ -406,23 +410,50 @@ def schedule_single_sinks(
             sb_slot, reclaimed = pick_free_scoreboard(wb_occ)
 
             if free_preds and not reclaimed:
-                # Prefer landing right before a non-LSU (ALU/compute/NOP) instruction; tie-break further away.
+                chosen_pred = free_preds[0]
+                chosen_elect_pc = nxt_pc
+                chosen_elect_stall = 8
+                for pred in free_preds:
+                    pred_name = f'P{pred}'
+                    hoist_pc = nxt_pc
+                    hidden = 0
+                    for back in range(1, min(step, 4) + 1):
+                        prev_pc = nxt_pc - 16 * back
+                        if prev_pc <= sample_pc:
+                            break
+                        prev_row = by_pc[prev_pc]
+                        prev_unavail, _ = scratch.unavailable_at(prev_pc)
+                        if pred_name in prev_unavail or pred_name in prev_row.reads or pred_name in prev_row.writes:
+                            break
+                        hidden += prev_row.control.stall
+                        hoist_pc = prev_pc
+                        if hidden >= 6:
+                            break
+                    e_stall = max(2, 8 - hidden)
+                    if e_stall < chosen_elect_stall:
+                        chosen_pred = pred
+                        chosen_elect_pc = hoist_pc
+                        chosen_elect_stall = e_stall
+                        if chosen_elect_stall == 2:
+                            break
+                # Prefer landing right before a non-LSU instruction and hiding ELECT stall; tie-break further away.
                 non_lsu = 1 if wb_row.family not in LSU_FAMILIES else 0
-                score = non_lsu * 100 + step
+                hidden_bonus = (8 - chosen_elect_stall) * 4
+                score = non_lsu * 100 + hidden_bonus + step
                 sample_stall = max(1, 6 - intervening_stalls)
-                cand_res = ProbeResources(free_gprs[0], free_preds[0], sb_slot)
+                cand_res = ProbeResources(free_gprs[0], chosen_pred, sb_slot)
                 if best is None or score > best[0]:
-                    best = (score, nxt_pc, step, cand_res, sample_stall)
+                    best = (score, nxt_pc, step, cand_res, sample_stall, chosen_elect_pc, chosen_elect_stall)
 
             cur_pc = nxt_pc
 
         if best is None:
             fallback[record.site_id] = stop_reason
             continue
-        _, wb_pc, _, cand_res, sample_stall = best
+        _, wb_pc, _, cand_res, sample_stall, elect_pc, elect_stall = best
         record.resources = cand_res
         claimed_writebacks.add(wb_pc)
-        sunk.append(SunkWriteback(record, wb_pc, sample_stall))
+        sunk.append(SunkWriteback(record, wb_pc, sample_stall, elect_pc, elect_stall))
 
     return sunk, fallback
 
@@ -454,18 +485,25 @@ def encode_records(
     for item in sunk:
         record = item.record
         # build_record_words starts with [ELECT, CS2R, *tag_store_advance].
-        # Keep only CS2R at record.pc; sink ELECT + tag + STG + advance_cursor to item.pc.
-        # Removing CS2R (stall=6) from between ELECT and LEA would drop ELECT->STG spacing
-        # from 14 cycles to 8 cycles (below SM90 ELECT->predicate latency); fold those 6
-        # cycles into ELECT so ELECT->@P STG stays at the proven 14-cycle spacing.
+        # Keep only CS2R at record.pc. Either hoist ELECT 1..4 original instructions
+        # before writeback_pc (hiding its 8-cycle latency behind original code), or in
+        # standard stop mode move UISETP ahead of @P STG so ELECT stays at stall=2,
+        # otherwise fold the missing 6 cycles into ELECT (stall=8) for 14-cycle spacing.
+        elect_pc = item.pc if item.elect_pc < 0 else item.elect_pc
         elect_ctrl = Control.from_word(record.words[0])
-        elect_word = replace(elect_ctrl, stall=max(elect_ctrl.stall, 8)).apply(record.words[0])
         cs2r_ctrl = Control.from_word(record.words[1])
         cs2r_word = replace(cs2r_ctrl, stall=item.sample_stall).apply(record.words[1])
-        suffix = [elect_word, *record.words[2:]]
+        sb = record.resources.scoreboard_slot
+        if elect_pc < item.pc:
+            elect_word = replace(elect_ctrl, stall=item.elect_stall).apply(record.words[0])
+            insertion.setdefault(elect_pc, []).append(elect_word)
+            suffix = list(record.words[2:])
+        else:
+            # Keep unconditional STG wait intact; fold the missing 6 cycles into ELECT (stall=8).
+            elect_word = replace(elect_ctrl, stall=max(elect_ctrl.stall, 8)).apply(record.words[0])
+            suffix = [elect_word, *record.words[2:]]
         record.words = [cs2r_word]
         wb_prefix = insertion.setdefault(item.pc, [])
-        sb = record.resources.scoreboard_slot
         first_stg_idx = next(i for i, w in enumerate(suffix) if Control.from_word(w).read_barrier == sb)
         record.store_offset = 16 * (len(wb_prefix) + first_stg_idx)
         wb_prefix.extend(suffix)

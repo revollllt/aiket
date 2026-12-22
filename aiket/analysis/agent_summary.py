@@ -253,5 +253,12 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
     if async_info is not None:
         out['async_in_flight'] = async_info
 
+    rec_mode = focus_summary.get('record_mode')
+    if isinstance(rec_mode, str) and rec_mode != 'timeline':
+        out['record_mode'] = rec_mode
+    reg_summary = focus_summary.get('reg_summary')
+    if isinstance(reg_summary, Mapping) and reg_summary:
+        out['reg_summary'] = dict(reg_summary)
+
     out['top_bottlenecks'] = top_bottlenecks
     return out

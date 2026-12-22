@@ -358,6 +358,20 @@ def format_trace_summary(decoded: Mapping[str, object], *, top_slowest: int = 5)
         lines.append(
             f'NOTE: ring buffer wrapped on {ring_wrapped} warp(s); showing latest {cap} slots per warp.'
         )
+    reg_summary = decoded.get('reg_summary')
+    if isinstance(reg_summary, Mapping) and reg_summary:
+        lines.extend(['', f"Register-Only Precision Counters ({decoded.get('record_mode', 'reg-sum')}, 0 in-loop STGs)"])
+        hdr = f'{"Phase":<24} {"Warps":>6} {"TotalCnt":>10} {"p50Cnt":>8} {"MeanCyc":>9} {"p50SumCyc":>11} {"p50Sum":>10}'
+        lines.extend([hdr, '-' * len(hdr)])
+        for name, row in reg_summary.items():
+            r = cast(Mapping[str, object], row)
+            lines.append(
+                f"{name:<24} {trace_int(r['active_warps']):>6} {trace_int(r['total_count']):>10} "
+                f"{trace_int(r['p50_warp_count']):>8} {float(cast(float, r['mean_cycles_per_visit'])):>9.1f} "
+                f"{trace_int(r['p50_warp_sum_cycles']):>11} {format_ns(trace_int(r['p50_warp_sum_ns'])):>10}"
+            )
+            if r.get('wrap_warning'):
+                lines.append(f'  ! WARNING: warp lifetime > 2.0 s; 32-bit sum_cycles for {name} may have wrapped.')
     elif overflow_warps > 0:
         raw_cap = decoded.get('capacity_per_warp')
         cap = int(raw_cap) if isinstance(raw_cap, int) and raw_cap > 0 else 64

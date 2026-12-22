@@ -276,12 +276,30 @@ def encode_sel_save_pred(r_dst: int, pred_src: int, control: Control) -> int:
     return control.apply((hi << 64) | lo)
 
 
-def encode_isetp_pred_from_gpr(pred_dst: int, r_src: int, control: Control) -> int:
-    """Encode `ISETP.NE.AND Pd, PT, Rsrc, RZ, PT` (sets Pd from Rsrc != 0)."""
+def encode_iadd3_sub_acc(r_dst: int, r_neg_a: int, r_b: int, r_c: int, control: Control) -> int:
+    """Encode `IADD3 Rd, -Ra, Rb, Rc` -> `Rb + Rc - Ra` (verified SM90/SM120)."""
+    check_gpr(r_dst)
+    check_gpr(r_neg_a, allow_rz=True)
+    check_gpr(r_b, allow_rz=True)
+    check_gpr(r_c, allow_rz=True)
+    lo = (r_b << 32) | (r_neg_a << 24) | (r_dst << 16) | 0x7210
+    hi = 0x0000000007FFE100 | r_c  # [72]=1 negates Ra.
+    return control.apply((hi << 64) | lo)
+
+
+def encode_isetp_pred_from_gpr(
+    pred_dst: int,
+    r_src: int,
+    control: Control,
+    *,
+    pred_and: int = 7,
+) -> int:
+    """Encode `ISETP.NE.AND Pd, PT, Rsrc, RZ, Pand` (sets Pd from `(Rsrc != 0) && Pand`, verified SM90/SM120)."""
     check_pred(pred_dst)
     check_gpr(r_src)
+    check_pred(pred_and, allow_pt=True)
     lo = (255 << 32) | (r_src << 24) | 0x720C
-    hi = 0x0000000003F05270 | (pred_dst << 17)  # [83:81] Predicate destination.
+    hi = 0x0000000000705270 | (pred_and << 23) | (pred_dst << 17)  # [89:87] Pand, [83:81] Pd.
     return control.apply((hi << 64) | lo)
 
 

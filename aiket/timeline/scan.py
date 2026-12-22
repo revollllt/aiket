@@ -58,6 +58,8 @@ class StandaloneScan:
                                                            cast(Sequence[int] | None, report.get('static_cluster')))
         self.report = report
         self.kernel = str(report['kernel'])
+        self.record_mode = str(report.get('record_mode', 'timeline'))
+        self.reg_ranges = list(cast(Sequence[Mapping[str, object]], report.get('reg_ranges', ())))
         self.capacity = int(cast(int | str, report['capacity_per_warp']))
         self.slab = int(cast(int | str, report['warp_slab_bytes']))
         self.mode = str(report.get('overflow_mode', 'stop'))
@@ -132,7 +134,7 @@ class StandaloneScan:
             if first_sm.setdefault(cta, sm) != sm:
                 self.mixed_sm_ctas.add((cta % gx, cta // gx % gy, cta // (gx * gy)))
             anchors[sm].append(ClockAnchor(clock, entry))
-            if not self.sites:
+            if not self.sites or self.record_mode != 'timeline':
                 continue
             # Only this warp's full-width SYNC records disambiguate its 26-bit event epochs.
             previous_clock, previous_ns = clock, entry
@@ -222,6 +224,39 @@ class StandaloneScan:
                     else:
                         yield word, payload, None, 0
 
+    def reg_counters(self, cta_filter: Dimensions | None = None, sm_filter: set[int] | None = None,
+                     warp_filter: set[int] | None = None) -> Iterator[tuple[int, Dimensions, int, int, int, int, float, list[tuple[str, int, int]]]]:
+        """Yield per-warp register-only counter records `(name, w0, w1)` for reg-sum/reg-last captures."""
+        if self.record_mode == 'timeline' or not self.reg_ranges:
+            return
+        gx, gy, gz = self.grid
+        if cta_filter is None:
+            indices = range(self.num_warps)
+        else:
+            x, y, z = cta_filter
+            if not (0 <= x < gx and 0 <= y < gy and 0 <= z < gz):
+                return
+            start = ((z * gy + y) * gx + x) * self.warps_per_cta
+            indices = range(start, start + self.warps_per_cta)
+        for index in indices:
+            entry, clock, sm, exit_ns, _, _ = self.headers[index]
+            if not entry or (sm_filter is not None and sm not in sm_filter):
+                continue
+            cta_index, local = divmod(index, self.warps_per_cta)
+            if warp_filter is not None and local not in warp_filter:
+                continue
+            cta = (cta_index % gx, cta_index // gx % gy, cta_index // (gx * gy))
+            cal = self.calibrators[sm]
+            previous = cal.unwrap_entry(clock, entry)
+            _, _, _, _, _, rate = cal.monotonic_segment(previous)
+            base = index * self.slab + HEADER.size
+            pairs: list[tuple[str, int, int]] = []
+            for idx, rinfo in enumerate(self.reg_ranges):
+                off = int(cast(int | str, rinfo.get('offset_bytes', HEADER.size + idx * RECORD.size)))
+                w0, w1 = RECORD.unpack_from(self.raw, index * self.slab + off)
+                pairs.append((str(rinfo['name']), w0, w1))
+            yield index, cta, local, sm, entry, exit_ns, rate, pairs
+
     def warps(self, cta_filter: Dimensions | None = None, sm_filter: set[int] | None = None,
               warp_filter: set[int] | None = None, *, include_events: bool = False,
               marks_only: bool = False, visit_order: bool = False) -> Iterator[Warp]:
@@ -263,6 +298,58 @@ class StandaloneScan:
             spans, wrapped = self.slot_spans(index, head)
             slot = self.entry_hw_warp_ids[index]
             base = index * self.slab + HEADER.size
+            if self.record_mode != 'timeline':
+                # Map each range name to its (start_sid, end_sid) from self.sites for accurate site_counts.
+                range_sids: dict[str, tuple[int, int]] = {}
+                for sid, sinfo in self.sites.items():
+                    s_id, e_id = range_sids.get(sinfo.range_name, (0, 0))
+                    if sinfo.phase == 'start':
+                        s_id = sid
+                    elif sinfo.phase == 'end':
+                        e_id = sid
+                    range_sids[sinfo.range_name] = (s_id, e_id)
+                if self.record_mode == 'reg-last' and self.reg_ranges:
+                    for idx, rinfo in enumerate(self.reg_ranges):
+                        off = int(cast(int | str, rinfo.get('offset_bytes', HEADER.size + idx * RECORD.size)))
+                        t_start, t_end = RECORD.unpack_from(self.raw, index * self.slab + off)
+                        if t_start == 0 and t_end == 0:
+                            continue
+                        name = str(rinfo['name'])
+                        delta_cyc = u32_delta(t_start, t_end)
+                        start_cyc = previous + u32_delta(clock, t_start)
+                        s_seg = cal.monotonic_segment(start_cyc, seg_idx)
+                        start_ns = s_seg[3] + round((start_cyc - s_seg[1]) * s_seg[5])
+                        if s_seg[4] is not None and start_ns > s_seg[4]:
+                            start_ns = s_seg[4]
+                        end_cyc = start_cyc + delta_cyc
+                        e_seg = cal.monotonic_segment(end_cyc, s_seg[0])
+                        end_ns = e_seg[3] + round((end_cyc - e_seg[1]) * e_seg[5])
+                        if e_seg[4] is not None and end_ns > e_seg[4]:
+                            end_ns = e_seg[4]
+                        s_sid, e_sid = range_sids.get(name, (0, 0))
+                        intervals.append(Interval(name, start_ns, end_ns, delta_cyc, 0, s_sid, e_sid))
+                        if s_sid:
+                            site_counts[s_sid] = site_counts.get(s_sid, 0) + 1
+                        if e_sid:
+                            site_counts[e_sid] = site_counts.get(e_sid, 0) + 1
+                        count += 2
+                        if visit_order:
+                            start_order.append(count - 1)
+                            end_order.append(count)
+                elif self.record_mode == 'reg-sum' and self.reg_ranges:
+                    for idx, rinfo in enumerate(self.reg_ranges):
+                        off = int(cast(int | str, rinfo.get('offset_bytes', HEADER.size + idx * RECORD.size)))
+                        _sum_cyc, r_cnt = RECORD.unpack_from(self.raw, index * self.slab + off)
+                        if r_cnt == 0:
+                            continue
+                        s_sid, e_sid = range_sids.get(str(rinfo['name']), (0, 0))
+                        if s_sid:
+                            site_counts[s_sid] = site_counts.get(s_sid, 0) + r_cnt
+                        if e_sid:
+                            site_counts[e_sid] = site_counts.get(e_sid, 0) + r_cnt
+                yield Warp(index, cta, local, sm, entry, exit_ns, events, intervals, count, 0,
+                           False, False, first, last, slot, start_order, end_order, site_counts)
+                continue
             # Release the per-warp view before yielding to the caller.
             with memoryview(self.raw) as raw_view:
                 for record in (

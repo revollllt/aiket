@@ -77,11 +77,11 @@ class SitePlanTests(unittest.TestCase):
                 disassemble.return_value.stdout = listing
                 command = ['trace', '--cubin', str(original), '--kernel', 'kernel', '--dry-run', '-o', directory]
                 for contents, flags, mode, capacity in (
-                    (None, [], 'auto_skeleton', 1024),
-                    ('// AIKET_POINT(comment)', [], 'auto_skeleton', 1024),
+                    (None, [], 'auto_skeleton', 1019),
+                    ('// AIKET_POINT(comment)', [], 'auto_skeleton', 1019),
                     ('int n;', ['--capacity', '47'], 'auto_skeleton', 47),
-                    ('AIKET_POINT(math);', [], 'source_macro_lineinfo', 128),
-                    ('AIKET_POINT(math);', ['--auto'], 'auto_skeleton', 1024),
+                    ('AIKET_POINT(math);', [], 'source_macro_lineinfo', 123),
+                    ('AIKET_POINT(math);', ['--auto'], 'auto_skeleton', 1019),
                 ):
                     if contents is None:
                         self.assertFalse(source.exists())
@@ -130,7 +130,7 @@ class SitePlanTests(unittest.TestCase):
                     self.assertIn('GPR=31->31', output.getvalue())
                     self.assertIn('body_sfu_0' if pcs else 'CTA lifetimes only', output.getvalue())
                     if pcs:
-                        self.assertEqual(report['capacity_per_warp'], 1024)
+                        self.assertEqual(report['capacity_per_warp'], 1019)
                     else:
                         self.assertEqual((report['capacity_per_warp'], report['warp_slab_bytes']), (0, 32))
 

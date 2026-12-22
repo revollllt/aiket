@@ -8,10 +8,11 @@ from ..isa.elf import Cubin
 from ..isa import SUPPORTED_ARCHS, Control, arch_spec, encode_nop
 from ..isa.emit import (
     SR_CTAID_X, SR_CTAID_Y, SR_CTAID_Z, SR_TID_X, SR_TID_Y, SR_TID_Z, SR_VIRTID, SR_VIRTUALSMID,
-    encode_cs2r_clock32, encode_cs2r_globaltimer64, encode_elect, encode_imad_ru, encode_isetp_ge_u32_imm,
-    encode_isetp_pred_from_gpr, encode_lea_imm, encode_lea_rr, encode_lop3_and_imm, encode_mov_r_ur, encode_r2ur,
-    encode_s2r, encode_sel_save_pred, encode_shf_r_u32_hi, encode_stg_ur, encode_uiadd3_64_imm, encode_uiadd3_sub_ur,
-    encode_uimad_wide_u32_imm, encode_uisetp_ge_u32_imm, encode_uldc_u32, encode_uldc_u64,
+    encode_cs2r_clock32, encode_cs2r_globaltimer64, encode_elect, encode_iadd3_sub_acc, encode_imad_ru,
+    encode_isetp_ge_u32_imm, encode_isetp_pred_from_gpr, encode_lea_imm, encode_lea_rr, encode_lop3_and_imm,
+    encode_mov_r_ur, encode_r2ur, encode_s2r, encode_sel_save_pred, encode_shf_r_u32_hi, encode_stg_ur,
+    encode_uiadd3_64_imm, encode_uiadd3_sub_ur, encode_uimad_wide_u32_imm, encode_uisetp_ge_u32_imm,
+    encode_uldc_u32, encode_uldc_u64,
 )
 from ..placement.sites import SITE_ID_BITS, WARP_HEADER_BYTES, WARP_RECORD_BYTES, WARP_SYNC_RECORD_BYTES
 from .scratch import CursorBounds
@@ -126,6 +127,7 @@ def build_init_words(
     init_1d_cta: bool = False,
     arch: int = 90,
     pack_entry_warpid: bool = False,
+    advance_cursor: bool = True,
 ) -> list[int]:
     """Build warp-entry INIT probe: compute per-warp slab base/cursor + write entry anchor."""
     if pack_entry_warpid and arch != 90:
@@ -212,11 +214,96 @@ def build_init_words(
             encode_stg_ur(r_tmp, ur_base_pair, 0x0C, p_init, 32, ready_smid, arch=arch),
         ])
     # Retire STG source/address capture before original kernel runs (and before advancing single-pair cursor).
-    if single_pair and slab_bytes > WARP_HEADER_BYTES:
+    if single_pair and advance_cursor and slab_bytes > WARP_HEADER_BYTES:
         words.append(encode_uiadd3_64_imm(ur_cursor_pair, ur_cursor_pair, WARP_HEADER_BYTES,
                                           Control(stall=6, yield_flag=False, wait_mask=w_stg), arch=arch))
     else:
         words.append(encode_nop(Control(stall=1, yield_flag=False, wait_mask=w_stg)))
+    return words
+
+
+def build_reg_init_words(gprs: list[int] | tuple[int, ...]) -> list[int]:
+    """Zero persistent register-only probe GPRs once at kernel entry."""
+    if not gprs:
+        return []
+    words = [encode_lea_imm(reg, 255, 0, 0, Control(stall=1, yield_flag=False)) for reg in gprs[:-1]]
+    words.append(encode_lea_imm(gprs[-1], 255, 0, 0, Control(stall=6, yield_flag=False)))
+    return words
+
+
+def build_reg_start_words(r_start: int) -> list[int]:
+    """Capture 32-bit SM clock into persistent r_start (1 instruction, 0 STG)."""
+    return [encode_cs2r_clock32(r_start, Control(stall=1, yield_flag=False))]
+
+
+def build_reg_end_words(
+    record_mode: str,
+    r_start: int,
+    r_val1: int,
+    r_val2: int | None,
+    r_tmp: int | None,
+) -> list[int]:
+    """Update register-only range state at end PC (0 STG, 0 UR, 0 predicate).
+
+    - ``reg-last``: 1 instruction (`CS2R.32 r_end`).
+    - ``reg-sum``: 3 instructions (`CS2R.32 r_tmp`, `IADD3 r_sum, -r_start, r_tmp, r_sum`, `LEA r_cnt, r_cnt, 1, 0`).
+    """
+    if record_mode == 'reg-last':
+        return [encode_cs2r_clock32(r_val1, Control(stall=1, yield_flag=False))]
+    assert r_val2 is not None and r_tmp is not None
+    return [
+        encode_cs2r_clock32(r_tmp, Control(stall=6, yield_flag=False)),
+        encode_iadd3_sub_acc(r_val1, r_start, r_tmp, r_val1, Control(stall=1, yield_flag=False)),
+        encode_lea_imm(r_val2, r_val2, 1, 0, Control(stall=1, yield_flag=False)),
+    ]
+
+
+def build_reg_exit_flush_words(
+    ur_base_pair: int,
+    p_exit: int,
+    p_guard: int | None,
+    sb_slot: int,
+    range_slots: tuple[tuple[int, int, int], ...] | list[tuple[int, int, int]],
+    *,
+    conditional_exit: bool,
+    arch: int = 90,
+) -> list[int]:
+    """Write register-only range pairs (r_lo, r_hi) once at warp EXIT.
+
+    For conditional/divergent EXITs, guards each store with `(r_hi != 0) && p_exit` so idle
+    exiting lanes do not overwrite a valid accumulated count or last-iteration end clock.
+    """
+    if not range_slots:
+        return []
+    stg_wait_stall = arch_spec(arch).stg_wait_stall
+    words: list[int] = []
+    last_idx = len(range_slots) - 1
+    for idx, (offset, r_lo, r_hi) in enumerate(range_slots):
+        is_last = idx == last_idx
+        if conditional_exit:
+            wr_pred = p_guard if p_guard is not None else p_exit
+            words.append(encode_isetp_pred_from_gpr(
+                wr_pred, r_hi, Control(stall=13, yield_flag=True), pred_and=p_exit,
+            ))
+        else:
+            wr_pred = p_exit
+        final_stall = stg_wait_stall if is_last else 1
+        if r_lo % 2 == 0 and r_hi == r_lo + 1:
+            words.append(encode_stg_ur(
+                r_lo, ur_base_pair, offset, wr_pred, 64,
+                Control(stall=final_stall, yield_flag=False, read_barrier=sb_slot), arch=arch,
+            ))
+        else:
+            words.extend([
+                encode_stg_ur(
+                    r_lo, ur_base_pair, offset, wr_pred, 32,
+                    Control(stall=1, yield_flag=False, read_barrier=sb_slot), arch=arch,
+                ),
+                encode_stg_ur(
+                    r_hi, ur_base_pair, offset + 4, wr_pred, 32,
+                    Control(stall=final_stall, yield_flag=False, read_barrier=sb_slot), arch=arch,
+                ),
+            ])
     return words
 
 
@@ -449,18 +536,18 @@ def init_slab_bytes(cubin: Cubin) -> int | None:
                 and ((next_lo >> 24) & 0xFF) == ur_base and (next_lo >> 32) == WARP_HEADER_BYTES
                 and (next_hi & operand_mask) == (0x0FFFE000 | urz)):
             return slab
-        # Compact 1-pair INIT: ur_base == ur_cursor, ELECT follows immediately, and tail UIADD3.64 / NOP closes INIT.
-        if ur_base == ur_cursor and (next_lo & 0xFFFF) == 0x782F and (slab & (slab - 1)) == 0:
+        # Compact 1-pair or register-only INIT: ur_base == ur_cursor and ELECT follows immediately.
+        if ur_base == ur_cursor and (next_lo & 0xFFFF) == 0x782F:
             for delta in (7, 8, 10, 11):
                 tail_off = offset + 16 * delta
                 if len(text) < tail_off + 16:
                     continue
                 tail_lo, tail_hi = struct.unpack_from('<QQ', text, tail_off)
-                if slab > WARP_HEADER_BYTES:
-                    if ((tail_lo & 0xFFFF) == 0x7897 and ((tail_lo >> 16) & 0xFF) == ur_cursor
-                            and ((tail_lo >> 24) & 0xFF) == ur_cursor and (tail_lo >> 32) == WARP_HEADER_BYTES
-                            and (tail_hi & operand_mask) == (0x0FFFE000 | urz)):
-                        return slab
-                elif (tail_lo & 0xFFFF) == 0x7918:
+                if (tail_lo & 0xFFFF) == 0x7918:
+                    return slab
+                if (slab > WARP_HEADER_BYTES and (slab & (slab - 1)) == 0
+                        and (tail_lo & 0xFFFF) == 0x7897 and ((tail_lo >> 16) & 0xFF) == ur_cursor
+                        and ((tail_lo >> 24) & 0xFF) == ur_cursor and (tail_lo >> 32) == WARP_HEADER_BYTES
+                        and (tail_hi & operand_mask) == (0x0FFFE000 | urz)):
                     return slab
     return None

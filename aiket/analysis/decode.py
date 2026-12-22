@@ -127,6 +127,60 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
 
     unmatched, overflow, wrapped = work.unmatched, work.overflow, work.wrapped
     phase_stats: dict[str, dict[str, int]] = {}
+    reg_summary: dict[str, dict[str, object]] = {}
+    if scan.record_mode == 'reg-sum':
+        per_name_sums: dict[str, list[int]] = defaultdict(list)
+        per_name_counts: dict[str, list[int]] = defaultdict(list)
+        per_name_means_cyc: dict[str, list[float]] = defaultdict(list)
+        per_name_means_ns: dict[str, list[int]] = defaultdict(list)
+        per_name_sum_ns: dict[str, list[int]] = defaultdict(list)
+        wrap_warning = False
+        for _widx, _cta, _local, _sm, entry, exit_ns, rate, pairs in scan.reg_counters(cta_filter, sm_filter, warp_filter):
+            if exit_ns >= entry and rate > 0 and ((exit_ns - entry) / rate) >= 0.9 * (1 << 32):
+                wrap_warning = True
+            for name, sum_cyc, cnt in pairs:
+                if cnt == 0:
+                    continue
+                per_name_sums[name].append(sum_cyc)
+                per_name_counts[name].append(cnt)
+                mean_cyc = sum_cyc / cnt
+                per_name_means_cyc[name].append(mean_cyc)
+                per_name_means_ns[name].append(round(mean_cyc * rate))
+                per_name_sum_ns[name].append(round(sum_cyc * rate))
+                ranges += cnt
+                events += 2 * cnt
+        for name in sorted(per_name_sums):
+            sums = sorted(per_name_sums[name])
+            cnts = sorted(per_name_counts[name])
+            m_cycs = sorted(per_name_means_cyc[name])
+            m_ns = sorted(per_name_means_ns[name])
+            s_ns = sorted(per_name_sum_ns[name])
+            nw = len(sums)
+            total_cnt = sum(cnts)
+            total_cyc = sum(sums)
+            total_ns = sum(s_ns)
+            mean_cyc_all = total_cyc / total_cnt
+            mean_ns_all = round(total_ns / total_cnt)
+            reg_summary[name] = dict(
+                active_warps=nw,
+                total_count=total_cnt,
+                total_cycles=total_cyc,
+                total_ns=total_ns,
+                mean_cycles_per_visit=round(mean_cyc_all, 2),
+                mean_ns_per_visit=mean_ns_all,
+                p50_warp_sum_cycles=sums[nw // 2],
+                p95_warp_sum_cycles=sums[int(nw * .95)],
+                max_warp_sum_cycles=sums[-1],
+                p50_warp_sum_ns=s_ns[nw // 2],
+                p50_warp_count=cnts[nw // 2],
+                p50_warp_mean_cycles=round(m_cycs[nw // 2], 2),
+                wrap_warning=wrap_warning,
+            )
+            phase_stats[name] = dict(
+                count=total_cnt, total_ns=total_ns, min_ns=m_ns[0], max_ns=m_ns[-1],
+                p50_ns=m_ns[nw // 2], median_ns=m_ns[nw // 2], p95_ns=m_ns[int(nw * .95)],
+                p50_cycles=round(m_cycs[nw // 2]), median_sm_cycles=round(m_cycs[nw // 2]),
+            )
     for name, times in sorted(durations.items()):
         times.sort()
         cycles[name].sort()
@@ -151,6 +205,8 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
         grid=list(scan.grid), block=list(scan.block), num_warps=scan.num_warps, active_warps=active,
         anchored_sms=len(scan.calibrators), inline_sync_anchors=scan.sync_count, effective_sm_clock_mhz=scan.mhz,
         overflow_mode=scan.mode, capacity_per_warp=scan.capacity, total_events=events, total_ranges=ranges,
+        **({'record_mode': scan.record_mode} if scan.record_mode != 'timeline' else {}),
+        **({'reg_summary': reg_summary} if reg_summary else {}),
         unmatched_events=unmatched, overflow_warps=overflow, ring_wrapped_warps=wrapped, phase_stats=phase_stats,
         clock_bounds=dict(min_ts_ns=earliest, max_ts_ns=latest, kernel_span_ns=span),
         launch_meta=dict(launch_meta or {}), cluster=cluster, cluster_source=cluster_source,

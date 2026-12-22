@@ -65,20 +65,69 @@ class WritebackTests(SpliceTestCase):
                 self.assertEqual(row['sample_pc'], 0)
                 self.assertGreater(row['writeback_pc'], 0)
                 self.assertGreater(row['sink_insns'], 0)
-                # At sample PC, ONLY a single CS2R.32 instruction is emitted (ELECT moved to writeback PC).
+                # At sample PC, ONLY a single CS2R.32 instruction is emitted (immediately followed by math[0]).
                 clk_slot = row['clock_pc'] // 16
                 self.assertEqual(clk_slot, report['init_instruction_count'])
-                self.assertEqual(words[clk_slot + 1:clk_slot + 1 + row['sink_insns']],
-                                 [w for _, w in math[:row['sink_insns']]])
+                self.assertEqual(words[clk_slot + 1], math[0][1])
                 r_clk = report['sites'][0]['scratch_gpr']
                 # Sample stall reduced from 6 because intervening instructions absorb latency.
                 self.assertEqual(words[clk_slot], encode_cs2r_clock32(r_clk, Control(stall=1, yield_flag=False)))
                 self.assertGreater(row['store_pc'], row['clock_pc'] + 16 * row['sink_insns'])
-                # Verify ELECT -> @P STG preserves >= 14 cycles of fixed spacing after moving ELECT.
-                wb_start = clk_slot + 1 + row['sink_insns']
+                # ELECT was hoisted ahead of writeback_pc so its latency hides behind original instructions.
+                self.assertLess(row['elect_pc'], row['writeback_pc'])
                 stg_slot = row['store_pc'] // 16
-                elect_to_stg = sum(Control.from_word(w).stall for w in words[wb_start:stg_slot])
+                elect_slots = [i for i in range(clk_slot + 1, stg_slot) if (words[i] & 0xFFF) == 0x82F]
+                self.assertEqual(len(elect_slots), 1)
+                self.assertEqual(Control.from_word(words[elect_slots[0]]).stall, 2)
+                elect_to_stg = sum(Control.from_word(w).stall for w in words[elect_slots[0]:stg_slot])
                 self.assertGreaterEqual(elect_to_stg, 14)
+
+    def test_single_probe_sink_preserves_unconditional_stg_wait_when_elect_cannot_hoist(self) -> None:
+        # Only 1 instruction before EXIT -> elect_pc == writeback_pc; keep ELECT stall=8
+        # and preserve the unconditional UISETP (guard=7, wait_mask>0) after STG.
+        ctrl = Control(stall=2)
+        body = [
+            ('FADD R0, R1, R2', ctrl.apply(0)),
+            ('EXIT', encode_exit(7, False, ctrl)),
+        ]
+        words, report = self.splice_kernel(
+            90, body, [StandaloneSite(0, 'end_wait')],
+            register_count=16, probe_schedule='sink',
+        )
+        row = report['probe_schedule']['sunk'][0]
+        self.assertEqual(row['elect_pc'], row['writeback_pc'])
+        clk_slot = row['clock_pc'] // 16
+        stg_slot = row['store_pc'] // 16
+        elect_slots = [i for i in range(clk_slot + 1, stg_slot) if (words[i] & 0xFFF) == 0x82F]
+        self.assertEqual(len(elect_slots), 1)
+        self.assertEqual(Control.from_word(words[elect_slots[0]]).stall, 8)
+        self.assertGreaterEqual(sum(Control.from_word(w).stall for w in words[elect_slots[0]:stg_slot]), 14)
+        # Instruction immediately after STG must be unconditional (guard=7) and carry wait_mask > 0.
+        wait_word = words[stg_slot + 1]
+        self.assertEqual((wait_word >> 12) & 0xF, 7)
+        self.assertGreater(Control.from_word(wait_word).wait_mask, 0)
+
+    def test_single_probe_sink_zero_stall_instructions_get_zero_credit(self) -> None:
+        # Zero-stall original instructions must not reduce ELECT or CS2R stall below hardware minimums.
+        ctrl0 = Control(stall=0)
+        body = [
+            ('FADD R0, R1, R2', ctrl0.apply(0)),
+            ('FFMA R4, R1, R0, R2', ctrl0.apply(1)),
+            ('FMUL R5, R4, R2', ctrl0.apply(2)),
+            ('FADD R6, R5, R1', ctrl0.apply(3)),
+            ('EXIT', encode_exit(7, False, Control(stall=1))),
+        ]
+        words, report = self.splice_kernel(
+            90, body, [StandaloneSite(0, 'end_wait')],
+            register_count=16, probe_schedule='sink',
+        )
+        row = report['probe_schedule']['sunk'][0]
+        clk_slot = row['clock_pc'] // 16
+        stg_slot = row['store_pc'] // 16
+        self.assertEqual(Control.from_word(words[clk_slot]).stall, 6)
+        elect_slots = [i for i in range(clk_slot + 1, stg_slot) if (words[i] & 0xFFF) == 0x82F]
+        self.assertEqual(len(elect_slots), 1)
+        self.assertGreaterEqual(sum(Control.from_word(w).stall for w in words[elect_slots[0]:stg_slot]), 14)
 
     def test_single_probe_sink_does_not_hold_predicate_across_window(self) -> None:
         # All predicates P0..P6 are clobbered in the middle of the window, yet P0 is free at writeback PC!
