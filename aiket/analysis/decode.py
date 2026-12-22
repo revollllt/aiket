@@ -10,6 +10,7 @@ from typing import cast
 
 from .pm import PmPhaseAccumulator
 from ..timeline.calibration import DEFAULT_SM_CLOCK_MHZ, MAX_NS_PER_CYCLE, MIN_NS_PER_CYCLE
+from .async_trace import summarize_async_tracks
 from .diagnostics import (
     VisitDynamics, WarpLifetime, summarize_clock_coverage, summarize_launch_tail, TraceWork,
     summarize_visit_dynamics,
@@ -197,6 +198,10 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
         )
     if pm_acc is not None:
         result['hardware_utilization'] = pm_acc.summarize()
+    if 'async_bindings' in scan.report and not filtered:
+        async_summary = summarize_async_tracks(scan)
+        if async_summary is not None:
+            result['async_summary'] = async_summary
     if detailed:
         result.update(ranges=range_rows, warp_lifetimes=lifetime_rows)
         if include_events:

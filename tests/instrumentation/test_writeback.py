@@ -43,6 +43,62 @@ class WritebackTests(SpliceTestCase):
             slot = Control.from_word(interleaved[store]).read_barrier
             self.assertEqual(Control.from_word(interleaved[wait]).wait_mask, 1 << slot)
 
+    def test_single_probe_sink_leaves_only_cs2r_and_supports_compact_mode(self) -> None:
+        ctrl = Control(stall=2)
+        math = [
+            ('FADD R0, R1, R2', ctrl.apply(0)),
+            ('FFMA R4, R1, R0, R2', ctrl.apply(1)),
+            ('FMUL R5, R4, R2', ctrl.apply(2)),
+            ('FADD R6, R5, R1', ctrl.apply(3)),
+        ]
+        body = [*math, ('EXIT', encode_exit(7, False, ctrl))]
+        for compact in (False, True):
+            with self.subTest(compact=compact):
+                words, report = self.splice_kernel(
+                    90, body, [StandaloneSite(0, 'end_wait')],
+                    register_count=16, probe_schedule='sink', force_compact=compact,
+                )
+                self.assertEqual(report['slab_mode'], 'compact' if compact else 'standard')
+                sunk_rows = report['probe_schedule']['sunk']
+                self.assertEqual(len(sunk_rows), 1)
+                row = sunk_rows[0]
+                self.assertEqual(row['sample_pc'], 0)
+                self.assertGreater(row['writeback_pc'], 0)
+                self.assertGreater(row['sink_insns'], 0)
+                # At sample PC, ONLY a single CS2R.32 instruction is emitted (ELECT moved to writeback PC).
+                clk_slot = row['clock_pc'] // 16
+                self.assertEqual(clk_slot, report['init_instruction_count'])
+                self.assertEqual(words[clk_slot + 1:clk_slot + 1 + row['sink_insns']],
+                                 [w for _, w in math[:row['sink_insns']]])
+                r_clk = report['sites'][0]['scratch_gpr']
+                # Sample stall reduced from 6 because intervening instructions absorb latency.
+                self.assertEqual(words[clk_slot], encode_cs2r_clock32(r_clk, Control(stall=1, yield_flag=False)))
+                self.assertGreater(row['store_pc'], row['clock_pc'] + 16 * row['sink_insns'])
+                # Verify ELECT -> @P STG preserves >= 14 cycles of fixed spacing after moving ELECT.
+                wb_start = clk_slot + 1 + row['sink_insns']
+                stg_slot = row['store_pc'] // 16
+                elect_to_stg = sum(Control.from_word(w).stall for w in words[wb_start:stg_slot])
+                self.assertGreaterEqual(elect_to_stg, 14)
+
+    def test_single_probe_sink_does_not_hold_predicate_across_window(self) -> None:
+        # All predicates P0..P6 are clobbered in the middle of the window, yet P0 is free at writeback PC!
+        # Moving ELECT to writeback PC must allow sinking cleanly without holding any predicate across the span.
+        ctrl = Control(stall=2)
+        body = [
+            ('ISETP.GE.U32.AND P0, PT, R1, R2, PT', ctrl.apply(0)),
+            ('ISETP.GE.U32.AND P1, PT, R1, R2, PT', ctrl.apply(1)),
+            ('ISETP.GE.U32.AND P2, PT, R1, R2, PT', ctrl.apply(2)),
+            ('ISETP.GE.U32.AND P3, PT, R1, R2, PT', ctrl.apply(3)),
+            ('ISETP.GE.U32.AND P4, PT, R1, R2, PT', ctrl.apply(4)),
+            ('ISETP.GE.U32.AND P5, PT, R1, R2, PT', ctrl.apply(5)),
+            ('ISETP.GE.U32.AND P6, PT, R1, R2, PT', ctrl.apply(6)),
+            ('FADD R0, R1, R2', ctrl.apply(7)),
+            ('EXIT', encode_exit(7, False, ctrl)),
+        ]
+        _, report = self.splice_kernel(90, body, [StandaloneSite(0, 'mark')], register_count=16, probe_schedule='sink')
+        self.assertEqual(len(report['probe_schedule']['sunk']), 1)
+        self.assertEqual(report['probe_schedule']['sunk'][0]['writeback_pc'], 0x80)
+
     def test_hgmma_clocks_survive_both_accumulators_until_the_commit(self) -> None:
         ctrl = Control(stall=2)
         body = [

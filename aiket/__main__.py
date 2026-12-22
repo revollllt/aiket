@@ -156,9 +156,11 @@ def instrument(options: argparse.Namespace) -> None:
     if capacity < 1:
         raise SystemExit('--capacity must be a positive integer')
     config: SpliceConfig = dict(
-        capacity=capacity, overflow_mode=options.overflow_mode, extra_registers=options.extra_registers,
+        capacity=capacity, auto_capacity=options.capacity is None,
+        overflow_mode=options.overflow_mode, extra_registers=options.extra_registers,
         native_effects=True if options.native_effects else None, pack_entry_warpid=options.hw_warpid,
-        probe_schedule=options.probe_schedule, sites=str(options.sites.resolve()) if options.sites is not None else None,
+        probe_schedule=options.probe_schedule, force_compact=options.compact_slab,
+        sites=str(options.sites.resolve()) if options.sites is not None else None,
     )
     if options.command == 'splice':
         image, plan = resolve_sites(options.original, None, config)
@@ -196,7 +198,8 @@ def instrument(options: argparse.Namespace) -> None:
         if options.cubin is None or len(options.sources) != 1:
             raise SystemExit('--backend source requires --cubin U.cubin and one --source kernel.cu')
         if (options.overflow_mode != 'stop' or options.extra_registers or options.native_effects
-                or options.hw_warpid or options.payloads or options.allow_review or options.probe_schedule != 'immediate'):
+                or options.hw_warpid or options.payloads or options.allow_review or options.probe_schedule != 'immediate'
+                or options.compact_slab):
             raise SystemExit('Source recording supports stop mode and CUDA payload expressions only. '
                              'Remove SASS-specific options.')
         if not options.dry_run and not options.target_cmd:
@@ -450,6 +453,8 @@ def main(argv: list[str] | None = None) -> None:
         )
         command.add_argument('--probe-schedule', choices=PROBE_SCHEDULES, default='immediate',
                              help='Experimental SM90 writeback scheduling for eligible arithmetic and BF16 SS HGMMA intervals')
+        command.add_argument('--compact-slab', action='store_true',
+                             help='Force compact 2-UR + 0-UP power-of-2 aligned slab mode (for controlled A/B tests)')
     for command in (p_trace, p_prof):
         command.add_argument('--pftrace', action='store_true')
         command.add_argument('--pm', action='store_true',

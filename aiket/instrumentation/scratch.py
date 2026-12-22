@@ -68,6 +68,7 @@ class WarpSlab:
     stop_clamp: CursorBounds | None = None
     ring_wrap: CursorBounds | None = None
     compact: bool = False
+    effective_capacity: int = 0
 
 
 def _select_init_ur(
@@ -85,27 +86,51 @@ def _select_init_ur(
     raise ValueError('Standalone splicer requires one temporary UR dead at kernel entry for INIT')
 
 
+def compact_fitted_capacity(capacity: int, *, overflow_mode: str, has_wide: bool) -> int:
+    """Fit a power-of-two default capacity tightly into its natural power-of-two compact slab.
+
+    Avoids doubling slab memory for just 40-56 header/overflow bytes (e.g. 1024 -> 1019 fits
+    8,192 B instead of 16,384 B; 128 -> 123 fits 1,024 B instead of 2,048 B).
+    """
+    if capacity < 16 or (capacity & (capacity - 1)) != 0:
+        return capacity
+    target_slab = capacity * WARP_RECORD_BYTES
+    if overflow_mode == 'ring':
+        overhead = WARP_HEADER_BYTES + (WARP_RECORD_BYTES if has_wide else 0)
+        fitted = (target_slab - overhead - 1) // WARP_RECORD_BYTES
+        if has_wide:
+            fitted &= ~1
+        return fitted if fitted >= 2 else capacity
+    overhead = WARP_HEADER_BYTES + (3 if has_wide else 1) * WARP_RECORD_BYTES
+    fitted = (target_slab - overhead) // WARP_RECORD_BYTES
+    return fitted if fitted >= 1 else capacity
+
+
 def allocate_warp_slab(
     rows: Sequence[Instruction], sites: Sequence[StandaloneSite], entry_live: frozenset[str], *,
     capacity: int, overflow_mode: str, max_scratch_ur: int,
+    auto_capacity: bool = False, force_compact: bool = False,
 ) -> WarpSlab:
     """Size the record area and reserve the registers required by the overflow mode.
 
     Prefers the fast 5-UR + 1-UP uniform-datapath bounds check when two untouched
     even UR pairs, one extra untouched UR, and one untouched UP0..UP6 exist.
     Automatically falls back to the compact 2-UR + 0-UP power-of-2 aligned slab
-    when uniform registers or uniform predicates are exhausted.
+    when uniform registers or uniform predicates are exhausted (or ``force_compact``).
     """
-    limit = WARP_HEADER_BYTES + capacity * WARP_RECORD_BYTES
     has_wide = any(site.phase == 'sync' or site.payload_width == 64 for site in sites)
-    if not sites:
-        raw_size = WARP_HEADER_BYTES
-    elif overflow_mode == 'ring':
-        # The second half of a retained 2-slot record (SYNC or 64-bit payload) can cross the logical limit.
-        raw_size = limit + (WARP_RECORD_BYTES if has_wide else 0)
-    else:
+
+    def _raw_size(cap: int) -> tuple[int, int]:
+        lim = WARP_HEADER_BYTES + cap * WARP_RECORD_BYTES
+        if not sites:
+            return lim, WARP_HEADER_BYTES
+        if overflow_mode == 'ring':
+            # The second half of a retained 2-slot record (SYNC or 64-bit payload) can cross the logical limit.
+            return lim, lim + (WARP_RECORD_BYTES if has_wide else 0)
         # An overflowing 2-slot record may follow a retained 2-slot record that straddles the limit.
-        raw_size = limit + (3 if has_wide else 1) * WARP_RECORD_BYTES
+        return lim, lim + (3 if has_wide else 1) * WARP_RECORD_BYTES
+
+    limit, raw_size = _raw_size(capacity)
     if raw_size >= 1 << 31:
         raise ValueError(f'{overflow_mode} mode warp slab size must be less than 2^31 bytes; got {raw_size}')
 
@@ -130,24 +155,31 @@ def allocate_warp_slab(
              and all(site.payload_register is None and site.payload_ur is None for site in sites))
 
     # Fast 5-UR + 1-UP path (or 2-pair header-only path).
-    if len(pairs) >= 2:
+    if not force_compact and len(pairs) >= 2:
         cursor_pair, base_pair = pairs[:2]
         init_ur = _select_init_ur({cursor_pair, cursor_pair + 1, base_pair, base_pair + 1},
                                   used, entry_live, max_scratch_ur)
         if not sites:
-            return WarpSlab(base_pair, cursor_pair, init_ur, raw_size, elide_zero_payload=False)
+            return WarpSlab(base_pair, cursor_pair, init_ur, raw_size, elide_zero_payload=False,
+                            effective_capacity=0)
         predicate = next((p for p in range(6, -1, -1) if f'UP{p}' not in used), None)
         if f'UR{init_ur}' not in used and predicate is not None:
             bounds = CursorBounds(base_pair, init_ur, predicate, limit)
             if overflow_mode == 'ring':
-                return WarpSlab(base_pair, cursor_pair, init_ur, raw_size, elide_zero_payload=False, ring_wrap=bounds)
-            return WarpSlab(base_pair, cursor_pair, init_ur, raw_size, elide_zero_payload=elide, stop_clamp=bounds)
+                return WarpSlab(base_pair, cursor_pair, init_ur, raw_size, elide_zero_payload=False,
+                                ring_wrap=bounds, effective_capacity=capacity)
+            return WarpSlab(base_pair, cursor_pair, init_ur, raw_size, elide_zero_payload=elide,
+                            stop_clamp=bounds, effective_capacity=capacity)
 
     # Compact 2-UR + 0-UP power-of-2 aligned slab path.
     cursor_pair = pairs[0]
     init_ur = _select_init_ur({cursor_pair, cursor_pair + 1}, used, entry_live, max_scratch_ur)
     if not sites:
-        return WarpSlab(cursor_pair, cursor_pair, init_ur, WARP_HEADER_BYTES, elide_zero_payload=False, compact=True)
+        return WarpSlab(cursor_pair, cursor_pair, init_ur, WARP_HEADER_BYTES, elide_zero_payload=False,
+                        compact=True, effective_capacity=0)
+    eff_cap = (compact_fitted_capacity(capacity, overflow_mode=overflow_mode, has_wide=has_wide)
+               if auto_capacity else capacity)
+    limit, raw_size = _raw_size(eff_cap)
     # Compact stop mode needs max_cursor_offset < size and max_written <= size (raw_size <= size).
     # Compact ring mode advances before checking, so max_new_offset == raw_size must stay strictly < size.
     size = 1 << (raw_size.bit_length() if overflow_mode == 'ring' else (raw_size - 1).bit_length())
@@ -155,8 +187,10 @@ def allocate_warp_slab(
         raise ValueError(f'{overflow_mode} mode compact warp slab size must be less than 2^31 bytes; got {size}')
     bounds = CursorBounds(cursor_pair, None, None, limit, size)
     if overflow_mode == 'ring':
-        return WarpSlab(cursor_pair, cursor_pair, init_ur, size, elide_zero_payload=False, ring_wrap=bounds, compact=True)
-    return WarpSlab(cursor_pair, cursor_pair, init_ur, size, elide_zero_payload=elide, stop_clamp=bounds, compact=True)
+        return WarpSlab(cursor_pair, cursor_pair, init_ur, size, elide_zero_payload=False,
+                        ring_wrap=bounds, compact=True, effective_capacity=eff_cap)
+    return WarpSlab(cursor_pair, cursor_pair, init_ur, size, elide_zero_payload=elide,
+                    stop_clamp=bounds, compact=True, effective_capacity=eff_cap)
 
 
 def usable_gpr_cap(guaranteed_cap: int) -> int:

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import cast
 
-from .async_trace import Plan, select_cta, summarize_async_waits
+from .async_trace import summarize_async_tracks
 from .decode import collect_trace, summarize_captures
 from ..timeline.capture import Capture, captures_from_dir
 from ..timeline.trace_format import Dimensions
@@ -99,47 +99,8 @@ def _site_context(report: Mapping[str, object], phase_name: str) -> dict[str, ob
 def _async_inflight_summary(capture: Capture, cta: Dimensions | None = None) -> dict[str, object] | None:
     if 'async_bindings' not in capture.report:
         return None
-    try:
-        with capture.scan() as scan:
-            bindings = Plan(scan, None)
-            if not bindings.actions and not bindings.transfers:
-                return None
-            analysis = select_cta(scan, bindings, cta)
-    except ValueError:
-        return None
-    waits_by_track: dict[str, list[Mapping[str, object]]] = {}
-    for row in summarize_async_waits(analysis):
-        waits_by_track.setdefault(str(row['track']), []).append(row)
-    tracks: dict[str, dict[str, object]] = {}
-    for depth in analysis.depths:
-        row: dict[str, object] = dict(
-            peak_in_flight=depth.peak,
-            mean_in_flight=round(depth.mean, 2) if depth.mean is not None else None,
-        )
-        track_rows = waits_by_track.get(depth.track)
-        if track_rows:
-            p50s: list[float] = []
-            maxes: list[int] = []
-            visits_max = 0
-            for w in track_rows:
-                v = w.get('visits')
-                if isinstance(v, int):
-                    visits_max = max(visits_max, v)
-                wc = w.get('wait_cycles')
-                if isinstance(wc, Mapping):
-                    p50_val = wc.get('p50')
-                    max_val = wc.get('max')
-                    if isinstance(p50_val, (int, float)):
-                        p50s.append(float(p50_val))
-                    if isinstance(max_val, (int, float)):
-                        maxes.append(int(max_val))
-            row['visits'] = visits_max
-            row['wait_p50_cycles'] = round(max(p50s), 1) if p50s else None
-            row['wait_max_cycles'] = max(maxes) if maxes else None
-        tracks[depth.track] = row
-    if not tracks and not waits_by_track:
-        return None
-    return dict(cta=list(analysis.cta), tracks=tracks, findings=analysis.findings[:3])
+    with capture.scan() as scan:
+        return summarize_async_tracks(scan, cta=cta)
 
 
 def select_target_capture(captures: Sequence[Capture], rank: int | None = None,
@@ -286,7 +247,9 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
             top_gaps=cast(Sequence[object], bubbles.get('top_gaps', ()))[:3],
         )
 
-    async_info = _async_inflight_summary(focus_capture)
+    async_info = focus_summary.get('async_summary')
+    if not isinstance(async_info, Mapping):
+        async_info = _async_inflight_summary(focus_capture)
     if async_info is not None:
         out['async_in_flight'] = async_info
 

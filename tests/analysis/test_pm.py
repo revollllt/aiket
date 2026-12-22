@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from aiket.analysis.agent_summary import build_agent_summary, select_target_capture
+from aiket.analysis.async_trace import Analysis, Wait, Visit, WarpEvent, summarize_async_waits
 from aiket.analysis.pm import PmPhaseAccumulator, fit_pm_clock
 from aiket.views.show import format_trace_summary, load_decoded_or_raw
 from aiket.site_format import SITE_ID_BITS, WARP_HEADER_BYTES
@@ -179,3 +180,85 @@ class PmAlignmentAndAgentSummaryTests(unittest.TestCase):
         self.assertEqual(select_target_capture([c0, c2], rank=2)[0], 1)
         with self.assertRaisesRegex(ValueError, 'Rank 1 not found'):
             select_target_capture([c0, c2], rank=1)
+
+    def test_wait_decomposition_normal_and_late_producer(self) -> None:
+        # Case 1 (B >= I): I=100, B=160, E=200 -> hidden=60, pre_issue=0, post_issue=40, exposed=40, total=100 (40% exposed).
+        v_normal = Visit(
+            track='TMA_K',
+            waits=[Wait(
+                begin=WarpEvent(warp=4, order=1, site=2, cycle=160, ns=160, payload=0),
+                end=WarpEvent(warp=4, order=2, site=3, cycle=200, ns=200, payload=0),
+                cycles=40,
+            )],
+            confirmed=[[WarpEvent(warp=0, order=0, site=1, cycle=100, ns=100, payload=0x1000)]],
+        )
+        # Case 2 (B < I, late producer): B=80, I=100, E=150 -> hidden=0, pre_issue=20, post_issue=50, exposed=70, total=70 (100% exposed).
+        v_late = Visit(
+            track='TMA_V',
+            waits=[Wait(
+                begin=WarpEvent(warp=4, order=3, site=5, cycle=80, ns=80, payload=0),
+                end=WarpEvent(warp=4, order=4, site=6, cycle=150, ns=150, payload=0),
+                cycles=70,
+            )],
+            confirmed=[[WarpEvent(warp=0, order=1, site=4, cycle=100, ns=100, payload=0x2000)]],
+        )
+        analysis = Analysis(cta=(0, 0, 0), selection='test', origin='automatic', sites={}, roles={}, backend='standalone_sm_clock',
+                            visits=[v_normal, v_late])
+        rows = {r['track']: r for r in summarize_async_waits(analysis)}
+        d_norm = rows['TMA_K']['decomposition']
+        self.assertEqual((d_norm['total_span_p50'], d_norm['hidden_p50'], d_norm['pre_issue_wait_p50'],
+                          d_norm['post_issue_wait_p50'], d_norm['exposed_p50'], d_norm['exposed_pct']),
+                         (100, 60, 0, 40, 40, 40.0))
+        d_late = rows['TMA_V']['decomposition']
+        self.assertEqual((d_late['total_span_p50'], d_late['hidden_p50'], d_late['pre_issue_wait_p50'],
+                          d_late['post_issue_wait_p50'], d_late['exposed_p50'], d_late['exposed_pct']),
+                         (70, 0, 20, 50, 70, 100.0))
+
+    def test_agent_summary_surfaces_tma_only_automatic_async_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            slab = 128
+            raw = bytearray(slab * 2)  # 2 warps: W0 producer, W1 consumer
+            # W0: entry=1000ns(clk=1000), exit=2000ns(clk=2000), issue site 1 at clk=1100 payload=0x4000
+            struct.pack_into('<QIIQII', raw, 0, 1000, 1000, 0, 2000, 2000, 0)
+            struct.pack_into('<II', raw, WARP_HEADER_BYTES, (1100 << SITE_ID_BITS) | 1, 0x4000)
+            # W1: entry=1000ns(clk=1000), exit=2000ns(clk=2000), wait start site 2 at clk=1160 payload=0x4000, end site 3 at clk=1200
+            struct.pack_into('<QIIQII', raw, slab, 1000, 1000, 0, 2000, 2000, 0)
+            struct.pack_into('<II', raw, slab + WARP_HEADER_BYTES, (1160 << SITE_ID_BITS) | 2, 0x4000)
+            struct.pack_into('<II', raw, slab + WARP_HEADER_BYTES + 8, (1200 << SITE_ID_BITS) | 3, 0x4000)
+            report = {
+                'backend': 'standalone_sm_clock',
+                'kernel': 'tma_demo',
+                'original_register_count': 64,
+                'candidate_register_count': 64,
+                'warp_header_bytes': 32,
+                'warp_record_bytes': 8,
+                'warp_slab_bytes': slab,
+                'capacity_per_warp': 10,
+                'overflow_mode': 'stop',
+                'sites': [
+                    {'site_id': 1, 'name': 'tma_issue_0', 'phase': 'mark', 'original_pc': 0x10, 'has_payload': True},
+                    {'site_id': 2, 'name': 'tma_wait_0', 'phase': 'start', 'original_pc': 0x20, 'has_payload': True},
+                    {'site_id': 3, 'name': 'tma_wait_0', 'phase': 'end', 'original_pc': 0x30, 'has_payload': True},
+                ],
+                'async_bindings': {
+                    'version': 1,
+                    'tma': {'issues': [1], 'waits': [[2, 3]]},
+                    'unknown': [],
+                },
+            }
+            (root / 'trace.bin').write_bytes(raw)
+            (root / 'patched.json').write_text(json.dumps(report))
+            (root / 'launch.json').write_text(json.dumps({'grid': [1, 1, 1], 'block': [64, 1, 1]}))
+
+            decoded = load_decoded_or_raw(root)
+            self.assertIn('async_summary', decoded)
+            brief = build_agent_summary(root)
+            self.assertIn('async_in_flight', brief)
+            tracks = brief['async_in_flight']['tracks']
+            self.assertEqual(len(tracks), 1)
+            t = next(iter(tracks.values()))
+            self.assertEqual(t['wait_decomposition']['total_span_p50'], 100)
+            self.assertEqual(t['wait_decomposition']['hidden_p50'], 60)
+            self.assertEqual(t['wait_decomposition']['exposed_p50'], 40)
+            self.assertEqual(t['wait_decomposition']['exposed_pct'], 40.0)

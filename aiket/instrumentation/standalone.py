@@ -33,7 +33,8 @@ from .probes import build_init_words
 from .probes import init_slab_bytes as init_slab_bytes
 from .relocation import place_exits, plan_brx_jump_tables, plan_call_rel_returns, relocate
 from .schedule import (
-    PENDING_WAIT, PROBE_SCHEDULES, ProbeSchedule, RecordUnavailable, encode_records, place_records, writeback_candidates,
+    PENDING_WAIT, PROBE_SCHEDULES, ProbeSchedule, RecordUnavailable, encode_records, place_records,
+    schedule_single_sinks, writeback_candidates,
 )
 from .scratch import RecordBoundsUnavailable, Scratch, allocate_warp_slab, pick_free_gprs, usable_gpr_cap
 from ..isa import Instruction, UnsupportedStaticDecodeError, arch_spec
@@ -156,6 +157,8 @@ def splice_standalone_sm_clock(
     overflow_mode: str = 'stop',
     pack_entry_warpid: bool = False,
     probe_schedule: str = 'immediate',
+    auto_capacity: bool = False,
+    force_compact: bool = False,
 ) -> tuple[bytes, dict[str, object]]:
     """Splice the SM-clock recorder. Automatic growth requires an ordinary launch preflight.
 
@@ -250,7 +253,8 @@ def splice_standalone_sm_clock(
             entry_live = frozenset() if entry_is_branch_target else scratch.live[entry_pc]
             try:
                 slab = allocate_warp_slab(rows, sites, entry_live, capacity=capacity, overflow_mode=overflow_mode,
-                                          max_scratch_ur=spec.max_scratch_ur)
+                                          max_scratch_ur=spec.max_scratch_ur,
+                                          auto_capacity=auto_capacity, force_compact=force_compact)
                 placed = place_records(sites, scratch, window_shift)
             except (RecordBoundsUnavailable, RecordUnavailable) as error:
                 if site_policy != 'implicit' or site_plan is None:
@@ -292,6 +296,9 @@ def splice_standalone_sm_clock(
     barrier_origins = constraints[0] if constraints else {}
     if probe_schedule == 'immediate':
         plans = [ProbeSchedule(placed, [], {})]
+    elif probe_schedule == 'sink':
+        sunk_items, sink_fallback = schedule_single_sinks(placed, scratch, arch=arch, overflow_mode=overflow_mode)
+        plans = [ProbeSchedule(placed, [], sink_fallback, sunk=sunk_items)]
     else:
         plans = writeback_candidates(
             placed, scratch, arch=arch, max_growth=max_growth, elide_zero_payload=slab.elide_zero_payload,
@@ -304,7 +311,7 @@ def splice_standalone_sm_clock(
     # Each trial owns its cubin, probe offsets and relocation maps. The
     # original +0 plan is always the final fallback during automatic selection.
     for plan in plans:
-        records, pairs, fallback = plan.records, plan.pairs, plan.fallback
+        records, pairs, sunk, fallback = plan.records, plan.pairs, plan.sunk, plan.fallback
         container = Cubin.parse(original.original, original.kernel)
         param_ordinal, c0_param_offset = container.append_u64_parameter()
         init_words = build_init_words(
@@ -314,7 +321,8 @@ def splice_standalone_sm_clock(
         )
 
         insertion = {entry_pc: init_words.copy()}
-        encode_records(records, pairs, insertion, arch=arch, slab=slab, interleaved=probe_schedule == 'interleaved')
+        encode_records(records, pairs, insertion, arch=arch, slab=slab,
+                       interleaved=probe_schedule == 'interleaved', sunk=sunk)
         ring_head = ((slab.cursor_pair, slab.ring_wrap.offset_ur)
                      if slab.ring_wrap is not None and slab.ring_wrap.offset_ur is not None else None)
         exits = place_exits(
@@ -360,6 +368,7 @@ def splice_standalone_sm_clock(
             first_samples.setdefault(record.pc, record.site_id)
         first_stores = {pc: sid for pc, sid in first_samples.items() if probe_schedule == 'immediate' or sid in fallback}
         first_stores.update({pair.pc: pair.first.site_id for pair in pairs})
+        first_stores.update({item.pc: item.record.site_id for item in sunk})
         origins, _ = issue_constraints(rows, successors, arch, blocking_before=first_stores.keys())
         boundaries = {
             pc: dict(pending=origins.get(pc, []), sample=first_samples.get(pc), store=first_stores.get(pc))
@@ -390,7 +399,7 @@ def splice_standalone_sm_clock(
         'warp_header_bytes': WARP_HEADER_BYTES,
         'warp_record_bytes': WARP_RECORD_BYTES,
         'header_smid_encoding': 'smid16_warpid16' if pack_entry_warpid else 'smid32',
-        'capacity_per_warp': capacity if sites else 0,
+        'capacity_per_warp': slab.effective_capacity if sites else 0,
         'overflow_mode': overflow_mode,
         'warp_slab_bytes': slab.size_bytes,
         'site_id_bits': SITE_ID_BITS,
@@ -430,6 +439,20 @@ def splice_standalone_sm_clock(
     if original.has_explicit_cluster():
         report['explicit_cluster'] = True
     if probe_schedule == 'immediate':
+        return output_bytes, report
+    if probe_schedule == 'sink':
+        sunk_rows = [
+            dict(
+                site_id=item.record.site_id,
+                sample_pc=item.record.pc,
+                writeback_pc=item.pc,
+                sink_insns=(item.pc - item.record.pc) // 16,
+                clock_pc=entry_map[item.record.pc] + item.record.offset,
+                store_pc=entry_map[item.pc] + item.record.store_offset,
+            )
+            for item in sunk
+        ]
+        report['probe_schedule'] = dict(version=1, requested=probe_schedule, pairs=[], sunk=sunk_rows, fallback=fallback)
         return output_bytes, report
     scheduled = []
     for pair in pairs:
@@ -532,6 +555,8 @@ def splice_plan(
             overflow_mode=config.get('overflow_mode', 'stop'),
             pack_entry_warpid=config.get('pack_entry_warpid', False),
             probe_schedule=config.get('probe_schedule', 'immediate'),
+            auto_capacity=bool(config.get('auto_capacity', False)),
+            force_compact=bool(config.get('force_compact', False)),
         )
 
     used_native = use_native_effects

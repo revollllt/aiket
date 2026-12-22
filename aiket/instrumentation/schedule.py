@@ -6,6 +6,7 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
+from ..isa import Control
 from ..isa.opcodes import ARITHMETIC, ASYNC_TENSOR_FAMILIES, OBSERVATION_CUT_FAMILIES
 from ..isa.sm90 import WGMMA_COMMIT, hgmma_f32_n
 from ..placement.sites import StandaloneSite
@@ -15,10 +16,17 @@ from .scratch import (
     pick_free_scoreboard, usable_gpr_cap,
 )
 
-PROBE_SCHEDULES = ('immediate', 'deferred', 'interleaved')
+PROBE_SCHEDULES = ('immediate', 'deferred', 'interleaved', 'sink')
 GPR_SHORTAGE = 'insufficient scratch GPRs across interval'
 PREDICATE_SHORTAGE = 'insufficient scratch predicates across interval'
 PENDING_WAIT = 'automatic pairing would move a store past a pending scoreboard wait'
+LSU_FAMILIES = frozenset({'LD', 'LDG', 'LDL', 'LDS', 'LDSM', 'LDGSTS', 'LDC', 'LDCU',
+                          'ST', 'STG', 'STL', 'STS', 'STSM', 'ATOM', 'ATOMG', 'ATOMS',
+                          'RED', 'REDG', 'REDS', 'UTMALDG', 'UTMASTG', 'CCTL', 'CCTLL'})
+SINK_STOP_FAMILIES = OBSERVATION_CUT_FAMILIES | frozenset({
+    'BAR', 'BSYNC', 'BSSY', 'MEMBAR', 'SYNCS', 'WARPSYNC', 'WARPGROUP', 'USETMAXREG',
+})
+MAX_SINK_INSNS = 16
 
 
 @dataclass
@@ -99,11 +107,19 @@ class Writeback:
 
 
 @dataclass(frozen=True)
+class SunkWriteback:
+    record: RecordProbe
+    pc: int  # Writeback boundary (> record.pc) where ELECT + tag + STG + advance_cursor execute.
+    sample_stall: int  # Stall cycles kept on the solitary CS2R at record.pc.
+
+
+@dataclass(frozen=True)
 class ProbeSchedule:
     records: list[RecordProbe]
     pairs: list[Writeback]
     fallback: dict[int, str]
     growth: int = 0  # Beyond the cap already used for immediate placement.
+    sunk: list[SunkWriteback] = field(default_factory=list)
 
 
 def sample_registers(
@@ -296,9 +312,124 @@ def writeback_candidates(
     return list(reversed(choices.values()))
 
 
+def schedule_single_sinks(
+    records: Sequence[RecordProbe], scratch: Scratch, *, arch: int, overflow_mode: str,
+    max_sink_insns: int = MAX_SINK_INSNS,
+) -> tuple[list[SunkWriteback], dict[int, str]]:
+    """Sink single zero-payload stop-mode stores forward within the same straight-line basic block.
+
+    Leaves only ``CS2R.32 r_clk`` at the sample PC and places ``ELECT + tag + STG + advance_cursor``
+    at the chosen writeback PC, so no guard predicate needs to survive across the sinking window.
+    Supports both standard (5-UR + 1-UP) and compact Plan B (2-UR + 0-UP) slabs.
+    """
+    by_pc = scratch.by_pc
+    fallback: dict[int, str] = {}
+    sunk: list[SunkWriteback] = []
+    if arch != 90:
+        return [], {r.site_id: 'requires SM90' for r in records}
+    if overflow_mode != 'stop':
+        return [], {r.site_id: 'requires stop mode' for r in records}
+
+    ordered = sorted(records, key=lambda r: (r.pc, r.site_id))
+    site_pcs = {r.pc for r in ordered}
+    claimed_writebacks: set[int] = set()
+
+    for idx, record in enumerate(ordered):
+        site = record.site
+        if site.phase == 'sync' or site.payload_register is not None or site.payload_ur is not None or site.payload_width != 32:
+            fallback[record.site_id] = 'requires ordinary zero-payload 32-bit record'
+            continue
+        sample_pc = record.pc
+        # Another probe at the same PC shares the boundary; skip sinking to preserve relative order.
+        if any(other.pc == sample_pc and other.site_id != record.site_id for other in ordered):
+            fallback[record.site_id] = 'shared observation boundary'
+            continue
+        next_site_pc = ordered[idx + 1].pc if idx + 1 < len(ordered) else None
+
+        span_busy, _ = scratch.unavailable_at(sample_pc)
+        span_busy = set(span_busy)
+        span_cap = usable_gpr_cap(scratch.caps[sample_pc])
+        intervening_stalls = 0
+        best: tuple[int, int, int, ProbeResources, int] | None = None  # (score, wb_pc, insns, res, sample_stall)
+        stop_reason = 'no legal sink target in basic block'
+
+        cur_pc = sample_pc
+        for step in range(1, max_sink_insns + 1):
+            row = by_pc.get(cur_pc)
+            if row is None:
+                break
+            # Must cross only unpredicated straight-line instructions inside the same basic block.
+            if row.predicate is not None:
+                stop_reason = 'predicated instruction in sink window'
+                break
+            if row.flow != 'fallthrough' or scratch.successors.get(cur_pc) != {cur_pc + 16}:
+                stop_reason = 'control flow boundary'
+                break
+            if row.family in SINK_STOP_FAMILIES:
+                stop_reason = f'observation or sync cut ({row.family})'
+                break
+            if scratch.occupied_slots(cur_pc).intersection(row.control.wait_slots):
+                stop_reason = PENDING_WAIT
+                break
+
+            nxt_pc = cur_pc + 16
+            if nxt_pc not in by_pc or nxt_pc not in scratch.caps:
+                break
+            if nxt_pc in scratch.branch_targets:
+                stop_reason = 'side branch target'
+                break
+            if next_site_pc is not None and nxt_pc >= next_site_pc:
+                stop_reason = 'reached next probe boundary'
+                break
+            if nxt_pc in site_pcs or nxt_pc in claimed_writebacks:
+                break
+
+            unavail_cur, _ = scratch.unavailable_at(cur_pc)
+            span_busy.update(unavail_cur, row.reads, row.writes)
+            span_cap = min(span_cap, usable_gpr_cap(scratch.caps[cur_pc]))
+            intervening_stalls += max(1, row.control.stall)
+
+            unavail_wb, _ = scratch.unavailable_at(nxt_pc)
+            wb_cap = min(span_cap, usable_gpr_cap(scratch.caps[nxt_pc]))
+            wb_busy = span_busy | unavail_wb
+            free_gprs = [g for g in range(wb_cap) if f'R{g}' not in wb_busy]
+            if not free_gprs:
+                stop_reason = GPR_SHORTAGE
+                break
+
+            # Predicate and scoreboard slot are ONLY needed locally at writeback_pc (ELECT moved here!).
+            free_preds = [p for p in range(7) if f'P{p}' not in unavail_wb]
+            wb_row = by_pc[nxt_pc]
+            wb_occ = scratch.occupied_slots(nxt_pc)
+            wb_occ.update((wb_row.control.read_barrier, wb_row.control.write_barrier))
+            wb_occ.update(wb_row.control.wait_slots)
+            sb_slot, reclaimed = pick_free_scoreboard(wb_occ)
+
+            if free_preds and not reclaimed:
+                # Prefer landing right before a non-LSU (ALU/compute/NOP) instruction; tie-break further away.
+                non_lsu = 1 if wb_row.family not in LSU_FAMILIES else 0
+                score = non_lsu * 100 + step
+                sample_stall = max(1, 6 - intervening_stalls)
+                cand_res = ProbeResources(free_gprs[0], free_preds[0], sb_slot)
+                if best is None or score > best[0]:
+                    best = (score, nxt_pc, step, cand_res, sample_stall)
+
+            cur_pc = nxt_pc
+
+        if best is None:
+            fallback[record.site_id] = stop_reason
+            continue
+        _, wb_pc, _, cand_res, sample_stall = best
+        record.resources = cand_res
+        claimed_writebacks.add(wb_pc)
+        sunk.append(SunkWriteback(record, wb_pc, sample_stall))
+
+    return sunk, fallback
+
+
 def encode_records(
     records: Sequence[RecordProbe], pairs: Sequence[Writeback], insertion: dict[int, list[int]], *,
-    arch: int, slab: WarpSlab, interleaved: bool,
+    arch: int, slab: WarpSlab, interleaved: bool, sunk: Sequence[SunkWriteback] = (),
 ) -> None:
     """Encode each final allocation once. Keep insertion offsets relative to their original PCs."""
     for record in records:
@@ -319,6 +450,25 @@ def encode_records(
                 elide_zero_payload=slab.elide_zero_payload, r_save_pred=regs.predicate_save_gpr,
                 reclaim_entry_wait=wait, ring_wrap=slab.ring_wrap, stop_clamp=slab.stop_clamp, arch=arch,
             )
+
+    for item in sunk:
+        record = item.record
+        # build_record_words starts with [ELECT, CS2R, *tag_store_advance].
+        # Keep only CS2R at record.pc; sink ELECT + tag + STG + advance_cursor to item.pc.
+        # Removing CS2R (stall=6) from between ELECT and LEA would drop ELECT->STG spacing
+        # from 14 cycles to 8 cycles (below SM90 ELECT->predicate latency); fold those 6
+        # cycles into ELECT so ELECT->@P STG stays at the proven 14-cycle spacing.
+        elect_ctrl = Control.from_word(record.words[0])
+        elect_word = replace(elect_ctrl, stall=max(elect_ctrl.stall, 8)).apply(record.words[0])
+        cs2r_ctrl = Control.from_word(record.words[1])
+        cs2r_word = replace(cs2r_ctrl, stall=item.sample_stall).apply(record.words[1])
+        suffix = [elect_word, *record.words[2:]]
+        record.words = [cs2r_word]
+        wb_prefix = insertion.setdefault(item.pc, [])
+        sb = record.resources.scoreboard_slot
+        first_stg_idx = next(i for i, w in enumerate(suffix) if Control.from_word(w).read_barrier == sb)
+        record.store_offset = 16 * (len(wb_prefix) + first_stg_idx)
+        wb_prefix.extend(suffix)
 
     for pair in pairs:
         # The only eligible template starts with ELECT and CS2R. Both stay at the sample PC.

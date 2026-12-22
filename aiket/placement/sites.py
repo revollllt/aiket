@@ -64,11 +64,13 @@ class SpliceConfig(TypedDict, total=False):
     syncs: list[str]
     payloads: list[str]
     capacity: int
+    auto_capacity: bool
     overflow_mode: str
     extra_registers: int | Literal['auto']
     native_effects: bool | None
     pack_entry_warpid: bool
     probe_schedule: str
+    force_compact: bool
 
 
 def default_trace_capacity(auto_mode: str | None) -> int:

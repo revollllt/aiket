@@ -289,6 +289,18 @@ class ScratchTests(SpliceTestCase):
                     _, ring_edge = self.splice_kernel(arch, [*body, exit_row], [StandaloneSite(0, 'record')],
                                                       capacity=1020, overflow_mode='ring')
                     self.assertEqual(ring_edge['warp_slab_bytes'], 16384)
+                    # auto_capacity trims power-of-two defaults (1024 -> 1019, 128 -> 123) to avoid doubling slab bytes.
+                    for default_cap, expected_cap, expected_slab in ((1024, 1019, 8192), (128, 123, 1024)):
+                        _, auto_rep = self.splice_kernel(arch, [*body, exit_row], [StandaloneSite(0, 'record')],
+                                                         capacity=default_cap, overflow_mode=mode, auto_capacity=True)
+                        self.assertEqual(auto_rep['slab_mode'], 'compact')
+                        self.assertEqual(auto_rep['capacity_per_warp'], expected_cap)
+                        self.assertEqual(auto_rep['warp_slab_bytes'], expected_slab)
+                    # Explicit --capacity (auto_capacity=False) is never trimmed.
+                    _, explicit_rep = self.splice_kernel(arch, [*body, exit_row], [StandaloneSite(0, 'record')],
+                                                         capacity=1024, overflow_mode=mode, auto_capacity=False)
+                    self.assertEqual(explicit_rep['capacity_per_warp'], 1024)
+                    self.assertEqual(explicit_rep['warp_slab_bytes'], 16384)
 
     def test_stg_read_barrier_wait_stall(self) -> None:
         """Every recorder store has enough spacing before an unconditional wait."""

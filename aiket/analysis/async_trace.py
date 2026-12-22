@@ -695,7 +695,20 @@ def summarize_async_waits(analysis: Analysis) -> list[dict[str, object]]:
             begin, end = wait.begin.cycle, wait.end.cycle
             cap = min(marker, end)
             before = max(0, cap - begin)
-            parts['after_marker'].append(wait.cycles - before)
+            after = wait.cycles - before
+            parts['after_marker'].append(after)
+            if end >= marker:
+                # Per-visit decomposition: total_span = hidden + exposed,
+                # where exposed = pre_issue_wait + post_issue_wait (== wait.cycles).
+                hidden = max(0, begin - marker)
+                pre_issue = max(0, marker - begin)
+                post_issue = max(0, end - max(marker, begin))
+                exposed = pre_issue + post_issue
+                parts['total_span'].append(hidden + exposed)
+                parts['hidden'].append(hidden)
+                parts['pre_issue_wait'].append(pre_issue)
+                parts['post_issue_wait'].append(post_issue)
+                parts['exposed'].append(exposed)
             if acquire is None or not acquire.begin.cycle <= acquire.end.cycle <= marker:
                 parts['before_marker'].append(before)
             else:
@@ -706,12 +719,96 @@ def summarize_async_waits(analysis: Analysis) -> list[dict[str, object]]:
                 parts['uncovered'].append(before - waiting - gap)
     summary: list[dict[str, object]] = []
     for (track, warp), parts in sorted(samples.items()):
-        stats = {name: dict(visits=len(values), p50=median(values), max=max(values)) for name, values in parts.items()}
+        stats: dict[str, object] = {
+            name: dict(visits=len(values), p50=median(values), max=max(values))
+            for name, values in parts.items()
+        }
+        if parts.get('total_span'):
+            tot_sum = sum(parts['total_span'])
+            exp_sum = sum(parts['exposed'])
+            hid_sum = sum(parts['hidden'])
+            stats['decomposition'] = dict(
+                basis='observed_marker_to_wait_return',
+                visits=len(parts['total_span']),
+                total_span_p50=median(parts['total_span']),
+                hidden_p50=median(parts['hidden']),
+                pre_issue_wait_p50=median(parts['pre_issue_wait']),
+                post_issue_wait_p50=median(parts['post_issue_wait']),
+                exposed_p50=median(parts['exposed']),
+                hidden_pct=round(100.0 * hid_sum / tot_sum, 1) if tot_sum > 0 else 0.0,
+                exposed_pct=round(100.0 * exp_sum / tot_sum, 1) if tot_sum > 0 else 0.0,
+            )
         durations = parts['wait_cycles']
         indices = visit_ids[track, warp]
         # Keep the original CTA-wide --visit index, even for interleaved tracks.
-        typical = min(range(len(durations)), key=lambda i: abs(durations[i] - stats['wait_cycles']['p50']))
+        typical = min(range(len(durations)), key=lambda i: abs(durations[i] - median(durations)))
         longest = durations.index(max(durations))
         summary.append(dict(track=track, warp=warp, visits=len(durations), representative_visit=indices[typical],
                             max_wait_visit=indices[longest], **stats))
     return summary
+
+
+def summarize_async_tracks(scan: StandaloneScan, cta: Dimensions | None = None) -> dict[str, object] | None:
+    """Compact per-track async in-flight depth and wait decomposition for summary.json and --agent."""
+    if 'async_bindings' not in scan.report:
+        return None
+    try:
+        bindings = Plan(scan, None)
+        if not (bindings.actions or bindings.transfers or bindings.issues or bindings.waits):
+            return None
+        analysis = select_cta(scan, bindings, cta)
+    except ValueError:
+        return None
+
+    waits_by_track: dict[str, list[dict[str, object]]] = {}
+    for row in summarize_async_waits(analysis):
+        waits_by_track.setdefault(str(row['track']), []).append(row)
+
+    depths_by_track = {d.track: d for d in analysis.depths}
+    track_names = list(depths_by_track.keys()) + [t for t in sorted(waits_by_track) if t not in depths_by_track]
+    if not track_names:
+        return None
+
+    tracks: dict[str, dict[str, object]] = {}
+    for name in track_names:
+        row_out: dict[str, object] = {}
+        depth = depths_by_track.get(name)
+        if depth is not None:
+            row_out['peak_in_flight'] = depth.peak
+            row_out['mean_in_flight'] = round(depth.mean, 2) if depth.mean is not None else None
+        track_rows = waits_by_track.get(name)
+        if track_rows:
+            p50s: list[float] = []
+            maxes: list[int] = []
+            visits_max = 0
+            decomp_rows: list[dict[str, object]] = []
+            for w in track_rows:
+                v = w.get('visits')
+                if isinstance(v, int):
+                    visits_max = max(visits_max, v)
+                wc = w.get('wait_cycles')
+                if isinstance(wc, dict):
+                    p50_val = wc.get('p50')
+                    max_val = wc.get('max')
+                    if isinstance(p50_val, (int, float)):
+                        p50s.append(float(p50_val))
+                    if isinstance(max_val, (int, float)):
+                        maxes.append(int(max_val))
+                dec = w.get('decomposition')
+                if isinstance(dec, dict):
+                    decomp_rows.append(dec)
+            row_out['visits'] = visits_max
+            row_out['wait_p50_cycles'] = round(max(p50s), 1) if p50s else None
+            row_out['wait_max_cycles'] = max(maxes) if maxes else None
+            if decomp_rows:
+                # Pick the warp with the largest exposed wait (bottleneck warp on this track).
+                worst = max(decomp_rows, key=lambda d: float(d.get('exposed_p50', 0)))  # type: ignore[arg-type]
+                row_out['wait_decomposition'] = worst
+        tracks[name] = row_out
+    return dict(
+        cta=list(analysis.cta),
+        selection=analysis.selection,
+        inference=analysis.inference,
+        tracks=tracks,
+        findings=analysis.findings[:3],
+    )
