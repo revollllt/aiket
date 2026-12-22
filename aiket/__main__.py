@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from importlib import metadata
 import json
@@ -15,6 +15,7 @@ from .async_trace import Plan, select_cta, summarize_async_waits
 from .calibration import DEFAULT_SM_CLOCK_MHZ
 from .compare import compare_traces, format_comparison
 from .decode import collect_trace, summarize_captures, write_json
+from .analysis.agent_summary import build_agent_summary, select_target_capture
 from .analysis.fidelity import describe_probe_schedule, observation_filters, paired_timings
 from .analysis.selection import read_selection
 from .timeline.capture import Capture, captures_from_dir, read_capture
@@ -29,7 +30,7 @@ from .pftrace import TrackWriter, packet_stream, write_aligned_captures
 from .profile import execute_runtime_splice, run_runtime_trace, run_standalone_profile
 from .report import export_report
 from .show import brief_summary, format_merged_summary, format_pipeline_ascii, format_trace_summary, load_decoded_or_raw
-from .sites import MAX_STANDALONE_SITES, SpliceConfig, default_trace_capacity
+from .sites import MAX_STANDALONE_SITES, SpliceConfig, check_plan_output, default_trace_capacity
 from .standalone import PROBE_SCHEDULES, recover_instruction_table, splice_plan
 
 
@@ -37,6 +38,7 @@ def collect_and_write_outputs(out_dir: Path, *, emit_pftrace: bool = False) -> d
     """Finalize the injector's rank files and render the requested views."""
     trace_bin = out_dir / 'trace.bin'
     launch_meta = out_dir / 'launch.json'
+    pm_json = out_dir / 'pm.json'
     ranks_dir = out_dir / 'ranks'
     captures = captures_from_dir(out_dir)
     report = captures[0].report
@@ -49,7 +51,12 @@ def collect_and_write_outputs(out_dir: Path, *, emit_pftrace: bool = False) -> d
         # The injector also writes a shared root file. Alias a complete rank
         # there so the root pair is consistent and consumes no extra slabs.
         first = captures[0].path
-        for source, dest in ((first, trace_bin), (ranks_dir / f'launch_{first.stem[6:]}.json', launch_meta)):
+        tag = first.stem[6:]
+        links: list[tuple[Path, Path]] = [(first, trace_bin), (ranks_dir / f'launch_{tag}.json', launch_meta)]
+        first_pm = ranks_dir / f'pm_{tag}.json'
+        if first_pm.is_file():
+            links.append((first_pm, pm_json))
+        for source, dest in links:
             dest.unlink(missing_ok=True)
             dest.hardlink_to(source)
         summary = summarize_captures(captures)
@@ -58,11 +65,16 @@ def collect_and_write_outputs(out_dir: Path, *, emit_pftrace: bool = False) -> d
     else:
         capture = captures[0]
         if capture.path != trace_bin:
+            tag = capture.path.stem[6:]
             capture.path.replace(trace_bin)
-            (ranks_dir / f'launch_{capture.path.stem[6:]}.json').replace(launch_meta)
+            (ranks_dir / f'launch_{tag}.json').replace(launch_meta)
+            rank_pm = ranks_dir / f'pm_{tag}.json'
+            if rank_pm.is_file():
+                rank_pm.replace(pm_json)
+                capture.pm_path = pm_json
             capture.path = trace_bin
         with capture.scan() as scan:
-            summary = collect_trace(scan, launch_meta=capture.launch)
+            summary = collect_trace(scan, launch_meta=capture.launch, pm_data=capture.load_pm())
             if emit_pftrace:
                 with packet_stream(out_dir / 'trace.pftrace') as stream:
                     TrackWriter(stream).scan(scan, None, None, None, 0, None)
@@ -221,11 +233,19 @@ def instrument(options: argparse.Namespace) -> None:
             if not options.target_cmd:
                 raise SystemExit('Provide a target command after --')
             config['sources'] = [str(path.resolve()) for path in options.sources]
+            pm_kwargs: dict[str, object] = {}
+            if options.pm:
+                pm_metrics = [m.strip() for m in options.pm_metrics.split(',') if m.strip()] if options.pm_metrics else None
+                pm_kwargs = dict(pm_enabled=True, pm_interval_ns=options.pm_interval_ns, pm_metrics=pm_metrics)
             run_runtime_trace(options.kernel, options.target_cmd, splice_config=config, out_dir=options.out_dir,
-                              cache_dir=options.cache_dir)
+                              cache_dir=options.cache_dir, **pm_kwargs)  # type: ignore[arg-type]
             collect_and_write_outputs(options.out_dir, emit_pftrace=options.pftrace)
             return
 
+        if options.sites is not None and not options.dry_run:
+            check_plan_output(str(options.sites), options.out_dir / 'ranks', options.out_dir / 'trace.bin',
+                              options.out_dir / 'launch.json', options.out_dir / 'summary.json',
+                              options.out_dir / 'pm.json')
         image, plan = resolve_sites(options.cubin, options.kernel, config, marked=options.marked, audit=options.dry_run)
         options.out_dir.mkdir(parents=True, exist_ok=True)
         sites_path = options.out_dir / 'sites.json'
@@ -266,7 +286,12 @@ def instrument(options: argparse.Namespace) -> None:
         if not options.target_cmd:
             raise SystemExit('Provide a target command after -- (or pass --dry-run to inspect placement only)')
 
-    run_standalone_profile(output, metadata_path, options.target_cmd, out_dir=options.out_dir, cache_dir=options.cache_dir)
+    pm_kwargs_p: dict[str, object] = {}
+    if options.pm:
+        pm_metrics = [m.strip() for m in options.pm_metrics.split(',') if m.strip()] if options.pm_metrics else None
+        pm_kwargs_p = dict(pm_enabled=True, pm_interval_ns=options.pm_interval_ns, pm_metrics=pm_metrics)
+    run_standalone_profile(output, metadata_path, options.target_cmd, out_dir=options.out_dir,
+                           cache_dir=options.cache_dir, **pm_kwargs_p)  # type: ignore[arg-type]
     collect_and_write_outputs(options.out_dir, emit_pftrace=options.pftrace)
 
 
@@ -333,6 +358,10 @@ def main(argv: list[str] | None = None) -> None:
 
     p_show = sub.add_parser('show', help='Render terminal latency summary for a decoded or raw trace')
     p_show.add_argument('--brief', action='store_true', help='Print compact JSON for the selected launch or async CTA')
+    p_show.add_argument('--agent', action='store_true',
+                        help='Print compact ~1.5-2.5 KB Agent bottleneck summary with PM dips, bubbles, async depth and source snippets')
+    p_show.add_argument('--rank', type=int, default=None,
+                        help='Select a specific rank index for --agent, --pipeline or --async on multi-GPU captures (default: slowest rank)')
     p_show.add_argument('--work-sites', metavar='IDS', help='Group CTAs by hits at these comma-separated ordinary site IDs')
     p_show.add_argument('trace', type=Path, help='Capture directory, decoded .json or raw .bin/.bin.gz trace')
     p_show.add_argument('--meta', type=Path, default=None, help='Metadata JSON (required if trace is raw)')
@@ -393,11 +422,11 @@ def main(argv: list[str] | None = None) -> None:
     p_trace.add_argument('--range', dest='ranges', action='append', default=[],
                          help='Source line range: NAME=[FILE:]START[@OCC]-END[@OCC] (repeatable)')
     p_trace.add_argument('--mark', dest='marks', action='append', default=[],
-                         help='Source point marker: NAME=[FILE:]LINE[@OCC] (repeatable)')
+                         help='Point marker: NAME=[FILE:]LINE[@OCC][@addr|@reg=EXPR] or NAME=0xPC[@addr|@reg=EXPR] (repeatable)')
     p_trace.add_argument('--sync', dest='syncs', action='append', default=[],
-                         help='Mid-kernel sync anchor: NAME=[FILE:]LINE[@OCC] (repeatable)')
+                         help='Mid-kernel sync anchor: NAME=[FILE:]LINE[@OCC] or NAME=0xPC (repeatable)')
     p_trace.add_argument('--payload', dest='payloads', action='append', default=[],
-                         help='Explicit register payload override: NAME=R<n>[±A] or NAME=UR<n>[±A] (repeatable)')
+                         help='Explicit payload override: NAME=R<n>[±A], NAME=R<e>:R<o>[±A], NAME=UR<n>[:UR<o>][±A], or NAME=mem_addr (repeatable)')
     p_trace.add_argument('--marked', type=Path, default=None, help='Optional marked cubin M for AIKET sentinel matching')
     p_trace.add_argument('--allow-review', action='store_true', help='Splice even if marked sites need review')
     p_trace.add_argument('--sites', type=Path, default=None, help='Existing sites.json plan')
@@ -423,6 +452,12 @@ def main(argv: list[str] | None = None) -> None:
                              help='Experimental SM90 writeback scheduling for eligible arithmetic and BF16 SS HGMMA intervals')
     for command in (p_trace, p_prof):
         command.add_argument('--pftrace', action='store_true')
+        command.add_argument('--pm', action='store_true',
+                             help='Enable single-pass in-process CUPTI PM Sampling aligned to warp timeline')
+        command.add_argument('--pm-interval-ns', type=int, default=1000, metavar='NS',
+                             help='CUPTI PM Sampling interval in nanoseconds (default 1000 = 1 MHz)')
+        command.add_argument('--pm-metrics', type=str, default=None, metavar='M1,M2,...',
+                             help='Override comma-separated single-pass CUPTI PM metric names')
     p_trace.add_argument('target_cmd', nargs=argparse.REMAINDER, help='Command to run after --')
 
     p_rt = sub.add_parser('_runtime_splice')
@@ -436,6 +471,10 @@ def main(argv: list[str] | None = None) -> None:
     if options.command == 'show':
         if options.top < 0:
             parser.error('--top cannot be negative')
+        if options.agent and (options.brief or options.pipeline or options.select or options.visit is not None
+                              or options.peers is not None or options.infer_async or options.async_plan
+                              or options.work_sites is not None):
+            parser.error('Use --agent as a standalone show query (optionally with --rank and --top)')
         if (options.brief or options.work_sites is not None) and (
                 options.pipeline or options.select or options.visit is not None or options.peers is not None):
             parser.error('Use --brief or --work-sites separately from pipeline, selection and visit detail')
@@ -450,6 +489,12 @@ def main(argv: list[str] | None = None) -> None:
         except (OSError, ValueError) as error:
             parser.error(str(error))
         print(json.dumps(diff, indent=2) if options.json else format_comparison(diff))
+        return
+    if options.command == 'show' and options.agent:
+        try:
+            print(json.dumps(build_agent_summary(options.trace, rank=options.rank, top=options.top), indent=2))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
         return
     if options.command == 'show' and options.pipeline:
         if options.select or options.peers is not None or options.async_plan or options.infer_async or options.visit is not None:
@@ -469,15 +514,21 @@ def main(argv: list[str] | None = None) -> None:
             parser.error('Expected --warps 0,4,8 and --window START:END in integer cycles')
         try:
             selected = captures_from_dir(options.trace)
-            if len(selected) != 1:
-                parser.error('--pipeline requires a single capture')
-            capture = selected[0]
+            saved = options.trace / 'summary.json'
+            cached = json.loads(saved.read_text()) if saved.is_file() and not options.cluster else {}
+            if len(selected) > 1:
+                merged_cached = cached if cached.get('kind') == 'merged_multi_gpu_trace' else None
+                focus_idx, capture = select_target_capture(selected, rank=options.rank, merged=merged_cached)
+                cached_rank = (cast(dict[str, object], cast(list[object], merged_cached['ranks'])[focus_idx])
+                               if merged_cached is not None else {})
+            else:
+                capture = selected[0]
+                cached_rank = cached
             capture.cluster_override = dimensions(options.cluster) if options.cluster else None
             with capture.scan() as scan:
-                saved = options.trace / 'summary.json'
-                cached = json.loads(saved.read_text()) if saved.is_file() and not options.cluster else {}
-                reusable = 'cta_work' in cached and not observation_filters(cached)
-                summary = cached if reusable else collect_trace(scan, launch_meta=capture.launch)
+                reusable = 'cta_work' in cached_rank and not observation_filters(cached_rank)
+                summary = cached_rank if reusable else collect_trace(scan, launch_meta=capture.launch,
+                                                                     pm_data=capture.load_pm())
                 work = cast(dict[str, object], summary['cta_work'])
                 if options.cta == 'tail':
                     tail = cast(list[dict[str, Dimensions]], work['equal_work_tail'])
@@ -518,9 +569,16 @@ def main(argv: list[str] | None = None) -> None:
                 selected = [read_capture(options.trace, meta=options.meta, grid=options.grid, block=options.block)]
             else:
                 selected = captures_from_dir(options.trace)
-            if len(selected) != 1:
-                parser.error('Select a single capture directory for async analysis')
-            with selected[0].scan() as scan:
+            if len(selected) > 1:
+                saved = options.trace / 'summary.json'
+                merged_cached = json.loads(saved.read_text()) if saved.is_file() else None
+                if not isinstance(merged_cached, Mapping) or merged_cached.get('kind') != 'merged_multi_gpu_trace':
+                    merged_cached = None
+                _, chosen_capture = select_target_capture(selected, rank=getattr(options, 'rank', None),
+                                                          merged=merged_cached)
+            else:
+                chosen_capture = selected[0]
+            with chosen_capture.scan() as scan:
                 try:
                     bindings = Plan(scan, options.async_plan)
                 except (KeyError, TypeError) as error:
@@ -612,7 +670,12 @@ def main(argv: list[str] | None = None) -> None:
                 captures.extend(captures_from_dir(path))
         merge_outputs(captures, options.align, options.pftrace, options.summary)
     elif options.command == 'profile':
-        run_standalone_profile(options.cubin, options.meta, options.target_cmd, out_dir=options.out_dir)
+        if options.pm:
+            pm_metrics = [m.strip() for m in options.pm_metrics.split(',') if m.strip()] if options.pm_metrics else None
+            run_standalone_profile(options.cubin, options.meta, options.target_cmd, out_dir=options.out_dir,
+                                   pm_enabled=True, pm_interval_ns=options.pm_interval_ns, pm_metrics=pm_metrics)
+        else:
+            run_standalone_profile(options.cubin, options.meta, options.target_cmd, out_dir=options.out_dir)
         collect_and_write_outputs(options.out_dir, emit_pftrace=options.pftrace)
     elif options.command == '_runtime_splice':
         execute_runtime_splice(

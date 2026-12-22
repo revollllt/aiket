@@ -171,6 +171,7 @@ def brief_summary(decoded: Mapping[str, object], top: int) -> dict[str, object]:
             'observed_ctas', 'exit_ctas', 'expected_ctas', 'observed_warps', 'expected_warps', 'drain_tail_ns',
             'peak_active_sms', 'time_weighted_active_sms', 'largest_exit_gap')},
         work_groups=groups, phases={name: phases[name] for name in longest[:top]},
+        **({'hardware_utilization': decoded['hardware_utilization']} if 'hardware_utilization' in decoded else {}),
         **({'grouping_unavailable': observation_filters(decoded) or ['missing_site_counts']} if groups is None else {}),
         omitted_phases=max(0, len(phases) - top),
     )
@@ -285,6 +286,31 @@ def format_launch_diagnostics(decoded: Mapping[str, object], top_slowest: int) -
             if cta.get('cluster_partner_exit_skew_ns') is not None:
                 detail += f", cluster exit skew {format_ns(cta['cluster_partner_exit_skew_ns'])}"
             lines.append(detail)
+    hw = decoded.get('hardware_utilization')
+    if isinstance(hw, Mapping):
+        metrics = cast(Mapping[str, Mapping[str, object]], hw.get('metrics', {}))
+        if metrics:
+            parts = [f"{alias} mean={row['mean']}% (p10={row['p10']}%, p95={row['p95']}%)"
+                     for alias, row in metrics.items()]
+            unc = hw.get('anchor_uncertainty_ns')
+            unc_str = f' · anchor ±{unc} ns' if isinstance(unc, int) else ''
+            lines.extend([
+                '',
+                f"Hardware Utilization (CUPTI PM {hw.get('requested_interval_ns', 0)} ns · "
+                f"{hw.get('samples_in_window', 0)} samples · {hw.get('alignment', 'unknown')}{unc_str})",
+                '  ' + '  |  '.join(parts),
+            ])
+            dips = cast(Sequence[Mapping[str, object]], hw.get('dips', ()))
+            if dips:
+                lines.append(f"  Utilization dips (< {hw.get('dip_threshold_pct', 50)}% on {hw.get('primary_metric')}):")
+                for dip in dips[:top_slowest]:
+                    off = cast(Sequence[float], dip['offset_us'])
+                    top_p = cast(Sequence[Mapping[str, object]], dip.get('top_active_phases', ()))
+                    who = ', '.join(f"{p['phase']} ({p['warp_time_share_pct']}%)" for p in top_p) or 'unmarked'
+                    lines.append(
+                        f"    [{off[0]:.1f}..{off[1]:.1f} us] dur={dip['duration_us']} us "
+                        f"mean={dip['mean_pct']}% min={dip['min_pct']}% -> {who}"
+                    )
     visits = decoded.get('visit_dynamics')
     if isinstance(visits, Mapping) and (visits['phases'] or visits['excluded_truncated_warps']):
         lines.extend(('', 'Repeated-Visit Cycles (First vs Steady vs Last)'))
@@ -437,7 +463,7 @@ def load_decoded_or_raw(
             for shape in (launch.get('grid'), launch.get('block')))):
         return saved
     with capture.scan() as scan:
-        return collect_trace(scan, launch_meta=launch, work_sites=work_sites, top_k=top_k)
+        return collect_trace(scan, launch_meta=launch, work_sites=work_sites, top_k=top_k, pm_data=capture.load_pm())
 
 
 def format_pipeline_ascii(view: PipelineView) -> str:

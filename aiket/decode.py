@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from typing import cast
 
+from .analysis.pm import PmPhaseAccumulator
 from .calibration import DEFAULT_SM_CLOCK_MHZ, MAX_NS_PER_CYCLE, MIN_NS_PER_CYCLE
 from .diagnostics import (
     VisitDynamics, WarpLifetime, summarize_clock_coverage, summarize_launch_tail, TraceWork,
@@ -23,7 +24,8 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
                   warp_filter: set[int] | None = None, top_k: int = 10,
                   work_sites: set[int] | None = None,
                   launch_meta: Mapping[str, object] | None = None, cluster: Dimensions | None = None,
-                  combined_durations: dict[str, list[int]] | None = None) -> dict[str, object]:
+                  combined_durations: dict[str, list[int]] | None = None,
+                  pm_data: Mapping[str, object] | None = None) -> dict[str, object]:
     cluster, cluster_source = resolve_cluster(scan.grid, cluster,
                                               cast(Sequence[int] | None, (launch_meta or {}).get('cluster')),
                                               existing=(scan.cluster, scan.cluster_source))
@@ -43,7 +45,17 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
     site_table = scan.site_table
     earliest: int | None = None
     latest: int | None = None
+    pm_acc: PmPhaseAccumulator | None = None
+    if pm_data is not None:
+        hdr_entries = [entry for entry, *_ in scan.headers if entry]
+        hdr_exits = [exit_ns for entry, _, _, exit_ns, *_ in scan.headers if entry and exit_ns >= entry]
+        if hdr_entries and hdr_exits:
+            pm_acc = PmPhaseAccumulator(pm_data, min(hdr_entries), max(hdr_exits))
     active = events = ranges = 0
+    bubble_warps = 0
+    bubble_active_ns = 0
+    bubble_lifetime_ns = 0
+    top_gaps: list[tuple[int, int, str, str, int, Dimensions, int]] = []
     for warp in scan.warps(cta_filter, sm_filter, warp_filter, include_events=include_events, visit_order=True):
         lifetime = WarpLifetime.from_warp(warp)
         warp_lifetimes.append(lifetime)
@@ -59,6 +71,27 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
             latest = warp.last_ns if latest is None else max(latest, warp.last_ns)
         if warp.exit >= warp.entry:
             lifetimes.append(warp.exit - warp.entry)
+            if warp.ranges:
+                w_spans = sorted((r.start, r.end, r.name) for r in warp.ranges)
+                merged_active = 0
+                cur_s, cur_e, cur_name = w_spans[0]
+                for s_ns, e_ns, r_name in w_spans[1:]:
+                    if s_ns > cur_e:
+                        merged_active += cur_e - cur_s
+                        gap = s_ns - cur_e
+                        if len(top_gaps) < 5 or gap > top_gaps[0][0]:
+                            g_item = (gap, -ranges, cur_name, r_name, warp.sm, warp.cta, warp.local)
+                            if len(top_gaps) < 5:
+                                heapq.heappush(top_gaps, g_item)
+                            else:
+                                heapq.heapreplace(top_gaps, g_item)
+                        cur_s, cur_e, cur_name = s_ns, e_ns, r_name
+                    elif e_ns > cur_e:
+                        cur_e, cur_name = e_ns, r_name
+                merged_active += cur_e - cur_s
+                bubble_warps += 1
+                bubble_active_ns += min(merged_active, warp.exit - warp.entry)
+                bubble_lifetime_ns += warp.exit - warp.entry
         if detailed:
             location: dict[str, object] = dict(
                 warp_index=warp.index, cta_id=list(warp.cta), warp_in_cta=warp.local, sm_id=warp.sm
@@ -79,6 +112,8 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
             durations[interval.name].append(duration)
             cycles[interval.name].append(interval.cycles)
             payloads.add(interval.payload)
+            if pm_acc is not None:
+                pm_acc.observe_range(interval.name, interval.start, interval.end)
             if top_k > 0 and (len(slowest) < top_k or duration > slowest[0][0]):
                 item = duration, -ranges, interval, warp.sm, warp.cta, warp.local
                 if len(slowest) < top_k:
@@ -97,8 +132,9 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
         n = len(times)
         median = times[n // 2]
         median_cycles = cycles[name][n // 2]
-        phase_stats[name] = dict(count=n, min_ns=times[0], max_ns=times[-1], p50_ns=median, median_ns=median,
-                                 p95_ns=times[int(n * .95)], p50_cycles=median_cycles, median_sm_cycles=median_cycles)
+        phase_stats[name] = dict(count=n, total_ns=sum(times), min_ns=times[0], max_ns=times[-1],
+                                 p50_ns=median, median_ns=median, p95_ns=times[int(n * .95)],
+                                 p50_cycles=median_cycles, median_sm_cycles=median_cycles)
         if combined_durations is not None:
             combined_durations.setdefault(name, []).extend(times)
     span = latest - earliest if earliest is not None and latest is not None else 0
@@ -149,6 +185,18 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
     )
     clock_summary['quantized_calibration_segments'] = sum(cal.quantized_segments for cal in scan.calibrators.values())
     result['clock_summary'] = clock_summary
+    if bubble_warps > 0 and bubble_lifetime_ns > 0:
+        result['bubble_stats'] = dict(
+            warps_with_ranges=bubble_warps,
+            active_ratio_pct=round(100.0 * bubble_active_ns / bubble_lifetime_ns, 1),
+            bubble_ratio_pct=round(100.0 * (1.0 - bubble_active_ns / bubble_lifetime_ns), 1),
+            top_gaps=[
+                dict(gap_ns=g, from_phase=p0, to_phase=p1, sm_id=sm, cta_id=list(cta), warp_in_cta=w)
+                for g, _, p0, p1, sm, cta, w in sorted(top_gaps, reverse=True)
+            ],
+        )
+    if pm_acc is not None:
+        result['hardware_utilization'] = pm_acc.summarize()
     if detailed:
         result.update(ranges=range_rows, warp_lifetimes=lifetime_rows)
         if include_events:
@@ -190,7 +238,8 @@ def load_trace(trace_dir: str | Path, *, cluster: Dimensions | None = None, cta:
         return collect_trace(scan, detailed=True, include_events=include_events, launch_meta=capture.launch,
                              cta_filter=dimensions(cta) if cta is not None else None,
                              sm_filter={sm} if isinstance(sm, int) else set(sm) if sm is not None else None,
-                             warp_filter=set(warps) if warps is not None else None)
+                             warp_filter=set(warps) if warps is not None else None,
+                             pm_data=capture.load_pm())
 
 
 def align_trace_clocks(
@@ -344,7 +393,8 @@ def summarize_captures(
     summaries: list[dict[str, object]] = []
     for capture in captures:
         with capture.scan() as scan:
-            summary = collect_trace(scan, launch_meta=capture.launch, combined_durations=pooled, top_k=top_k)
+            summary = collect_trace(scan, launch_meta=capture.launch, combined_durations=pooled, top_k=top_k,
+                                    pm_data=capture.load_pm())
         summaries.append(summary)
     merged = align_trace_clocks(summaries, align=align)
     merged['schema_version'] = 2

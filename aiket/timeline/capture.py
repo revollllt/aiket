@@ -25,6 +25,13 @@ class Capture:
     report: Mapping[str, object]
     launch: Mapping[str, object]
     cluster_override: Dimensions | None = None
+    pm_path: Path | None = None
+
+    def load_pm(self) -> dict[str, object] | None:
+        if self.pm_path is None or not self.pm_path.is_file():
+            return None
+        loaded = json.loads(self.pm_path.read_text())
+        return loaded if isinstance(loaded, dict) else None
 
     @classmethod
     def from_dir(cls, directory: str | Path) -> Capture:
@@ -91,7 +98,9 @@ def rank_captures(directory: Path, report: Mapping[str, object], cluster: Dimens
     buffers = rank_buffers(directory)
     for tag, path in sorted(buffers.items()):
         launch_path = directory / f'launch_{tag}.json'
-        captures.append(Capture(path, report, json.loads(launch_path.read_text()), cluster))
+        pm_file = directory / f'pm_{tag}.json'
+        captures.append(Capture(path, report, json.loads(launch_path.read_text()), cluster,
+                                pm_path=pm_file if pm_file.is_file() else None))
     for path in directory.glob('launch_*.json'):
         if path.stem[7:] not in buffers:
             raise FileNotFoundError(f'Missing rank buffer for {path}')
@@ -109,9 +118,11 @@ def read_capture(
     if path.parent.name == 'ranks' and path.name.startswith('trace_'):
         tag = path.name.removesuffix('.gz').removesuffix('.bin')[6:]
         launch_file = launch_path or path.with_name(f'launch_{tag}.json')
+        pm_file = path.with_name(f'pm_{tag}.json')
         meta = meta or path.parent.parent / 'patched.json'
     else:
         launch_file = launch_path or path.with_name('launch.json')
+        pm_file = path.with_name('pm.json')
     try:
         launch = json.loads(launch_file.read_text()) if launch_path or launch_file.exists() else {}
     except json.JSONDecodeError as error:
@@ -122,7 +133,7 @@ def read_capture(
         launch['block'] = block
     if report is None:
         report = json.loads((meta or path.with_name('patched.json')).read_text())
-    return Capture(path, report, launch, cluster)
+    return Capture(path, report, launch, cluster, pm_path=pm_file if pm_file.is_file() else None)
 
 
 def captures_from_dir(directory: Path, *, cluster: Dimensions | None = None, meta: Path | None = None,

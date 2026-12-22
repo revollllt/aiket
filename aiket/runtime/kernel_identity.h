@@ -106,16 +106,37 @@ public:
                 if (section.data.size() < offset + 32) continue;
                 const uint64_t mad_lo = little(section.data, offset, 8);
                 const uint64_t mad_hi = little(section.data, offset + 8, 8) & operand_mask;
-                const uint64_t add_lo = little(section.data, offset + 16, 8);
-                const uint64_t add_hi = little(section.data, offset + 24, 8) & operand_mask;
+                const uint64_t next_lo = little(section.data, offset + 16, 8);
+                const uint64_t next_hi = little(section.data, offset + 24, 8) & operand_mask;
                 const uint64_t ur_base = (mad_lo >> 16) & 0xFF;
                 const uint64_t ur_cursor = mad_hi & 0xFF;
-                if ((mad_lo & 0xFFFF) != 0x78A5 || (mad_hi & ~0xFFULL) != 0x0F8E0000ULL ||
-                    (add_lo & 0xFFFF) != 0x7897 || ((add_lo >> 16) & 0xFF) != ur_cursor ||
-                    ((add_lo >> 24) & 0xFF) != ur_base || (add_lo >> 32) != 32 ||
-                    add_hi != (0x0FFFE000ULL | urz)) continue;
+                if ((mad_lo & 0xFFFF) != 0x78A5 || (mad_hi & ~0xFFULL) != 0x0F8E0000ULL) continue;
                 const size_t slab = static_cast<size_t>(mad_lo >> 32);
-                return valid_slab_bytes(slab) ? std::optional<size_t>{slab} : std::nullopt;
+                if (!valid_slab_bytes(slab)) continue;
+                // Standard 2-pair INIT: immediate UIADD3.64 ur_cursor, ur_base, 32, URZ.
+                if ((next_lo & 0xFFFF) == 0x7897 && ((next_lo >> 16) & 0xFF) == ur_cursor &&
+                    ((next_lo >> 24) & 0xFF) == ur_base && (next_lo >> 32) == 32 &&
+                    next_hi == (0x0FFFE000ULL | urz)) {
+                    return slab;
+                }
+                // Compact 1-pair INIT: ur_base == ur_cursor, ELECT follows, tail UIADD3.64 or NOP closes INIT.
+                if (ur_base == ur_cursor && (next_lo & 0xFFFF) == 0x782F && (slab & (slab - 1)) == 0) {
+                    for (size_t delta : {7, 8, 10, 11}) {
+                        const size_t tail_off = offset + 16 * delta;
+                        if (section.data.size() < tail_off + 16) continue;
+                        const uint64_t tail_lo = little(section.data, tail_off, 8);
+                        const uint64_t tail_hi = little(section.data, tail_off + 8, 8) & operand_mask;
+                        if (slab > 32) {
+                            if ((tail_lo & 0xFFFF) == 0x7897 && ((tail_lo >> 16) & 0xFF) == ur_cursor &&
+                                ((tail_lo >> 24) & 0xFF) == ur_cursor && (tail_lo >> 32) == 32 &&
+                                tail_hi == (0x0FFFE000ULL | urz)) {
+                                return slab;
+                            }
+                        } else if ((tail_lo & 0xFFFF) == 0x7918) {
+                            return slab;
+                        }
+                    }
+                }
             }
             return std::nullopt;
         }

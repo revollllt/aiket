@@ -109,6 +109,28 @@ def build_injector_library(cache_dir: Path | None = None) -> Path:
     return lib_path
 
 
+DEFAULT_PM_METRICS = (
+    'sm__cycles_active.avg.pct_of_peak_sustained_elapsed',
+    'sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed',
+    'dram__throughput.avg.pct_of_peak_sustained_elapsed',
+)
+
+
+def _apply_pm_env(env: dict[str, str], out_dir: Path, *, pm_enabled: bool,
+                  pm_interval_ns: int, pm_metrics: Sequence[str] | None) -> None:
+    if not pm_enabled:
+        for key in ('AIKET_PM_ENABLE', 'AIKET_PM_INTERVAL_NS', 'AIKET_PM_METRICS', 'AIKET_PM_OUT'):
+            env.pop(key, None)
+        return
+    if pm_interval_ns <= 0:
+        raise ValueError('--pm-interval-ns must be a positive integer')
+    metrics = tuple(pm_metrics) if pm_metrics else DEFAULT_PM_METRICS
+    env['AIKET_PM_ENABLE'] = '1'
+    env['AIKET_PM_INTERVAL_NS'] = str(pm_interval_ns)
+    env['AIKET_PM_METRICS'] = ','.join(metrics)
+    env['AIKET_PM_OUT'] = str(out_dir.resolve() / 'pm.json')
+
+
 def run_injected(command: Sequence[str], env: dict[str, str], library: Path, kernel: str, out_dir: Path) -> bool:
     """Run a fresh capture and report whether the injector published a root or rank launch."""
     ranks = out_dir / 'ranks'
@@ -117,8 +139,10 @@ def run_injected(command: Sequence[str], env: dict[str, str], library: Path, ker
     ranks.mkdir(parents=True)
     trace = out_dir / 'trace.bin'
     launch = out_dir / 'launch.json'
+    pm_file = out_dir / 'pm.json'
     trace.unlink(missing_ok=True)
     launch.unlink(missing_ok=True)
+    pm_file.unlink(missing_ok=True)
     env.update(CUDA_INJECTION64_PATH=str(library.resolve()), AIKET_TARGET_KERNEL=kernel,
                AIKET_TRACE_OUT=str(trace.resolve()), AIKET_LAUNCH_META_OUT=str(launch.resolve()),
                AIKET_TRACE_DIR=str(ranks.resolve()))
@@ -133,6 +157,9 @@ def run_standalone_profile(
     *,
     out_dir: Path,
     cache_dir: Path | None = None,
+    pm_enabled: bool = False,
+    pm_interval_ns: int = 1000,
+    pm_metrics: Sequence[str] | None = None,
 ) -> None:
     """Run the target under libaiket_inject.so and capture raw warp slabs."""
     if not command:
@@ -188,6 +215,7 @@ def run_standalone_profile(
     env['AIKET_ORIG_PARAM_COUNT'] = str(orig_param_count)
     if 'appended_param_offset' in meta_obj:
         env['AIKET_APPENDED_PARAM_OFFSET'] = str(int(meta_obj['appended_param_offset']))
+    _apply_pm_env(env, out_dir, pm_enabled=pm_enabled, pm_interval_ns=pm_interval_ns, pm_metrics=pm_metrics)
     if not run_injected(command, env, lib_path, kernel, out_dir):
         raise RuntimeError(
             f'Target kernel was not captured (missing {out_dir / "trace.bin"} or {out_dir / "launch.json"}). '
@@ -224,6 +252,9 @@ def run_runtime_trace(
     cache_dir: Path | None = None,
     match_substr: bool = True,
     target_cubin_sha256: str | None = None,
+    pm_enabled: bool = False,
+    pm_interval_ns: int = 1000,
+    pm_metrics: Sequence[str] | None = None,
 ) -> None:
     """Run command with runtime CUPTI module interception + content-hashed auto-splice cache."""
     if not kernel:
@@ -235,7 +266,8 @@ def run_runtime_trace(
     sites = splice_config.get('sites')
     if sites is not None:
         check_plan_output(sites, out_dir / 'splice_config.json', out_dir / 'patched.json', out_dir / 'patched.cubin',
-                          out_dir / 'ranks', out_dir / 'trace.bin', out_dir / 'launch.json', out_dir / 'summary.json')
+                          out_dir / 'ranks', out_dir / 'trace.bin', out_dir / 'launch.json', out_dir / 'summary.json',
+                          out_dir / 'pm.json')
         input_paths.append(sites)
     input_digests = {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in input_paths}
     lib_path = build_injector_library(cache_dir=cache_dir)
@@ -266,6 +298,7 @@ def run_runtime_trace(
     env['AIKET_SPLICE_CONFIG'] = str(config_path.resolve())
     env['AIKET_PATCHED_META_OUT'] = str(patched_meta.resolve())
     env['AIKET_PATCHED_CUBIN_OUT'] = str(patched_cubin.resolve())
+    _apply_pm_env(env, out_dir, pm_enabled=pm_enabled, pm_interval_ns=pm_interval_ns, pm_metrics=pm_metrics)
     with cache as directory:
         config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
         patched_meta.unlink(missing_ok=True)

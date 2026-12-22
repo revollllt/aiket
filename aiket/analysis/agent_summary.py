@@ -1,0 +1,294 @@
+"""Compact ~1.5-2.5 KB Agent diagnostic summary (`aiket show --agent`)."""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import json
+from pathlib import Path
+from typing import cast
+
+from ..async_trace import Plan, select_cta, summarize_async_waits
+from ..decode import collect_trace, summarize_captures
+from ..timeline.capture import Capture, captures_from_dir
+from ..trace_format import Dimensions
+
+
+def _read_source_snippet(file_path: str, line_no: int, radius: int = 3) -> list[str] | None:
+    path = Path(file_path)
+    if not path.is_file() or line_no <= 0:
+        return None
+    try:
+        lines = path.read_text(errors='replace').splitlines()
+    except OSError:
+        return None
+    lo = max(1, line_no - radius)
+    hi = min(len(lines), line_no + radius)
+    if lo > hi:
+        return None
+    return [f'{">" if idx == line_no else " "} {idx:4d}: {lines[idx - 1]}' for idx in range(lo, hi + 1)]
+
+
+def _sass_context(sass: Mapping[str, object], pc: int, radius: int = 2) -> list[str]:
+    raw_insns = sass.get('instructions')
+    if not isinstance(raw_insns, Mapping):
+        return []
+    by_pc = {int(k): str(v) for k, v in raw_insns.items()}
+    pcs = sorted(by_pc)
+    if pc not in by_pc:
+        return []
+    pos = pcs.index(pc)
+    lo = max(0, pos - radius)
+    hi = min(len(pcs), pos + radius + 1)
+    return [f'{">" if pcs[i] == pc else " "} {pcs[i]:#06x}: {by_pc[pcs[i]]}' for i in range(lo, hi)]
+
+
+def _site_context(report: Mapping[str, object], phase_name: str) -> dict[str, object] | None:
+    sites = report.get('sites')
+    if not isinstance(sites, Sequence) or isinstance(sites, (str, bytes)):
+        return None
+    target: Mapping[str, object] | None = None
+    for entry in sites:
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get('name') != phase_name:
+            continue
+        if entry.get('phase') in ('start', 'push'):
+            target = entry
+            break
+        if target is None:
+            target = entry
+    if target is None:
+        return None
+    pc = target.get('original_pc')
+    if not isinstance(pc, int):
+        return None
+    sass = report.get('sass')
+    file_path: str | None = None
+    line_no: int | None = None
+    if isinstance(sass, Mapping):
+        files = sass.get('files')
+        file_lines = sass.get('file_lines')
+        if isinstance(files, Sequence) and isinstance(file_lines, Mapping):
+            loc = file_lines.get(pc) or file_lines.get(str(pc))
+            if isinstance(loc, Sequence) and len(loc) == 2:
+                f_idx, ln = int(loc[0]), int(loc[1])
+                if 0 <= f_idx < len(files):
+                    file_path, line_no = str(files[f_idx]), ln
+    if file_path is None:
+        src_res = target.get('source_resolution')
+        if isinstance(src_res, Mapping) and isinstance(src_res.get('file'), str) and isinstance(src_res.get('line'), int):
+            file_path, line_no = str(src_res['file']), int(src_res['line'])
+    if file_path is not None and line_no is not None:
+        snippet = _read_source_snippet(file_path, line_no)
+        out: dict[str, object] = dict(file=file_path, line=line_no, pc=hex(pc))
+        if snippet is not None:
+            out['snippet'] = snippet
+            return out
+    if isinstance(sass, Mapping):
+        lines_map = sass.get('lines')
+        short_loc = (lines_map.get(pc) or lines_map.get(str(pc))) if isinstance(lines_map, Mapping) else None
+        sass_lines = _sass_context(sass, pc)
+        out = dict(pc=hex(pc))
+        if short_loc:
+            out['lineinfo'] = str(short_loc)
+        if sass_lines:
+            out['sass'] = sass_lines
+        return out
+    return dict(pc=hex(pc))
+
+
+def _async_inflight_summary(capture: Capture, cta: Dimensions | None = None) -> dict[str, object] | None:
+    if 'async_bindings' not in capture.report:
+        return None
+    try:
+        with capture.scan() as scan:
+            bindings = Plan(scan, None)
+            if not bindings.actions and not bindings.transfers:
+                return None
+            analysis = select_cta(scan, bindings, cta)
+    except ValueError:
+        return None
+    waits_by_track: dict[str, list[Mapping[str, object]]] = {}
+    for row in summarize_async_waits(analysis):
+        waits_by_track.setdefault(str(row['track']), []).append(row)
+    tracks: dict[str, dict[str, object]] = {}
+    for depth in analysis.depths:
+        row: dict[str, object] = dict(
+            peak_in_flight=depth.peak,
+            mean_in_flight=round(depth.mean, 2) if depth.mean is not None else None,
+        )
+        track_rows = waits_by_track.get(depth.track)
+        if track_rows:
+            p50s: list[float] = []
+            maxes: list[int] = []
+            visits_max = 0
+            for w in track_rows:
+                v = w.get('visits')
+                if isinstance(v, int):
+                    visits_max = max(visits_max, v)
+                wc = w.get('wait_cycles')
+                if isinstance(wc, Mapping):
+                    p50_val = wc.get('p50')
+                    max_val = wc.get('max')
+                    if isinstance(p50_val, (int, float)):
+                        p50s.append(float(p50_val))
+                    if isinstance(max_val, (int, float)):
+                        maxes.append(int(max_val))
+            row['visits'] = visits_max
+            row['wait_p50_cycles'] = round(max(p50s), 1) if p50s else None
+            row['wait_max_cycles'] = max(maxes) if maxes else None
+        tracks[depth.track] = row
+    if not tracks and not waits_by_track:
+        return None
+    return dict(cta=list(analysis.cta), tracks=tracks, findings=analysis.findings[:3])
+
+
+def select_target_capture(captures: Sequence[Capture], rank: int | None = None,
+                          merged: Mapping[str, object] | None = None) -> tuple[int, Capture]:
+    """Select an explicit rank or default to the slowest rank in a multi-GPU capture."""
+    if len(captures) == 1:
+        if rank is not None:
+            rec_rank = captures[0].launch.get('rank')
+            if isinstance(rec_rank, int) and rec_rank != rank:
+                raise ValueError(f'Rank {rank} not found (capture has rank {rec_rank})')
+            if rec_rank is None and rank != 0:
+                raise ValueError(f'Rank {rank} not found among 1 capture')
+        return 0, captures[0]
+    if rank is not None:
+        has_rank_meta = any(isinstance(cap.launch.get('rank'), int) for cap in captures)
+        if has_rank_meta:
+            for idx, cap in enumerate(captures):
+                if cap.launch.get('rank') == rank:
+                    return idx, cap
+            known = [cap.launch.get('rank') for cap in captures]
+            raise ValueError(f'Rank {rank} not found among recorded ranks {known}')
+        if 0 <= rank < len(captures):
+            return rank, captures[rank]
+        raise ValueError(f'Rank {rank} not found among {len(captures)} captures')
+    if merged is None or not isinstance(merged.get('ranks'), list):
+        merged = summarize_captures(captures)
+    ranks = cast(list[Mapping[str, object]], merged['ranks'])
+    slowest_idx = max(range(len(ranks)), key=lambda i: int(cast(int, ranks[i].get('kernel_span_ns', 0))))
+    return slowest_idx, captures[slowest_idx]
+
+
+def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int = 5) -> dict[str, object]:
+    """Build a compact ~1.5-2.5 KB optimization brief for a Coding Agent."""
+    if not trace_path.is_dir():
+        raise ValueError('--agent requires a capture directory')
+    captures = captures_from_dir(trace_path)
+    saved_path = trace_path / 'summary.json'
+    saved: dict[str, object] | None = json.loads(saved_path.read_text()) if saved_path.is_file() else None
+
+    merged: dict[str, object] | None = None
+    if len(captures) > 1:
+        if saved is not None and saved.get('kind') == 'merged_multi_gpu_trace':
+            merged = saved
+        else:
+            merged = summarize_captures(captures)
+        focus_idx, focus_capture = select_target_capture(captures, rank=rank, merged=merged)
+        focus_summary = cast(dict[str, object], cast(list[object], merged['ranks'])[focus_idx])
+    else:
+        focus_idx, focus_capture = 0, captures[0]
+        if saved is not None and saved.get('kind') != 'merged_multi_gpu_trace':
+            focus_summary = saved
+        else:
+            with focus_capture.scan() as scan:
+                focus_summary = collect_trace(scan, launch_meta=focus_capture.launch, pm_data=focus_capture.load_pm())
+
+    # If the saved summary predates bubble_stats or PM was added after, recompute cleanly from raw trace.
+    if 'bubble_stats' not in focus_summary or (focus_capture.pm_path is not None and 'hardware_utilization' not in focus_summary):
+        with focus_capture.scan() as scan:
+            focus_summary = collect_trace(scan, launch_meta=focus_capture.launch, pm_data=focus_capture.load_pm())
+
+    fidelity = cast(Mapping[str, object], focus_summary.get('fidelity', {}))
+    clock = cast(Mapping[str, object], focus_summary.get('clock_summary', {}))
+    tail = cast(Mapping[str, object], focus_summary.get('launch_tail', {}))
+    hw = cast(Mapping[str, object] | None, focus_summary.get('hardware_utilization'))
+    phase_hw = cast(Mapping[str, Mapping[str, float]], hw.get('phase_hardware', {})) if isinstance(hw, Mapping) else {}
+
+    phase_stats = cast(Mapping[str, Mapping[str, object]], focus_summary.get('phase_stats', {}))
+    ranked_phases = sorted(
+        phase_stats.items(),
+        key=lambda item: (
+            int(cast(int, item[1].get('total_ns', int(cast(int, item[1].get('count', 0))) * int(cast(int, item[1].get('p50_ns', item[1].get('median_ns', 0))))))),
+            int(cast(int, item[1].get('p50_ns', item[1].get('median_ns', 0)))),
+        ),
+        reverse=True,
+    )
+    top_bottlenecks: list[dict[str, object]] = []
+    for idx, (name, stats) in enumerate(ranked_phases[:top]):
+        cnt = int(cast(int, stats.get('count', 0)))
+        p50_ns = int(cast(int, stats.get('p50_ns', stats.get('median_ns', 0))))
+        total_ns = int(cast(int, stats.get('total_ns', cnt * p50_ns)))
+        entry: dict[str, object] = dict(
+            phase=name,
+            count=cnt,
+            total_ms=round(total_ns / 1_000_000.0, 3),
+            p50_ns=p50_ns,
+            p95_ns=int(cast(int, stats.get('p95_ns', 0))),
+            max_ns=int(cast(int, stats.get('max_ns', 0))),
+            p50_cycles=int(cast(int, stats.get('p50_cycles', stats.get('median_sm_cycles', 0)))),
+        )
+        if name in phase_hw:
+            entry['hardware_mean'] = phase_hw[name]
+        if idx < 3:
+            ctx = _site_context(focus_capture.report, name)
+            if ctx is not None:
+                entry['context'] = ctx
+        top_bottlenecks.append(entry)
+
+    out: dict[str, object] = dict(
+        version=1,
+        kernel=focus_summary.get('kernel'),
+        grid=focus_summary.get('grid'),
+        block=focus_summary.get('block'),
+        anchored_sms=focus_summary.get('anchored_sms'),
+        effective_sm_clock_mhz=focus_summary.get('effective_sm_clock_mhz'),
+        clock_drift_pct=round(float(cast(float, clock['drift_pct'])), 2) if isinstance(clock.get('drift_pct'), (int, float)) else None,
+        kernel_span_us=round(int(cast(int, tail.get('kernel_span_ns', 0))) / 1000.0, 2) if tail.get('kernel_span_ns') is not None else None,
+        drain_tail_us=round(int(cast(int, tail.get('drain_tail_ns', 0))) / 1000.0, 2) if tail.get('drain_tail_ns') is not None else None,
+        gpr_delta=fidelity.get('register_delta'),
+        fidelity_status=fidelity.get('status'),
+        issues=fidelity.get('issues', []),
+    )
+
+    if merged is not None:
+        ranks = cast(list[Mapping[str, object]], merged['ranks'])
+        combined = cast(Mapping[str, Mapping[str, object]], merged.get('combined_phase_stats', {}))
+        ratios = [float(cast(float, p['straggler_ratio'])) for p in combined.values()
+                  if isinstance(p.get('straggler_ratio'), (int, float))]
+        out['multi_gpu'] = dict(
+            rank_count=len(ranks),
+            align_resolved=merged.get('align_resolved'),
+            focus_rank=ranks[focus_idx].get('label', f'rank{focus_idx}'),
+            rank_spans_us={str(r.get('label', f'rank{i}')): round(int(cast(int, r.get('kernel_span_ns', 0))) / 1000.0, 2)
+                           for i, r in enumerate(ranks)},
+            max_straggler_ratio=round(max(ratios), 3) if ratios else None,
+        )
+
+    if isinstance(hw, Mapping):
+        metrics = cast(Mapping[str, Mapping[str, object]], hw.get('metrics', {}))
+        out['hardware_utilization'] = dict(
+            interval_ns=hw.get('requested_interval_ns'),
+            samples=hw.get('samples_in_window'),
+            alignment=hw.get('alignment'),
+            anchor_uncertainty_ns=hw.get('anchor_uncertainty_ns'),
+            metrics={alias: dict(mean=m['mean'], p10=m['p10'], p95=m['p95']) for alias, m in metrics.items()},
+            primary_metric=hw.get('primary_metric'),
+            dips=cast(Sequence[object], hw.get('dips', ()))[:3],
+        )
+
+    bubbles = focus_summary.get('bubble_stats')
+    if isinstance(bubbles, Mapping):
+        out['bubbles'] = dict(
+            warps_with_ranges=bubbles.get('warps_with_ranges'),
+            bubble_ratio_pct=bubbles.get('bubble_ratio_pct'),
+            top_gaps=cast(Sequence[object], bubbles.get('top_gaps', ()))[:3],
+        )
+
+    async_info = _async_inflight_summary(focus_capture)
+    if async_info is not None:
+        out['async_in_flight'] = async_info
+
+    out['top_bottlenecks'] = top_bottlenecks
+    return out

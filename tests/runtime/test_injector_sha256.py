@@ -115,3 +115,62 @@ int main() {
                         self.assertEqual(actual.returncode, 0)
                         self.assertEqual(actual.stdout, digest.encode() + stream)
                         self.assertEqual(digest == reference, field in ('original', 'equivalent'))
+
+    def test_init_slab_bytes_matches_cpp_for_standard_and_compact_modes(self) -> None:
+        compiler = shutil.which('c++')
+        if compiler is None:
+            raise unittest.SkipTest('C++17 compiler required for init_slab_bytes parity')
+        from dataclasses import replace
+        from aiket.elf import Cubin
+        from aiket.isa import Control
+        from aiket.isa.emit import encode_exit, encode_uisetp_ge_u32_imm
+        from aiket.sites import StandaloneSite
+        from aiket.standalone import init_slab_bytes, splice_standalone_sm_clock
+
+        driver = """
+#include "kernel_identity.h"
+#include <iostream>
+#include <iterator>
+int main() {
+    std::string image{std::istreambuf_iterator<char>(std::cin), {}};
+    auto slab = aiket::CubinView(image).init_slab_bytes("kernel");
+    if (!slab) return 2;
+    std::cout << *slab;
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / 'slab'
+            headers = Path(__file__).resolve().parents[2] / 'aiket' / 'runtime'
+            subprocess.run([compiler, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', str(headers), '-x', 'c++',
+                            '-', '-o', str(binary)], input=driver, text=True, check=True)
+            ctrl = Control()
+            for arch in (90, 120):
+                for cta_dims in (None, (32, 1, 1)):
+                    for compact in (False, True):
+                        for mode in ('stop', 'ring'):
+                            with self.subTest(arch=arch, cta_dims=cta_dims, compact=compact, mode=mode):
+                                body: list[tuple[str, int]] = []
+                                if compact:
+                                    body.extend((f'UISETP.GE.U32.AND UP{p}, UPT, UR8, 0x20, UPT',
+                                                 encode_uisetp_ge_u32_imm(p, 8, 32, ctrl, arch=arch))
+                                                for p in range(7))
+                                body.append(('EXIT', encode_exit(7, False, ctrl)))
+                                cubin = Cubin.parse(identity_fixture(0x47, 'sibling', arch=arch, cta_dims=cta_dims), 'kernel')
+                                cubin.sections[cubin.text_index] = replace(
+                                    cubin.sections[cubin.text_index],
+                                    data=b''.join(w.to_bytes(16, 'little') for _, w in body),
+                                )
+                                cubin.changed = True
+                                original = Cubin.parse(cubin.to_bytes(), 'kernel')
+                                listing = '.text.kernel:\n' + '\n'.join(
+                                    f'/*{16 * i:04x}*/ {asm} ;' for i, (asm, _) in enumerate(body)
+                                )
+                                patched, report = splice_standalone_sm_clock(
+                                    original, listing, [StandaloneSite(0, 'mark')],
+                                    capacity=64, overflow_mode=mode,
+                                )
+                                self.assertEqual(report['slab_mode'], 'compact' if compact else 'standard')
+                                py_slab = init_slab_bytes(Cubin.parse(patched, 'kernel'))
+                                self.assertEqual(py_slab, report['warp_slab_bytes'])
+                                cpp = subprocess.run([str(binary)], input=patched, capture_output=True, check=True)
+                                self.assertEqual(int(cpp.stdout.decode()), report['warp_slab_bytes'])

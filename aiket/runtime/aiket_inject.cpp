@@ -15,6 +15,7 @@
 #include "sha256.h"
 #include <cuda.h>
 #include "kernel_identity.h"
+#include "pm_sampler.h"
 #include <cupti.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -33,6 +34,7 @@
 #include <iterator>
 #include <list>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <optional>
@@ -138,8 +140,10 @@ struct LoadedFunction {
 };
 
 struct TraceBuffer {
-    CUdeviceptr address = 0;
-    size_t capacity = 0;
+    CUdeviceptr raw_address = 0;  // Base allocation returned by cuMemAlloc (for cuMemFree).
+    CUdeviceptr address = 0;      // Aligned trace base passed to kernel, memset, and DtoH.
+    size_t capacity = 0;          // Usable bytes from `address`.
+    size_t alignment = 1;         // Guaranteed power-of-2 alignment of `address`.
 };
 
 using StreamKey = std::pair<CUstream, std::thread::id>;
@@ -165,6 +169,7 @@ struct GraphCapture {
     CUgraphNode node;
     CUDA_KERNEL_NODE_PARAMS original;
     Launch launch;
+    CUdeviceptr trace_buf_alloc = 0;
     CUevent completion = nullptr;
     std::vector<uint8_t> arguments;
     std::vector<size_t> argument_offsets;
@@ -183,6 +188,7 @@ struct ContextState {
     int device_ordinal = -1;
     std::string device_uuid;
     bool dirty = false;
+    std::unique_ptr<aiket::PmSampler> pm_sampler;
 };
 
 struct PendingLaunch {
@@ -210,6 +216,8 @@ std::string g_published_cache_base;
 std::string g_trace_out;
 std::string g_meta_out;
 std::string g_trace_dir;
+std::string g_pm_out;
+aiket::PmConfig g_pm_config;
 std::unordered_map<CUcontext, ContextState> g_contexts;
 CUpti_SubscriberHandle g_subscriber = nullptr;
 bool g_debug = false;
@@ -371,7 +379,7 @@ uint64_t fnv1a_64(const uint8_t* data, size_t len, uint64_t seed = 1469598103934
 std::string make_cache_key(const std::string& digest, const std::string& kernel_name) {
     // Python includes SHA-256 digests of explicit file inputs in the serialized config.
     // Separate lifetimes for the two clocks can change both the stores and their PCs.
-    std::string cfg = "sm90-stop-clamp-v12\n" + kernel_name + "\n" + g_splice_config_text;
+    std::string cfg = "sm90-stop-clamp-v13\n" + kernel_name + "\n" + g_splice_config_text;
     uint64_t h2 = fnv1a_64(reinterpret_cast<const uint8_t*>(cfg.data()), cfg.size(),
                            0x9e3779b97f4a7c15ULL);
     std::ostringstream oss;
@@ -875,21 +883,32 @@ bool prepare_launch(ContextState& state, Launch& launch, TraceBuffer& buffer, CU
     uint64_t threads = uint64_t(block[0]) * block[1] * block[2];
     size_t needed = uint64_t(grid[0]) * grid[1] * grid[2] * ((threads + 31) / 32) * image.slab_bytes;
     if (!needed) return false;
-    if (needed > buffer.capacity) {
-        if (buffer.address && cuMemFree(buffer.address) != CUDA_SUCCESS) {
+    const size_t align = (image.slab_bytes > 0 && (image.slab_bytes & (image.slab_bytes - 1)) == 0)
+                             ? image.slab_bytes : 1;
+    if (needed > buffer.capacity || buffer.alignment < align) {
+        if (buffer.raw_address && cuMemFree(buffer.raw_address) != CUDA_SUCCESS) {
             std::fprintf(stderr, "[aiket_inject] failed to release old trace buffer\n");
             return false;
         }
         buffer = {};
-        if (cuMemAlloc(&buffer.address, needed) != CUDA_SUCCESS) {
-            std::fprintf(stderr, "[aiket_inject] cuMemAlloc(%zu) failed\n", needed);
+        const size_t alloc_bytes = needed + (align > 1 ? align - 1 : 0);
+        if (cuMemAlloc(&buffer.raw_address, alloc_bytes) != CUDA_SUCCESS) {
+            std::fprintf(stderr, "[aiket_inject] cuMemAlloc(%zu) failed\n", alloc_bytes);
             return false;
         }
+        buffer.address = (align > 1)
+                             ? ((buffer.raw_address + align - 1) & ~static_cast<CUdeviceptr>(align - 1))
+                             : buffer.raw_address;
         buffer.capacity = needed;
+        buffer.alignment = align;
     }
     launch.trace_buf = buffer.address;
     launch.active_image = &image;
     launch.last_trace_bytes = needed;
+    if (g_pm_config.enabled && !state.pm_sampler) {
+        state.pm_sampler = std::make_unique<aiket::PmSampler>();
+        state.pm_sampler->init(state.device_ordinal, state.device_uuid, g_pm_config);
+    }
     return rewrite_launch_arguments(*src_func, loaded, buffer.address, image, kernel_params, extra,
                                     &kernel_params, &extra);
 }
@@ -986,6 +1005,8 @@ void flush_context_locked(ContextState& state) {
     uint64_t host_sync_real_ns = realtime_now_ns();
     std::vector<uint8_t> host(launch.last_trace_bytes);
     InternalCall internal;
+    std::string pm_json;
+    const bool has_pm = state.pm_sampler && state.pm_sampler->stop_and_serialize(pm_json);
     CUresult st = cuMemcpyDtoH(host.data(), launch.trace_buf, launch.last_trace_bytes);
     if (st != CUDA_SUCCESS) {
         std::fprintf(stderr, "[aiket_inject] cuMemcpyDtoH failed (%d)\n", static_cast<int>(st));
@@ -1031,14 +1052,17 @@ void flush_context_locked(ContextState& state) {
     std::string meta_json = meta_ss.str();
 
     std::vector<std::pair<std::string, std::string>> outputs;
+    std::vector<std::string> pm_outputs;
     if (!g_trace_dir.empty()) {
         std::ostringstream tag;
         tag << "r" << (has_rank ? std::to_string(rank_val) : "u")
             << "_d" << state.device_ordinal << "_p" << pid_val;
         outputs.emplace_back(g_trace_dir + "/trace_" + tag.str() + ".bin",
                              g_trace_dir + "/launch_" + tag.str() + ".json");
+        if (has_pm) pm_outputs.push_back(g_trace_dir + "/pm_" + tag.str() + ".json");
     }
     if (!g_trace_out.empty()) outputs.emplace_back(g_trace_out, g_meta_out);
+    if (has_pm && !g_pm_out.empty()) pm_outputs.push_back(g_pm_out);
     if (outputs.empty()) {
         std::fprintf(stderr, "[aiket_inject] no trace destination configured\n");
         return;
@@ -1075,6 +1099,16 @@ void flush_context_locked(ContextState& state) {
             std::remove(temp.c_str());
             std::fprintf(stderr, "[aiket_inject] cannot publish metadata %s\n", metadata.c_str());
             return;
+        }
+    }
+    if (has_pm) {
+        for (const auto& pm_path : pm_outputs) {
+            const std::string temp = pm_path + suffix;
+            if (!write_file_bytes(temp, reinterpret_cast<const uint8_t*>(pm_json.data()), pm_json.size()) ||
+                std::rename(temp.c_str(), pm_path.c_str()) != 0) {
+                std::remove(temp.c_str());
+                std::fprintf(stderr, "[aiket_inject] cannot publish PM samples %s\n", pm_path.c_str());
+            }
         }
     }
     state.dirty = false;
@@ -1268,7 +1302,14 @@ void record_resource(CUpti_CallbackId cbid, const CUpti_ResourceData& res) {
         record_unload({res.context, std::nullopt, nullptr});
         g_identities.erase(res.context);
         erase_value(primary_contexts, res.context);
-        g_contexts.erase(res.context);
+        auto ctx_it = g_contexts.find(res.context);
+        if (ctx_it != g_contexts.end()) {
+            if (ctx_it->second.pm_sampler) {
+                InternalCall internal;
+                ctx_it->second.pm_sampler->shutdown();
+            }
+            g_contexts.erase(ctx_it);
+        }
         return;
     }
     const auto& mod = *static_cast<const CUpti_ModuleResourceData*>(res.resourceDescriptor);
@@ -1323,6 +1364,7 @@ bool begin_capture(const CUpti_CallbackData& cb, ContextState& state, Launch lau
         return false;
     }
     if (state.last.trace_buf == launch.trace_buf) state.dirty = false;
+    if (state.pm_sampler) (void)state.pm_sampler->start();
     CUresult status = cuMemsetD8Async(launch.trace_buf, 0, launch.last_trace_bytes, launch.stream.first);
     if (status != CUDA_SUCCESS) {
         std::fprintf(stderr, "[aiket_inject] trace buffer zeroing failed (%d)\n", int(status));
@@ -1474,6 +1516,7 @@ void instrument_graph(CUcontext ctx, CUgraph graph, CUgraphExec exec, unsigned l
     CUfunction src_func = nullptr;
     bool prepared = prepare_launch(state, launch, buffer, params.func, is_known_kernel_locked(params.func),
                                    kernel, digest, params.kernelParams, params.extra, nullptr, &src_func);
+    capture.trace_buf_alloc = buffer.raw_address;
     // The source graph owns the pointers returned by GetParams. Save the actual
     // argument bytes now so a template edit cannot change the rollback launch.
     if (prepared && capture.original.kernelParams) {
@@ -1503,7 +1546,7 @@ void instrument_graph(CUcontext ctx, CUgraph graph, CUgraphExec exec, unsigned l
         std::fprintf(stderr, "[aiket_inject] cannot instrument graph executable\n");
         if (capture.completion && cuEventDestroy(capture.completion) != CUDA_SUCCESS)
             std::fprintf(stderr, "[aiket_inject] cannot release graph event\n");
-        if (buffer.address && cuMemFree(buffer.address) != CUDA_SUCCESS)
+        if (buffer.raw_address && cuMemFree(buffer.raw_address) != CUDA_SUCCESS)
             std::fprintf(stderr, "[aiket_inject] cannot release unused graph buffer\n");
         return;
     }
@@ -1568,6 +1611,7 @@ void retire_graph(CUgraphExec exec, bool destroyed, CUgraphNode changed = nullpt
         }
         const CUcontext owner = ctx;
         const auto buffer = graph->second.launch.trace_buf;
+        const auto alloc_ptr = graph->second.trace_buf_alloc;
         const auto event = graph->second.completion;
         bool retain = graph->second.defer_free || state.submitting.count(buffer);
         state.graphs.erase(graph);
@@ -1593,7 +1637,7 @@ void retire_graph(CUgraphExec exec, bool destroyed, CUgraphNode changed = nullpt
                 retain = true;
             }
             lock.unlock();
-            if (!retain && cuMemFree(buffer) != CUDA_SUCCESS)
+            if (!retain && alloc_ptr && cuMemFree(alloc_ptr) != CUDA_SUCCESS)
                 std::fprintf(stderr, "[aiket_inject] failed to free graph buffer\n");
         } else if (ready != CUDA_ERROR_NOT_READY) {
             std::fprintf(stderr, "[aiket_inject] graph event query failed (%d); retaining until teardown\n", int(ready));
@@ -1925,6 +1969,25 @@ extern "C" int InitializeInjection(void) {
     g_trace_out = trace_out != nullptr ? trace_out : "";
     g_meta_out = meta_out != nullptr ? meta_out : "";
     g_trace_dir = trace_dir != nullptr ? trace_dir : "";
+    const char* pm_enable = std::getenv("AIKET_PM_ENABLE");
+    const char* pm_out = std::getenv("AIKET_PM_OUT");
+    const char* pm_interval = std::getenv("AIKET_PM_INTERVAL_NS");
+    const char* pm_metrics = std::getenv("AIKET_PM_METRICS");
+    g_pm_out = pm_out != nullptr ? pm_out : "";
+    g_pm_config = {};
+    if (pm_enable != nullptr && std::strcmp(pm_enable, "1") == 0) {
+        g_pm_config.enabled = true;
+        size_t parsed_interval = 1000;
+        if (pm_interval != nullptr && parse_strict_size_t(pm_interval, parsed_interval) && parsed_interval > 0) {
+            g_pm_config.interval_ns = static_cast<uint64_t>(parsed_interval);
+        }
+        g_pm_config.metrics = aiket::split_pm_metrics(
+            (pm_metrics != nullptr && std::strlen(pm_metrics) > 0)
+                ? pm_metrics
+                : "sm__cycles_active.avg.pct_of_peak_sustained_elapsed,"
+                  "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed,"
+                  "dram__throughput.avg.pct_of_peak_sustained_elapsed");
+    }
 
     if (g_auto_splice) {
         if (splice_py == nullptr || splice_cfg == nullptr || cache_dir == nullptr) {
