@@ -9,13 +9,13 @@ from pathlib import Path
 from typing import cast
 
 from .async_sites import discover_async_sites
-from .flow import control_flow as build_cfg
-from .isa import PredicateInstruction, arch_spec, decode_predicate_instruction
-from .isa.common import DISABLED_GUARDS, split_instruction_guard
-from .isa.opcodes import ARITHMETIC, FALLTHROUGH_FAMILIES, MMA_FAMILIES, TMA_TRANSFER_FAMILIES
-from .lineinfo import KernelImage, SourceRow, parse_source_rows
+from ..isa.flow import control_flow as build_cfg
+from ..isa import PredicateInstruction, arch_spec, decode_predicate_instruction
+from ..isa.common import DISABLED_GUARDS, split_instruction_guard
+from ..isa.opcodes import ARITHMETIC, FALLTHROUGH_FAMILIES, MMA_FAMILIES, TMA_TRANSFER_FAMILIES
+from ..isa.lineinfo import KernelImage, SourceRow, parse_source_rows
 from .lines import detect_natural_loops
-from .placement.ranges import audit_site_ranges, sync_family
+from .ranges import audit_site_ranges, sync_family
 from .sites import MAX_STANDALONE_SITES
 
 WORK_FAMILIES = {

@@ -4,7 +4,7 @@
 >
 > **本章目标**：彻底搞清插桩后为何必须同时维护 `pc_map` 与 `branch_entry_map` 两张地址映射表，逐位掌握四类 SM90/SM120 控制流指令（`BRA`、`BSSY`、`CALL.REL`/`MOV`/`RET.REL`、`BRX` + `.nv.constant2` 跳转表）的重定位公式与 fail-closed 准入条件，以及 `.text` 128 字节对齐与 ELF 元数据同步收尾。
 >
-> **对应源码**：[aiket/isa/common.py](../../aiket/isa/common.py)、[aiket/standalone.py](../../aiket/standalone.py)、[aiket/elf.py](../../aiket/elf.py)
+> **对应源码**：[aiket/isa/common.py](../../aiket/isa/common.py)、[aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py)、[aiket/isa/elf.py](../../aiket/isa/elf.py)
 
 ---
 
@@ -24,7 +24,7 @@
   new_pc = 0x860          : [NOP 填充至 .text 节 alignment 倍数]
 ```
 
-对照看这两张映射表各自管什么（见 [aiket/instrumentation/relocation.py](../../aiket/instrumentation/relocation.py#L262) 与 [aiket/elf.py](../../aiket/elf.py#L406)）：
+对照看这两张映射表各自管什么（见 [aiket/instrumentation/relocation.py](../../aiket/instrumentation/relocation.py#L262) 与 [aiket/isa/elf.py](../../aiket/isa/elf.py#L406)）：
 
 | 映射表 | 指向的位置 | 谁必须查这张表？ |
 | :--- | :--- | :--- |
@@ -41,7 +41,7 @@
 
 ## 15.2 四类控制流重定位的逐位算例
 
-新流排好后，[aiket/standalone.py](../../aiket/standalone.py) 逐条扫描原指令，按 4 种控制流分类重定位（全部实现在 [aiket/isa/common.py](../../aiket/isa/common.py)）：
+新流排好后，[aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py) 逐条扫描原指令，按 4 种控制流分类重定位（全部实现在 [aiket/isa/common.py](../../aiket/isa/common.py)）：
 
 ### 类别 1：直接分支 `BRA` / `BRA.U` / `WARPSYNC.COLLECTIVE`（`0x947` / `0x1947` / `0x1547` / `0x348` / `0x948`）与收敛点 `BSSY`（`0x945`）
 

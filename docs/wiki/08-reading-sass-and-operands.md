@@ -4,7 +4,7 @@
 >
 > **Chapter Goal**: Read SM90 / SM120 NVIDIA SASS assembly syntax and all four register files (`R` / `UR` / `P` / `UP`) from scratch, understand why AIKET splits instruction decoding into a "predicate/control-flow projection" layer and a "full register-effect" layer, master the true expansion widths of wide registers and tensor/TMA operands, and understand the trade-offs between the static decoder `parse_listing()` and the native `--print-life-ranges` table path `parse_life_listing()`.
 >
-> **Source**: [aiket/isa/common.py](../../aiket/isa/common.py), [aiket/operands.py](../../aiket/operands.py)
+> **Source**: [aiket/isa/common.py](../../aiket/isa/common.py), [aiket/isa/operands.py](../../aiket/isa/operands.py)
 
 ---
 
@@ -49,7 +49,7 @@ SM90 / SM120 provide four independent register files plus four hardwired zero/tr
 
 ## 8.3 Two-Layer Decode Architecture: Why Split `PredicateInstruction` and `Instruction`?
 
-Both projections live in [common.py](../../aiket/isa/common.py). [operands.py](../../aiket/operands.py) adds full register effects to the predicate and control-flow projection, using [sm90.py](../../aiket/isa/sm90.py) for WGMMA tuple widths.
+Both projections live in [common.py](../../aiket/isa/common.py). [operands.py](../../aiket/isa/operands.py) adds full register effects to the predicate and control-flow projection, using [sm90.py](../../aiket/isa/sm90.py) for WGMMA tuple widths.
 
 ```text
   Raw disassembly text + 16 B machine word
@@ -60,7 +60,7 @@ Both projections live in [common.py](../../aiket/isa/common.py). [operands.py](.
      │                       direct branch target, convergence barrier (B0..B15)
      └── Contract: MUST NEVER be used for GPR allocation (predicate + CFG projection only)
               │
-              ▼  decode_register_instruction()   (aiket/operands.py)
+              ▼  decode_register_instruction()   (aiket/isa/operands.py)
          Instruction
      └── Extends PredicateInstruction by expanding all R/UR read/write widths per opcode family
 ```
@@ -73,7 +73,7 @@ Why keep these two layers separate? Two architectural reasons:
 
 ## 8.4 How Many Physical Registers Hide Behind One Name? Complete Width Rules
 
-Naively grepping for `R8` in disassembly text fails catastrophically on modern Hopper / Blackwell kernels. Look at how `operand_registers()` in [aiket/isa/common.py](../../aiket/isa/common.py) and [aiket/operands.py](../../aiket/operands.py) expand every hidden register:
+Naively grepping for `R8` in disassembly text fails catastrophically on modern Hopper / Blackwell kernels. Look at how `operand_registers()` in [aiket/isa/common.py](../../aiket/isa/common.py) and [aiket/isa/operands.py](../../aiket/isa/operands.py) expand every hidden register:
 
 ### 1. Implicit Widths Carried by Addressing and Descriptors (`operand_registers`)
 
@@ -97,7 +97,7 @@ def operand_registers(operand: str, width: int = 1) -> set[str]:
 
 ### 2. Eight High-Risk Opcode Families and Expansion Rules
 
-The table below maps directly to [aiket/operands.py](../../aiket/operands.py), highlighting the eight real SM90 / SM120 forms most easily miscounted:
+The table below maps directly to [aiket/isa/operands.py](../../aiket/isa/operands.py), highlighting the eight real SM90 / SM120 forms most easily miscounted:
 
 | Instruction Form | True Physical Register Expansion | What Breaks If You Only Read Literal Numbers |
 | :--- | :--- | :--- |
@@ -116,13 +116,13 @@ The table below maps directly to [aiket/operands.py](../../aiket/operands.py), h
 
 ## 8.5 Two Decode Paths: How `parse_listing()` and `parse_life_listing()` Work Together
 
-AIKET offers two ways to parse disassembly into `list[Instruction]` (see [aiket/operands.py](../../aiket/operands.py)):
+AIKET offers two ways to parse disassembly into `list[Instruction]` (see [aiket/isa/operands.py](../../aiket/isa/operands.py)):
 
 | Dimension | `parse_listing()` (Default Static Decoder) | `parse_life_listing()` (`nvdisasm --print-life-ranges` Fallback / Opt-in) |
 | :--- | :--- | :--- |
 | **Input Source** | Plain `nvdisasm -c` disassembly text + `Cubin.text` | `nvdisasm --print-life-ranges` 4-column liveness table (`GPR` / `PRED` / `UGPR` / `UPRED`) |
 | **Strengths** | Very fast; **supports full `regs=255` kernels** (such as SM120 Kimi KDA Triton); immune to `nvdisasm` life-range bugs | Handles rare arithmetic/conversion ops not yet modeled individually (e.g., `DADD`, `F2IP`, `REDUX`) directly from NVIDIA's `^` (write) / `v` (read) / `x` (read-write) markers across all four files |
-| **Known Limitations** | Unmodeled opcode families raise `UnsupportedStaticDecodeError`; unsupported forms of known families raise `ValueError` | 1. CUDA 13.0/13.2 `nvdisasm --print-life-ranges` crashes on `regs=255` kernels;<br>2. On SM120, `nvdisasm` hard-caps the `UGPR` column at `UR62`, so `parse_life_listing()` must conservatively mark any `UR63+` seen in instruction text above `ugpr_max_col` as both read and written ([L276-L286](../../aiket/operands.py));<br>3. `nvdisasm` omits trailing alignment `NOP`s, which are restored only after verifying the low 105 bits of each missing word strictly equal `0x7918` ([L322-L330](../../aiket/operands.py)) |
+| **Known Limitations** | Unmodeled opcode families raise `UnsupportedStaticDecodeError`; unsupported forms of known families raise `ValueError` | 1. CUDA 13.0/13.2 `nvdisasm --print-life-ranges` crashes on `regs=255` kernels;<br>2. On SM120, `nvdisasm` hard-caps the `UGPR` column at `UR62`, so `parse_life_listing()` must conservatively mark any `UR63+` seen in instruction text above `ugpr_max_col` as both read and written ([L276-L286](../../aiket/isa/operands.py));<br>3. `nvdisasm` omits trailing alignment `NOP`s, which are restored only after verifying the low 105 bits of each missing word strictly equal `0x7918` ([L322-L330](../../aiket/isa/operands.py)) |
 
 Accordingly, `optimize_standalone()` in `aiket/pipeline.py` runs **"static decoder first, catching `UnsupportedStaticDecodeError` to fall back automatically to `--print-life-ranges`"** in auto mode (whereas calling low-level `splice_standalone_sm_clock()` directly strictly uses the parser selected by its argument), while frequently seen instructions are distilled into `operands.py` over time (Code-as-Policy).
 

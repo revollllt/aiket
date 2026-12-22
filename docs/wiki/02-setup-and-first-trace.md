@@ -3,7 +3,7 @@
 > Language: **English** | [中文](02-setup-and-first-trace.zh.md) | [Handbook Home](README.md)
 >
 > **Chapter Goal**: Install AIKET, compile and run the zero-external-dependency fixture `examples/mla_decode/`, walk end to end through `aiket trace` → `aiket show` → `aiket export` → `aiket.load_trace()`, and understand every file written to the output directory.
-> **Source**: [examples/mla_decode/](../../examples/mla_decode/README.md), [aiket/__main__.py](../../aiket/__main__.py), [aiket/profile.py](../../aiket/profile.py), [aiket/show.py](../../aiket/show.py)
+> **Source**: [examples/mla_decode/](../../examples/mla_decode/README.md), [aiket/__main__.py](../../aiket/__main__.py), [aiket/runtime/profile.py](../../aiket/runtime/profile.py), [aiket/views/show.py](../../aiket/views/show.py)
 
 ---
 

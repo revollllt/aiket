@@ -6,7 +6,7 @@
 >
 > **Chapter Goal**: Understand how AIKET lets you place semantic macros in kernel source while emitting zero sentinel instructions in the default build, distinguish how the three macro families handle payload argument evaluation, dissect `scan_source_markers()`'s comment stripping, cross-file declarations, and single-line syntax boundaries, and trace the **loop induction-variable heuristic** step by step (including why it derives `UR4 - 1` and when it can silently misinfer).
 >
-> **Source**: [aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh), [aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh), [aiket/lines.py](../../aiket/lines.py)
+> **Source**: [aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh), [aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh), [aiket/placement/lines.py](../../aiket/placement/lines.py)
 
 ---
 
@@ -57,7 +57,7 @@ When you run `aiket trace --cubin U.cubin --source kernel.cu` (or omit `--source
   Emits LineRangeSpec[] + LinePointSpec[] (origin='source_macro', file_hint = basename)
 ```
 
-Five implementation boundaries in [aiket/lines.py](../../aiket/lines.py#L540) govern real-world behavior:
+Five implementation boundaries in [aiket/placement/lines.py](../../aiket/placement/lines.py#L540) govern real-world behavior:
 
 1. **Auto-discovery has no file-extension filter**: `discover_source_files_from_listing()` checks `Path(full_path).is_file()` and skips only paths containing `/cuda/`, paths starting with `/usr/`, or files whose basename is exactly `aiket_markers.cuh`, `aiket_iket_compat.cuh`, or `iket.cuh`. If no readable files are found, it raises `ValueError` instructing you to pass `--source` or `--range` explicitly.
 2. **Comment-stripping details**: `_strip_c_comments()` maintains an `in_str` / `in_chr` state machine so `"http://..."` or `"/*...*/"` inside ordinary string literals are left intact; `/* ... */` block comments are replaced with equal-length spaces while preserving internal `\n` characters, whereas `//` line comments drop the `//` characters, replace the rest of the line with spaces, and keep the trailing `\n` (line numbers remain strictly invariant).
@@ -150,7 +150,7 @@ This avoids emitting an extra runtime arithmetic instruction on the GPU to subtr
 
 ## 6.5 Two Other Payload Paths: Integer Literals and `--payload` Overrides
 
-In `apply_payload_binding()` ([aiket/placement/payload.py](../../aiket/placement/payload.py#L254)) and `resolve_line_sites_from_listing()` ([lines.py:388](../../aiket/lines.py#L388)), priority runs from highest to lowest:
+In `apply_payload_binding()` ([aiket/placement/payload.py](../../aiket/placement/payload.py#L254)) and `resolve_line_sites_from_listing()` ([lines.py:388](../../aiket/placement/lines.py#L388)), priority runs from highest to lowest:
 
 1. **Explicit CLI override `--payload NAME=UR4-1` / `NAME=R12+0`**: overrides by site `name` (if the same `name` is passed multiple times, the last one wins), applying to both `start`/`end` endpoints of a range and to non-`sync` single points; validates register encodability via `validate_register(arch)` (SM90 `UR0..UR62`, SM120 `UR0..UR79`, GPR `R0..R254`);
 2. **Pure integer literal (e.g., `AIKET_POINT("done", 99)`)**: sets `payload_register=None, payload_ur=None, payload_addend=99`, reads no GPU register, and decodes offline as `0 + 99` (note: whether the device-side probe can omit storing the payload word also depends on whether the entire plan satisfies `stop` mode, zero `sync` sites, and zero register payloads across all sites—see Chapter 14);

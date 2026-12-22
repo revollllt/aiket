@@ -4,7 +4,7 @@
 >
 > **本章目标**：深入理解 AIKET 最核心的「Code-as-Policy」架构哲学——如何把 Coding Agent 的语义理解/探索能力与确定性 Python/C++ 规则引擎解耦协作，掌握面向 Agent 的三大低 Token 数据接口，跑通「优化业务算子」与「进化 AIKET 规则库」两条实战闭环，并牢记不造假、不硬编码、区分验证层级的五条工程铁律。
 >
-> **对应源码**：[AGENTS.md](../../AGENTS.md)、[.agents/skills/optimize-kernel/SKILL.md](../../.agents/skills/optimize-kernel/SKILL.md)、[aiket/decode.py](../../aiket/decode.py)
+> **对应源码**：[AGENTS.md](../../AGENTS.md)、[.agents/skills/optimize-kernel/SKILL.md](../../.agents/skills/optimize-kernel/SKILL.md)、[aiket/analysis/decode.py](../../aiket/analysis/decode.py)
 
 ---
 
@@ -76,10 +76,10 @@ AIKET 把「机器可读、体积极小、按需下钻」做成了默认契约�
 
 ### 闭环 B：Code-as-Policy——进化 AIKET 自身的通用规则（含官方 IKET 验收路径）
 
-当 AIKET 在新内核或新编译器版本上遇到 fail-closed 报错时（例如 H100 FA3 `D=128` 实测曾触发 `ValueError: Unsupported predicate destination at 0x9fe0: VOTEU.ANY UR8, UPT, PT`，以及编写本手册时通过 Codex 审查发现的 `aiket/lineinfo.py` 小写 `HGMMA.64x64x16` 正则与 `aiket/standalone.py` 顺序边堵塞 `±window_shift` bug），[AGENTS.md](../../AGENTS.md) 与 [.agents/skills/optimize-kernel/SKILL.md](../../.agents/skills/optimize-kernel/SKILL.md) 规定了严格的四步演进与验收纪律：
+当 AIKET 在新内核或新编译器版本上遇到 fail-closed 报错时（例如 H100 FA3 `D=128` 实测曾触发 `ValueError: Unsupported predicate destination at 0x9fe0: VOTEU.ANY UR8, UPT, PT`，以及编写本手册时通过 Codex 审查发现的 `aiket/isa/lineinfo.py` 小写 `HGMMA.64x64x16` 正则与 `aiket/instrumentation/standalone.py` 顺序边堵塞 `±window_shift` bug），[AGENTS.md](../../AGENTS.md) 与 [.agents/skills/optimize-kernel/SKILL.md](../../.agents/skills/optimize-kernel/SKILL.md) 规定了严格的四步演进与验收纪律：
 
 1. **隔离最小复现**：从现有的人类命名观测点与原始内核出发，用 `nvdisasm -c` 定位触发报错的真实指令或控制流形态，核实寄存器读写与硬件冒险语义；
-2. **抽象为通用规则，严禁特化**：在 `aiket/isa/`、`aiket/operands.py`、`aiket/hazards.py`、`aiket/standalone.py` 或 `aiket/restore.py` 中按指令族/结构规律实现，**严禁按内核名、固定 PC、输入 shape 或已知寄存器编号做分派**；
+2. **抽象为通用规则，严禁特化**：在 `aiket/isa/`、`aiket/isa/operands.py`、`aiket/isa/hazards.py`、`aiket/instrumentation/standalone.py` 或 `aiket/restore.py` 中按指令族/结构规律实现，**严禁按内核名、固定 PC、输入 shape 或已知寄存器编号做分派**；
 3. **固化纯 CPU 回归单测**：在 `tests/` 补充覆盖所有变体与反例的单元测试，确保未来永不回退；
 4. **真机全量与同口径验收（官方 IKET 路径 `U + M → A` vs `F(M)` / `F(A)`）**：
    - 在官方 IKET 后端路径下，通过 `U + M → A` 生成候选镜像，先确认应用**实际加载了什么**，再对比经官方 collector 修补后的实际可执行态 **`F(M)` 与 `F(A)`**：逐项核对事件含义、参与 warp/lane、payload、逻辑访问次数、缓冲保证、完整官方记录与数值输出；

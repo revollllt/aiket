@@ -3,7 +3,7 @@
 > 语言：**中文** | [English](02-setup-and-first-trace.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：完成 AIKET 安装，编译并运行仓库内置的零外部依赖示例 `examples/mla_decode/`，完整走通 `aiket trace` → `aiket show` → `aiket export` → `aiket.load_trace()` 四个核心步骤，并看懂输出目录中的每一个文件。
-> **对应源码**：[examples/mla_decode/](../../examples/mla_decode/README.md)、[aiket/__main__.py](../../aiket/__main__.py)、[aiket/profile.py](../../aiket/profile.py)、[aiket/show.py](../../aiket/show.py)
+> **对应源码**：[examples/mla_decode/](../../examples/mla_decode/README.md)、[aiket/__main__.py](../../aiket/__main__.py)、[aiket/runtime/profile.py](../../aiket/runtime/profile.py)、[aiket/views/show.py](../../aiket/views/show.py)
 
 ---
 

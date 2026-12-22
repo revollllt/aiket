@@ -9,7 +9,7 @@ from pathlib import Path
 
 from aiket.analysis.agent_summary import build_agent_summary, select_target_capture
 from aiket.analysis.pm import PmPhaseAccumulator, fit_pm_clock
-from aiket.show import format_trace_summary, load_decoded_or_raw
+from aiket.views.show import format_trace_summary, load_decoded_or_raw
 from aiket.site_format import SITE_ID_BITS, WARP_HEADER_BYTES
 from aiket.timeline.capture import Capture
 

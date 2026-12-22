@@ -4,7 +4,7 @@
 >
 > **Chapter Goal**: Understand why a "logically dead" register can still be a live minefield on an asynchronously issued GPU; decode the 20-bit SM90 / SM120 OPEX scheduling control word bit by bit; master AIKET's four hardware hazard models—6-slot Scoreboard barriers (`SB0..SB5`), asynchronous WGMMA `open`/`committed` in-flight windows, the subtle `tensor_fence_uses()` fence guard, and unbarriered async loads plus unbarriered memory reads; and see how all seven terms combine into `standalone.py`'s physical `unavailable` union.
 >
-> **Source**: [aiket/isa/common.py](../../aiket/isa/common.py), [aiket/flow.py](../../aiket/flow.py), [aiket/hazards.py](../../aiket/hazards.py), [aiket/standalone.py](../../aiket/standalone.py), [aiket/isa/sm90.py](../../aiket/isa/sm90.py)
+> **Source**: [aiket/isa/common.py](../../aiket/isa/common.py), [aiket/isa/flow.py](../../aiket/isa/flow.py), [aiket/isa/hazards.py](../../aiket/isa/hazards.py), [aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py), [aiket/isa/sm90.py](../../aiket/isa/sm90.py)
 
 ---
 
@@ -45,7 +45,7 @@ Think of a restaurant counter: you have finished your meal (logically dead), yet
 
 ## 11.3 Hazard Model 1: Six-Slot Scoreboard Barriers (`pending_register_holds`)
 
-Once `read_barrier`, `write_barrier`, and `wait_mask` in OPEX are clear, `scoreboard_holds()` ([aiket/flow.py](../../aiket/flow.py#L286-L324)) and `pending_register_holds()` ([aiket/hazards.py](../../aiket/hazards.py#L126)) follow immediately. It is a **forward reaching-holds dataflow analysis** tracking `ScoreboardHolds(reads, writes)` at every PC, where each entry is a pair `(sb_slot, register_name)`:
+Once `read_barrier`, `write_barrier`, and `wait_mask` in OPEX are clear, `scoreboard_holds()` ([aiket/isa/flow.py](../../aiket/isa/flow.py#L286-L324)) and `pending_register_holds()` ([aiket/isa/hazards.py](../../aiket/isa/hazards.py#L126)) follow immediately. It is a **forward reaching-holds dataflow analysis** tracking `ScoreboardHolds(reads, writes)` at every PC, where each entry is a pair `(sb_slot, register_name)`:
 
 ```python
 control = Control.from_word(instruction.word)
@@ -70,7 +70,7 @@ Remember four iron rules:
 
 ## 11.4 Hazard Model 2: Async WGMMA Lifecycle & the Subtle `tensor_fence_uses` Guard
 
-Hopper (SM90) warpgroup asynchronous tensor instructions (`HGMMA` / `QGMMA`) **do not use ordinary `SB0..SB5`**; they run on the dedicated warpgroup queue `gsb0`, requiring two complementary dataflow models ([aiket/hazards.py](../../aiket/hazards.py#L43)):
+Hopper (SM90) warpgroup asynchronous tensor instructions (`HGMMA` / `QGMMA`) **do not use ordinary `SB0..SB5`**; they run on the dedicated warpgroup queue `gsb0`, requiring two complementary dataflow models ([aiket/isa/hazards.py](../../aiket/isa/hazards.py#L43)):
 
 ### Guard A: Post-Issue In-Flight Holds (`pending_tensor_holds` — Forward Model)
 
@@ -88,7 +88,7 @@ On Hopper, multiple `HGMMA` instructions accumulate in an uncommitted **`open` g
 
 ### Guard B: Pre-Issue Fence Protection (`tensor_fence_uses` — Backward Fence Model)
 
-This is one of the subtlest Hopper hardware rules encountered in live GPU tuning (see [aiket/hazards.py](../../aiket/hazards.py#L94)):
+This is one of the subtlest Hopper hardware rules encountered in live GPU tuning (see [aiket/isa/hazards.py](../../aiket/isa/hazards.py#L94)):
 
 ```text
   0x00: ... scalar instructions preparing registers ...
@@ -109,7 +109,7 @@ AIKET's solution is crisp—`tensor_fence_uses()` runs a **backward fixed point*
 
 ## 11.5 Hazard Model 3: "Invisible" Asynchronous Instructions With No Scoreboard
 
-Beyond instructions explicitly tagged with `SB0..SB5` or `gsb0`, real `nvcc`-compiled SM90 and SM120 binaries contain two classes of **asynchronous instructions carrying no barrier at all (`barrier == 7`)**. [aiket/hazards.py](../../aiket/hazards.py#L184) adds two dedicated guards for them:
+Beyond instructions explicitly tagged with `SB0..SB5` or `gsb0`, real `nvcc`-compiled SM90 and SM120 binaries contain two classes of **asynchronous instructions carrying no barrier at all (`barrier == 7`)**. [aiket/isa/hazards.py](../../aiket/isa/hazards.py#L184) adds two dedicated guards for them:
 
 1. **Unbarriered asynchronous loads (`unbarriered_async_writes`)**:
    The compiler occasionally emits a dead load in the prologue—for example `LDC R1, c[0x0][0x37c]`—and because nothing reads `R1`, `ptxas` omits `write_barrier` (`7`). Logical liveness says `R1` is dead and the scoreboard shows no lock, yet on silicon a constant-cache miss can still write into `R1` hundreds of cycles later!

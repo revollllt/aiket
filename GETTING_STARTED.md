@@ -238,7 +238,7 @@ unpaired site IDs to reasons. Unsafe original sites still fail splicing.
 
 Works for both **Triton Python** and **CUDA C++** without editing kernel source
 code. AIKET uses `-lineinfo` to select candidate SASS regions
-([aiket/lines.py](aiket/lines.py), [aiket/__main__.py](aiket/__main__.py)).
+([aiket/placement/lines.py](aiket/placement/lines.py), [aiket/__main__.py](aiket/__main__.py)).
 
 For line specs and stripped `AIKET_START` / `AIKET_END` markers, AIKET splits
 regions at waits on other lines. Default starts and points skip setup hoisted
@@ -329,7 +329,7 @@ lines backward. Explicit CLI point sites require a matching line. Inspect
 the requested and matched lines and the surrounding SASS in `--dry-run`.
 A source line alone cannot prove that a range includes an async wait.
 The resolver accepts integer literals and supported loop induction variables
-([aiket/lines.py](aiket/lines.py)).
+([aiket/placement/lines.py](aiket/placement/lines.py)).
 
 Excerpt from [examples/mla_decode/mla_decode.cu](examples/mla_decode/mla_decode.cu):
 
@@ -394,7 +394,7 @@ AIKET_RANGE_END(2);
 ```
 
 Compile the same source twice. The companion image contains `pmevent.mask`
-sentinels and site declarations. [The matcher](aiket/match.py) uses them to
+sentinels and site declarations. [The matcher](aiket/placement/match.py) uses them to
 identify original PCs and payload registers. Only U is spliced for capture.
 
 ```bash

@@ -8,15 +8,15 @@ import json
 from pathlib import Path
 from typing import cast
 
-from .analysis.pm import PmPhaseAccumulator
-from .calibration import DEFAULT_SM_CLOCK_MHZ, MAX_NS_PER_CYCLE, MIN_NS_PER_CYCLE
+from .pm import PmPhaseAccumulator
+from ..timeline.calibration import DEFAULT_SM_CLOCK_MHZ, MAX_NS_PER_CYCLE, MIN_NS_PER_CYCLE
 from .diagnostics import (
     VisitDynamics, WarpLifetime, summarize_clock_coverage, summarize_launch_tail, TraceWork,
     summarize_visit_dynamics,
 )
-from .trace_format import Dimensions, Event as Event, Interval, Site, Warp as Warp
-from .timeline.capture import Capture, rank_captures as rank_captures, captures_from_dir as captures_from_dir
-from .timeline.scan import Buffer, HEADER as HEADER, MASK26 as MASK26, RECORD as RECORD, StandaloneScan, dimensions, resolve_cluster
+from ..timeline.trace_format import Dimensions, Event as Event, Interval, Site, Warp as Warp
+from ..timeline.capture import Capture, rank_captures as rank_captures, captures_from_dir as captures_from_dir
+from ..timeline.scan import Buffer, HEADER as HEADER, MASK26 as MASK26, RECORD as RECORD, StandaloneScan, dimensions, resolve_cluster
 
 
 def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_events: bool = False,

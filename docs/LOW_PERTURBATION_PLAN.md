@@ -78,10 +78,10 @@ NOP. Use distinct scratch GPRs and predicates until the stores consume them.
 
 | Existing code | Check for a deferred pair |
 | --- | --- |
-| [Instruction effects](../aiket/operands.py), [control flow and liveness](../aiket/flow.py) | Require a unique fallthrough path from A through the boundary before B. No side entry into the interior or B. Check all original reads, writes and guards across the extended lifetime, including tuple operands. Use the splicer's payload-aware liveness. The report's register links alone cannot prove safety. |
-| [Instruction families](../aiket/isa/opcodes.py) and [placement](../aiket/standalone.py) | Reuse the observation cuts and branch targets. Initially cross only qualified straight-line arithmetic without predication, control transfers, memory operations, synchronization, register allocation changes or intervening sites. A window that permits moving a site does not by itself permit carrying a timestamp. |
-| [Register budgets](../aiket/roles.py) and [hazards](../aiket/hazards.py) | Intersect available registers separately from A and B through writeback using the guaranteed cap, ordinary scoreboard holds, pending tensor operands, future fence uses and existing slotless read/write holds. Preserve both clocks and predicates through the stores. Try +0 first and avoid predicate spills. |
-| [Scoreboards](../aiket/flow.py) and [control fields](../aiket/isa/common.py) | Allocate the store barrier where the store actually issues. Check read/write slots and wait masks there. Retire A's source reads before reuse. Exclude slot reclamation in the pilot. Preserve fixed-latency spacing, predicate readiness and the original instruction after the pair. |
+| [Instruction effects](../aiket/isa/operands.py), [control flow and liveness](../aiket/isa/flow.py) | Require a unique fallthrough path from A through the boundary before B. No side entry into the interior or B. Check all original reads, writes and guards across the extended lifetime, including tuple operands. Use the splicer's payload-aware liveness. The report's register links alone cannot prove safety. |
+| [Instruction families](../aiket/isa/opcodes.py) and [placement](../aiket/instrumentation/standalone.py) | Reuse the observation cuts and branch targets. Initially cross only qualified straight-line arithmetic without predication, control transfers, memory operations, synchronization, register allocation changes or intervening sites. A window that permits moving a site does not by itself permit carrying a timestamp. |
+| [Register budgets](../aiket/isa/roles.py) and [hazards](../aiket/isa/hazards.py) | Intersect available registers separately from A and B through writeback using the guaranteed cap, ordinary scoreboard holds, pending tensor operands, future fence uses and existing slotless read/write holds. Preserve both clocks and predicates through the stores. Try +0 first and avoid predicate spills. |
+| [Scoreboards](../aiket/isa/flow.py) and [control fields](../aiket/isa/common.py) | Allocate the store barrier where the store actually issues. Check read/write slots and wait masks there. Retire A's source reads before reuse. Exclude slot reclamation in the pilot. Preserve fixed-latency spacing, predicate readiness and the original instruction after the pair. |
 
 **First implementation.** Restrict the experiment to ordinary records for
 which the existing whole-plan `elide_zero_payload` condition holds in
@@ -186,13 +186,13 @@ counts. Do not infer uninstrumented local times from one trace.
 
 | Question | Measures |
 | --- | --- |
-| Did execution change locally? | Reuse [visit and peer diagnostics](../aiket/diagnostics.py). Within each workload group, compare p50 and p95 interval cycles, successive iteration spacing, latest minus earliest warp arrival, and first/steady/last visits. Compare against repeat-to-repeat variation under the same schedule. |
-| Did the pipeline change? | Reuse [async analysis](../aiket/async_trace.py) for identical existing wait observations. Compare wait unions, outstanding depth, confirmed groups, unmatched events and slot reuse where available. Compare CTA work distribution and exit tails. Missing async evidence stays unknown. |
+| Did execution change locally? | Reuse [visit and peer diagnostics](../aiket/analysis/diagnostics.py). Within each workload group, compare p50 and p95 interval cycles, successive iteration spacing, latest minus earliest warp arrival, and first/steady/last visits. Compare against repeat-to-repeat variation under the same schedule. |
+| Did the pipeline change? | Reuse [async analysis](../aiket/analysis/async_trace.py) for identical existing wait observations. Compare wait unions, outstanding depth, confirmed groups, unmatched events and slot reuse where available. Compare CTA work distribution and exit tails. Missing async evidence stays unknown. |
 | Would we make a different decision? | Apply the same reference and candidate change under each layout. Check signed local deltas, whole-kernel effect bias and ranking reversals. Include a no-change control. |
 
 For layout L and version v, let `T(L,v)` be one round's whole-kernel device
 time, with `U` uninstrumented. Compute each difference **within a round**
-before aggregating. Reuse [paired timings](../aiket/report.py) for latency,
+before aggregating. Reuse [paired timings](../aiket/views/report.py) for latency,
 overhead, dispersion and ranking. Compute the additional bias in the
 experiment analysis.
 

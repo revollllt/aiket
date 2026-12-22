@@ -4,7 +4,7 @@
 >
 > **本章目标**：理解 Hopper（SM90）动态寄存器重分配（`USETMAXREG`）如何让同一内核里的不同 warpgroup 拥有截然不同的可用 GPR 上限，精读 `register_budgets()` 路径敏感有限状态机，搞懂 SM90/SM120 末尾 2 个硬件保留寄存器（`guaranteed_cap - 2`）的实证约束，并掌握 AIKET 在极端饱和点位依然保持 `+0 GPR` 的三大逃生阀——记分牌回收、7 谓词全活时的 `SEL`/`ISETP` 借用，以及不改变观测语义的 ±3 指令局部窗口微移。
 >
-> **对应源码**：[aiket/roles.py](../../aiket/roles.py)、[aiket/standalone.py](../../aiket/standalone.py)
+> **对应源码**：[aiket/isa/roles.py](../../aiket/isa/roles.py)、[aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py)
 
 ---
 
@@ -25,7 +25,7 @@
 
 ## 12.2 路径敏感配额状态机：`register_budgets()` 如何跟紧 `TRY_ALLOC` 重试环？
 
-看一段 Hopper 内核里 `setmaxnreg.inc` 编译出的真实 SASS 协议（见 [aiket/roles.py](../../aiket/roles.py#L35) 注释）：
+看一段 Hopper 内核里 `setmaxnreg.inc` 编译出的真实 SASS 协议（见 [aiket/isa/roles.py](../../aiket/isa/roles.py#L35) 注释）：
 
 ```text
   ┌──► 0x10: USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 232    # 尝试扩容到 232；成功则 UP0=True，失败则 UP0=False
@@ -36,7 +36,7 @@
 
 如果只做普通「不带条件事实」的数据流合并，分析器走到 `0x30` 时会认为「失败路径（`cap = 168`）也有可能掉到 `0x40`」，于是算出 `guaranteed_caps[0x40] = min(168, 232) = 168`——完全丢失了扩容事实！
 
-`register_budgets()`（[aiket/roles.py](../../aiket/roles.py#L81)）的解法非常漂亮：**在有限状态 `(cap, facts)` 中同时携带当前配额与存活的布尔谓词事实 `facts`**：
+`register_budgets()`（[aiket/isa/roles.py](../../aiket/isa/roles.py#L81)）的解法非常漂亮：**在有限状态 `(cap, facts)` 中同时携带当前配额与存活的布尔谓词事实 `facts`**：
 
 1. **在 `USETMAXREG.TRY_ALLOC.CTAPOOL UPk, requested` 处分裂成两个关联状态**：
    - 失败分支：`(cap, retained | {UPk: False})`（配额维持原值 `cap`，且记住 `UPk == False`）；

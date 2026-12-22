@@ -1,11 +1,11 @@
 """Fixed-site register choices under the resource limits of one launch."""
 from __future__ import annotations
 
-from aiket.elf import Cubin, NvAttribute
+from aiket.isa.elf import Cubin, NvAttribute
 from aiket.instrumentation.occupancy import LaunchResources, OccupancyUnavailable
 from aiket.isa import Control, encode_nop
 from aiket.isa.emit import encode_exit
-from aiket.sites import StandaloneSite
+from aiket.placement.sites import StandaloneSite
 from tests.fixtures.cubin import SpliceTestCase
 
 

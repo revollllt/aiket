@@ -8,9 +8,9 @@ from unittest.mock import patch
 
 from aiket import SourceTrace
 from aiket.__main__ import main
-from aiket.decode import Capture
-from aiket.lines import scan_source_markers
-from aiket.source import instrument_source, nvcc_build_command
+from aiket.analysis.decode import Capture
+from aiket.placement.lines import scan_source_markers
+from aiket.instrumentation.source import instrument_source, nvcc_build_command
 
 
 class SourceTraceTests(unittest.TestCase):
@@ -191,7 +191,7 @@ extern "C" __global__ void tile(unsigned *values) {
 
     def test_source_dry_run_does_not_launch_or_splice(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            with (patch('aiket.source.build_source_trace', return_value={'backend': 'source_sm_clock'}) as build,
+            with (patch('aiket.instrumentation.source.build_source_trace', return_value={'backend': 'source_sm_clock'}) as build,
                   patch('aiket.__main__.run_standalone_profile') as launch,
                   patch('aiket.__main__.splice_plan') as splice):
                 main(['trace', '--backend', 'source', '--cubin', 'U.cubin', '--source', 'k.cu',

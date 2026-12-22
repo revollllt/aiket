@@ -4,7 +4,7 @@
 >
 > **本章目标**：理解 AIKET 为何以紧凑二进制 `trace.bin` + 轻量 `summary.json` 取代庞大的全量事件 JSON，精读 `StandaloneScan` 的 `mmap` 两遍扫描与 `ring` 环绕展开算法，掌握仅靠 Python 标准库 18 行代码手搓 Perfetto Protobuf `.pftrace` 编码器与交叉区间 LIFO 自动分道算法，以及 `aiket.load_trace()` / `aiket show` / `aiket merge` 的协作架构。
 >
-> **对应源码**：[aiket/decode.py](../../aiket/decode.py)、[aiket/pftrace.py](../../aiket/pftrace.py)、[aiket/show.py](../../aiket/show.py)
+> **对应源码**：[aiket/analysis/decode.py](../../aiket/analysis/decode.py)、[aiket/views/pftrace.py](../../aiket/views/pftrace.py)、[aiket/views/show.py](../../aiket/views/show.py)
 
 ---
 
@@ -12,7 +12,7 @@
 
 一次真实的大模型 FlashAttention / MoE 推理 kernel 可能启动数千个 warp、每个 warp 打出上百条事件——总数轻松突破数十万条。如果像早期工具那样把每一条事件都序列化成冗长的文本 JSON（每条约 150–200 字节），一次抓取就会在磁盘上膨胀出 **100+ MB** 的 JSON 文件，光 `json.load()` 就要卡上好几秒、吃掉几个 GB 内存！
 
-AIKET 的紧凑二进制架构（[aiket/decode.py](../../aiket/decode.py) + [aiket/pftrace.py](../../aiket/pftrace.py)）彻底扭转了这个局面：
+AIKET 的紧凑二进制架构（[aiket/analysis/decode.py](../../aiket/analysis/decode.py) + [aiket/views/pftrace.py](../../aiket/views/pftrace.py)）彻底扭转了这个局面：
 - **落盘即原样 `trace.bin`**：直接保存 GPU 拷回的紧凑 per-warp slab（普通事件仅 **8 字节**，内联 `SYNC` 占 **16 字节**；要求每 CTA 线程数为 `32` 的正整数倍，且 `stop` 模式需提前按每事件 1 槽、`SYNC` 2 槽预足 `--capacity`）。未压缩的 `trace.bin` 通过只读 `mmap(ACCESS_READ)` 映射（`.bin.gz` 则会整块解压到内存）；
 - **终端与脚本默认只读 `summary.json`**：体积通常仅几 KB，保存各阶段 `min/p50/p95/max`、`top_slowest`、CTA 耗时分布和溢出统计；
 - **按需展开事件或导出 `.pftrace`**：Python 脚本调用 `aiket.load_trace(dir, cta=(0,0,0))` 时仅对筛选后的 warp 构造详细列表；需要看时间线时，用 **`aiket export`** / **`aiket merge`** 直接从 `trace.bin` 流式吐出 Perfetto 原生二进制 `.pftrace`（支持 `.pftrace.gz` 压缩）。
@@ -42,11 +42,11 @@ AIKET 的紧凑二进制架构（[aiket/decode.py](../../aiket/decode.py) + [aik
 
 ---
 
-## 20.3 零第三方依赖的 Perfetto Protobuf 编码器（[aiket/pftrace.py](../../aiket/pftrace.py)）
+## 20.3 零第三方依赖的 Perfetto Protobuf 编码器（[aiket/views/pftrace.py](../../aiket/views/pftrace.py)）
 
 很多开发者一想到生成 `.pftrace`（Perfetto 原生 Protobuf 格式）就头疼——要装 `protoc`、编 `.proto`、拉一堆 `protobuf` 依赖包，版本还老冲突。
 
-AIKET 证明了其实根本不需要！翻开 [aiket/pftrace.py](../../aiket/pftrace.py#L21)，**仅仅 3 个函数（18 行纯 Python）**就实现了 Perfetto `Trace.packet (field 1)` 所需的全部 Protobuf wire encoding：
+AIKET 证明了其实根本不需要！翻开 [aiket/views/pftrace.py](../../aiket/views/pftrace.py#L21)，**仅仅 3 个函数（18 行纯 Python）**就实现了 Perfetto `Trace.packet (field 1)` 所需的全部 Protobuf wire encoding：
 
 ```python
 def varint(value: int) -> bytes: ...                      # Base-128 无符号变长整数
@@ -56,7 +56,7 @@ def message(field: int, contents: bytes) -> bytes:        # wire_type = 2 (lengt
     return varint(field << 3 | 2) + varint(len(contents)) + contents
 ```
 
-对照 Perfetto `TracePacket` / `TrackEvent` schema，[pftrace.py:63](../../aiket/pftrace.py#L63) 的 `TrackWriter` 写入的精确字段编号如下：外层为 `Trace.packet(1)`，包内 `timestamp(8)`（写入 `ts + offset`，未发显式 `ClockSnapshot`）、`trusted_packet_sequence_id(10)`、`track_event(11)`、`interned_data(12)`、`sequence_flags(13)`、`track_descriptor(60)`。在此之上，两招同时压缩体积并保证轨道合法性：
+对照 Perfetto `TracePacket` / `TrackEvent` schema，[pftrace.py:63](../../aiket/views/pftrace.py#L63) 的 `TrackWriter` 写入的精确字段编号如下：外层为 `Trace.packet(1)`，包内 `timestamp(8)`（写入 `ts + offset`，未发显式 `ClockSnapshot`）、`trusted_packet_sequence_id(10)`、`track_event(11)`、`interned_data(12)`、`sequence_flags(13)`、`track_descriptor(60)`。在此之上，两招同时压缩体积并保证轨道合法性：
 
 1. **序列级 Interned String Table（`begin_rank()`）**：
    每个 rank 分配独立序列号，开场先发 `sequence_flags = 1`（`SEQ_INCREMENTAL_STATE_CLEARED`）加 `InternedData`，把 `'aiket'`、`payload`、`cycles`、`warp_lifetime` 以及全部阶段/站点名映射成极短的整型 `iid`；后续事件包使用 `sequence_flags = 2`（`SEQ_NEEDS_INCREMENTAL_STATE`）只引用 `iid`；且 `SLICE_END (2)` 省略名称与类别，零值 `payload` 省略注解；
@@ -70,10 +70,10 @@ def message(field: int, contents: bytes) -> bytes:        # wire_type = 2 (lengt
 ## 20.4 Python API 与 CLI 全家桶的无缝协作
 
 所有这些底层组件最终汇聚为四个极简用户接口：
-- **`aiket.load_trace(trace_dir, cta=..., sm=..., warps=..., include_events=...)`**（[decode.py:177](../../aiket/decode.py#L177)）：从首个 capture 按需加载校准后明细，其中 `warps` 是 **CTA 内局部 warp 编号**；
-- **`aiket show <trace_dir | file>`**（[show.py:218](../../aiket/show.py#L218)）：传入目录时优先读 `summary.json`，其次扫 `ranks/`，最后回退到 `trace.bin`（也支持显式传入原始 `.bin` / `.bin.gz` 配合元数据解码），输出终端分位数表、`Top K Slowest Instances` 与 2 的幂推荐 `--capacity`；
+- **`aiket.load_trace(trace_dir, cta=..., sm=..., warps=..., include_events=...)`**（[decode.py:177](../../aiket/analysis/decode.py#L177)）：从首个 capture 按需加载校准后明细，其中 `warps` 是 **CTA 内局部 warp 编号**；
+- **`aiket show <trace_dir | file>`**（[show.py:218](../../aiket/views/show.py#L218)）：传入目录时优先读 `summary.json`，其次扫 `ranks/`，最后回退到 `trace.bin`（也支持显式传入原始 `.bin` / `.bin.gz` 配合元数据解码），输出终端分位数表、`Top K Slowest Instances` 与 2 的幂推荐 `--capacity`；
 - **`aiket export <trace_dir> -o out.pftrace[.gz]`**（[__main__.py:91](../../aiket/__main__.py#L91)）：按需导出完整或按 `--cta` / `--sm` / `--warps` 过滤后的 Perfetto 时间线；
-- **`aiket merge <dir0> <dir1> ... -o merged.pftrace [--summary FILE]`**（[pftrace.py:346](../../aiket/pftrace.py#L346) & [__main__.py:81](../../aiket/__main__.py#L81)）：汇总多卡目录，调用 `align_trace_clocks()` 输出单份联合时间线并在终端打印跨卡 `straggler_ratio` 报表（加 `--summary FILE` 才把合并 JSON 落盘）。
+- **`aiket merge <dir0> <dir1> ... -o merged.pftrace [--summary FILE]`**（[pftrace.py:346](../../aiket/views/pftrace.py#L346) & [__main__.py:81](../../aiket/__main__.py#L81)）：汇总多卡目录，调用 `align_trace_clocks()` 输出单份联合时间线并在终端打印跨卡 `straggler_ratio` 报表（加 `--summary FILE` 才把合并 JSON 落盘）。
 
 ---
 

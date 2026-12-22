@@ -8,16 +8,16 @@ from pathlib import Path
 import re
 from typing import cast
 
-from .isa import branch_target, call_rel_target
-from .isa.common import breaks_copy_sequence
-from .isa.opcodes import (
+from ..isa import branch_target, call_rel_target
+from ..isa.common import breaks_copy_sequence
+from ..isa.opcodes import (
     BRA_OPCODE, BRA_UNIFORM_PRED_OPCODE, CALL_REL_OPCODE, DIRECT_CONTROL_OPCODES, UNSUPPORTED_LINE_CONTROL_FAMILIES,
     opcode13,
 )
-from .lineinfo import KernelImage, SourceRow, parse_source_rows
+from ..isa.lineinfo import KernelImage, SourceRow, parse_source_rows
 from .markers import cuda_text, named_markers
-from .placement.payload import PayloadOverride, apply_payload_binding, parse_payload_override
-from .placement.ranges import (
+from .payload import PayloadOverride, apply_payload_binding, parse_payload_override
+from .ranges import (
     DISABLED_PREDICATES, RangeAudit as RangeAudit, audit_site_ranges,
     format_line_site_preview as format_line_site_preview, sync_family,
 )

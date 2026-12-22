@@ -22,8 +22,8 @@ from dataclasses import dataclass
 import re
 
 from .flow import control_flow
-from .isa import Instruction, PredicateInstruction
-from .isa.common import DISABLED_GUARDS
+from . import Instruction, PredicateInstruction
+from .common import DISABLED_GUARDS
 
 
 @dataclass(frozen=True)

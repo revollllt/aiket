@@ -6,10 +6,10 @@ import json
 from pathlib import Path
 from typing import cast
 
-from ..async_trace import Plan, select_cta, summarize_async_waits
-from ..decode import collect_trace, summarize_captures
+from .async_trace import Plan, select_cta, summarize_async_waits
+from .decode import collect_trace, summarize_captures
 from ..timeline.capture import Capture, captures_from_dir
-from ..trace_format import Dimensions
+from ..timeline.trace_format import Dimensions
 
 
 def _read_source_snippet(file_path: str, line_no: int, radius: int = 3) -> list[str] | None:

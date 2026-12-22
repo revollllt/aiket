@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from aiket import load_trace
-from aiket.report import export_report, read_selection
+from aiket.views.report import export_report, read_selection
 from tests.fixtures.capture import cli, report_json, save_capture
 
 
@@ -100,7 +100,7 @@ class ReportTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('node'), 'Node required to exercise the HTML canvas')
     def test_lifetime_report_draws_staggered_clipped_warp_bars(self) -> None:
-        html = (Path(__file__).parents[2] / 'aiket' / 'report.html').read_text()
+        html = (Path(__file__).parents[2] / 'aiket' / 'views' / 'report.html').read_text()
         draw = html[html.index('function draw()'):html.index('function drawAsync()')]
         script = """
 const assert = require('node:assert/strict');
@@ -117,7 +117,7 @@ assert.deepEqual(bars, [[10,23,60,16], [60,48,150,16]]);
 
     @unittest.skipUnless(shutil.which('node'), 'Node required to exercise the HTML pipeline panel')
     def test_html_pipeline_refuses_zero_length_and_ambiguous_rows(self) -> None:
-        html = (Path(__file__).parents[2] / 'aiket' / 'report.html').read_text()
+        html = (Path(__file__).parents[2] / 'aiket' / 'views' / 'report.html').read_text()
         function = html[html.index('function displayPipeline('):html.index('function setCycles(')]
         script = """
 const assert = require('node:assert/strict');

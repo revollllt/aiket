@@ -9,13 +9,13 @@ import json
 from pathlib import Path
 import re
 
-from aiket.elf import Cubin, elf_function_names
-from aiket.flow import control_flow, register_definitions, register_liveness
+from aiket.isa.elf import Cubin, elf_function_names
+from aiket.isa.flow import control_flow, register_definitions, register_liveness
 from aiket.isa import Instruction, UnsupportedStaticDecodeError, arch_spec, operand_registers
 from aiket.isa.denvdis import matching_forms
 from aiket.isa.generated import LAYOUTS
-from aiket.operands import decode_register_instruction, parse_life_listing
-from aiket.standalone import life_listing
+from aiket.isa.operands import decode_register_instruction, parse_life_listing
+from aiket.instrumentation.standalone import life_listing
 from tools.generate_isa import descriptions
 
 

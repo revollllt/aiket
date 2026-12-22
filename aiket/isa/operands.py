@@ -6,14 +6,14 @@ import re
 from dataclasses import replace
 
 from .elf import Cubin
-from .isa import (
+from . import (
     Instruction, PredicateInstruction, UnsupportedStaticDecodeError, arch_spec,
     decode_predicate_instruction, operand_registers,
 )
-from .isa.common import (
+from .common import (
     DISABLED_GUARDS, GPR, PREDICATE, VALUE_GPR, arithmetic_operands, matches_operands, split_instruction_guard,
 )
-from .isa.opcodes import (
+from .opcodes import (
     ASYNC_TENSOR_FAMILIES,
     CARRY_FAMILIES,
     COPY_OPCODES,
@@ -29,7 +29,7 @@ from .isa.opcodes import (
     SCALAR_FAMILIES,
     STATIC_LOAD_FAMILIES,
 )
-from .isa.sm90 import wgmma_operand_widths
+from .sm90 import wgmma_operand_widths
 
 SCALAR_RESULTS = SCALAR_FAMILIES | {'HADD2', 'HMUL2', 'P2R'}
 WIDE_SCALARS = frozenset({'UIADD3.64', 'MOV.64', 'UMOV.64', 'IADD.64'})

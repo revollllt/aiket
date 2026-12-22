@@ -4,7 +4,7 @@ from __future__ import annotations
 import struct
 from dataclasses import replace
 
-from ..elf import Cubin
+from ..isa.elf import Cubin
 from ..isa import SUPPORTED_ARCHS, Control, arch_spec, encode_nop
 from ..isa.emit import (
     SR_CTAID_X, SR_CTAID_Y, SR_CTAID_Z, SR_TID_X, SR_TID_Y, SR_TID_Z, SR_VIRTID, SR_VIRTUALSMID,
@@ -13,7 +13,7 @@ from ..isa.emit import (
     encode_s2r, encode_sel_save_pred, encode_shf_r_u32_hi, encode_stg_ur, encode_uiadd3_64_imm, encode_uiadd3_sub_ur,
     encode_uimad_wide_u32_imm, encode_uisetp_ge_u32_imm, encode_uldc_u32, encode_uldc_u64,
 )
-from ..sites import SITE_ID_BITS, WARP_HEADER_BYTES, WARP_RECORD_BYTES, WARP_SYNC_RECORD_BYTES
+from ..placement.sites import SITE_ID_BITS, WARP_HEADER_BYTES, WARP_RECORD_BYTES, WARP_SYNC_RECORD_BYTES
 from .scratch import CursorBounds
 
 C0_DIM_OFFSETS = {arch: arch_spec(arch).c0_dim_offsets for arch in SUPPORTED_ARCHS}

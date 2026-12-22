@@ -8,7 +8,7 @@ from typing import TypedDict, cast
 
 from ..isa.common import breaks_copy_sequence, copy_wait_groups
 from ..isa.opcodes import ASYNC_OBSERVATION_FAMILIES, MMA_FAMILIES
-from ..lineinfo import SourceRow
+from ..isa.lineinfo import SourceRow
 from ..site_format import infer_phase_and_name
 
 DISABLED_PREDICATES = ('@!PT', '@!UPT')

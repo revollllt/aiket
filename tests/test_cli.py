@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 import aiket
 from aiket.__main__ import main
-from aiket.standalone import optimize_standalone
+from aiket.instrumentation.standalone import optimize_standalone
 from tests.fixtures.capture import capture_bytes, save_capture
 
 
@@ -250,15 +250,15 @@ class CommandLineTests(unittest.TestCase):
 class PythonInterfaceTests(unittest.TestCase):
     def test_decode_import_is_lightweight(self) -> None:
         script = """import sys
-import aiket.decode
-assert 'aiket.show' not in sys.modules
-assert 'format_pipeline_ascii' not in vars(aiket.diagnostics)
-assert not {'aiket.placement', 'aiket.auto_sites', 'aiket.lines', 'aiket.lineinfo', 'aiket.sites', 'aiket.markers', 'aiket.match',
-            'aiket.standalone', 'aiket.source', 'aiket.profile', 'aiket.elf', 'aiket.isa',
-            'aiket.operands', 'aiket.flow', 'aiket.hazards', 'aiket.roles'} & sys.modules.keys()
+import aiket.analysis.decode
+assert 'aiket.views.show' not in sys.modules
+assert 'format_pipeline_ascii' not in vars(aiket.analysis.diagnostics)
+assert not {'aiket.placement', 'aiket.placement.auto_sites', 'aiket.placement.lines', 'aiket.isa.lineinfo', 'aiket.placement.sites', 'aiket.placement.markers', 'aiket.placement.match',
+            'aiket.instrumentation', 'aiket.instrumentation.standalone', 'aiket.instrumentation.source', 'aiket.runtime', 'aiket.runtime.profile', 'aiket.isa.elf', 'aiket.isa',
+            'aiket.isa.operands', 'aiket.isa.flow', 'aiket.isa.hazards', 'aiket.isa.roles'} & sys.modules.keys()
 """
         subprocess.run([sys.executable, '-c', script], check=True)
-        result = subprocess.run([sys.executable, '-m', 'aiket.decode'], capture_output=True, text=True)
+        result = subprocess.run([sys.executable, '-m', 'aiket.analysis.decode'], capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('python3 -m aiket decode', result.stderr)
 

@@ -4,7 +4,7 @@
 >
 > **本章目标**：理解 `-lineinfo` 与 `-G` 在设备端优化上的区别，逐行读懂 `nvdisasm --print-line-info-inline` 的内联调用栈与指令行，看清优化器造成的「指令交错、多副本 `@OCC`、起止静态锚点、空行吸附」四种现象以及「乱序、跨循环错位与静态区间 SASS 核对」三道预警雷达，并在 CPU 上亲手复现 `@1` 与 `@2` 两种选点结果。
 >
-> **对应源码**：[aiket/lineinfo.py](../../aiket/lineinfo.py)、[aiket/lines.py](../../aiket/lines.py)
+> **对应源码**：[aiket/isa/lineinfo.py](../../aiket/isa/lineinfo.py)、[aiket/placement/lines.py](../../aiket/placement/lines.py)
 
 ---
 
@@ -28,7 +28,7 @@
 
 ## 5.2 逐行读懂 `nvdisasm --print-line-info-inline`
 
-当 AIKET 调用 `line_info_listing(cubin_path)` 时，底层执行的命令只有一行（见 [aiket/lineinfo.py](../../aiket/lineinfo.py#L60)）：
+当 AIKET 调用 `line_info_listing(cubin_path)` 时，底层执行的命令只有一行（见 [aiket/isa/lineinfo.py](../../aiket/isa/lineinfo.py#L60)）：
 
 ```bash
 nvdisasm --print-line-info-inline mla_decode.cubin
@@ -47,7 +47,7 @@ mla_decode_kernel:
         /*01a0*/               @P0 LDG.E.64 R8, [R4.64] ;
 ```
 
-看懂 [aiket/lineinfo.py](../../aiket/lineinfo.py#L11) 里两个正则表达式和 30 行状态机，你就彻底掌握了行号解析器：
+看懂 [aiket/isa/lineinfo.py](../../aiket/isa/lineinfo.py#L11) 里两个正则表达式和 30 行状态机，你就彻底掌握了行号解析器：
 
 ```python
 LINE_INFO_RE = re.compile(
@@ -60,7 +60,7 @@ INSN_RE = re.compile(
 
 > 留意 `INSN_RE` 的两个关键细节：谓词同时覆盖线程谓词 `@P0`/`@!PT` 与统一谓词 `@UP0`/`@!UPT`；操作码 `[A-Z][A-Za-z0-9_.]*` 刻意允许小写字母，才能正确匹配 Hopper 的 `HGMMA.64x64x16.F32.BF16`、`QGMMA.64x128x32.F32.E4M3.E4M3` 以及 `SYNCS.PHASECHK.TRANS64.tryWait` 这类带小写修饰符的真实 SASS 指令！
 
-精读 `parse_source_rows()`（[aiket/lineinfo.py](../../aiket/lineinfo.py#L70)）的四个边界规则：
+精读 `parse_source_rows()`（[aiket/isa/lineinfo.py](../../aiket/isa/lineinfo.py#L70)）的四个边界规则：
 
 1. **用 `new_location` 处理帧栈的重置与继承**：
    - 多条连续 `//## File ...` 共同描述下面指令的完整内联栈，相邻重复帧会自动去重；
@@ -68,7 +68,7 @@ INSN_RE = re.compile(
    - 如果下一条指令前**没有新的 `//##`**，它会继承上一条指令的 `frames`；如果内核开头第一条指令前就没有任何 `//##`，则它的 `frames` 为空元组 `()`；
    - 下一次再遇到 `//##` 且 `new_location == True` 时，先清空旧 `frames` 再收集新栈。
 2. **原样保留 listing 里的文件路径**：
-   `SourceRow.frames` 原样保留 `nvdisasm` 输出的路径字符串（可能是绝对路径，也可能是相对路径），不做提前截断。到了 `matching_indices()`（[aiket/lines.py](../../aiket/lines.py#L128)）：
+   `SourceRow.frames` 原样保留 `nvdisasm` 输出的路径字符串（可能是绝对路径，也可能是相对路径），不做提前截断。到了 `matching_indices()`（[aiket/placement/lines.py](../../aiket/placement/lines.py#L128)）：
    - 当用户**未写 `file_hint`**（如 `--range foo=42-50`）且同一行号命中了多个不同路径时，直接抛 `ValueError` 要求显式限定 `FILE:42`；
    - 当用户写了纯文件名 `utils.h` 时，`frame_matches_file()` 按 basename 匹配（注意：如果两个目录里都有同名 `utils.h`，此时会把两者合并，想严格区分必须写带目录后缀的 `dir_a/utils.h:42`！）。
 3. **严格切分目标 `.text.<kernel>` 节**：
@@ -96,7 +96,7 @@ INSN_RE = re.compile(
 20   0x240   line 25   LDG R14, [R12]    ◄── 间隔 16 条，划入下一区域 @2
 ```
 
-`group_runs()`（[aiket/lines.py](../../aiket/lines.py#L31) & [lines.py:148](../../aiket/lines.py#L148)）用 `RUN_MERGE_GAP = 3` 逐次比较**相邻两次命中的行索引**：
+`group_runs()`（[aiket/placement/lines.py](../../aiket/placement/lines.py#L31) & [lines.py:148](../../aiket/placement/lines.py#L148)）用 `RUN_MERGE_GAP = 3` 逐次比较**相邻两次命中的行索引**：
 
 ```python
 RUN_MERGE_GAP = 3  # 相邻两次命中之间最多容忍 3 条穿插指令
@@ -114,7 +114,7 @@ for idx in indices[1:]:
 
 ### 变形 2：多区域副本 → `START[@OCC]-END[@OCC]` 独立选点
 
-当同一行源码拆出多个区域时，`parse_range_spec()`（[aiket/lines.py](../../aiket/lines.py#L61)）支持为**起点和终点各自独立指定 `@OCC`**（语法 `NAME=[FILE:]START[@OCC]-END[@OCC]`）：
+当同一行源码拆出多个区域时，`parse_range_spec()`（[aiket/placement/lines.py](../../aiket/placement/lines.py#L61)）支持为**起点和终点各自独立指定 `@OCC`**（语法 `NAME=[FILE:]START[@OCC]-END[@OCC]`）：
 - 例如 `gating_norm=kernel.py:324-446@4` 表示：**起点第 324 行取默认的 `@1`，终点第 446 行取 `@4`**；两个端点各自独立分组、甚至可以各自落到不同区域。
 - 若省略 `@OCC` 且区域数 `> 1`，默认取 `@1` 并在 `warnings` 中列出所有候选区域坐标（`@1=0x...`, `@2=0x...`）；注意预览正文只展开当前选中点的 `Prev`/`At PC`，其他候选只列 PC 范围；若指定的 `@OCC` 超出总区域数，立刻抛 `ValueError` 报错。
 
@@ -143,11 +143,11 @@ for idx in indices[1:]:
 > - 上卡前跑 `aiket trace --dry-run`，核对 `Prev` 与 `At PC` 对应的 SASS，确认真正关心的核心指令（`HGMMA`、`MUFU.EX2`、`UTMALDG` 等）确实夹在 `start` 与 `end` 之间，且无 `reordered` / `loop_mismatch` 告警；
 > - 采集后看 `aiket show` 的 `Unmatched` 是否为 `0`；一旦 `> 0`，把起止点挪到同一分支内或同一汇聚点之后（或用 `--sites` 微调 PC）。
 
-另外，当 `place_after=True` 时，只要 `run_last` 是 `EXIT`，或者它**本身就是解析到的最后一条指令**（`run_last + 1 >= len(rows)`，即便不是 `EXIT`），[aiket/lines.py](../../aiket/lines.py#L228) 都会把 `end` 回退放到 `run_last` 之前并给出告警，避免越界或插到退出指令之后。
+另外，当 `place_after=True` 时，只要 `run_last` 是 `EXIT`，或者它**本身就是解析到的最后一条指令**（`run_last + 1 >= len(rows)`，即便不是 `EXIT`），[aiket/placement/lines.py](../../aiket/placement/lines.py#L228) 都会把 `end` 回退放到 `run_last` 之前并给出告警，避免越界或插到退出指令之后。
 
 ### 变形 4：空行 / 注释 / 宏行无 SASS → 有界方向吸附（`snap_bounds`）
 
-`resolve_single_anchor()`（[aiket/lines.py](../../aiket/lines.py#L228)）对不同来源的锚点采用精确区分的吸附规则：
+`resolve_single_anchor()`（[aiket/placement/lines.py](../../aiket/placement/lines.py#L228)）对不同来源的锚点采用精确区分的吸附规则：
 - **`--range` 与范围宏的 `start`**：`snap_direction = +1`，仅在 `[start_line + 1 .. end_line]` 内向后找第一行有 SASS 的行；
 - **`--range` 与范围宏的 `end`**：`snap_direction = -1`，仅在 `[start_line .. end_line - 1]` 内向前找最后一行有 SASS 的行；
 - **源码单点宏（`AIKET_POINT` / `AIKET_SYNC`）**：`snap_direction = 0`，**先完整搜完后向窗口 `L+1 .. L+6`，若全空再搜前向窗口 `L-1 .. L-6`**（注意：这意味着如果 `L+6` 和 `L-1` 都有指令，会选 `L+6` 而非更近的 `L-1`！）；
@@ -158,7 +158,7 @@ for idx in indices[1:]:
 
 ## 5.4 三道确定性预警雷达：`reordered`、`loop_mismatch` 与静态区间 SASS 核对
 
-`resolve_line_sites_from_listing()`（[aiket/lines.py](../../aiket/lines.py#L388)）在选出 `start_pc` 与 `end_pc` 后，会自动跑三道确定性检查：
+`resolve_line_sites_from_listing()`（[aiket/placement/lines.py](../../aiket/placement/lines.py#L388)）在选出 `start_pc` 与 `end_pc` 后，会自动跑三道确定性检查：
 
 1. **乱序反转（`end_pc <= start_pc`）**：报告 `reordered under -O3: end PC (...) <= start PC (...); check SASS placement or pick @occ`；
 2. **跨循环错位（`loop_mismatch`）**：典型场景是编译器把 `start` 行的循环不变量（LICM）提到了循环头外面，而 `end` 留在循环体里：
@@ -172,7 +172,7 @@ for idx in indices[1:]:
   └───── 0x970  @P0 BRA 0x180  (回边 backedge)
 ```
 
-`detect_natural_loops()`（[aiket/lines.py](../../aiket/lines.py#L100)）是这样快速近似检测循环的：
+`detect_natural_loops()`（[aiket/placement/lines.py](../../aiket/placement/lines.py#L100)）是这样快速近似检测循环的：
 - 同时要求 listing 里该行的 opcode 族是 `BRA`、能在 `text_bytes` 里读出完整 16 字节机器字、且机器字低 12 位为 `0x947` 或 `0x547`（SM90/SM120 相对 `BRA` 编码）；
 - 直接从机器字解出跳转目标 `target = branch_target(word, row.pc)`（因为反汇编文本里只写着 `.L_x_1` 标签，真正的 PC 偏移藏在 16 字节机器字里！）；
 - 凡满足 `target <= row.pc` 的向后跳转，就记录闭区间 `(target, row.pc)`；只要 `start_pc` 和 `end_pc` 落入的闭区间列表不相等，就发出 `loop_mismatch` 告警。
@@ -185,7 +185,7 @@ for idx in indices[1:]:
      - **同步/等待族**：`WARPGROUP.DEPBAR*`（保留完整操作码，如 `WARPGROUP.DEPBAR.LE`）、`BAR`、`BSYNC`、`WARPSYNC`、`SYNCS`、`DEPBAR`、`LDGDEPBAR`、`MEMBAR`、`FENCE`、`UCGABAR_WAIT`、`ACQBULK`；
      - **其他关键算子**：`MUFU.<op>`（如 `MUFU.EX2`、`MUFU.RCP`）、`QMMA`、`HMMA`；
    - **异步发射无同步告警**：若区间内出现了任意异步发射族指令、却**不含任何同步/等待指令**，立刻输出提示 `Static range contains async issue instructions with no synchronization or wait. Timing may capture only issue latency, before the operations complete.`，防止把「发射耗时」误当成「计算/搬运完成耗时」。
-   - **全前端共用**：除 `--range` / `--source` 外，`--marked --dry-run`（[aiket/match.py](../../aiket/match.py#L576)）与 `--sites --dry-run`（[aiket/__main__.py](../../aiket/__main__.py#L244)）均复用同一套 `audit_site_ranges()` 静态核对。
+   - **全前端共用**：除 `--range` / `--source` 外，`--marked --dry-run`（[aiket/placement/match.py](../../aiket/placement/match.py#L576)）与 `--sites --dry-run`（[aiket/__main__.py](../../aiket/__main__.py#L244)）均复用同一套 `audit_site_ranges()` 静态核对。
 
 > **重要提醒（必须知晓的处理边界）**：
 > 1. 这里的循环包围判定是基于 `head <= pc <= tail` 闭区间的快速近似，静态指令核对同样按线性 PC 区间 `[start_pc, end_pc)` 统计，均未做完整 CFG 支配树或动态分支频次分析（完整 CFG 与控制流分析在第 09 章展开）；其中异步无等待检查属于操作码存在性启发式——只要区间内出现任意已识别同步族操作码（含无关或带谓词的 `FENCE`）就不会报警，不验证指令先后顺序或特定异步操作是否真正等待完成，纯单点计划也不输出 `Static SASS ranges` 段；

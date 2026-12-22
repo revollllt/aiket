@@ -11,11 +11,11 @@ from pathlib import Path
 import struct
 from typing import BinaryIO, cast
 
-from .async_trace import Analysis
-from .decode import summarize_captures
-from .timeline.capture import Capture, captures_from_dir
-from .timeline.scan import Buffer, StandaloneScan, dimensions
-from .trace_format import Dimensions, Interval
+from ..analysis.async_trace import Analysis
+from ..analysis.decode import summarize_captures
+from ..timeline.capture import Capture, captures_from_dir
+from ..timeline.scan import Buffer, StandaloneScan, dimensions
+from ..timeline.trace_format import Dimensions, Interval
 
 
 def varint(value: int) -> bytes:

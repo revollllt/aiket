@@ -8,9 +8,9 @@ from mmap import mmap
 from pathlib import Path
 
 from aiket import load_trace, summarize_standalone_buffer
-from aiket.decode import StandaloneScan, decode_standalone_buffer
-from aiket.show import format_trace_summary
-from aiket.pftrace import write_pftrace_from_buffer
+from aiket.analysis.decode import StandaloneScan, decode_standalone_buffer
+from aiket.views.show import format_trace_summary
+from aiket.views.pftrace import write_pftrace_from_buffer
 from tests.fixtures.capture import GRID, save_capture, warp_slab
 from tests.fixtures.perfetto import fields, messages
 

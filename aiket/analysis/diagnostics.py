@@ -8,12 +8,12 @@ from math import ceil, prod
 from statistics import median
 from typing import Literal, NamedTuple, cast
 
-from .trace_format import Dimensions, Interval, Site, Warp
-from .analysis.fidelity import (
+from ..timeline.trace_format import Dimensions, Interval, Site, Warp
+from .fidelity import (
     observation_filters as observation_filters, describe_probe_schedule as describe_probe_schedule,
     summarize_fidelity,
 )
-from .timeline.scan import StandaloneScan, resolve_cluster as resolve_cluster
+from ..timeline.scan import StandaloneScan, resolve_cluster as resolve_cluster
 
 
 def cluster_location(cta: Dimensions, cluster: Dimensions) -> tuple[Dimensions, int]:

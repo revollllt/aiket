@@ -6,7 +6,7 @@ import struct
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 
-from ..elf import Cubin, decode_attributes, encode_attributes
+from ..isa.elf import Cubin, decode_attributes, encode_attributes
 from ..isa import (
     Control, Instruction, brx_base, encode_nop, relocate_branch, relocate_brx, relocate_call_rel,
     relocate_mov_imm32, relocate_ret_rel,

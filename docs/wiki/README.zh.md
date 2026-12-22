@@ -39,45 +39,45 @@
 
 | 章节 | 核心内容 | 对应源码 |
 | :--- | :--- | :--- |
-| [04 Cubin ELF 剖析、EIATTR 属性与内核参数追加](04-cubin-elf-and-params.zh.md) | 64-bit CUDA ELF 布局、ABI v7/v8 `e_flags`、`.nv.info` 与 `EIATTR` 四类属性、`append_u64_parameter()` 追加隐藏指针参数 | [aiket/elf.py](../../aiket/elf.py) |
-| [05 `-lineinfo` 解析、`@OCC` 多区域切分与静态落点预览](05-lineinfo-and-occ-regions.zh.md) | `nvdisasm --print-line-info-inline` 行号映射、`-O3` 循环展开拆出的 `@1/@2` 区域、`reordered`/`loop_mismatch` 告警与静态锚点权衡 | [aiket/lineinfo.py](../../aiket/lineinfo.py)、[aiket/lines.py](../../aiket/lines.py) |
-| [06 零编译侵入宏扫描与循环变量 Payload 自动推断](06-macro-scan-and-loop-payloads.zh.md) | `aiket_markers.cuh` 纯编译期零指令宏、沿循环回边逆向识别诱导变量与提前自增 `payload_addend = -1` 补偿 | [aiket_markers.cuh](../../aiket/include/aiket_markers.cuh)、[aiket/lines.py](../../aiket/lines.py) |
-| [07 双编译 `U <-> M` 哨兵匹配与操作码指纹对齐](07-sentinel-and-fingerprint-match.zh.md) | `aiket_iket_compat.cuh` `PMTRIG` 哨兵识别、前后上下文操作码指纹打分、贪心二分对齐与 `needs_review` 歧义拦截 | [aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh)、[aiket/match.py](../../aiket/match.py) |
+| [04 Cubin ELF 剖析、EIATTR 属性与内核参数追加](04-cubin-elf-and-params.zh.md) | 64-bit CUDA ELF 布局、ABI v7/v8 `e_flags`、`.nv.info` 与 `EIATTR` 四类属性、`append_u64_parameter()` 追加隐藏指针参数 | [aiket/isa/elf.py](../../aiket/isa/elf.py) |
+| [05 `-lineinfo` 解析、`@OCC` 多区域切分与静态落点预览](05-lineinfo-and-occ-regions.zh.md) | `nvdisasm --print-line-info-inline` 行号映射、`-O3` 循环展开拆出的 `@1/@2` 区域、`reordered`/`loop_mismatch` 告警与静态锚点权衡 | [aiket/isa/lineinfo.py](../../aiket/isa/lineinfo.py)、[aiket/placement/lines.py](../../aiket/placement/lines.py) |
+| [06 零编译侵入宏扫描与循环变量 Payload 自动推断](06-macro-scan-and-loop-payloads.zh.md) | `aiket_markers.cuh` 纯编译期零指令宏、沿循环回边逆向识别诱导变量与提前自增 `payload_addend = -1` 补偿 | [aiket_markers.cuh](../../aiket/include/aiket_markers.cuh)、[aiket/placement/lines.py](../../aiket/placement/lines.py) |
+| [07 双编译 `U <-> M` 哨兵匹配与操作码指纹对齐](07-sentinel-and-fingerprint-match.zh.md) | `aiket_iket_compat.cuh` `PMTRIG` 哨兵识别、前后上下文操作码指纹打分、贪心二分对齐与 `needs_review` 歧义拦截 | [aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh)、[aiket/placement/match.py](../../aiket/placement/match.py) |
 
 ### Part 3：SASS 静态分析与物理安全证明（第 08–12 章）
 
 | 章节 | 核心内容 | 对应源码 |
 | :--- | :--- | :--- |
-| [08 读懂 SASS 指令与宽操作数语义：`operands.py` 如何精确提取读写集](08-reading-sass-and-operands.zh.md) | 宽访存/张量/描述符多寄存器展开、`HGMMA`/`QGMMA` 白名单、未知指令 fail-closed 与 `nvdisasm --print-life-ranges` 生命表回退 | [aiket/operands.py](../../aiket/operands.py)、[aiket/isa/sm90.py](../../aiket/isa/sm90.py) |
-| [09 控制流图（CFG）与 `BSSY` / `BSYNC` / `BREAK` 可达收敛栈](09-sass-cfg-and-convergence.zh.md) | 直接跳转、间接 `BRX`（`EIATTR 0x34`）、`CALL.REL`/`RET.REL` 有限返回匹配与 `BSSY`/`BSYNC`/`BREAK` 显式收敛栈建模 | [aiket/flow.py](../../aiket/flow.py)、[aiket/isa/common.py](../../aiket/isa/common.py) |
-| [10 寄存器活性分析与反向数据流不动点迭代](10-liveness-and-fixed-point.zh.md) | `use`/`def` 与带谓词指令不杀死的保守转移、循环回边不动点收敛、Payload 虚拟读注入与 `PC 0x0` 回边特例 | [aiket/flow.py](../../aiket/flow.py)、[aiket/standalone.py](../../aiket/standalone.py) |
-| [11 为什么「逻辑死 ≠ 物理可用」：OPEX 控制字、Scoreboard 6 号牌与异步 WGMMA 冒险](11-opex-scoreboard-and-wgmma-hazards.zh.md) | 20-bit OPEX 位域、Scoreboard `SB0..SB5` 读写锁、WGMMA `open`/`committed`、`tensor_fence_uses` 反向栅栏与无屏障异步指令防护 | [aiket/hazards.py](../../aiket/hazards.py)、[aiket/flow.py](../../aiket/flow.py)、[aiket/standalone.py](../../aiket/standalone.py) |
-| [12 Hopper `USETMAXREG` Warp 角色配额、末尾保留 GPR 与全谓词借用](12-usetmaxreg-roles-and-predicate-borrow.zh.md) | 路径敏感 `register_budgets()` 状态机、末尾 2 个保留 GPR（`guaranteed_cap - 2`）、记分牌回收、7 谓词全活借用与 ±3 局部窗口微移 | [aiket/roles.py](../../aiket/roles.py)、[aiket/standalone.py](../../aiket/standalone.py) |
+| [08 读懂 SASS 指令与宽操作数语义：`operands.py` 如何精确提取读写集](08-reading-sass-and-operands.zh.md) | 宽访存/张量/描述符多寄存器展开、`HGMMA`/`QGMMA` 白名单、未知指令 fail-closed 与 `nvdisasm --print-life-ranges` 生命表回退 | [aiket/isa/operands.py](../../aiket/isa/operands.py)、[aiket/isa/sm90.py](../../aiket/isa/sm90.py) |
+| [09 控制流图（CFG）与 `BSSY` / `BSYNC` / `BREAK` 可达收敛栈](09-sass-cfg-and-convergence.zh.md) | 直接跳转、间接 `BRX`（`EIATTR 0x34`）、`CALL.REL`/`RET.REL` 有限返回匹配与 `BSSY`/`BSYNC`/`BREAK` 显式收敛栈建模 | [aiket/isa/flow.py](../../aiket/isa/flow.py)、[aiket/isa/common.py](../../aiket/isa/common.py) |
+| [10 寄存器活性分析与反向数据流不动点迭代](10-liveness-and-fixed-point.zh.md) | `use`/`def` 与带谓词指令不杀死的保守转移、循环回边不动点收敛、Payload 虚拟读注入与 `PC 0x0` 回边特例 | [aiket/isa/flow.py](../../aiket/isa/flow.py)、[aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py) |
+| [11 为什么「逻辑死 ≠ 物理可用」：OPEX 控制字、Scoreboard 6 号牌与异步 WGMMA 冒险](11-opex-scoreboard-and-wgmma-hazards.zh.md) | 20-bit OPEX 位域、Scoreboard `SB0..SB5` 读写锁、WGMMA `open`/`committed`、`tensor_fence_uses` 反向栅栏与无屏障异步指令防护 | [aiket/isa/hazards.py](../../aiket/isa/hazards.py)、[aiket/isa/flow.py](../../aiket/isa/flow.py)、[aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py) |
+| [12 Hopper `USETMAXREG` Warp 角色配额、末尾保留 GPR 与全谓词借用](12-usetmaxreg-roles-and-predicate-borrow.zh.md) | 路径敏感 `register_budgets()` 状态机、末尾 2 个保留 GPR（`guaranteed_cap - 2`）、记分牌回收、7 谓词全活借用与 ±3 局部窗口微移 | [aiket/isa/roles.py](../../aiket/isa/roles.py)、[aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py) |
 
 ### Part 4：二进制拼接、重定位与官方后端（第 13–16 章）
 
 | 章节 | 核心内容 | 对应源码 |
 | :--- | :--- | :--- |
 | [13 手搓 128-bit SM90 / SM120 SASS 机器码：`aiket/isa/emit.py` 编码器全解](13-encoding-128bit-sass.zh.md) | 128-bit 机器字三段布局、探针编码器与 `ArchSpec` 封装的 SM90/SM120 硬件编码和时序差异 | [aiket/isa/emit.py](../../aiket/isa/emit.py)、[aiket/isa/arch.py](../../aiket/isa/arch.py) |
-| [14 Standalone 零原子无外部运行时探针：`INIT`、`RECORD`、`SYNC`、冷 `EXIT` 与环形缓冲](14-standalone-probes-and-ring.zh.md) | Per-warp slab 内存布局、双持久 UR 对、`INIT`/`RECORD`/`SYNC`/冷 `EXIT` 去重、`stop` 线性前提与无分支 3 指令 `ring` 回绕 | [aiket/standalone.py](../../aiket/standalone.py)、[aiket/trace_format.py](../../aiket/trace_format.py) |
-| [15 二进制重定位全解析：`pc_map` / `branch_entry_map`、`BRA` / `BSSY`、`CALL.REL` 与 `BRX` 跳转表](15-binary-relocation-bra-call-brx.zh.md) | 双地址映射表、`BRA`/`BSSY`/`CALL.REL`+`MOV`+`RET.REL`/`BRX`+`.nv.constant2` 四类重定位与 ELF 躯壳收尾 | [aiket/isa/common.py](../../aiket/isa/common.py)、[aiket/standalone.py](../../aiket/standalone.py)、[aiket/elf.py](../../aiket/elf.py) |
+| [14 Standalone 零原子无外部运行时探针：`INIT`、`RECORD`、`SYNC`、冷 `EXIT` 与环形缓冲](14-standalone-probes-and-ring.zh.md) | Per-warp slab 内存布局、双持久 UR 对、`INIT`/`RECORD`/`SYNC`/冷 `EXIT` 去重、`stop` 线性前提与无分支 3 指令 `ring` 回绕 | [aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py)、[aiket/timeline/trace_format.py](../../aiket/timeline/trace_format.py) |
+| [15 二进制重定位全解析：`pc_map` / `branch_entry_map`、`BRA` / `BSSY`、`CALL.REL` 与 `BRX` 跳转表](15-binary-relocation-bra-call-brx.zh.md) | 双地址映射表、`BRA`/`BSSY`/`CALL.REL`+`MOV`+`RET.REL`/`BRX`+`.nv.constant2` 四类重定位与 ELF 躯壳收尾 | [aiket/isa/common.py](../../aiket/isa/common.py)、[aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py)、[aiket/isa/elf.py](../../aiket/isa/elf.py) |
 | [16 官方 IKET 兼容后端：`restore_original_compute()` 如何把 `U` 的计算流装回 `M` 的躯壳](16-official-iket-backend.zh.md) | `U + M -> A` 借壳还原、`UR` 缓存 vs `R` 簇地址搬运、观测态 `ELECT` 13 周期规则、`store_retirement_frontier()` 与元数据守恒 | [aiket/restore.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py)、[aiket/native.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/native.py)、[aiket/pipeline.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/pipeline.py) |
 
 ### Part 5：运行期拦截、校准与可视化（第 17–20 章）
 
 | 章节 | 核心内容 | 对应源码 |
 | :--- | :--- | :--- |
-| [17 零代码入侵的秘密：CUPTI C++ 注入器、参数追加改写与内容哈希自动缓存](17-cupti-injection-and-cache.zh.md) | `CUDA_INJECTION64_PATH` 自编译、`EAGER` 模块捕获与 FNV-1a 自动拼接缓存、`kernelParams`/`extra` 双传参改写与多 Rank 落盘 | [aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp)、[aiket/profile.py](../../aiket/profile.py) |
+| [17 零代码入侵的秘密：CUPTI C++ 注入器、参数追加改写与内容哈希自动缓存](17-cupti-injection-and-cache.zh.md) | `CUDA_INJECTION64_PATH` 自编译、`EAGER` 模块捕获与 FNV-1a 自动拼接缓存、`kernelParams`/`extra` 双传参改写与多 Rank 落盘 | [aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp)、[aiket/runtime/profile.py](../../aiket/runtime/profile.py) |
 | [18 现代 AI 框架实战：Triton / DeepGEMM JIT、CUDA Graph 与 CuTe DSL 适配](18-jit-cuda-graph-and-cute.zh.md) | JIT 子串首锁、Standalone CUDA Graph 拦截与 `include/aiket/graph.hpp` 节点替换、`aiket/cute.py` Host-only MLIR 替换 | [aiket_inject.cpp](../../aiket/runtime/aiket_inject.cpp)、[graph.hpp](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/include/aiket/graph.hpp)、[aiket/cute.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/cute.py) |
-| [19 多 SM 时钟同步与 26-bit / 32-bit 计数器回绕还原：`AnchorCalibrator` 数学全解](19-sm-clock-calibration-and-wrap.zh.md) | `u32_delta`/`s32_delta` 与 26-bit 增量解卷、`AnchorCalibrator` 分段线性校准与 DVFS 跟踪、多卡 `align_trace_clocks()` 与 `straggler_ratio` | [aiket/calibration.py](../../aiket/calibration.py)、[aiket/decode.py](../../aiket/decode.py) |
-| [20 紧凑二进制存储、零依赖 Protobuf `.pftrace` 渲染与多卡合并](20-compact-binary-pftrace-and-merge.zh.md) | `StandaloneScan` 两遍扫描与 `ring` 环绕展开、18 行纯 Python Perfetto Protobuf 编码器、交叉区间 LIFO 分道与 `show`/`export`/`merge` | [aiket/decode.py](../../aiket/decode.py)、[aiket/pftrace.py](../../aiket/pftrace.py)、[aiket/show.py](../../aiket/show.py) |
+| [19 多 SM 时钟同步与 26-bit / 32-bit 计数器回绕还原：`AnchorCalibrator` 数学全解](19-sm-clock-calibration-and-wrap.zh.md) | `u32_delta`/`s32_delta` 与 26-bit 增量解卷、`AnchorCalibrator` 分段线性校准与 DVFS 跟踪、多卡 `align_trace_clocks()` 与 `straggler_ratio` | [aiket/timeline/calibration.py](../../aiket/timeline/calibration.py)、[aiket/analysis/decode.py](../../aiket/analysis/decode.py) |
+| [20 紧凑二进制存储、零依赖 Protobuf `.pftrace` 渲染与多卡合并](20-compact-binary-pftrace-and-merge.zh.md) | `StandaloneScan` 两遍扫描与 `ring` 环绕展开、18 行纯 Python Perfetto Protobuf 编码器、交叉区间 LIFO 分道与 `show`/`export`/`merge` | [aiket/analysis/decode.py](../../aiket/analysis/decode.py)、[aiket/views/pftrace.py](../../aiket/views/pftrace.py)、[aiket/views/show.py](../../aiket/views/show.py) |
 
 ### Part 6：架构扩展、实战读图与 Agent 闭环（第 21–23 章）
 
 | 章节 | 核心内容 | 对应源码 / 资源 |
 | :--- | :--- | :--- |
 | [21 SM90（Hopper）与 SM120（Blackwell）微架构实测差异及新架构扩展指南](21-sm90-vs-sm120-and-extending.zh.md) | 六大实证差异、三大 `nvdisasm` 不可见硬件冒险（`LDCU`/`STG`/死 `LDC`）与面向 SM100 等新架构的 6 步验证清单 | [aiket/isa/arch.py](../../aiket/isa/arch.py)、[docs/isa_notes/](../isa_notes/README.md) |
-| [22 实战案例拆解：像专家一样读懂 FA3 / FlashMLA / KDA 生产 Trace](22-reading-production-traces.zh.md) | 四步读图法，精析 H100 FA3、FlashMLA Dense/Sparse FP8 与 SM120 KDA Triton 实测图，排障速查与区间覆盖率诊断脚本 | [docs/images/](../images/)、[aiket/decode.py](../../aiket/decode.py) |
+| [22 实战案例拆解：像专家一样读懂 FA3 / FlashMLA / KDA 生产 Trace](22-reading-production-traces.zh.md) | 四步读图法，精析 H100 FA3、FlashMLA Dense/Sparse FP8 与 SM120 KDA Triton 实测图，排障速查与区间覆盖率诊断脚本 | [docs/images/](../images/)、[aiket/analysis/decode.py](../../aiket/analysis/decode.py) |
 | [23 Code-as-Policy：配合 Coding Agent 做自动化内核优化与规则沉淀闭环](23-agent-optimization-loop.zh.md) | 低 Token 数据接口、`U + M -> A` / `F(M)` vs `F(A)` 规则沉淀验收流程与五条工程铁律 | [AGENTS.md](../../AGENTS.md)、[SKILL.md](../../.agents/skills/optimize-kernel/SKILL.md) |
 
 ### 附录

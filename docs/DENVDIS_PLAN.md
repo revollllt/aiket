@@ -15,8 +15,8 @@ their original bits. Multiple matches, such as an `ELECT` form with an
 optional source, keep the saved layout. Captures without original words
 still show the available SASS text and register links.
 
-[Report export](../aiket/report.py) builds a separate, deduplicated set
-of layouts from [the capture](../aiket/decode.py). The report combines
+[Report export](../aiket/views/report.py) builds a separate, deduplicated set
+of layouts from [the capture](../aiket/analysis/decode.py). The report combines
 those slices with the saved opcode, guard and seven control fields.
 Re-exporting an existing `sass.encoding` v1 capture needs neither a new
 GPU run nor a copy of denvdis. The capture files remain unchanged.
@@ -57,11 +57,11 @@ or asynchronous completion.
 The [comparison tool](../tools/verify_isa.py) binds register banks from
 `FORMAT` and evaluates `IDEST_SIZE` and `ILABEL_*_SIZE` for reviewed
 forms. It compares inferred sets with [nvdisasm life ranges](https://docs.nvidia.com/cuda/cuda-binary-utilities/index.html#nvdisasm)
-and the existing [static decoder](../aiket/operands.py). Its JSON reports
+and the existing [static decoder](../aiket/isa/operands.py). Its JSON reports
 instruction occurrences, distinct words, missing and extra reads and
 writes, and the PCs of static rejections. Unknown forms retain their
 original effects in a private copy. Only this copy is used to check for
-changes to [register definitions and liveness](../aiket/flow.py).
+changes to [register definitions and liveness](../aiket/isa/flow.py).
 
 ## Offline evaluation
 
@@ -133,6 +133,6 @@ denotes `URZ` on SM90 and `UR63` on SM120.
 
 Any future change to placement must explain missing **and extra** register
 effects, since an extra write can kill a live value. Compare scratch choices,
-scoreboard and [WGMMA holds](../aiket/hazards.py), sample and store PCs,
+scoreboard and [WGMMA holds](../aiket/isa/hazards.py), sample and store PCs,
 binary output and register count on held-out kernels. A correct tuple width
 does not tell us when Tensor Core results are ready.

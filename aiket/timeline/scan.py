@@ -9,9 +9,9 @@ import statistics
 import struct
 from typing import cast
 
-from ..calibration import AnchorCalibrator, ClockAnchor, DEFAULT_SM_CLOCK_MHZ, MIN_NS_PER_CYCLE, u32_delta
+from .calibration import AnchorCalibrator, ClockAnchor, DEFAULT_SM_CLOCK_MHZ, MIN_NS_PER_CYCLE, u32_delta
 from ..site_format import SITE_ID_BITS, SITE_ID_MASK, WARP_HEADER_BYTES, WARP_RECORD_BYTES, infer_phase_and_name
-from ..trace_format import Dimensions, Event, Interval, Site, Warp
+from .trace_format import Dimensions, Event, Interval, Site, Warp
 
 
 def resolve_cluster(grid: Dimensions | None, override: Sequence[int] | None = None,

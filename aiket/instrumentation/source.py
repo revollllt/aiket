@@ -11,9 +11,9 @@ import struct
 import subprocess
 from tempfile import TemporaryDirectory
 
-from .elf import Cubin, decode_attributes, discover_single_kernel
-from .markers import NamedMarker, closing_offset, cuda_text, named_markers, source_report
-from .sites import MAX_STANDALONE_SITES, WARP_HEADER_BYTES, WARP_RECORD_BYTES
+from ..isa.elf import Cubin, decode_attributes, discover_single_kernel
+from ..placement.markers import NamedMarker, closing_offset, cuda_text, named_markers, source_report
+from ..placement.sites import MAX_STANDALONE_SITES, WARP_HEADER_BYTES, WARP_RECORD_BYTES
 
 
 def instrument_source(path: Path, kernel: str) -> tuple[str, list[NamedMarker]]:
@@ -128,7 +128,7 @@ def nvcc_build_command(source: Path, shadow: Path, output: Path, capacity: int, 
         raise ValueError('Expected a direct nvcc command, without a shell or compiler wrapper')
     if capacity <= 0 or WARP_HEADER_BYTES + (capacity + 2) * WARP_RECORD_BYTES >= 1 << 31:
         raise ValueError('Source capacity must be positive and fit a slab smaller than 2 GiB')
-    command = [args[0], '-I', str(source.parent), '-I', str(Path(__file__).parent.resolve() / 'include')]
+    command = [args[0], '-I', str(source.parent), '-I', str(Path(__file__).resolve().parents[1] / 'include')]
     inputs = 0
     remaining = iter(args[1:])
     for arg in remaining:

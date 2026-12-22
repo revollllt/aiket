@@ -7,8 +7,8 @@ from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass
 import re
 
-from .isa import Instruction, PredicateInstruction
-from .isa.common import DISABLED_GUARDS, split_instruction_guard
+from . import Instruction, PredicateInstruction
+from .common import DISABLED_GUARDS, split_instruction_guard
 
 
 def callee_effects(

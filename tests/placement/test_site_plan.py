@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from aiket.__main__ import main
-from aiket.profile import execute_runtime_splice
+from aiket.runtime.profile import execute_runtime_splice
 from tests.fixtures.cubin import two_instruction_cubin
 
 
@@ -151,7 +151,7 @@ class SitePlanTests(unittest.TestCase):
             original = Path(directory) / 'u.cubin'
             original.write_bytes(two_instruction_cubin())
             listing = '.text.kernel:\n//## File "kernel.cu", line 10\n/*0000*/ NOP ;\n/*0010*/ EXIT ;'
-            with (patch('aiket.lineinfo.line_info_listing', return_value=listing), redirect_stdout(StringIO()),
+            with (patch('aiket.isa.lineinfo.line_info_listing', return_value=listing), redirect_stdout(StringIO()),
                   self.assertRaisesRegex(SystemExit, 'No SASS instructions found.*kernel.cu:20') as failure):
                 main(['trace', '--cubin', str(original), '--kernel', 'kernel', '--range', 'work=kernel.cu:20-21',
                       '--dry-run', '--out-dir', directory])
@@ -266,7 +266,7 @@ class SitePlanTests(unittest.TestCase):
                           candidate_register_count=4, warp_slab_bytes=64)
             command = ['trace', '--kernel', 'kernel', '--cubin', str(original), '--dry-run', '--out-dir', directory]
             with (patch('aiket.__main__.splice_plan', return_value=report),
-                  patch('aiket.lineinfo.line_info_listing', return_value=listing) as disassemble,
+                  patch('aiket.isa.lineinfo.line_info_listing', return_value=listing) as disassemble,
                   redirect_stdout(StringIO()) as sites_output):
                 main([*command, '--sites', str(sites)])
             disassemble.assert_called_once_with(original)
@@ -275,8 +275,8 @@ class SitePlanTests(unittest.TestCase):
             self.assertIn('only issue latency', sites_output.getvalue())
 
             with (patch('aiket.__main__.splice_plan', return_value=report),
-                  patch('aiket.elf.Cubin.parse') as parse,
-                  patch('aiket.lineinfo.line_info_listing', side_effect=[listing, marked_listing]),
+                  patch('aiket.isa.elf.Cubin.parse') as parse,
+                  patch('aiket.isa.lineinfo.line_info_listing', side_effect=[listing, marked_listing]),
                   redirect_stdout(StringIO()) as marked_output):
                 parse.return_value.original = marked.read_bytes()
                 main([*command, '--marked', str(marked)])

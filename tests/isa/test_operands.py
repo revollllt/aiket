@@ -2,7 +2,7 @@
 import unittest
 
 from aiket.isa import UnsupportedStaticDecodeError
-from aiket.operands import decode_register_instruction
+from aiket.isa.operands import decode_register_instruction
 
 
 class OperandsTests(unittest.TestCase):

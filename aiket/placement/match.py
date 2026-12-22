@@ -10,9 +10,9 @@ import math
 from pathlib import Path
 import re
 
-from .isa.opcodes import HIGH_SIGNAL_FAMILIES
-from .lineinfo import KernelImage, parse_source_rows
-from .placement.ranges import audit_site_ranges
+from ..isa.opcodes import HIGH_SIGNAL_FAMILIES
+from ..isa.lineinfo import KernelImage, parse_source_rows
+from .ranges import audit_site_ranges
 from .markers import AIKET_SITE_META_RE
 
 AIKET_PMTRIG_BASE = 0x100

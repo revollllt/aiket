@@ -4,7 +4,7 @@
 >
 > **本章目标**：建立寄存器活性分析（Liveness Analysis）的清晰直觉，掌握反向不动点方程，彻底理解「为什么带谓词的写入（`@P0 MOV R2, R3`）**绝不能**杀死（kill）`R2` 的活性」，逐轮手推一个带循环回边的真实多轮收敛表，并看清 AIKET 在调用活性分析前后的两个关键工程细节（`payload_reads` 注入与 `PC 0x0` 回边特例）。
 >
-> **对应源码**：[aiket/flow.py](../../aiket/flow.py)、[aiket/standalone.py](../../aiket/standalone.py)
+> **对应源码**：[aiket/isa/flow.py](../../aiket/isa/flow.py)、[aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py)
 
 ---
 
@@ -24,7 +24,7 @@
 
 ## 10.2 反向数据流方程与最容易写错的「谓词陷阱」
 
-[`register_liveness()`](../../aiket/flow.py#L199-L216) 可以直接复用已有的控制流图。下面展示省略可选参数的算法。
+[`register_liveness()`](../../aiket/isa/flow.py#L199-L216) 可以直接复用已有的控制流图。下面展示省略可选参数的算法。
 
 ```python
 def register_liveness(instructions: Sequence[Instruction | PredicateInstruction]) -> dict[int, frozenset[str]]:
@@ -147,7 +147,7 @@ live = register_liveness([
 - `INIT` 探针被插在**硬件内核入口之前**，而回边 `@P0 BRA 0x0` 经重定位后会跳到 `branch_entry_map[0]`——也就是 **`INIT` 之后、原 `PC 0x0` 之前**（如果用户在 `PC 0x0` 恰好还放了一个事件探针，回边会先经过该事件探针，再执行 `pc_map[0]` 处的原指令！）；
 - 也就是说，**`INIT` 在整个内核生命周期里只在最初启动那一刻执行 1 次**，此时没有任何业务指令跑过，GPR 和谓词上还不存在业务活值！
 
-因此 [aiket/standalone.py](../../aiket/standalone.py#L203) & [standalone.py:226](../../aiket/standalone.py#L226) 显式检测 `entry_is_branch_target = any(0 in targets for targets in successors.values())`：一旦为真，入口 `INIT` 的 `entry_unavailable` 设为空集（同时 `ur_base_pair`/`ur_cursor_pair` 依然严格要求全内核未使用，确保回边后绝不冲突）。
+因此 [aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py#L203) & [standalone.py:226](../../aiket/instrumentation/standalone.py#L226) 显式检测 `entry_is_branch_target = any(0 in targets for targets in successors.values())`：一旦为真，入口 `INIT` 的 `entry_unavailable` 设为空集（同时 `ur_base_pair`/`ur_cursor_pair` 依然严格要求全内核未使用，确保回边后绝不冲突）。
 
 ---
 

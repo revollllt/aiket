@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import cast
 import warnings
 
-from .decode import collect_trace, summarize_captures
-from .timeline.capture import InvalidLaunch, captures_from_dir, rank_buffers, read_capture, root_buffer
-from .analysis.fidelity import observation_filters
-from .views.pipeline import PipelineView
+from ..analysis.decode import collect_trace, summarize_captures
+from ..timeline.capture import InvalidLaunch, captures_from_dir, rank_buffers, read_capture, root_buffer
+from ..analysis.fidelity import observation_filters
+from .pipeline import PipelineView
 
 
 def trace_int(value: object) -> int:

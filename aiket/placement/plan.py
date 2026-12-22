@@ -4,11 +4,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from ..auto_sites import discover_auto_sites_from_listing
-from ..lineinfo import KernelImage
-from ..lines import NoSourceMarkers, parse_point_spec, parse_range_spec, resolve_line_sites_from_listing, resolve_markers
-from ..match import match_marked
-from ..sites import SpliceConfig
+from .auto_sites import discover_auto_sites_from_listing
+from ..isa.lineinfo import KernelImage
+from .lines import NoSourceMarkers, parse_point_spec, parse_range_spec, resolve_line_sites_from_listing, resolve_markers
+from .match import match_marked
+from .sites import SpliceConfig
 
 
 def implicit_sites(config: SpliceConfig) -> bool:

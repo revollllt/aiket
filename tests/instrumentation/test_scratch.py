@@ -2,18 +2,18 @@ from __future__ import annotations
 
 from typing import cast
 
-from aiket.auto_sites import discover_auto_sites_from_listing
-from aiket.flow import control_flow, register_definitions
-from aiket.hazards import unbarriered_async_reads
+from aiket.placement.auto_sites import discover_auto_sites_from_listing
+from aiket.isa.flow import control_flow, register_definitions
+from aiket.isa.hazards import unbarriered_async_reads
 from aiket.instrumentation.scratch import CursorBounds, pick_free_gprs, usable_gpr_cap
 from aiket.isa import Control, encode_nop
 from aiket.isa.emit import (
     SR_TID_X, encode_bra, encode_elect, encode_exit, encode_isetp_pred_from_gpr, encode_s2r, encode_stg_ur,
     encode_uisetp_ge_u32_imm, encode_uldc_u32,
 )
-from aiket.operands import decode_register_instruction
+from aiket.isa.operands import decode_register_instruction
 from aiket.site_format import WARP_HEADER_BYTES
-from aiket.sites import StandaloneSite
+from aiket.placement.sites import StandaloneSite
 from tests.fixtures.cubin import SpliceTestCase
 
 

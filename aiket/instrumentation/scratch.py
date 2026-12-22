@@ -6,14 +6,14 @@ from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 from typing import NamedTuple
 
-from ..flow import register_liveness
-from ..hazards import (
+from ..isa.flow import register_liveness
+from ..isa.hazards import (
     pending_register_holds, pending_tensor_holds, tensor_fence_uses, unbarriered_async_reads,
     unbarriered_async_writes,
 )
 from ..isa import Instruction, arch_spec
 from ..isa.opcodes import OBSERVATION_CUT_FAMILIES
-from ..sites import WARP_HEADER_BYTES, WARP_RECORD_BYTES, StandaloneSite
+from ..placement.sites import WARP_HEADER_BYTES, WARP_RECORD_BYTES, StandaloneSite
 
 RESERVED_TAIL_GPRS = 2  # SM90/SM120 reserve the top 2 registers of nominal allocation
 

@@ -16,16 +16,16 @@ from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass
 
 from .flow import ScoreboardHolds, control_flow, scoreboard_holds
-from .isa import Instruction, UnsupportedStaticDecodeError
-from .isa.common import DISABLED_GUARDS
-from .isa.opcodes import (
+from . import Instruction, UnsupportedStaticDecodeError
+from .common import DISABLED_GUARDS
+from .opcodes import (
     ASYNC_TENSOR_FAMILIES,
     ORDINARY_HAZARD_FAMILIES,
     QUALIFIED_ASYNC_OPCODES,
     UNBARRIERED_ASYNC_LOAD_FAMILIES,
     UNBARRIERED_MEM_FAMILIES,
 )
-from .isa.sm90 import WARPGROUP_ARRIVE, WARPGROUP_WAIT, WGMMA_COMMIT
+from .sm90 import WARPGROUP_ARRIVE, WARPGROUP_WAIT, WGMMA_COMMIT
 
 
 @dataclass(frozen=True)

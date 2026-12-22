@@ -65,7 +65,7 @@ When official IKET templates store timestamps to the shared-memory placeholder a
 - `native_election_form()` filters all `ELECT P[0-6], URZ, PT` instructions in `M` by text match and asserts that after masking out the control word and destination predicate bits, their encoding set equals `{0x380000000000000003f782f}` exactly—rejecting any other form;
 - `preserve_guard_readiness()` scans forward from `ELECT` to the first instruction whose low 3 guard bits `(word >> 12) & 7 == predicate`, sums the intervening `stall` cycles `elapsed`, and if it falls short of **`minimum_age = 13`** (a conservative rule tailored to this observed SM90 form), adds the deficit into `ELECT`'s own `stall` field (enabling `yield_flag=True` whenever `stall > 11`, and failing closed if the adjusted stall would exceed 15).
 
-### 2. Deferred Retirement Frontier: `store_retirement_frontier()` ([aiket/flow.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/flow.py#L151-L184) & [restore.py:576-603](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L576-L603))
+### 2. Deferred Retirement Frontier: `store_retirement_frontier()` ([aiket/isa/flow.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/flow.py#L151-L184) & [restore.py:576-603](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L576-L603))
 
 Whereas Standalone retires `STG` source capture immediately at the end of each probe, the official IKET backend goes further: **it lets `STS`'s `read_barrier = slot` fly free downstream along the original kernel's CFG, inserting the wait only at the frontier where `read_barrier` (waiting for store source-operand capture) must finally be reclaimed!**
 

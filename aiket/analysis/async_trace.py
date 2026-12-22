@@ -10,8 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
 
-from .timeline.scan import StandaloneScan
-from .trace_format import Dimensions, Warp
+from ..timeline.scan import StandaloneScan
+from ..timeline.trace_format import Dimensions, Warp
 
 
 @dataclass(frozen=True)

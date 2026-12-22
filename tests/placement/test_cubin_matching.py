@@ -12,8 +12,8 @@ from subprocess import CompletedProcess
 from unittest.mock import patch
 
 from aiket.__main__ import main
-from aiket.elf import discover_single_kernel, elf_function_names
-from aiket.match import match_sites_between_cubins
+from aiket.isa.elf import discover_single_kernel, elf_function_names
+from aiket.placement.match import match_sites_between_cubins
 
 SAMPLE_U_LISTING = """
 //--------------------- .text.demo_kernel --------------------------
@@ -128,7 +128,7 @@ class SentinelMatchingTests(unittest.TestCase):
             match_sites_between_cubins(SAMPLE_U_LISTING, listing, b'', 'demo_kernel')
 
     def test_sentinel_metadata_uses_only_declared_ids(self) -> None:
-        from aiket.match import extract_aiket_site_metadata
+        from aiket.placement.match import extract_aiket_site_metadata
         blob = b'\x00AIKET_SITE:1:start:softmax\x00AIKET_SITE:2:end:softmax\x00AIKET_SITE:5:sync:mid\x00'
         meta = extract_aiket_site_metadata(blob)
         self.assertEqual(meta[1], ('start', 'softmax'))
@@ -151,9 +151,9 @@ class SentinelMatchingTests(unittest.TestCase):
                           candidate_register_count=8, warp_slab_bytes=64)
             stdout = StringIO()
             with (
-                patch('aiket.lineinfo.shutil.which', return_value='nvdisasm'),
-                patch('aiket.elf.Cubin.parse') as parse,
-                patch('aiket.lineinfo.subprocess.run', side_effect=listings * 2),
+                patch('aiket.isa.lineinfo.shutil.which', return_value='nvdisasm'),
+                patch('aiket.isa.elf.Cubin.parse') as parse,
+                patch('aiket.isa.lineinfo.subprocess.run', side_effect=listings * 2),
                 patch('aiket.__main__.splice_plan', return_value=report) as splice,
                 redirect_stdout(stdout),
             ):

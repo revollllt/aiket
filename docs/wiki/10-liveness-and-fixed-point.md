@@ -4,7 +4,7 @@
 >
 > **Chapter Goal**: Build crisp intuition for register liveness analysis, master the backward fixed-point equations, understand why predicated writes (`@P0 MOV R2, R3`) **must never** kill `R2`, hand-trace a multi-pass convergence table over a real loop back-edge, and examine two critical engineering details around AIKET's liveness pass (`payload_reads` injection and the `PC 0x0` loop-back-edge special case).
 >
-> **Source**: [aiket/flow.py](../../aiket/flow.py), [aiket/standalone.py](../../aiket/standalone.py)
+> **Source**: [aiket/isa/flow.py](../../aiket/isa/flow.py), [aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py)
 
 ---
 
@@ -24,7 +24,7 @@ Keep this rule front and center: **liveness always looks into the future, so inf
 
 ## 10.2 Backward Dataflow Equations and the Predicate Pitfall
 
-[`register_liveness()`](../../aiket/flow.py#L199-L216) can reuse an existing control-flow graph. This example omits the optional argument.
+[`register_liveness()`](../../aiket/isa/flow.py#L199-L216) can reuse an existing control-flow graph. This example omits the optional argument.
 
 ```python
 def register_liveness(instructions: Sequence[Instruction | PredicateInstruction]) -> dict[int, frozenset[str]]:
@@ -147,7 +147,7 @@ When that happens, `live[0x0]` absorbs every register live across the entire loo
 - The `INIT` probe is placed **ahead of the original kernel entry**, whereas the relocated back-edge `@P0 BRA 0x0` lands at `branch_entry_map[0]`—that is, **after `INIT` and before original `PC 0x0`** (if the user also placed an event probe at `PC 0x0`, the back-edge runs that event probe before executing the original instruction at `pc_map[0]`).
 - Therefore, **`INIT` executes exactly once at kernel launch**, before any kernel instruction has run, when no live kernel values exist in GPRs or predicates yet.
 
-[aiket/standalone.py](../../aiket/standalone.py#L203) and [standalone.py:226](../../aiket/standalone.py#L226) explicitly check `entry_is_branch_target = any(0 in targets for targets in successors.values())`: when true, `entry_unavailable` for `INIT` is set to empty (while `ur_base_pair` and `ur_cursor_pair` remain strictly kernel-wide unused so later loop iterations can never collide with them).
+[aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py#L203) and [standalone.py:226](../../aiket/instrumentation/standalone.py#L226) explicitly check `entry_is_branch_target = any(0 in targets for targets in successors.values())`: when true, `entry_unavailable` for `INIT` is set to empty (while `ur_base_pair` and `ur_cursor_pair` remain strictly kernel-wide unused so later loop iterations can never collide with them).
 
 ---
 

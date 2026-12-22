@@ -5,8 +5,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from aiket.elf import Cubin
-from aiket.hazards import pending_register_holds
+from aiket.isa.elf import Cubin
+from aiket.isa.hazards import pending_register_holds
 from aiket.isa import (
     SUPPORTED_ARCHS, Control, arch_spec, branch_target, brx_base, call_rel_target, decode_predicate_instruction,
     relocate_branch, relocate_mov_imm32, ret_rel_base,
@@ -16,8 +16,8 @@ from aiket.isa.opcodes import (
     ORDINARY_LOAD_FAMILIES, ORDINARY_MEM_LOAD_FAMILIES, ORDINARY_RED_FAMILIES, ORDINARY_STORE_FAMILIES,
     UNBARRIERED_ASYNC_LOAD_FAMILIES, UNBARRIERED_MEM_FAMILIES, UNSUPPORTED_CONTROL_OPCODES,
 )
-from aiket.lines import parse_payload_override, parse_point_spec, resolve_line_sites
-from aiket.operands import decode_register_instruction, parse_life_listing
+from aiket.placement.lines import parse_payload_override, parse_point_spec, resolve_line_sites
+from aiket.isa.operands import decode_register_instruction, parse_life_listing
 
 
 class ArchitectureTests(unittest.TestCase):
@@ -165,8 +165,8 @@ class ArchitectureTests(unittest.TestCase):
             cubin = Path(directory) / 'U.cubin'
             cubin.touch()
             point = parse_point_spec('tile=kernel.cu:12', 'mark')
-            with (patch('aiket.elf.Cubin.parse') as parse,
-                  patch('aiket.lineinfo.line_info_listing', return_value=listing)):
+            with (patch('aiket.isa.elf.Cubin.parse') as parse,
+                  patch('aiket.isa.lineinfo.line_info_listing', return_value=listing)):
                 parse.return_value.text = bytes(16)
                 parse.return_value.arch = 120
                 plan = resolve_line_sites(cubin, kernel='kernel', points=[point], payload_overrides=['tile=UR79-1'])

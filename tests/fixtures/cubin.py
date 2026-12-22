@@ -5,12 +5,12 @@ import unittest
 from dataclasses import replace
 from typing import Literal
 
-from aiket.elf import Cubin, NvAttribute, Section, encode_attributes
+from aiket.isa.elf import Cubin, NvAttribute, Section, encode_attributes
 from aiket.instrumentation.occupancy import OccupancyQuery
 from aiket.isa import Control, encode_nop
 from aiket.isa.emit import encode_exit
-from aiket.sites import StandaloneSite
-from aiket.standalone import splice_standalone_sm_clock
+from aiket.placement.sites import StandaloneSite
+from aiket.instrumentation.standalone import splice_standalone_sm_clock
 
 
 def identity_fixture(bank_symbol: int, sibling: str, mutation: str = '', *, arch: int = 90,

@@ -8,8 +8,8 @@ import re
 from typing import cast
 
 from ..isa import arch_spec
-from ..lineinfo import SourceRow
-from ..operands import decode_register_instruction
+from ..isa.lineinfo import SourceRow
+from ..isa.operands import decode_register_instruction
 
 PAYLOAD_OVERRIDE_RE = re.compile(
     r'^([^=]+)=(?:(mem_addr)|(U?R)(\d+)(?::(U?R)(\d+))?(?:([+-](?:0x[0-9a-fA-F]+|\d+)))?)$'

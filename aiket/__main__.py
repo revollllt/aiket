@@ -11,27 +11,27 @@ import subprocess
 import sys
 from typing import cast
 
-from .async_trace import Plan, select_cta, summarize_async_waits
-from .calibration import DEFAULT_SM_CLOCK_MHZ
-from .compare import compare_traces, format_comparison
-from .decode import collect_trace, summarize_captures, write_json
+from .analysis.async_trace import Plan, select_cta, summarize_async_waits
+from .timeline.calibration import DEFAULT_SM_CLOCK_MHZ
+from .views.compare import compare_traces, format_comparison
+from .analysis.decode import collect_trace, summarize_captures, write_json
 from .analysis.agent_summary import build_agent_summary, select_target_capture
 from .analysis.fidelity import describe_probe_schedule, observation_filters, paired_timings
 from .analysis.selection import read_selection
 from .timeline.capture import Capture, captures_from_dir, read_capture
 from .timeline.scan import dimensions
-from .trace_format import Dimensions
+from .timeline.trace_format import Dimensions
 from .views.pipeline import build_pipeline_view
-from .lineinfo import parse_source_rows
+from .isa.lineinfo import parse_source_rows
 from .placement.plan import implicit_sites, resolve_sites, validate_sources
 from .placement.ranges import RangeAudit, audit_site_ranges, format_line_site_preview
-from .match import match_cubin_files
-from .pftrace import TrackWriter, packet_stream, write_aligned_captures
-from .profile import execute_runtime_splice, run_runtime_trace, run_standalone_profile
-from .report import export_report
-from .show import brief_summary, format_merged_summary, format_pipeline_ascii, format_trace_summary, load_decoded_or_raw
-from .sites import MAX_STANDALONE_SITES, SpliceConfig, check_plan_output, default_trace_capacity
-from .standalone import PROBE_SCHEDULES, recover_instruction_table, splice_plan
+from .placement.match import match_cubin_files
+from .views.pftrace import TrackWriter, packet_stream, write_aligned_captures
+from .runtime.profile import execute_runtime_splice, run_runtime_trace, run_standalone_profile
+from .views.report import export_report
+from .views.show import brief_summary, format_merged_summary, format_pipeline_ascii, format_trace_summary, load_decoded_or_raw
+from .placement.sites import MAX_STANDALONE_SITES, SpliceConfig, check_plan_output, default_trace_capacity
+from .instrumentation.standalone import PROBE_SCHEDULES, recover_instruction_table, splice_plan
 
 
 def collect_and_write_outputs(out_dir: Path, *, emit_pftrace: bool = False) -> dict[str, object]:
@@ -191,7 +191,7 @@ def instrument(options: argparse.Namespace) -> None:
     output = options.out_dir / 'patched.cubin'
     metadata_path = output.with_suffix('.json')
     if options.backend == 'source':
-        from .source import build_source_trace
+        from .instrumentation.source import build_source_trace
 
         if options.cubin is None or len(options.sources) != 1:
             raise SystemExit('--backend source requires --cubin U.cubin and one --source kernel.cu')

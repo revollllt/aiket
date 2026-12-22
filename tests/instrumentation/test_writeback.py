@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from aiket.elf import NvAttribute
+from aiket.isa.elf import NvAttribute
 from aiket.isa import Control, encode_nop
 from aiket.isa.emit import encode_bra, encode_cs2r_clock32, encode_exit, encode_lea_imm, encode_stg_ur
 from aiket.site_format import SITE_ID_BITS
-from aiket.sites import StandaloneSite
+from aiket.placement.sites import StandaloneSite
 from tests.fixtures.cubin import SpliceTestCase
 
 

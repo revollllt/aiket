@@ -4,8 +4,8 @@ from math import ceil
 from statistics import median
 from typing import Literal, NamedTuple, Protocol
 
-from ..diagnostics import TraceWork
-from ..trace_format import Dimensions, Warp
+from ..analysis.diagnostics import TraceWork
+from ..timeline.trace_format import Dimensions, Warp
 
 
 class PipelineScan(Protocol):

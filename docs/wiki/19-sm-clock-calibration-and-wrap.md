@@ -6,7 +6,7 @@
 >
 > **Chapter Goal**: Understand why the hot path samples the 32-bit per-SM local clock `SR_CLOCKLO` rather than the 64-bit `SR_GLOBALTIMER`, master `u32_delta` / `s32_delta` and 26-bit incremental unwrap arithmetic, walk through `AnchorCalibrator`'s piecewise-linear calibration model (which tracks DVFS drift and interpolates cleanly across wrap boundaries), and examine the four-tier multi-GPU / cross-node timeline alignment strategy in `align_trace_clocks()`.
 >
-> **Source**: [aiket/calibration.py](../../aiket/calibration.py), [aiket/decode.py](../../aiket/decode.py)
+> **Source**: [aiket/timeline/calibration.py](../../aiket/timeline/calibration.py), [aiket/analysis/decode.py](../../aiket/analysis/decode.py)
 
 ---
 
@@ -22,7 +22,7 @@ AIKET combines the strengths of both: **the hot path reads only the low-overhead
 
 ## 19.2 Two Forms of 32-bit Wrap Arithmetic and 26-bit Monotonic Unwrapping
 
-In [aiket/calibration.py](../../aiket/calibration.py#L47-L53), two one-line bitwise operations form the foundation of all wrap-safe arithmetic:
+In [aiket/timeline/calibration.py](../../aiket/timeline/calibration.py#L47-L53), two one-line bitwise operations form the foundation of all wrap-safe arithmetic:
 
 ```python
 MASK32 = 0xFFFFFFFF
@@ -52,7 +52,7 @@ In Standalone mode ([aiket/timeline/scan.py](../../aiket/timeline/scan.py#L209))
 
 Dozens of warps can execute on the same SM, and each warp contributes `(sm_clock, global_ns)` anchors at `INIT`, `SYNC`, and `EXIT`—together forming a dense trajectory spanning the kernel's lifetime.
 
-In [aiket/calibration.py](../../aiket/calibration.py#L59-L232), `AnchorCalibrator` builds the calibration model in four steps.
+In [aiket/timeline/calibration.py](../../aiket/timeline/calibration.py#L59-L232), `AnchorCalibrator` builds the calibration model in four steps.
 
 ### Step 1: Sort, Guard Inter-Warp Skew, and Unwrap 32-bit Anchors (`L133-L152`)
 Sort all anchors for the SM by `(global_ns, sm_clock)`, discarding duplicates where `delta_gt <= 0` as well as skewed inter-warp anchors where `delta_gt < HALF32 * MIN_NS_PER_CYCLE` and `s32_delta(prev_sm, anchor.sm_clock) <= 0` (preventing tiny cross-warp clock skew from triggering a false `2^32` wraparound). Accumulate surviving consecutive anchors using `u32_delta(prev_sm, anchor.sm_clock)` into a strictly increasing absolute cycle axis `unwrapped = [(sm_abs, gt_ns), ...]` (consecutive anchors must remain `< 2^32` cycles apart). In parallel, use `setdefault` to record each raw 32-bit value's **first-seen** unwrapped cycle in `first_clock` and sort `raw_clocks` for binary search.
@@ -64,7 +64,7 @@ $$\text{rate} = \frac{\text{gt}_1 - \text{gt}_0}{\text{sm}_1 - \text{sm}_0} \qua
 
 AIKET accepts rates from 0.1 to 5.0 ns/cycle. It measures gaps of at least 1000 ns directly and combines shorter gaps until they span `min(1000, total_gt_span)` ns. The cycle-weighted median of valid spans gives the SM's body rate, `measured_ns_per_cycle`. Gaps large enough to hide a full `CLOCKLO` wrap are excluded and use a fallback rate.
 
-Adjacent warp headers can straddle a 32 ns `GLOBALTIMER` tick only a few cycles apart. [`clamp_quantized_runs`](../../aiket/calibration.py#L80-L114) groups consecutive one-tick segments with positive cycle counts and raw rates of at least 0.1 ns/cycle, including segments at the body rate.
+Adjacent warp headers can straddle a 32 ns `GLOBALTIMER` tick only a few cycles apart. [`clamp_quantized_runs`](../../aiket/timeline/calibration.py#L80-L114) groups consecutive one-tick segments with positive cycle counts and raw rates of at least 0.1 ns/cycle, including segments at the body rate.
 
 Every contiguous subwindow must satisfy `(ticks - 1) × 32 ≤ total_cycles × min(5, 1.5 × body_rate)`. A running prefix minimum checks all subwindows in linear time using exact fractions. If all pass, only slopes above the body rate are lowered to it. A single violation preserves the entire block's original slopes and fallback flags.
 
@@ -93,7 +93,7 @@ For example, at 0.5 ns/cycle, two ticks over 62 cycles qualify. Two ticks over f
 
 On a single GPU, `SR_GLOBALTIMER` is unified across all SMs. In **8-GPU NVLink or multi-node distributed inference**, however, each GPU has its own hardware `globaltimer` oscillator with a distinct offset relative to other devices.
 
-`align_trace_clocks()` in [aiket/decode.py](../../aiket/decode.py#L190) uses host-side anchor timestamps captured by the injector (`host_launch_*_ns` and `host_sync_*_ns`) to align multi-rank traces onto one shared timeline (controlled via `aiket merge --align auto|global_timer|none`):
+`align_trace_clocks()` in [aiket/analysis/decode.py](../../aiket/analysis/decode.py#L190) uses host-side anchor timestamps captured by the injector (`host_launch_*_ns` and `host_sync_*_ns`) to align multi-rank traces onto one shared timeline (controlled via `aiket merge --align auto|global_timer|none`):
 
 | Mode / Resolved Strategy | Trigger Condition | Offset Formula & Semantics |
 | :--- | :--- | :--- |
@@ -102,7 +102,7 @@ On a single GPU, `SR_GLOBALTIMER` is unified across all SMs. In **8-GPU NVLink o
 | **`global_timer`** | User explicitly passes `--align global_timer` | Subtracts the global minimum `lo_ns` across all ranks (valid only on systems with hardware-synchronized `globaltimer`s) |
 | **`none`** | User explicitly passes `--align none` | Zero offset for all ranks; preserves raw device nanosecond timestamps verbatim |
 
-Alongside alignment, `combined_phase_statistics()` ([decode.py:299](../../aiket/decode.py#L299)) aggregates over the ranks containing each phase and, whenever the minimum per-rank median is `> 0`, computes the 3-decimal cross-GPU straggler ratio **`straggler_ratio = round(max(rank_median_ns) / min(rank_median_ns), 3)`**—immediately exposing the slowest GPU holding back an AllReduce or MoE dispatch.
+Alongside alignment, `combined_phase_statistics()` ([decode.py:299](../../aiket/analysis/decode.py#L299)) aggregates over the ranks containing each phase and, whenever the minimum per-rank median is `> 0`, computes the 3-decimal cross-GPU straggler ratio **`straggler_ratio = round(max(rank_median_ns) / min(rank_median_ns), 3)`**—immediately exposing the slowest GPU holding back an AllReduce or MoE dispatch.
 
 ---
 

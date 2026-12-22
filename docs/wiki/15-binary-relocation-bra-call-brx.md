@@ -4,7 +4,7 @@
 >
 > **Chapter Goal**: Understand why splicing requires maintaining both `pc_map` and `branch_entry_map`, master the bit-level relocation formulas and fail-closed admission rules for all four SM90/SM120 control-flow families (`BRA`, `BSSY`, `CALL.REL`/`MOV`/`RET.REL`, and `BRX` + `.nv.constant2` jump tables), and walk through `.text` 128-byte alignment and ELF metadata finalization.
 >
-> **Source**: [aiket/isa/common.py](../../aiket/isa/common.py), [aiket/standalone.py](../../aiket/standalone.py), [aiket/elf.py](../../aiket/elf.py)
+> **Source**: [aiket/isa/common.py](../../aiket/isa/common.py), [aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py), [aiket/isa/elf.py](../../aiket/isa/elf.py)
 
 ---
 
@@ -24,7 +24,7 @@ New .text layout (matching the worked example in Section 15.4: 21-insn INIT befo
   new_pc = 0x860          : [NOP padding to .text section alignment]
 ```
 
-Compare what each address map governs (see [aiket/instrumentation/relocation.py](../../aiket/instrumentation/relocation.py#L262) and [aiket/elf.py](../../aiket/elf.py#L406)):
+Compare what each address map governs (see [aiket/instrumentation/relocation.py](../../aiket/instrumentation/relocation.py#L262) and [aiket/isa/elf.py](../../aiket/isa/elf.py#L406)):
 
 | Map | Address Pointed To | Who Must Consult It? |
 | :--- | :--- | :--- |
@@ -41,7 +41,7 @@ Consider why jump targets must consult `branch_entry_map` instead of `pc_map`:
 
 ## 15.2 Bit-Level Relocation Across the Four Control-Flow Families
 
-Once the new instruction stream is laid out, [aiket/standalone.py](../../aiket/standalone.py) scans each original instruction and relocates four control-flow families (all implemented in [aiket/isa/common.py](../../aiket/isa/common.py)):
+Once the new instruction stream is laid out, [aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py) scans each original instruction and relocates four control-flow families (all implemented in [aiket/isa/common.py](../../aiket/isa/common.py)):
 
 ### Family 1: Direct Branches `BRA` / `BRA.U` / `WARPSYNC.COLLECTIVE` (`0x947` / `0x1947` / `0x1547` / `0x348` / `0x948`) and Convergence `BSSY` (`0x945`)
 

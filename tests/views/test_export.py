@@ -15,8 +15,8 @@ from typing import BinaryIO, cast
 from unittest.mock import patch
 
 from aiket import load_trace
-from aiket.decode import StandaloneScan, decode_standalone_buffer
-from aiket.pftrace import TrackWriter, message, uint, varint, write_pftrace_from_buffer, write_pftrace_from_dir
+from aiket.analysis.decode import StandaloneScan, decode_standalone_buffer
+from aiket.views.pftrace import TrackWriter, message, uint, varint, write_pftrace_from_buffer, write_pftrace_from_dir
 from tests.fixtures.capture import BLOCK, GRID, capture_bytes, cli, save_capture
 from tests.fixtures.perfetto import fields, messages
 

@@ -4,7 +4,7 @@
 >
 > **Chapter Goal**: Understand why AIKET replaces bloated full-event JSON dumps with compact binary `trace.bin` + lightweight `summary.json`, walk through `StandaloneScan`'s two-pass `mmap` scanner and `ring` unwrap logic, examine how 18 lines of pure Python standard library encode native Perfetto `.pftrace` protobufs with automatic LIFO sub-lane splitting for overlapping intervals, and see how `aiket.load_trace()`, `aiket show`, and `aiket merge` fit together.
 >
-> **Source**: [aiket/decode.py](../../aiket/decode.py), [aiket/pftrace.py](../../aiket/pftrace.py), [aiket/show.py](../../aiket/show.py)
+> **Source**: [aiket/analysis/decode.py](../../aiket/analysis/decode.py), [aiket/views/pftrace.py](../../aiket/views/pftrace.py), [aiket/views/show.py](../../aiket/views/show.py)
 
 ---
 
@@ -12,7 +12,7 @@
 
 A single production FlashAttention or MoE inference kernel can launch thousands of warps, each emitting a hundred or more events—easily hundreds of thousands of records per launch. Serializing every event into verbose text JSON (~150–200 bytes per record) inflates a single capture to **100+ MB** on disk, making `json.load()` stall for seconds and consume gigabytes of RAM.
 
-AIKET's compact binary architecture ([aiket/decode.py](../../aiket/decode.py) + [aiket/pftrace.py](../../aiket/pftrace.py)) eliminates that bottleneck:
+AIKET's compact binary architecture ([aiket/analysis/decode.py](../../aiket/analysis/decode.py) + [aiket/views/pftrace.py](../../aiket/views/pftrace.py)) eliminates that bottleneck:
 - **Raw `trace.bin` on disk**: Stores the compact per-warp slabs copied straight from GPU memory (ordinary events are **8 bytes**; inline `SYNC` anchors are **16 bytes**; requires threads per CTA to be a positive multiple of `32`, and `stop` mode requires provisioning `--capacity` ahead of time at 1 slot per ordinary event and 2 slots per `SYNC`). Uncompressed `trace.bin` is opened via read-only `mmap(ACCESS_READ)` (while `.bin.gz` is decompressed into memory as a whole).
 - **Terminal & scripts read `summary.json` by default**: Typically just a few KB, containing per-phase `min/p50/p95/max`, `top_slowest`, CTA latency summaries, and overflow/wrap counters.
 - **On-demand event materialization and `.pftrace` streaming**: Calling `aiket.load_trace(dir, cta=(0,0,0))` materializes detailed event/range lists only for the filtered warps; when you want a visual timeline, **`aiket export`** / **`aiket merge`** streams native Perfetto binary `.pftrace` (including `.pftrace.gz`) directly from `trace.bin`.
@@ -42,11 +42,11 @@ Filtering by `cta_filter`, `sm_filter`, and `warp_filter` happens in Pass 2. Whe
 
 ---
 
-## 20.3 Zero-Dependency Perfetto Protobuf Encoder ([aiket/pftrace.py](../../aiket/pftrace.py))
+## 20.3 Zero-Dependency Perfetto Protobuf Encoder ([aiket/views/pftrace.py](../../aiket/views/pftrace.py))
 
 Generating native `.pftrace` files (Perfetto's protobuf wire format) often intimidates developers who expect to install `protoc`, compile `.proto` schemas, and juggle conflicting `protobuf` Python packages.
 
-AIKET shows none of that is needed. In [aiket/pftrace.py](../../aiket/pftrace.py#L21), **just 3 functions (18 lines of pure Python)** implement all protobuf wire encoding needed for Perfetto `Trace.packet (field 1)`:
+AIKET shows none of that is needed. In [aiket/views/pftrace.py](../../aiket/views/pftrace.py#L21), **just 3 functions (18 lines of pure Python)** implement all protobuf wire encoding needed for Perfetto `Trace.packet (field 1)`:
 
 ```python
 def varint(value: int) -> bytes: ...                      # Base-128 unsigned varint
@@ -56,7 +56,7 @@ def message(field: int, contents: bytes) -> bytes:        # wire_type = 2 (lengt
     return varint(field << 3 | 2) + varint(len(contents)) + contents
 ```
 
-Matching Perfetto's `TracePacket` / `TrackEvent` schema, `TrackWriter` ([pftrace.py:63](../../aiket/pftrace.py#L63)) emits outer `Trace.packet(1)` wrappers containing `timestamp(8)` (writing `ts + offset`, without emitting an explicit `ClockSnapshot`), `trusted_packet_sequence_id(10)`, `track_event(11)`, `interned_data(12)`, `sequence_flags(13)`, and `track_descriptor(60)`. Two techniques keep output compact and track-valid:
+Matching Perfetto's `TracePacket` / `TrackEvent` schema, `TrackWriter` ([pftrace.py:63](../../aiket/views/pftrace.py#L63)) emits outer `Trace.packet(1)` wrappers containing `timestamp(8)` (writing `ts + offset`, without emitting an explicit `ClockSnapshot`), `trusted_packet_sequence_id(10)`, `track_event(11)`, `interned_data(12)`, `sequence_flags(13)`, and `track_descriptor(60)`. Two techniques keep output compact and track-valid:
 
 1. **Per-sequence Interned String Table (`begin_rank()`)**:
    Each rank gets a dedicated sequence ID, opens with `sequence_flags = 1` (`SEQ_INCREMENTAL_STATE_CLEARED`) plus `InternedData` mapping `'aiket'`, `payload`, `cycles`, `warp_lifetime`, and all phase/site names to tiny integer `iid`s. Subsequent event packets use `sequence_flags = 2` (`SEQ_NEEDS_INCREMENTAL_STATE`) referencing only those `iid`s, while `SLICE_END (2)` omits name/category and zero `payload` omits the debug annotation.
@@ -70,10 +70,10 @@ Matching Perfetto's `TracePacket` / `TrackEvent` schema, `TrackWriter` ([pftrace
 ## 20.4 How the Python API and CLI Suite Work Together
 
 These low-level building blocks surface through four minimal user interfaces:
-- **`aiket.load_trace(trace_dir, cta=..., sm=..., warps=..., include_events=...)`** ([decode.py:177](../../aiket/decode.py#L177)): Loads calibrated details on demand from the first capture, where `warps` specifies **CTA-local warp indices**.
-- **`aiket show <trace_dir | file>`** ([show.py:218](../../aiket/show.py#L218)): When given a directory, reads `summary.json` first, then checks `ranks/`, and finally falls back to `trace.bin` (also accepts raw `.bin` / `.bin.gz` paired with metadata), printing terminal quantile tables, `Top K Slowest Instances`, and a power-of-two `--capacity` recommendation.
+- **`aiket.load_trace(trace_dir, cta=..., sm=..., warps=..., include_events=...)`** ([decode.py:177](../../aiket/analysis/decode.py#L177)): Loads calibrated details on demand from the first capture, where `warps` specifies **CTA-local warp indices**.
+- **`aiket show <trace_dir | file>`** ([show.py:218](../../aiket/views/show.py#L218)): When given a directory, reads `summary.json` first, then checks `ranks/`, and finally falls back to `trace.bin` (also accepts raw `.bin` / `.bin.gz` paired with metadata), printing terminal quantile tables, `Top K Slowest Instances`, and a power-of-two `--capacity` recommendation.
 - **`aiket export <trace_dir> -o out.pftrace[.gz]`** ([__main__.py:91](../../aiket/__main__.py#L91)): Exports a full or `--cta` / `--sm` / `--warps`-filtered Perfetto timeline on demand.
-- **`aiket merge <dir0> <dir1> ... -o merged.pftrace [--summary FILE]`** ([pftrace.py:346](../../aiket/pftrace.py#L346) & [__main__.py:81](../../aiket/__main__.py#L81)): Combines multi-GPU directories via `align_trace_clocks()`, writes a single unified timeline, and prints the cross-rank `straggler_ratio` report (writing the merged summary JSON to disk when `--summary FILE` is passed).
+- **`aiket merge <dir0> <dir1> ... -o merged.pftrace [--summary FILE]`** ([pftrace.py:346](../../aiket/views/pftrace.py#L346) & [__main__.py:81](../../aiket/__main__.py#L81)): Combines multi-GPU directories via `align_trace_clocks()`, writes a single unified timeline, and prints the cross-rank `straggler_ratio` report (writing the merged summary JSON to disk when `--summary FILE` is passed).
 
 ---
 

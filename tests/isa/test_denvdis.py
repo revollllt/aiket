@@ -6,14 +6,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 
-from aiket.decode import Capture
-from aiket.flow import control_flow
+from aiket.analysis.decode import Capture
+from aiket.isa.flow import control_flow
 from aiket.isa import Control, Instruction
 from aiket.isa.denvdis import matching_forms
 from aiket.isa.emit import encode_elect, encode_uldc_u64
-from aiket.lineinfo import instruction_form
-from aiket.operands import decode_register_instruction
-from aiket.standalone import instruction_table
+from aiket.isa.lineinfo import instruction_form
+from aiket.isa.operands import decode_register_instruction
+from aiket.instrumentation.standalone import instruction_table
 from tools.generate_isa import descriptions, encoding, generate
 from tools.verify_isa import OperandModel, compare_effects
 

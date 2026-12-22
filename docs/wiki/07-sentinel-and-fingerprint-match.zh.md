@@ -6,7 +6,7 @@
 >
 > **本章目标**：理解单编译 `-lineinfo` 推断何时到达边界，掌握最小双编译配方（`U.cubin` + `M.cubin`）与 `pmevent.mask` 哨兵的工作机制（包括它能恢复和不能恢复的 payload 边界），逐项手算 `match.py` 的四阶段确定性匹配公式，通过两轮 CPU 实验亲眼看到「寄存器重命名投票」「魔数错配静默丢 payload」以及「重复副本触发 `needs_review=True`」，并认识前端交给 Part 3 拼接器的标准 `sites.json` 契约。
 >
-> **对应源码**：[aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh)、[aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh)、[aiket/match.py](../../aiket/match.py)
+> **对应源码**：[aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh)、[aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh)、[aiket/placement/match.py](../../aiket/placement/match.py)
 
 ---
 
@@ -84,13 +84,13 @@ asm volatile(
 /*0050*/  @P0 PMTRIG 0x101 ;                              ◄── marker_id = 0x101 - 0x100 = 1
 ```
 
-关于元数据提取（[aiket/match.py](../../aiket/match.py#L139)）的几个细节：
+关于元数据提取（[aiket/placement/match.py](../../aiket/placement/match.py#L139)）的几个细节：
 - `AIKET_SITE:<id>_END:<phase>:<name>\0` 会自动把站点 ID 映射为 `id + 1`；
 - 同一个 ID 重复出现时后者覆盖前者；找不到对应元数据时，默认回退为 `('point', f'site_{marker_id}')`（ID `63` 默认回退 `('pop', 'iket_pop')`）。
 
 ### 两段有限窗口：如何回溯一层仿射偏移并剥离临时指令？
 
-当用户传了 `tile_idx + 1` 时，编译器常在 `ISETP` 前插一条 `IADD3 R9, R7, 0x1, RZ`。`detect_markers_in_m()`（[aiket/match.py](../../aiket/match.py#L150)）用三段有限窗口处理它（不做完整基本块或全函数数据流分析）：
+当用户传了 `tile_idx + 1` 时，编译器常在 `ISETP` 前插一条 `IADD3 R9, R7, 0x1, RZ`。`detect_markers_in_m()`（[aiket/placement/match.py](../../aiket/placement/match.py#L150)）用三段有限窗口处理它（不做完整基本块或全函数数据流分析）：
 
 ```text
   [前向最多 16 条：_trace_affine_payload]     [前向最多 15 条：配对 ISETP]    [后向最多 24 条：_reg_read_after]
@@ -99,11 +99,11 @@ asm volatile(
   ──► 拆出 (base=R7, addend=+1, def_idx)       ──► 得到 payload_reg_m = R9     加入 span_indices 从 m_clean 剥离
 ```
 
-> **一个值得记住的源码细节**：`_reg_read_after()`（[aiket/match.py](../../aiket/match.py#L189)）当前通过 `reg_token in tok` 做子串检查（例如搜 `R9` 时如果后续操作数出现 `R90`，也会被保守判为「后续被读过」，从而保留原定义不剥离，不影响提取 `(base=R7, addend=+1)`）。
+> **一个值得记住的源码细节**：`_reg_read_after()`（[aiket/placement/match.py](../../aiket/placement/match.py#L189)）当前通过 `reg_token in tok` 做子串检查（例如搜 `R9` 时如果后续操作数出现 `R90`，也会被保守判为「后续被读过」，从而保留原定义不剥离，不影响提取 `(base=R7, addend=+1)`）。
 
 ### Pass 2 兜底：Legacy `iket-cuda` 窗口的能力边界
 
-只有当 Pass 1 **一个** `PMTRIG 0x101..0x13f` 轻量哨兵都没找到时，`detect_markers_in_m()` 才会进入 Pass 2（绝不混合两种模式，见 [aiket/match.py](../../aiket/match.py#L204)）：
+只有当 Pass 1 **一个** `PMTRIG 0x101..0x13f` 轻量哨兵都没找到时，`detect_markers_in_m()` 才会进入 Pass 2（绝不混合两种模式，见 [aiket/placement/match.py](../../aiket/placement/match.py#L204)）：
 - 扫描 `CS2R` 族且含 `SR_GLOBALTIMERLO` 的指令，向后最多 11 条内寻找 `STS [UR...]` 或 `STS [R...]` 与 `PMTRIG`（若前一条恰好是 IKET 帧的 `ELECT` 也一并纳入跨度）；
 - 只有含 `+0x4]` 的 `STS` 源寄存器才会用于提取 payload；
 - **边界**：它只识别记录窗口形状，不会还原原 `iket-cuda` 的事件名和配对相位，统一输出合成名 `iket_site_*` / `iket_evt_*` 与 `phase='point'`。若你要完整保留官方 IKET 协议与采集格式，应使用第 16 章的官方 `U + M -> A` 后端，而不是 standalone 的 `--marked` 前端。
@@ -112,7 +112,7 @@ asm volatile(
 
 ## 7.3 四阶段确定性指纹匹配（含 `U@0x30` 完整手算）
 
-在 `M` 里加了哨兵之后，编译器往往会把寄存器重新编号（`M` 的 `R7` 在 `U` 里变成 `R14`）、重命名标签、并做局部微调。`match_sites_between_cubins()`（[aiket/match.py](../../aiket/match.py#L404)）用四步穿过这些扰动：
+在 `M` 里加了哨兵之后，编译器往往会把寄存器重新编号（`M` 的 `R7` 在 `U` 里变成 `R14`）、重命名标签、并做局部微调。`match_sites_between_cubins()`（[aiket/placement/match.py](../../aiket/placement/match.py#L404)）用四步穿过这些扰动：
 
 ### 阶段 1：操作数归一化（`_normalize_operands`）
 
@@ -162,7 +162,7 @@ sim = (0.55 若 structural_sig 相等 否则 0.35) + 0.30 * stack_sim + 0.15 * e
 
 ## 7.4 哪些风险会触发复核（以及哪些静默边界仍需人工核对）
 
-`match_sites_between_cubins()`（[aiket/match.py](../../aiket/match.py#L404)）会在满足以下任一条件时把站点标为 `needs_review = True`：
+`match_sites_between_cubins()`（[aiket/placement/match.py](../../aiket/placement/match.py#L404)）会在满足以下任一条件时把站点标为 `needs_review = True`：
 
 | 触发条件 | 默认阈值 | 含义 |
 | :--- | :---: | :--- |
@@ -170,7 +170,7 @@ sim = (0.55 若 structural_sig 相等 否则 0.35) + 0.30 * stack_sim + 0.15 * e
 | **`margin < 0.05`** | `margin_threshold = 0.05` | 第一、二名候选得分过近（例如高度对称的展开副本，有限位置先验不足以拉开差距） |
 | **已有 `payload_base_reg_m` 但投票无解** | `u_payload_reg is None` | `M` 提取出了载荷寄存器，但在 `U` 邻域内没投出对应 GPR |
 
-**注意 Python API 与 CLI 的分工**：`match_sites_between_cubins()` 和独立命令 `aiket match` 只会生成并写出带 `needs_review` 标记和 `top_candidates`（前 3 候选）的 `sites.json`；真正执行「打印告警并在拼接前退出」门禁的是 **`aiket trace --marked`**（见 [aiket/__main__.py](../../aiket/__main__.py#L233)）。加上 `--dry-run` 时，还会同步对匹配出的配对区间运行第 05 章的 `audit_site_ranges()` 静态 SASS 指令核对并打印预览（见 [aiket/match.py](../../aiket/match.py#L576)）。人工或 Agent 核对/修正 `sites.json` 后，通过 `--sites sites.json` 直接使用，或加 `--allow-review` 放行。
+**注意 Python API 与 CLI 的分工**：`match_sites_between_cubins()` 和独立命令 `aiket match` 只会生成并写出带 `needs_review` 标记和 `top_candidates`（前 3 候选）的 `sites.json`；真正执行「打印告警并在拼接前退出」门禁的是 **`aiket trace --marked`**（见 [aiket/__main__.py](../../aiket/__main__.py#L233)）。加上 `--dry-run` 时，还会同步对匹配出的配对区间运行第 05 章的 `audit_site_ranges()` 静态 SASS 指令核对并打印预览（见 [aiket/placement/match.py](../../aiket/placement/match.py#L576)）。人工或 Agent 核对/修正 `sites.json` 后，通过 `--sites sites.json` 直接使用，或加 `--allow-review` 放行。
 
 > **务必知晓的一条静默边界（魔数错配丢 payload）**：
 > `detect_markers_in_m()` 只要看到范围内的 `PMTRIG 0x101..0x13f` 就会接受该站点；**只有当 `PMTRIG` 带谓词且向前 15 条内匹配到对应魔数 `0x5a1e7000 | id` 的 `ISETP` 时，才会填出 `payload_base_reg_m`**。如果因为编译器改写或手工错误导致 `ISETP` 的魔数不匹配（例如把 `0x5a1e7001` 误写成 `0x5a1e7002`），`payload_base_reg_m` 会保持为 `None`，此时虽然站点能高分匹配上 PC、`needs_review` 仍为 `False`，但 **`payload_register` 会静默变成 `None`**！因此复核 `sites.json` 时，务必同时核对「预期站点数、相位以及每个应带载荷站点的 `payload_register` 是否非空」。
@@ -179,7 +179,7 @@ sim = (0.55 若 structural_sig 相等 否则 0.35) + 0.30 * stack_sim + 0.15 * e
 
 ## 7.5 动手小实验（纯 CPU 即可运行）
 
-> 运行前提：从仓库根目录执行，Python `>= 3.10`。实验中 `R14`（`U`）与 `R7`（`M`）分别假定为入口已准备好的业务寄存器，且直接使用了带小写 `x` 的真实 Hopper 指令 `HGMMA.64x64x16.F32.BF16`（依赖 `aiket/lineinfo.py` 的 `INSN_RE` 支持）。
+> 运行前提：从仓库根目录执行，Python `>= 3.10`。实验中 `R14`（`U`）与 `R7`（`M`）分别假定为入口已准备好的业务寄存器，且直接使用了带小写 `x` 的真实 Hopper 指令 `HGMMA.64x64x16.F32.BF16`（依赖 `aiket/isa/lineinfo.py` 的 `INSN_RE` 支持）。
 
 三轮实测一次看清所有核心机制与边界：
 - **Round 1**：正常匹配 + 仿射 `+1` 回溯 + `R7 → R14` 重命名投票（`confidence=1.0`）；
@@ -269,7 +269,7 @@ Round 3 (wrong magic) : PC=0x0030 payload=None conf=0.8648 margin=0.1517 review=
 
 ## 7.6 统一中间契约 `sites.json`：所有前端与 Agent 精调的汇聚点
 
-`sites.json` 是 AIKET 整个前端层的**统一中间契约**——无论来自第 05 章的 `--range`、第 06 章的零侵入宏 `--source`、本章的双编译 `--marked` / `aiket match`，还是人工 / Coding Agent 审阅 `nvdisasm` 后精调的站点计划，最终都收敛成同一份包含顶层 `kernel` 与 `sites` 列表的 `sites.json` 拼接输入（各前端仅附带各自的可选诊断字段如 `source_resolution` 或 `matching`；见 [aiket/lines.py](../../aiket/lines.py#L388)、[aiket/match.py](../../aiket/match.py#L404) 与 [aiket/standalone.py](../../aiket/standalone.py)）：
+`sites.json` 是 AIKET 整个前端层的**统一中间契约**——无论来自第 05 章的 `--range`、第 06 章的零侵入宏 `--source`、本章的双编译 `--marked` / `aiket match`，还是人工 / Coding Agent 审阅 `nvdisasm` 后精调的站点计划，最终都收敛成同一份包含顶层 `kernel` 与 `sites` 列表的 `sites.json` 拼接输入（各前端仅附带各自的可选诊断字段如 `source_resolution` 或 `matching`；见 [aiket/placement/lines.py](../../aiket/placement/lines.py#L388)、[aiket/placement/match.py](../../aiket/placement/match.py#L404) 与 [aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py)）：
 
 ```json
 {

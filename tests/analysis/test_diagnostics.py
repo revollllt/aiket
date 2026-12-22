@@ -2,15 +2,15 @@
 import struct
 import unittest
 
-from aiket.calibration import MAX_NS_PER_CYCLE, MIN_NS_PER_CYCLE, AnchorCalibrator, ClockAnchor
-from aiket.decode import StandaloneScan, collect_trace
+from aiket.timeline.calibration import MAX_NS_PER_CYCLE, MIN_NS_PER_CYCLE, AnchorCalibrator, ClockAnchor
+from aiket.analysis.decode import StandaloneScan, collect_trace
 from aiket.views.pipeline import build_pipeline_view
-from aiket.diagnostics import (
+from aiket.analysis.diagnostics import (
     MeasuredSpan, VisitDynamics, WarpLifetime, align_group_iterations, resolve_cluster, summarize_clock_coverage,
     summarize_fidelity, summarize_launch_tail, summarize_visit_dynamics,
 )
-from aiket.show import brief_summary, format_pipeline_ascii
-from aiket.trace_format import Interval
+from aiket.views.show import brief_summary, format_pipeline_ascii
+from aiket.timeline.trace_format import Interval
 from tests.fixtures.capture import warp_slab
 
 

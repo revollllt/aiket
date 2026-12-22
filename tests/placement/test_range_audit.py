@@ -4,8 +4,8 @@ from __future__ import annotations
 import unittest
 from typing import cast
 
-from aiket.lineinfo import SourceRow
-from aiket.lines import (
+from aiket.isa.lineinfo import SourceRow
+from aiket.placement.lines import (
     RangeAudit, audit_site_ranges, format_line_site_preview, parse_range_spec, resolve_line_sites_from_listing,
 )
 

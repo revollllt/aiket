@@ -53,14 +53,14 @@ and back, retaining the selected occurrence.
 
 ## Implementation order
 
-1. **Launch and SM navigation.** Extend the existing [exporter](../aiket/report.py)
-   and [offline HTML](../aiket/report.html). Reuse [diagnostics](../aiket/diagnostics.py)
+1. **Launch and SM navigation.** Extend the existing [exporter](../aiket/views/report.py)
+   and [offline HTML](../aiket/views/report.html). Reuse [diagnostics](../aiket/analysis/diagnostics.py)
    for launch coverage and tail CTAs. Build a small launch index and embed
    details in separate per-CTA blocks in the same file. Parse only the index
    on entry and the selected CTA on demand. Keep zoom, phase statistics,
    time selection and peer comparison usable without a server. Verify that
    drill-down and back navigation preserve totals and the selected window.
-2. **Exact event selection.** Carry the [decoder](../aiket/decode.py)'s
+2. **Exact event selection.** Carry the [decoder](../aiket/analysis/decode.py)'s
    matched start and end event positions through export. Identify a point by
    capture, CTA coordinates, local warp and event ordinal. Use both endpoints
    for an interval. Normalize the one-based range start order to the zero-based
@@ -69,7 +69,7 @@ and back, retaining the selected occurrence.
    window. It can include several occurrences. Show event ordinals in the
    selected CLI output so an agent can identify the exact one.
 3. **Original instructions.** Read the requested PC and actual probe boundary
-   (`original_pc`) from [splice metadata](../aiket/standalone.py). Show any
+   (`original_pc`) from [splice metadata](../aiket/instrumentation/standalone.py). Show any
    shift. For new captures, reuse the original disassembly at splice time
    and store one optional, versioned PC-to-SASS table per kernel. Reference
    it from all visits. For older captures use recorded evidence or a matching
@@ -78,7 +78,7 @@ and back, retaining the selected occurrence.
    and explain what is missing. Label static instruction spans as such.
    Branches and predicates can change the executed path. Validate shifted
    and unshifted boundaries against the original disassembly.
-4. **Follow dependencies.** Reuse [async analysis](../aiket/async_trace.py)
+4. **Follow dependencies.** Reuse [async analysis](../aiket/analysis/async_trace.py)
    in Python. For the full report, analyze one CTA at a time when automatic bindings are present,
    reusing decoded rows. Export compact event references from
    `Visit.dependencies()`. Keep explicit CTA subsets visibly scoped and
@@ -89,7 +89,7 @@ In the last step, distinguish two questions in the inspector.
 
 | Question | Evidence and display |
 | --- | --- |
-| Which instruction supplies this operand? | Use decoded register reads and writes and [control flow](../aiket/flow.py) to highlight an unambiguous definition and use within a straight-line basic block. Label this static relation separately. Leave ambiguous paths and memory aliasing unresolved. |
+| Which instruction supplies this operand? | Use decoded register reads and writes and [control flow](../aiket/isa/flow.py) to highlight an unambiguous definition and use within a straight-line basic block. Label this static relation separately. Leave ambiguous paths and memory aliasing unresolved. |
 | Which operations did this wait confirm? | Link TMA issue or WGMMA groups to successful wait returns. Preserve all participating events and show slot, generation and release/reacquire when established. Follow links in either direction. Missing bindings, pending operations and incomplete groups get an explicit reason for `unknown`. |
 
 Time overlap can guide inspection. It cannot justify a dependency arrow,

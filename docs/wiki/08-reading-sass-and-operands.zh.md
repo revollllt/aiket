@@ -4,7 +4,7 @@
 >
 > **本章目标**：零基础读懂 SM90 / SM120 的 NVIDIA SASS 汇编语法与四类寄存器文件（`R` / `UR` / `P` / `UP`），理解 AIKET 为什么把指令解码拆成「谓词/控制流投影」与「完整寄存器效应」两层，掌握宽寄存器与张量/TMA 操作数的真实展开宽度，并看懂静态解码器 `parse_listing()` 与 `--print-life-ranges` 原生生命表 `parse_life_listing()` 两条输入路径的取舍边界。
 >
-> **对应源码**：[aiket/isa/common.py](../../aiket/isa/common.py)、[aiket/operands.py](../../aiket/operands.py)
+> **对应源码**：[aiket/isa/common.py](../../aiket/isa/common.py)、[aiket/isa/operands.py](../../aiket/isa/operands.py)
 
 ---
 
@@ -49,7 +49,7 @@ SM90 / SM120 拥有四套相互独立的寄存器文件，外加四个硬连线�
 
 ## 8.3 两层解码架构：为什么要拆开 `PredicateInstruction` 与 `Instruction`？
 
-两种投影都定义在 [common.py](../../aiket/isa/common.py)。[operands.py](../../aiket/operands.py) 在谓词与控制流信息上补全寄存器读写集。SM90 的 WGMMA 元组宽度由 [sm90.py](../../aiket/isa/sm90.py) 给出。
+两种投影都定义在 [common.py](../../aiket/isa/common.py)。[operands.py](../../aiket/isa/operands.py) 在谓词与控制流信息上补全寄存器读写集。SM90 的 WGMMA 元组宽度由 [sm90.py](../../aiket/isa/sm90.py) 给出。
 
 ```text
   原始反汇编文本 + 16 B 机器字
@@ -60,7 +60,7 @@ SM90 / SM120 拥有四套相互独立的寄存器文件，外加四个硬连线�
      │             target 直接跳转目标、barrier (B0..B15)
      └── 契约声明：绝不可作为 GPR 分配依据（只含谓词与控制流投影）
               │
-              ▼  decode_register_instruction()   (aiket/operands.py)
+              ▼  decode_register_instruction()   (aiket/isa/operands.py)
         Instruction
      └── 在 PredicateInstruction 基础上，按指令族展开全部 R/UR 读写宽度
 ```
@@ -73,7 +73,7 @@ SM90 / SM120 拥有四套相互独立的寄存器文件，外加四个硬连线�
 
 ## 8.4 一个名字背后藏着几个物理寄存器？真实宽度规则全景
 
-如果只用正则把指令里出现的 `R8` 抓出来，在现代 Hopper / Blackwell 内核里会错得一塌糊涂。看看 [aiket/isa/common.py](../../aiket/isa/common.py) 的 `operand_registers()` 与 [aiket/operands.py](../../aiket/operands.py) 如何逐类展开隐藏寄存器：
+如果只用正则把指令里出现的 `R8` 抓出来，在现代 Hopper / Blackwell 内核里会错得一塌糊涂。看看 [aiket/isa/common.py](../../aiket/isa/common.py) 的 `operand_registers()` 与 [aiket/isa/operands.py](../../aiket/isa/operands.py) 如何逐类展开隐藏寄存器：
 
 ### 1. 寻址与描述符自带的隐式宽度（`operand_registers`）
 
@@ -97,7 +97,7 @@ def operand_registers(operand: str, width: int = 1) -> set[str]:
 
 ### 2. 八大指令族的特殊宽度与易错点
 
-下面这张表直接对照 [aiket/operands.py](../../aiket/operands.py) 源码，列出最容易漏算的 8 类真实 SM90 / SM120 形态：
+下面这张表直接对照 [aiket/isa/operands.py](../../aiket/isa/operands.py) 源码，列出最容易漏算的 8 类真实 SM90 / SM120 形态：
 
 | 指令形态 | 真实物理寄存器展开规则 | 如果天真地只看字面编号会发生什么 |
 | :--- | :--- | :--- |
@@ -116,13 +116,13 @@ def operand_registers(operand: str, width: int = 1) -> set[str]:
 
 ## 8.5 两条解码路径：`parse_listing()` 与 `parse_life_listing()` 如何配合？
 
-AIKET 提供了两种把反汇编读成 `list[Instruction]` 的方法（见 [aiket/operands.py](../../aiket/operands.py)）：
+AIKET 提供了两种把反汇编读成 `list[Instruction]` 的方法（见 [aiket/isa/operands.py](../../aiket/isa/operands.py)）：
 
 | 维度 | `parse_listing()`（默认静态解码） | `parse_life_listing()`（`nvdisasm --print-life-ranges` 兜底/显式启用） |
 | :--- | :--- | :--- |
 | **输入来源** | `nvdisasm -c` 纯反汇编文本 + `Cubin.text` | `nvdisasm --print-life-ranges` 四列活性表（`GPR` / `PRED` / `UGPR` / `UPRED`） |
 | **优势** | 速度极快；**支持 `regs=255` 满载内核**（如 SM120 Kimi KDA Triton）；不依赖 `nvdisasm` 的活性表 bug | 对未在静态解码器逐条建模的罕见算术/转换指令（如 `DADD`、`F2IP`、`REDUX`）直接读取 NVIDIA 官方输出的四库 `^`（写）/`v`（读）/`x`（读写）标记 |
-| **已知限制** | 遇到尚未建模的指令族抛 `UnsupportedStaticDecodeError`；已知族但未支持的形态抛 `ValueError` | 1. CUDA 13.0/13.2 `nvdisasm --print-life-ranges` 遇到 `regs=255` 会直接崩溃报错；<br>2. SM120 上 `nvdisasm` 的 `UGPR` 列上限硬截断在 `UR62`，`parse_life_listing()` 必须把源码文本中出现但超出 `ugpr_max_col` 的 `UR63+` 保守同时标为读+写（[L276-L286](../../aiket/operands.py)）；<br>3. `nvdisasm` 会省略末尾对齐 `NOP`，需逐条校验机器字低 105 位严格等于 `0x7918` 才保留原机器字补回（[L322-L330](../../aiket/operands.py)） |
+| **已知限制** | 遇到尚未建模的指令族抛 `UnsupportedStaticDecodeError`；已知族但未支持的形态抛 `ValueError` | 1. CUDA 13.0/13.2 `nvdisasm --print-life-ranges` 遇到 `regs=255` 会直接崩溃报错；<br>2. SM120 上 `nvdisasm` 的 `UGPR` 列上限硬截断在 `UR62`，`parse_life_listing()` 必须把源码文本中出现但超出 `ugpr_max_col` 的 `UR63+` 保守同时标为读+写（[L276-L286](../../aiket/isa/operands.py)）；<br>3. `nvdisasm` 会省略末尾对齐 `NOP`，需逐条校验机器字低 105 位严格等于 `0x7918` 才保留原机器字补回（[L322-L330](../../aiket/isa/operands.py)） |
 
 因此 `aiket/pipeline.py` 的 `optimize_standalone()` 在自动模式下采用**「静态解码优先，捕获 `UnsupportedStaticDecodeError` 再自动回退到 `--print-life-ranges`」**的策略（若直接调用底层 `splice_standalone_sm_clock()`，则严格使用参数选定的那一个解析器），同时把高频出现的指令持续沉淀进 `operands.py`（Code-as-Policy）。
 

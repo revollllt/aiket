@@ -4,7 +4,7 @@
 >
 > **本章目标**：完整掌握 AIKET Standalone 模式的 per-warp slab 二进制缓冲布局、`UR` 全局游标分配策略，逐指令拆解 `INIT`、`RECORD`（普通 / 64-bit 合并 / 零 payload 省略 / 借谓词）、内联 16 字节 `SYNC`、无条件与冷桩 `EXIT` 去重，以及无分支 3 指令 `ring` 环形缓冲防溢出机制。
 >
-> **对应源码**：[aiket/trace_format.py](../../aiket/trace_format.py)、[aiket/standalone.py](../../aiket/standalone.py)
+> **对应源码**：[aiket/timeline/trace_format.py](../../aiket/timeline/trace_format.py)、[aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py)
 
 ---
 
@@ -21,7 +21,7 @@ AIKET Standalone 的设计极简却彻底根治了这个问题：
 
 ## 14.2 Per-Warp Slab 内存布局与 `tag` 打包格式
 
-打开 [aiket/trace_format.py](../../aiket/trace_format.py)，每个 warp 的 slab 由 **32 字节固定头部** + **`capacity` 个 8 字节事件槽位**组成：
+打开 [aiket/timeline/trace_format.py](../../aiket/timeline/trace_format.py)，每个 warp 的 slab 由 **32 字节固定头部** + **`capacity` 个 8 字节事件槽位**组成：
 
 ```text
 warp_id 的 slab 基址 = trace_buf + warp_id * slab_bytes

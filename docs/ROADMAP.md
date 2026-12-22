@@ -50,11 +50,11 @@ the measurements available today. The priorities below are proposals.
 
 | Priority | Question | Evidence and next step |
 | --- | --- | --- |
-| P0 | Do two ranges represent the same computation? | [Comparison](../aiket/compare.py) matches phase names. In a CPU example, prepending `IMAD.WIDE` to `LDG → FADD → FFMA → STG` moved the floating-point operations from `body_arith_0` to `body_arith_1`. Check boundaries, instructions and work per visit before reporting a phase delta. Flag uncertain matches. |
-| P0 | Which CTAs performed the work of interest? | [CTA diagnostics](../aiket/diagnostics.py) group peers by range count. Show which sites a CTA reached and state the denominator for SM activity. A trace with only one SM active throughout can report 100% of its observed peak. |
+| P0 | Do two ranges represent the same computation? | [Comparison](../aiket/views/compare.py) matches phase names. In a CPU example, prepending `IMAD.WIDE` to `LDG → FADD → FFMA → STG` moved the floating-point operations from `body_arith_0` to `body_arith_1`. Check boundaries, instructions and work per visit before reporting a phase delta. Flag uncertain matches. |
+| P0 | Which CTAs performed the work of interest? | [CTA diagnostics](../aiket/analysis/diagnostics.py) group peers by range count. Show which sites a CTA reached and state the denominator for SM activity. A trace with only one SM active throughout can report 100% of its observed peak. |
 | P0 | How much recording capacity does a short kernel need? | In a synthetic SM90 cubin with two arithmetic instructions and an exit, one range needed two records per warp. The default 1,024-slot buffer reserved 8,232 bytes per warp. Use a smaller buffer when control flow proves a bound on visits. Measure storage and runtime effects separately. |
 | P1 | Does instrumentation change the performance ranking? | A previous paired GPU comparison reversed the ordering of two candidates with four probes. Compare uninstrumented timings against multiple probe placements and densities, with repeated measurements and reversed execution order. |
-| P1 | Which dependencies delay completion? | Use [observed waits and buffer reuse](../aiket/async_trace.py) to distinguish late producer issue from delayed consumer release. Report missing dependencies. Test critical-path hypotheses by changing one dependency at a time. |
+| P1 | Which dependencies delay completion? | Use [observed waits and buffer reuse](../aiket/analysis/async_trace.py) to distinguish late producer issue from delayed consumer release. Report missing dependencies. Test critical-path hypotheses by changing one dependency at a time. |
 | P1 | Where does a candidate diverge from a faster reference? | Compare work distribution, pipeline startup, repeated iterations and final CTA exits on matched inputs. Report the difference in uninstrumented latency separately. Overlapping waits cannot be added to estimate recoverable time. |
 
 **Longer term (P2).** Estimate remaining optimization potential only where
@@ -82,11 +82,11 @@ architecture and remove unused research/legacy weight.
   counters delegated to NCU).
 - Extract pure trace-derived diagnostics (`WarpLifetime`, `VisitDynamics`,
   `MeasuredSpan`, `align_group_iterations`, launch tail / clock coverage
-  summaries) into core `aiket/diagnostics.py`, breaking all core imports from
+  summaries) into core `aiket/analysis/diagnostics.py`, breaking all core imports from
   `aiket/hw/`.
-- Retain and consolidate `--backend source` (`aiket/source.py`), offline async
-  wait analysis (`aiket/async_trace.py`), interactive HTML report
-  (`aiket/report.py`), and CUPTI injector improvements.
+- Retain and consolidate `--backend source` (`aiket/instrumentation/source.py`), offline async
+  wait analysis (`aiket/analysis/async_trace.py`), interactive HTML report
+  (`aiket/views/report.py`), and CUPTI injector improvements.
 - Update `AGENTS.md`, `README.md`, `GETTING_STARTED.md`, and `pyproject.toml`.
 
 **Exit gate**: Zero `aiket/hw/` or legacy IKET code in main package; all CPU

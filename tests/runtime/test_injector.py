@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 from unittest.mock import patch
 
-from aiket.profile import build_injector_library, run_standalone_profile
+from aiket.runtime.profile import build_injector_library, run_standalone_profile
 from tests.fixtures.cubin import spliced_fixture
 
 
@@ -19,11 +19,11 @@ class InjectorBuildTests(unittest.TestCase):
         version_script = Path(__file__).resolve().parents[2] / 'aiket/runtime/aiket_inject.map'
         static_flags = {'-static-libstdc++', '-static-libgcc', '-Wl,--exclude-libs,ALL'}
         with (tempfile.TemporaryDirectory() as directory,
-              mock.patch('aiket.profile._locate_cuda_home') as home,
-              mock.patch('aiket.profile._locate_cupti_paths') as cupti,
-              mock.patch('aiket.profile.shutil.which') as compiler,
-              mock.patch('aiket.profile.os.replace', wraps=os.replace) as publish,
-              mock.patch('aiket.profile.subprocess.run') as run):
+              mock.patch('aiket.runtime.profile._locate_cuda_home') as home,
+              mock.patch('aiket.runtime.profile._locate_cupti_paths') as cupti,
+              mock.patch('aiket.runtime.profile.shutil.which') as compiler,
+              mock.patch('aiket.runtime.profile.os.replace', wraps=os.replace) as publish,
+              mock.patch('aiket.runtime.profile.subprocess.run') as run):
             cache = Path(directory).resolve()
             toolkit = cache / 'cuda-12.9'
             toolkit.mkdir()
@@ -115,10 +115,10 @@ class InjectorBuildTests(unittest.TestCase):
             raise subprocess.CalledProcessError(1, cmd)
 
         with (tempfile.TemporaryDirectory() as directory,
-              mock.patch('aiket.profile._locate_cuda_home', return_value=cuda),
-              mock.patch('aiket.profile._locate_cupti_paths', return_value=(cuda / 'include', cuda / 'lib64')),
-              mock.patch('aiket.profile.shutil.which', return_value='/usr/bin/g++'),
-              mock.patch('aiket.profile.subprocess.run', side_effect=fail_compile)):
+              mock.patch('aiket.runtime.profile._locate_cuda_home', return_value=cuda),
+              mock.patch('aiket.runtime.profile._locate_cupti_paths', return_value=(cuda / 'include', cuda / 'lib64')),
+              mock.patch('aiket.runtime.profile.shutil.which', return_value='/usr/bin/g++'),
+              mock.patch('aiket.runtime.profile.subprocess.run', side_effect=fail_compile)):
             cache = Path(directory)
             with self.assertRaises(subprocess.CalledProcessError):
                 build_injector_library(cache)
@@ -162,8 +162,8 @@ class TargetIdentityTests(unittest.TestCase):
                 with self.subTest(fields=fields, pinned=pinned):
                     meta.write_text(json.dumps({**report, **fields}))
                     with (patch.dict('os.environ', inherited, clear=True),
-                          patch('aiket.profile.build_injector_library', return_value=root / 'inject.so'),
-                          patch('aiket.profile.subprocess.run', side_effect=subprocess.CalledProcessError(1, 'target')) as run,
+                          patch('aiket.runtime.profile.build_injector_library', return_value=root / 'inject.so'),
+                          patch('aiket.runtime.profile.subprocess.run', side_effect=subprocess.CalledProcessError(1, 'target')) as run,
                           self.assertRaises(subprocess.CalledProcessError)):
                         run_standalone_profile(root / 'patched.cubin', meta, ['target'], out_dir=root)
                     env = run.call_args.kwargs['env']

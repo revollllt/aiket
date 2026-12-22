@@ -8,7 +8,7 @@ from pathlib import Path
 from tests.fixtures.sass import loop_text, source_listing
 from aiket.isa import Control, encode_nop
 from aiket.isa.emit import encode_bra
-from aiket.lines import (
+from aiket.placement.lines import (
     format_line_site_preview, parse_point_spec, parse_range_spec, resolve_line_sites_from_listing,
     scan_source_markers,
 )
@@ -16,7 +16,7 @@ from aiket.lines import (
 
 class SourceLocationTests(unittest.TestCase):
     def test_parse_source_rows_wgmma_lowercase_shape_and_uniform_predicates(self) -> None:
-        from aiket.lineinfo import parse_source_rows
+        from aiket.isa.lineinfo import parse_source_rows
 
         listing = """
         .section .text.wgmma_kernel,"ax",@progbits

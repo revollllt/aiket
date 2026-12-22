@@ -13,12 +13,12 @@ import subprocess
 import sys
 import tempfile
 
-from .elf import Cubin
-from .markers import source_report
-from .placement.plan import implicit_sites, resolve_sites, validate_sources
-from .placement.ranges import format_line_site_preview
-from .sites import SpliceConfig, check_plan_output, default_trace_capacity
-from .standalone import init_slab_bytes, splice_plan
+from ..isa.elf import Cubin
+from ..placement.markers import source_report
+from ..placement.plan import implicit_sites, resolve_sites, validate_sources
+from ..placement.ranges import format_line_site_preview
+from ..placement.sites import SpliceConfig, check_plan_output, default_trace_capacity
+from ..instrumentation.standalone import init_slab_bytes, splice_plan
 
 
 def _locate_cuda_home() -> Path:
@@ -51,7 +51,7 @@ def _locate_cupti_paths(cuda_home: Path) -> tuple[Path, Path]:
 
 def build_injector_library(cache_dir: Path | None = None) -> Path:
     """Cache the injector by source, toolchain and link mode."""
-    runtime = Path(__file__).resolve().parent / 'runtime'
+    runtime = Path(__file__).resolve().parent
     source = runtime / 'aiket_inject.cpp'
     version_script = runtime / 'aiket_inject.map'
     for path in (source, version_script):

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 
 from ..isa.opcodes import ARITHMETIC, ASYNC_TENSOR_FAMILIES, OBSERVATION_CUT_FAMILIES
 from ..isa.sm90 import WGMMA_COMMIT, hgmma_f32_n
-from ..sites import StandaloneSite
+from ..placement.sites import StandaloneSite
 from .probes import build_record_words, build_sync_anchor_words
 from .scratch import (
     ProbeResources, Scratch, ScratchUnavailable, WarpSlab, observation_safe_window_pcs,

@@ -29,4 +29,6 @@ include = ["aiket", "aiket.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-aiket = ["report.html", "runtime/*.cpp", "runtime/*.h", "runtime/*.map", "include/*.cuh", "py.typed"]
+aiket = ["include/*.cuh", "py.typed"]
+"aiket.runtime" = ["*.cpp", "*.h", "*.map"]
+"aiket.views" = ["report.html"]

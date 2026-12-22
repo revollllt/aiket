@@ -12,11 +12,11 @@ from typing import cast
 
 from aiket.__main__ import main
 from aiket.isa.wgmma import wgmma_work
-from aiket.tensor import analyze_execution
-from aiket.async_trace import Analysis, Plan, select_cta
-from aiket.auto_sites import discover_auto_sites_from_listing, omit_auto_sites
-from aiket.decode import Capture
-from aiket.report import export_report
+from aiket.analysis.tensor import analyze_execution
+from aiket.analysis.async_trace import Analysis, Plan, select_cta
+from aiket.placement.auto_sites import discover_auto_sites_from_listing, omit_auto_sites
+from aiket.analysis.decode import Capture
+from aiket.views.report import export_report
 from aiket.site_format import SITE_ID_BITS
 from tests.fixtures.sass import assemble
 

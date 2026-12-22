@@ -1,7 +1,7 @@
 """Comparisons use measured medians and retain missing evidence."""
 import unittest
 
-from aiket.compare import compare_traces, format_comparison
+from aiket.views.compare import compare_traces, format_comparison
 
 
 class CompareTests(unittest.TestCase):

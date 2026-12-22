@@ -6,7 +6,7 @@
 >
 > **本章目标**：理解为何热路径优先采 32-bit SM 本地时钟 `SR_CLOCKLO` 而非 64-bit `SR_GLOBALTIMER`，彻底掌握 `u32_delta` / `s32_delta` 与 26-bit 增量解卷算术，精读 `AnchorCalibrator` 分段线性校准模型（自动跟踪 DVFS 漂移与跨回绕插值），以及多卡 / 跨节点 `align_trace_clocks()` 的四级时间轴对齐策略。
 >
-> **对应源码**：[aiket/calibration.py](../../aiket/calibration.py)、[aiket/decode.py](../../aiket/decode.py)
+> **对应源码**：[aiket/timeline/calibration.py](../../aiket/timeline/calibration.py)、[aiket/analysis/decode.py](../../aiket/analysis/decode.py)
 
 ---
 
@@ -22,7 +22,7 @@ AIKET 取两者之长：**热路径只读低开销的 `SR_CLOCKLO`（1 个 GPR�
 
 ## 19.2 两种 32-bit 回绕算术与 26-bit 单调增量解卷
 
-在 [aiket/calibration.py](../../aiket/calibration.py#L47-L53) 中，短短两行位运算构成了全部防回绕算术的基础：
+在 [aiket/timeline/calibration.py](../../aiket/timeline/calibration.py#L47-L53) 中，短短两行位运算构成了全部防回绕算术的基础：
 
 ```python
 MASK32 = 0xFFFFFFFF
@@ -52,7 +52,7 @@ def s32_delta(reference: int, sample: int) -> int:
 
 同一个 SM 上，可能运行着几十个 warp，每个 warp 在 `INIT`、`SYNC`、`EXIT` 都会贡献 `(sm_clock, global_ns)` 锚点——合起来就是一条覆盖整个核函数生命周期的密集采样轨迹。
 
-打开 [aiket/calibration.py](../../aiket/calibration.py#L61-L193)，`AnchorCalibrator` 按 4 步完成校准建模：
+打开 [aiket/timeline/calibration.py](../../aiket/timeline/calibration.py#L61-L193)，`AnchorCalibrator` 按 4 步完成校准建模：
 
 ### 第 1 步：去重排序、防偏斜回绕与 32-bit 锚点解卷（`L93-L112`）
 按 `(global_ns, sm_clock)` 升序排列该 SM 的全部锚点；丢弃 `delta_gt <= 0` 的重复项，并且当相邻 `globaltimer` 跨度较短（`delta_gt < HALF32 * MIN_NS_PER_CYCLE`）而跨 warp 偏斜导致 `s32_delta(prev_sm, anchor.sm_clock) <= 0` 时一并跳过，防止把微小乱序误判成一整圈 `2^32` 回绕。其余相邻锚点用 `u32_delta(prev_sm, anchor.sm_clock)` 累加成单调递增的绝对周期轴 `unwrapped = [(sm_abs, gt_ns), ...]`（相邻锚点间隔须 `< 2^32` 周期）。同时用 `setdefault` 记录每个原始 32-bit 值**首次出现**的绝对周期 `first_clock` 并排序 `raw_clocks`，为后续二分查找做准备。
@@ -90,7 +90,7 @@ $$\text{rate} = \frac{\text{gt}_1 - \text{gt}_0}{\text{sm}_1 - \text{sm}_0} \qua
 
 单张 GPU 上，`SR_GLOBALTIMER` 是全卡统一的；但到了 **8 卡 NVLink 或多机分布式推理**场景，不同 GPU 各自拥有独立的硬件 `globaltimer` 晶体振荡器，彼此之间存在固定偏置。
 
-[aiket/decode.py](../../aiket/decode.py#L190) 的 `align_trace_clocks()` 用注入器在 CPU 侧采到的宿主锚点（`host_launch_*_ns` 与 `host_sync_*_ns`），把多张卡的 trace 统一到同一条时间轴上（通过 `aiket merge --align auto|global_timer|none` 控制）：
+[aiket/analysis/decode.py](../../aiket/analysis/decode.py#L190) 的 `align_trace_clocks()` 用注入器在 CPU 侧采到的宿主锚点（`host_launch_*_ns` 与 `host_sync_*_ns`），把多张卡的 trace 统一到同一条时间轴上（通过 `aiket merge --align auto|global_timer|none` 控制）：
 
 | 模式 / 解析结果 | 触发条件 | 偏移量公式与含义 |
 | :--- | :--- | :--- |
@@ -99,7 +99,7 @@ $$\text{rate} = \frac{\text{gt}_1 - \text{gt}_0}{\text{sm}_1 - \text{sm}_0} \qua
 | **`global_timer`** | 用户显式指定 `--align global_timer` | 所有 rank 统一减去全局最小 `lo_ns`（仅适用于已硬件同步 `globaltimer` 的系统） |
 | **`none`** | 用户显式指定 `--align none` | 偏移量全为 `0`，原样保留设备原始纳秒值 |
 
-同时 `combined_phase_statistics()`（[decode.py:299](../../aiket/decode.py#L299)）仅在包含该阶段的 rank 上汇总，且当最小 rank 中位数 `> 0` 时计算保留 3 位小数的跨卡慢节点比 **`straggler_ratio = round(max(rank_median_ns) / min(rank_median_ns), 3)`**，一眼揪出拖慢整场 AllReduce / MoE Dispatch 的木桶 GPU！
+同时 `combined_phase_statistics()`（[decode.py:299](../../aiket/analysis/decode.py#L299)）仅在包含该阶段的 rank 上汇总，且当最小 rank 中位数 `> 0` 时计算保留 3 位小数的跨卡慢节点比 **`straggler_ratio = round(max(rank_median_ns) / min(rank_median_ns), 3)`**，一眼揪出拖慢整场 AllReduce / MoE Dispatch 的木桶 GPU！
 
 ---
 

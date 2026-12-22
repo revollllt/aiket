@@ -5,13 +5,13 @@ import struct
 import unittest
 from typing import cast
 
-from aiket.auto_sites import discover_auto_sites_from_listing, loop_control_flow
-from aiket.decode import decode_standalone_buffer
-from aiket.flow import control_flow, register_liveness
+from aiket.placement.auto_sites import discover_auto_sites_from_listing, loop_control_flow
+from aiket.analysis.decode import decode_standalone_buffer
+from aiket.isa.flow import control_flow, register_liveness
 from aiket.isa import decode_predicate_instruction
-from aiket.lines import RangeAudit, format_line_site_preview
-from aiket.operands import decode_register_instruction
-from aiket.sites import SITE_ID_BITS
+from aiket.placement.lines import RangeAudit, format_line_site_preview
+from aiket.isa.operands import decode_register_instruction
+from aiket.placement.sites import SITE_ID_BITS
 from tests.fixtures.sass import assemble
 
 

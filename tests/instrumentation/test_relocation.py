@@ -8,7 +8,7 @@ from aiket.isa import (
     relocate_branch, relocate_brx, relocate_call_rel, relocate_mov_imm32, relocate_ret_rel, ret_rel_base,
 )
 from aiket.isa.emit import encode_bra, encode_exit
-from aiket.sites import StandaloneSite
+from aiket.placement.sites import StandaloneSite
 from tests.fixtures.cubin import SpliceTestCase
 
 
@@ -93,7 +93,7 @@ class RelocationTests(SpliceTestCase):
 
     def test_brx_jump_table_plan_and_constant2_rewrite(self) -> None:
         """Verify strict c[0x2] jump-table qualification and int32 rewrite."""
-        from aiket.elf import Cubin, NvAttribute, Section, encode_attributes
+        from aiket.isa.elf import Cubin, NvAttribute, Section, encode_attributes
         from aiket.instrumentation.relocation import plan_brx_jump_tables
 
         k02_brx = (0x000FEA000383FFFF << 64) | 0xFFFFFFF404D47949
@@ -127,7 +127,7 @@ class RelocationTests(SpliceTestCase):
 
     def test_call_rel_ret_rel_and_return_pc_mov_relocation(self) -> None:
         """Verify K08-observed SM90 CALL.REL.NOINC / RET.REL.NODEC / MOV imm32 relocation."""
-        from aiket.flow import control_flow
+        from aiket.isa.flow import control_flow
         from aiket.instrumentation.relocation import plan_call_rel_returns
 
         k08_mov = (0x000FCE0000000F00 << 64) | 0x00003910000E7802
@@ -151,7 +151,7 @@ class RelocationTests(SpliceTestCase):
 
         p_call = decode_predicate_instruction(0x3900, k08_call, 'CALL.REL.NOINC `(slowpath) ;')
         p_ret = decode_predicate_instruction(0x174F0, k08_ret, 'RET.REL.NODEC R10 `(base) ;')
-        from aiket.operands import decode_register_instruction
+        from aiket.isa.operands import decode_register_instruction
         self.assertEqual(decode_register_instruction(0x174F0, k08_ret, p_ret.text).reads, {'R10', 'R11'})
         self.assertEqual(decode_register_instruction(0x3900, k08_call, p_call.text).reads, set())
         self.assertEqual((p_call.flow, p_call.target), ('call_rel', 0x171A0))

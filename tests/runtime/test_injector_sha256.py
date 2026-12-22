@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from aiket.elf import kernel_identity_sha256, kernel_identity_stream
+from aiket.isa.elf import kernel_identity_sha256, kernel_identity_stream
 from tests.fixtures.cubin import identity_fixture, spliced_fixture
 
 
@@ -121,11 +121,11 @@ int main() {
         if compiler is None:
             raise unittest.SkipTest('C++17 compiler required for init_slab_bytes parity')
         from dataclasses import replace
-        from aiket.elf import Cubin
+        from aiket.isa.elf import Cubin
         from aiket.isa import Control
         from aiket.isa.emit import encode_exit, encode_uisetp_ge_u32_imm
-        from aiket.sites import StandaloneSite
-        from aiket.standalone import init_slab_bytes, splice_standalone_sm_clock
+        from aiket.placement.sites import StandaloneSite
+        from aiket.instrumentation.standalone import init_slab_bytes, splice_standalone_sm_clock
 
         driver = """
 #include "kernel_identity.h"

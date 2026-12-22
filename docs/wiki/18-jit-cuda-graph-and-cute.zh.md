@@ -24,7 +24,7 @@
 
 ## 18.2 Triton / DeepGEMM 等 JIT 框架：子串首锁 + 内存模块捕获
 
-当你不传 `--cubin` 直接运行 `aiket trace --kernel flash_fwd --range ... -- python bench.py` 时，[aiket/profile.py](../../aiket/profile.py#L217) 默认打开 **`match_substr=True`**（设置 `AIKET_KERNEL_MATCH_SUBSTR=1`）和 **`AIKET_AUTO_SPLICE=1`**。
+当你不传 `--cubin` 直接运行 `aiket trace --kernel flash_fwd --range ... -- python bench.py` 时，[aiket/runtime/profile.py](../../aiket/runtime/profile.py#L217) 默认打开 **`match_substr=True`**（设置 `AIKET_KERNEL_MATCH_SUBSTR=1`）和 **`AIKET_AUTO_SPLICE=1`**。
 
 看看 C++ 注入器如何优雅地跟 JIT 框架配合（[aiket_inject.cpp:433-490](../../aiket/runtime/aiket_inject.cpp#L433-L490) & [L763-L792](../../aiket/runtime/aiket_inject.cpp#L763-L792)）：
 1. **JIT 编译完成加载瞬间抓包**：无论是 Triton 调用 `cuModuleLoadData` 还是 DeepGEMM 加载缓存 cubin，驱动一触发 `CUPTI_CBID_RESOURCE_MODULE_LOADED`，注入器就检查前 4 字节为 `\x7fELF` 且缓冲区内包含目标子串，把原始 cubin 字节拷进 `g_captured_cubins`；
@@ -79,7 +79,7 @@ compiled (CudaDialectJitCompiledFunction，尚未首次 launch)
 
 > 运行前提：从仓库根目录执行，Python `>= 3.10`。
 
-用 [aiket/elf.py](../../aiket/elf.py) 的 `elf_function_names()` 模拟 `bind_transformed_cute()` 的第一步 ELF 函数名集合门禁（仅校验 `.text.<name>` 名称集合，不包含参数 ABI 校验）：对比同符号集合与符号漂移两种输入，观察门禁如何拦截名称不匹配：
+用 [aiket/isa/elf.py](../../aiket/isa/elf.py) 的 `elf_function_names()` 模拟 `bind_transformed_cute()` 的第一步 ELF 函数名集合门禁（仅校验 `.text.<name>` 名称集合，不包含参数 ABI 校验）：对比同符号集合与符号漂移两种输入，观察门禁如何拦截名称不匹配：
 
 ```python
 import struct

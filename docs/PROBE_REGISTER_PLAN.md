@@ -69,8 +69,8 @@ the unavailable sets for [A, B) and [B, W) separately. B also excludes
 A excludes everything B does. Choose A first, then a distinct register
 and predicate for B. This works when B equals W too.
 
-The [CFG and liveness](../aiket/flow.py), [physical holds](../aiket/hazards.py)
-and [per-PC register caps](../aiket/roles.py) are shared across trials.
+The [CFG and liveness](../aiket/isa/flow.py), [physical holds](../aiket/isa/hazards.py)
+and [per-PC register caps](../aiket/isa/roles.py) are shared across trials.
 Include source and destination tuples, predicate guards, pending reads and
 writes with or without a scoreboard slot, tensor operands and future fences.
 Keep the two-register tail reservation. Both samples stay live through
@@ -96,7 +96,7 @@ and residency checks. No code depends on these PCs.
 
 ## 2. Select the smallest increase for the most eligible pairs
 
-1. [Place the probes](../aiket/standalone.py) once at +0. Keep the resolved
+1. [Place the probes](../aiket/instrumentation/standalone.py) once at +0. Keep the resolved
    PCs, event order, capacity, payloads and overflow mode fixed. An unsafe
    original site still fails explicitly. Only ordinary stop-mode records
    without stored payloads can pair.

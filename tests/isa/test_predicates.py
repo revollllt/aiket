@@ -2,11 +2,11 @@
 import unittest
 from unittest.mock import Mock
 
-from aiket.elf import Cubin
-from aiket.flow import control_flow
-from aiket.hazards import pending_register_holds, pending_tensor_holds
+from aiket.isa.elf import Cubin
+from aiket.isa.flow import control_flow
+from aiket.isa.hazards import pending_register_holds, pending_tensor_holds
 from aiket.isa import Control, UnsupportedStaticDecodeError, decode_predicate_instruction
-from aiket.operands import decode_register_instruction, parse_life_listing
+from aiket.isa.operands import decode_register_instruction, parse_life_listing
 
 
 class PredicateTests(unittest.TestCase):

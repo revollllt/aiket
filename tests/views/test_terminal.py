@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-from aiket.show import format_trace_summary
+from aiket.views.show import format_trace_summary
 
 
 class TraceSummaryTests(unittest.TestCase):

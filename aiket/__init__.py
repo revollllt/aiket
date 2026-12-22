@@ -4,12 +4,12 @@ from math import prod
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from .calibration import AnchorCalibrator, ClockAnchor
-from . import decode
-from .decode import load_trace, summarize_standalone_buffer
+from .timeline.calibration import AnchorCalibrator, ClockAnchor
+from .analysis import decode
+from .analysis.decode import load_trace, summarize_standalone_buffer
 
 if TYPE_CHECKING:
-    from .standalone import optimize_standalone
+    from .instrumentation.standalone import optimize_standalone
 
 __all__ = [
     'AnchorCalibrator', 'ClockAnchor', 'SourceTrace', 'load_trace',
@@ -24,7 +24,7 @@ class SourceTrace:
                  kernel: str | None = None) -> None:
         if len(grid) != 3 or len(block) != 3 or min(*grid, *block) <= 0 or prod(block) % 32:
             raise ValueError('Expected positive 3D dimensions and a whole number of warps per block')
-        from .markers import source_report
+        from .placement.markers import source_report
 
         image = Path(cubin).read_bytes()
         self.report = source_report(image, kernel)
@@ -53,6 +53,6 @@ class SourceTrace:
 def __getattr__(name: str) -> Callable[..., dict[str, object]]:
     if name != 'optimize_standalone':
         raise AttributeError(name)
-    from .standalone import optimize_standalone
+    from .instrumentation.standalone import optimize_standalone
 
     return optimize_standalone

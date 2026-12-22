@@ -4,7 +4,7 @@
 >
 > **Chapter Goal**: Learn to diagnose GPU kernels directly from timeline visuals like a performance engineer—dissecting four real production LLM kernel traces from this repository (FlashAttention-3, FlashMLA Dense, and FlashMLA Sparse FP8 on H100, plus Kimi KDA Triton on SM120), mastering pipeline staggering, producer bottlenecks, cross-wave HBM tail latency, site-accuracy verification via static SASS audits and hardware cycle floors, `unmatched` / `overflow` troubleshooting, and quantifying inter-phase gaps programmatically in Python.
 >
-> **Assets & Source**: [docs/images/](../images/), [aiket/lines.py](../../aiket/lines.py), [aiket/decode.py](../../aiket/decode.py), [aiket/show.py](../../aiket/show.py)
+> **Assets & Source**: [docs/images/](../images/), [aiket/placement/lines.py](../../aiket/placement/lines.py), [aiket/analysis/decode.py](../../aiket/analysis/decode.py), [aiket/views/show.py](../../aiket/views/show.py)
 
 ---
 

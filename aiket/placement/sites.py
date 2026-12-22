@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from .site_format import (
+from ..site_format import (
     MAX_STANDALONE_SITES, SITE_ID_BITS, SITE_ID_MASK, WARP_HEADER_BYTES, WARP_RECORD_BYTES,
     WARP_SYNC_RECORD_BYTES, infer_phase_and_name,
 )

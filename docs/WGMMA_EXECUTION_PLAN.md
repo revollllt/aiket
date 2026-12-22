@@ -24,8 +24,8 @@ points over four runs. Exchanging equal-work groups between warpgroups
 left the activity curve identical while violating recorded boundaries for
 about 99% of groups. PM agreement alone cannot establish group ownership.
 
-The [report exporter](../aiket/report.py) uses [static work](../aiket/async_sites.py)
-and [capacity bounds](../aiket/tensor.py) only. The H100 rate below is a
+The [report exporter](../aiket/views/report.py) uses [static work](../aiket/placement/async_sites.py)
+and [capacity bounds](../aiket/analysis/tensor.py) only. The H100 rate below is a
 short-window capacity assumption. The hatched intervals are necessary
 constraints. No particular service order is implied, and some instants
 inside an interval may still be infeasible. Calibrating operand-specific
@@ -94,7 +94,7 @@ Use them for bounds and wait tests only.
    discarded at a wait. Per-wait predictions can revise earlier history.
    Joining those predictions would create an inconsistent timeline.
 2. Isolate the launch and account for all tensor instructions. Align
-   [SM clocks](../aiket/calibration.py) using independent anchors. Integrate
+   [SM clocks](../aiket/timeline/calibration.py) using independent anchors. Integrate
    the union of modeled busy intervals on each SM over each actual PM
    window. Aggregate across SMs with the counter's elapsed-cycle denominator.
    Compare with `sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed`.
@@ -182,18 +182,18 @@ PV service at 797 and 925 while satisfying the same recorded boundaries.
    plot predicted and measured busy fractions on identical windows for job
    1061533, including shifted controls and clock uncertainty. Run new
    controlled measurements only for questions those files cannot answer.
-2. **Static work and dynamic identity.** Reuse [operand decoding](../aiket/operands.py),
-   [control flow and register definitions](../aiket/flow.py) and
-   [async discovery](../aiket/async_sites.py) to qualify straight-line groups.
-   Exclude commit-only instructions from FLOPs. Keep [operand holds](../aiket/hazards.py)
+2. **Static work and dynamic identity.** Reuse [operand decoding](../aiket/isa/operands.py),
+   [control flow and register definitions](../aiket/isa/flow.py) and
+   [async discovery](../aiket/placement/async_sites.py) to qualify straight-line groups.
+   Exclude commit-only instructions from FLOPs. Keep [operand holds](../aiket/isa/hazards.py)
    for safety. They cannot time partial completion. Resolve shapes and
-   membership once per kernel from the [original instruction table](../aiket/standalone.py)
+   membership once per kernel from the [original instruction table](../aiket/instrumentation/standalone.py)
    and proven bindings. That table lacks encoded stall fields. Use the
    matching cubin for stall comparisons. Never infer stalls from text or
    dispatch by FA3 names or addresses.
 3. **Calculate in Python.** Have the [CLI](../aiket/__main__.py) pass
    resolved static facts into
-   [async analysis](../aiket/async_trace.py). Reuse `Plan`, `analyze_cta`,
+   [async analysis](../aiket/analysis/async_trace.py). Reuse `Plan`, `analyze_cta`,
    `collective_epoch`, `Visit.first_mma` and `Visit.dependencies()`. Identify
    each group by capture, CTA, warpgroup and its four commit event references.
    Automatic discovery adds first markers only when path and budget allow.
@@ -201,9 +201,9 @@ PV service at 797 and 925 while satisfying the same recorded boundaries.
    bound with only the first marker. Without a first marker keep confirmed
    links and leave the timing unknown. Explain ambiguous paths, clocks or
    incomplete histories at selection. Require no hand-written plan.
-4. **Integrate and test.** Extend [the exporter](../aiket/report.py)'s
+4. **Integrate and test.** Extend [the exporter](../aiket/views/report.py)'s
    `pack_analysis` and `write_cta_blocks` with compact references and bounds.
-   Retain only counts in the launch index. Reuse [the viewer](../aiket/report.html)'s
+   Retain only counts in the launch index. Reuse [the viewer](../aiket/views/report.html)'s
    event lookup, instruction inspector, dependency links and viewport.
    Include marker-only groups when deriving the cycle extent. Keep the
    current capture files and lazy CTA parsing. The browser only renders

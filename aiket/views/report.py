@@ -11,14 +11,14 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import IO, cast
 
-from .async_trace import Analysis, Plan, Wait, WarpEvent
-from .analysis.fidelity import paired_timings as paired_timings
-from .analysis.selection import read_selection as read_selection
-from .trace_format import Dimensions
-from .timeline.capture import captures_from_dir
-from .timeline.scan import StandaloneScan
-from .diagnostics import TraceWork, WarpLifetime, summarize_launch_tail
-from .tensor import TensorLayout, analyze_execution
+from ..analysis.async_trace import Analysis, Plan, Wait, WarpEvent
+from ..analysis.fidelity import paired_timings as paired_timings
+from ..analysis.selection import read_selection as read_selection
+from ..timeline.trace_format import Dimensions
+from ..timeline.capture import captures_from_dir
+from ..timeline.scan import StandaloneScan
+from ..analysis.diagnostics import TraceWork, WarpLifetime, summarize_launch_tail
+from ..analysis.tensor import TensorLayout, analyze_execution
 
 
 def pack_analysis(analysis: Analysis) -> dict[str, object]:

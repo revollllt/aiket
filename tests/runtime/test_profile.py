@@ -11,9 +11,9 @@ from unittest.mock import patch
 
 from aiket import load_trace
 from aiket.__main__ import collect_and_write_outputs
-from aiket.pftrace import write_merged_pftrace
-from aiket.profile import run_standalone_profile
-from aiket.report import export_report
+from aiket.views.pftrace import write_merged_pftrace
+from aiket.runtime.profile import run_standalone_profile
+from aiket.views.report import export_report
 from tests.fixtures.capture import capture_bytes, cli, report_json, save_capture
 from tests.fixtures.cubin import spliced_fixture
 from tests.fixtures.perfetto import fields, messages
@@ -38,8 +38,8 @@ class ProfileTests(unittest.TestCase):
                 (ranks / 'trace_only.bin').write_bytes(raw)
                 (ranks / 'launch_only.json').write_text(json.dumps(launch))
 
-            with patch('aiket.profile.build_injector_library', return_value=root / 'inject.so'), patch(
-                'aiket.profile.subprocess.run', side_effect=capture_command
+            with patch('aiket.runtime.profile.build_injector_library', return_value=root / 'inject.so'), patch(
+                'aiket.runtime.profile.subprocess.run', side_effect=capture_command
             ):
                 run_standalone_profile(root / 'patched.cubin', external_meta, ['demo'], out_dir=out)
                 summary = collect_and_write_outputs(out)
@@ -59,8 +59,8 @@ class ProfileTests(unittest.TestCase):
                 cubin.write_bytes(patched)
                 self.assertEqual(report['warp_slab_bytes'], 552)
                 meta.write_text(json.dumps({**report, 'warp_slab_bytes': 544}))
-                with (patch('aiket.profile.build_injector_library') as build,
-                      patch('aiket.profile.subprocess.run') as launch,
+                with (patch('aiket.runtime.profile.build_injector_library') as build,
+                      patch('aiket.runtime.profile.subprocess.run') as launch,
                       self.assertRaisesRegex(ValueError, 'INIT slab stride mismatch.*552.*544')):
                     run_standalone_profile(cubin, meta, ['demo'], out_dir=root / 'output')
                 build.assert_not_called()

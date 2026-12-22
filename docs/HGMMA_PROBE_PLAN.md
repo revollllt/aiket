@@ -23,7 +23,7 @@ precedes issue. Neither gives an observed Tensor Core start.
 | Which warpgroup finishes first? | Compare sequence starts, group starts and a later progress marker | Leave overlapping or unobserved order unknown. |
 | What completion can the trace establish? | Existing first, commit and confirming wait observations | A return supplies an upper bound. A partial wait only confirms the older prefix. |
 
-Use [`wgmma_work`](../aiket/async_sites.py) and [`TensorLayout`](../aiket/tensor.py)
+Use [`wgmma_work`](../aiket/placement/async_sites.py) and [`TensorLayout`](../aiket/analysis/tensor.py)
 on supported SM90 dense BF16 groups. Count a collective once across four
 warps. At the H100 capacity assumption, eight N128 operations require
 `8 × 64 = 512` peak-equivalent cycles. With earliest pre-clock L, `L + 512`
@@ -77,7 +77,7 @@ start only    read P          | MMA … MMA | write P                  | wait | 
 The last row is a separate microbenchmark control. Hide R from prediction.
 Use an unclocked post-drain registration in independent launches. Never
 invent a Q event or silently remove a requested site. A start-only trace
-cannot supply the [async decoder](../aiket/async_trace.py) with commits
+cannot supply the [async decoder](../aiket/analysis/async_trace.py) with commits
 and [confirming waits](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#asynchronous-warpgroup-level-matrix-instructions-wgmma-wait-group).
 Preserve the valid automatic bindings in product tests.
 
@@ -115,7 +115,7 @@ descriptor updates, outside the first SS experiment.
    endpoints are safe first. The screen above does not prove emission.
 2. **Qualify the span.** Extend [`pair_resources`](../aiket/instrumentation/schedule.py)
    only for positively decoded, unpredicated dense BF16 SS HGMMA in the
-   first experiment. Reuse [operand tuples](../aiket/operands.py), group
+   first experiment. Reuse [operand tuples](../aiket/isa/operands.py), group
    boundaries and the current arithmetic checks. Test inert padding in
    the fixture explicitly. A descriptor contains brackets, so the existing
    arithmetic string check cannot qualify an HGMMA. Retain the unique
@@ -123,10 +123,10 @@ descriptor updates, outside the first SS experiment.
    PCs. Exclude other memory operations, fences, waits, branches, register
    reallocations and unsupported forms inside the span.
 3. **Keep the allocated register count.** Use the minimum guaranteed
-   [register budget](../aiket/roles.py) over P through Q. Subtract each
+   [register budget](../aiket/isa/roles.py) over P through Q. Subtract each
    interval's live and touched registers and predicates, ordinary scoreboard
    holds, slotless reads and writes, [open and committed tensor operands
-   and future fence uses](../aiket/hazards.py). Include initializing
+   and future fence uses](../aiket/isa/hazards.py). Include initializing
    destinations even if logically dead. Commit preserves pending operands.
    Keep the existing conservative handling of partial waits. Reuse two
    available GPRs and two free predicates for the pair. Only P's sampled

@@ -4,7 +4,7 @@
 >
 > **本章目标**：学会像 GPU 性能专家一样「看图说话」——结合仓库中 4 个真实生产 LLM 内核的实测时间线（H100 上的 FlashAttention-3、FlashMLA Dense、FlashMLA Sparse FP8，以及 SM120 上的 Kimi KDA Triton），掌握定位流水线错峰、生产者瓶颈、跨波次 HBM 读长尾、用「静态指令核对 + 硬件理论周期下界」验证选点准确性、以及排查 `unmatched` / `overflow` 的完整实战方法，并用 Python 脚本自动量化空等气泡。
 >
-> **对应资源**：[docs/images/](../images/)、[aiket/lines.py](../../aiket/lines.py)、[aiket/decode.py](../../aiket/decode.py)、[aiket/show.py](../../aiket/show.py)
+> **对应资源**：[docs/images/](../images/)、[aiket/placement/lines.py](../../aiket/placement/lines.py)、[aiket/analysis/decode.py](../../aiket/analysis/decode.py)、[aiket/views/show.py](../../aiket/views/show.py)
 
 ---
 

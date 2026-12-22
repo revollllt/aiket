@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import unittest
 
-from aiket.flow import control_flow, issue_constraints
-from aiket.hazards import pending_register_holds
+from aiket.isa.flow import control_flow, issue_constraints
+from aiket.isa.hazards import pending_register_holds
 from aiket.isa import Control
 from aiket.isa.emit import encode_bra
-from aiket.operands import decode_register_instruction
+from aiket.isa.operands import decode_register_instruction
 
 
 class IssueConstraintsTests(unittest.TestCase):

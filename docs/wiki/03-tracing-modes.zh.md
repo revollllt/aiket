@@ -5,7 +5,7 @@
 > 语言：**中文** | [English](03-tracing-modes.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：清晰掌握 AIKET 的三种观测点接入方式（源码行号、零侵入 CUDA 宏、兼容 `iket-cuda` 宏），明确每种方式如何指定起止点、如何捕获 payload、以及在什么工程场景下该选哪一种。
-> **对应源码**：[aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh)、[aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh)、[aiket/lines.py](../../aiket/lines.py)、[aiket/match.py](../../aiket/match.py)
+> **对应源码**：[aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh)、[aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh)、[aiket/placement/lines.py](../../aiket/placement/lines.py)、[aiket/placement/match.py](../../aiket/placement/match.py)
 
 ---
 

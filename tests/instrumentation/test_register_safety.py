@@ -2,12 +2,12 @@
 import re
 import unittest
 
-from aiket.elf import Cubin, Section
-from aiket.flow import control_flow, register_liveness
-from aiket.hazards import pending_register_holds, pending_tensor_holds, tensor_fence_uses
+from aiket.isa.elf import Cubin, Section
+from aiket.isa.flow import control_flow, register_liveness
+from aiket.isa.hazards import pending_register_holds, pending_tensor_holds, tensor_fence_uses
 from aiket.isa import Control, Instruction, relocate_branch
-from aiket.operands import decode_register_instruction, parse_life_listing
-from aiket.roles import register_budgets
+from aiket.isa.operands import decode_register_instruction, parse_life_listing
+from aiket.isa.roles import register_budgets
 
 
 def instruction(pc: int, text: str, *, control: Control = Control(stall=1),

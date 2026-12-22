@@ -11,8 +11,8 @@ from io import StringIO
 from pathlib import Path
 
 from aiket.__main__ import main
-from aiket.async_trace import Analysis, Plan, select_cta, summarize_async_waits
-from aiket.decode import Capture
+from aiket.analysis.async_trace import Analysis, Plan, select_cta, summarize_async_waits
+from aiket.analysis.decode import Capture
 
 Row = list[tuple[int, int, int]]
 

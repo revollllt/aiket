@@ -8,7 +8,7 @@ from typing import cast
 from unittest import mock
 from unittest.mock import patch
 
-from aiket.elf import Cubin, NvAttribute
+from aiket.isa.elf import Cubin, NvAttribute
 from aiket.instrumentation.probes import (
     C0_DIM_OFFSETS, build_exit_anchor_words, build_init_words, build_record_words, build_sync_anchor_words,
 )
@@ -22,8 +22,8 @@ from aiket.isa.emit import (
     encode_uiadd3_sub_ur, encode_uimad_wide_u32_imm, encode_uisetp_ge_u32_imm, encode_uldc_u32, encode_uldc_u64,
 )
 from aiket.site_format import SITE_ID_BITS, WARP_HEADER_BYTES, WARP_RECORD_BYTES
-from aiket.sites import StandaloneSite
-from aiket.standalone import optimize_standalone
+from aiket.placement.sites import StandaloneSite
+from aiket.instrumentation.standalone import optimize_standalone
 from tests.fixtures.cubin import SpliceTestCase
 
 
@@ -60,8 +60,8 @@ class ProbesTests(SpliceTestCase):
         from io import StringIO
 
         from aiket.__main__ import collect_and_write_outputs
-        from aiket.report import export_report
-        from aiket.show import format_trace_summary
+        from aiket.views.report import export_report
+        from aiket.views.show import format_trace_summary
 
         body = [('@P0 EXIT', encode_exit(0, False, Control())), ('EXIT', encode_exit(7, False, Control()))]
         for arch, mode in ((90, 'stop'), (120, 'ring')):
@@ -120,8 +120,8 @@ class ProbesTests(SpliceTestCase):
             for fields, expected in [({}, False), ({'has_payload': True}, True), ({'payload_addend': 3}, True)]:
                 entry = {'original_pc': 0, 'meaning': 'slot', 'payload_addend': 0, **fields}
                 sites.write_text(json.dumps({'kernel': 'kernel', 'sites': [entry]}))
-                with (self.subTest(fields=fields), patch('aiket.standalone.shutil.which', return_value='nvdisasm'),
-                      patch('aiket.standalone.subprocess.run') as run):
+                with (self.subTest(fields=fields), patch('aiket.instrumentation.standalone.shutil.which', return_value='nvdisasm'),
+                      patch('aiket.instrumentation.standalone.subprocess.run') as run):
                     run.return_value.stdout = '.text.kernel:\n/*0000*/ EXIT ;'
                     report = optimize_standalone(original, sites, root / 'patched.cubin')
                     site, = cast(list[dict[str, object]], report['sites'])
@@ -231,7 +231,7 @@ class ProbesTests(SpliceTestCase):
 
     def test_window_shift_ignores_sequential_fallthrough_edges(self) -> None:
         """Non-branch fallthrough edges must not populate branch_targets and block ±window_shift."""
-        from aiket.flow import control_flow
+        from aiket.isa.flow import control_flow
         from aiket.instrumentation.scratch import non_fallthrough_targets, observation_safe_window_pcs
 
         rows = [
@@ -608,9 +608,9 @@ class ProbesTests(SpliceTestCase):
             original, sites, output = root / 'U.cubin', root / 'sites.json', root / 'A.cubin'
             original.touch()
             sites.write_text('{"kernel": "demo", "sites": []}')
-            with (mock.patch('aiket.standalone.Cubin.parse'), mock.patch('aiket.standalone.subprocess.run', return_value=mock.Mock(returncode=0, stdout='')),
-                  mock.patch('aiket.standalone.shutil.which', return_value='nvdisasm'),
-                  mock.patch('aiket.standalone.splice_standalone_sm_clock') as splice):
+            with (mock.patch('aiket.instrumentation.standalone.Cubin.parse'), mock.patch('aiket.instrumentation.standalone.subprocess.run', return_value=mock.Mock(returncode=0, stdout='')),
+                  mock.patch('aiket.instrumentation.standalone.shutil.which', return_value='nvdisasm'),
+                  mock.patch('aiket.instrumentation.standalone.splice_standalone_sm_clock') as splice):
                 splice.side_effect = [UnsupportedStaticDecodeError('unknown form'), (b'A', {})]
                 report = optimize_standalone(original, sites, output)
                 self.assertEqual(report['analysis_mode'], 'native_effects')

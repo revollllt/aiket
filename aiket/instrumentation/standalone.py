@@ -25,27 +25,27 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Literal, cast
 
-from .auto_sites import omit_auto_sites
-from .elf import Cubin
-from .flow import ScoreboardHolds, control_flow, issue_constraints, register_definitions, scoreboard_holds
-from .instrumentation.occupancy import OccupancyQuery, check_residency, register_headroom
-from .instrumentation.probes import build_init_words
-from .instrumentation.probes import init_slab_bytes as init_slab_bytes
-from .instrumentation.relocation import place_exits, plan_brx_jump_tables, plan_call_rel_returns, relocate
-from .instrumentation.schedule import (
+from ..placement.auto_sites import omit_auto_sites
+from ..isa.elf import Cubin
+from ..isa.flow import ScoreboardHolds, control_flow, issue_constraints, register_definitions, scoreboard_holds
+from .occupancy import OccupancyQuery, check_residency, register_headroom
+from .probes import build_init_words
+from .probes import init_slab_bytes as init_slab_bytes
+from .relocation import place_exits, plan_brx_jump_tables, plan_call_rel_returns, relocate
+from .schedule import (
     PENDING_WAIT, PROBE_SCHEDULES, ProbeSchedule, RecordUnavailable, encode_records, place_records, writeback_candidates,
 )
-from .instrumentation.scratch import RecordBoundsUnavailable, Scratch, allocate_warp_slab, pick_free_gprs, usable_gpr_cap
-from .isa import Instruction, UnsupportedStaticDecodeError, arch_spec
-from .isa.common import DISABLED_GUARDS
-from .isa.opcodes import QUALIFIED_CALL_RET_OPCODES, UNSUPPORTED_CONTROL_OPCODES
-from .lineinfo import KernelImage, line_info_listing, parse_source_rows
-from .operands import parse_life_listing, parse_listing
-from .placement.payload import resolve_explicit_payload_expr
-from .placement.plan import implicit_sites
-from .placement.ranges import audit_site_ranges
-from .roles import register_budgets
-from .sites import (
+from .scratch import RecordBoundsUnavailable, Scratch, allocate_warp_slab, pick_free_gprs, usable_gpr_cap
+from ..isa import Instruction, UnsupportedStaticDecodeError, arch_spec
+from ..isa.common import DISABLED_GUARDS
+from ..isa.opcodes import QUALIFIED_CALL_RET_OPCODES, UNSUPPORTED_CONTROL_OPCODES
+from ..isa.lineinfo import KernelImage, line_info_listing, parse_source_rows
+from ..isa.operands import parse_life_listing, parse_listing
+from ..placement.payload import resolve_explicit_payload_expr
+from ..placement.plan import implicit_sites
+from ..placement.ranges import audit_site_ranges
+from ..isa.roles import register_budgets
+from ..placement.sites import (
     MAX_STANDALONE_SITES, SITE_ID_BITS, WARP_HEADER_BYTES, WARP_RECORD_BYTES, SpliceConfig, StandaloneSite,
     check_plan_output, default_trace_capacity, infer_phase_and_name,
 )

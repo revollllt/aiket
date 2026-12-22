@@ -7,10 +7,10 @@ from typing import cast
 
 from aiket.isa import Control
 from aiket.isa.emit import encode_exit, encode_stg_ur
-from aiket.lines import parse_point_spec, resolve_line_sites_from_listing
+from aiket.placement.lines import parse_point_spec, resolve_line_sites_from_listing
 from aiket.placement.payload import parse_payload_override, resolve_mem_addr_operand
 from aiket.site_format import SITE_ID_BITS, WARP_HEADER_BYTES
-from aiket.sites import StandaloneSite
+from aiket.placement.sites import StandaloneSite
 from aiket.timeline.scan import StandaloneScan
 from tests.fixtures.cubin import SpliceTestCase
 

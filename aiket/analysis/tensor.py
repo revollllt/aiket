@@ -7,8 +7,8 @@ from dataclasses import dataclass
 from typing import NamedTuple, cast
 
 from .async_trace import Analysis, Plan, analyze_cta
-from .timeline.scan import StandaloneScan
-from .trace_format import Dimensions, Warp
+from ..timeline.scan import StandaloneScan
+from ..timeline.trace_format import Dimensions, Warp
 
 
 class TensorLayout:
@@ -22,7 +22,7 @@ class TensorLayout:
         if not sass or sass.get('version') != 1:
             self.reason = 'Original SASS unavailable.'
             return
-        from .isa.wgmma import wgmma_wait, wgmma_work
+        from ..isa.wgmma import wgmma_wait, wgmma_work
 
         code = {int(pc): text for pc, text in cast(Mapping[str, str], sass['instructions']).items()}
         sites = cast(list[dict[str, int]], report['sites'])

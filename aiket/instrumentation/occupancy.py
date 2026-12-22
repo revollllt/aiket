@@ -5,7 +5,7 @@ import ctypes as ct
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from ..elf import Cubin, decode_attributes
+from ..isa.elf import Cubin, decode_attributes
 
 
 @dataclass(frozen=True)

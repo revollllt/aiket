@@ -10,8 +10,8 @@ from mmap import ACCESS_READ, mmap
 from pathlib import Path
 from typing import cast
 
-from ..calibration import DEFAULT_SM_CLOCK_MHZ
-from ..trace_format import Dimensions
+from .calibration import DEFAULT_SM_CLOCK_MHZ
+from .trace_format import Dimensions
 from .scan import Buffer, StandaloneScan, dimensions
 
 
@@ -45,7 +45,7 @@ class Capture:
         encoding = cast(Mapping[str, object] | None, table.get('encoding'))
         if not encoding or encoding.get('version') != 1:
             return None
-        from ..lineinfo import instruction_form
+        from ..isa.lineinfo import instruction_form
 
         instructions = cast(Mapping[str | int, str], table['instructions'])
         words = cast(Mapping[str | int, tuple[str, int]], encoding['words'])

@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from math import isfinite, prod
 from typing import TypedDict, cast
 
-from .analysis.fidelity import observation_filters
+from ..analysis.fidelity import observation_filters
 
 Number = int | float
 

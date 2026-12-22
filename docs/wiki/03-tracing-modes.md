@@ -5,7 +5,7 @@
 > Language: **English** | [中文](03-tracing-modes.zh.md) | [Handbook Home](README.md)
 >
 > **Chapter Goal**: Master AIKET's three observation frontends (source line ranges, zero-intrusion CUDA macros, and `iket-cuda` macro compatibility), understand how each binds start/end sites and payloads, and know which mode fits each GPU kernel ecosystem.
-> **Source**: [aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh), [aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh), [aiket/lines.py](../../aiket/lines.py), [aiket/match.py](../../aiket/match.py)
+> **Source**: [aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh), [aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh), [aiket/lines.py](../../aiket/placement/lines.py), [aiket/placement/match.py](../../aiket/placement/match.py)
 
 ---
 

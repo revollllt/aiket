@@ -14,7 +14,7 @@ from unittest import mock
 from unittest.mock import patch
 
 from aiket.__main__ import collect_and_write_outputs, main
-from aiket.profile import SpliceConfig, execute_runtime_splice, run_runtime_trace
+from aiket.runtime.profile import SpliceConfig, execute_runtime_splice, run_runtime_trace
 from tests.fixtures.capture import report_json, save_capture
 from tests.fixtures.cubin import two_instruction_cubin
 
@@ -38,16 +38,16 @@ class RuntimeSpliceTests(unittest.TestCase):
     def test_missing_runtime_trace_points_to_injector_and_kernel(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with (mock.patch('aiket.profile.build_injector_library', return_value=root / 'inject.so'),
-                  mock.patch('aiket.profile.subprocess.run'),
+            with (mock.patch('aiket.runtime.profile.build_injector_library', return_value=root / 'inject.so'),
+                  mock.patch('aiket.runtime.profile.subprocess.run'),
                   self.assertRaisesRegex(RuntimeError, "Check stderr for splicer or injector errors.*matching 'demo'")):
                 run_runtime_trace('demo', ['target'], splice_config={}, out_dir=root / 'out', cache_dir=root)
 
     def test_default_discovers_markers_afresh_without_replaying_the_target(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with (patch('aiket.profile.build_injector_library', return_value=root / 'inject.so'),
-                  patch('aiket.profile.subprocess.run', side_effect=subprocess.CalledProcessError(1, 'target')) as target):
+            with (patch('aiket.runtime.profile.build_injector_library', return_value=root / 'inject.so'),
+                  patch('aiket.runtime.profile.subprocess.run', side_effect=subprocess.CalledProcessError(1, 'target')) as target):
                 for invocation, payloads in enumerate(([], [], ['tag=R4'], ['tag=R4']), 1):
                     with self.assertRaises(subprocess.CalledProcessError):
                         run_runtime_trace('demo', ['target'], splice_config={'payloads': payloads},
@@ -62,8 +62,8 @@ class RuntimeSpliceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config_path = root / 'out' / 'splice_config.json'
-            with (mock.patch('aiket.profile.build_injector_library', return_value=root / 'inject.so'),
-                  mock.patch('aiket.profile.subprocess.run', side_effect=subprocess.CalledProcessError(1, 'target'))):
+            with (mock.patch('aiket.runtime.profile.build_injector_library', return_value=root / 'inject.so'),
+                  mock.patch('aiket.runtime.profile.subprocess.run', side_effect=subprocess.CalledProcessError(1, 'target'))):
                 with self.assertRaises(subprocess.CalledProcessError):
                     run_runtime_trace('demo', ['target'], splice_config={'auto_mode': 'skeleton'},
                                       out_dir=root / 'out', cache_dir=root)
@@ -83,7 +83,7 @@ class RuntimeSpliceTests(unittest.TestCase):
                     command = ['aiket', 'trace', '--kernel', 'demo', flag, str(input_path),
                                '--out-dir', directory, '--cache-dir', directory, '--', 'target']
                     configs: list[str] = []
-                    with patch('sys.argv', command), patch('aiket.profile.build_injector_library',
+                    with patch('sys.argv', command), patch('aiket.runtime.profile.build_injector_library',
                                                            return_value=root / 'inject.so') as build:
                         with self.assertRaises(FileNotFoundError) as missing:
                             main()
@@ -94,7 +94,7 @@ class RuntimeSpliceTests(unittest.TestCase):
                             # Stop at the launch boundary, after trace has written the real config.
                             launch_error = subprocess.CalledProcessError(1, 'target')
                             with (
-                                patch('aiket.profile.subprocess.run', side_effect=launch_error),
+                                patch('aiket.runtime.profile.subprocess.run', side_effect=launch_error),
                                 self.assertRaises(subprocess.CalledProcessError),
                             ):
                                 main()
@@ -117,8 +117,8 @@ class CaptureMetadataTests(unittest.TestCase):
             cubin, meta = root / 'u.cubin', root / 'patched.json'
             cubin.write_bytes(two_instruction_cubin())
             for opcode in ('MUFU.EX2 R0, R1', 'NOP'):
-                with (self.subTest(opcode=opcode), patch('aiket.standalone.shutil.which', return_value='nvdisasm'),
-                      patch('aiket.standalone.subprocess.run') as run, redirect_stderr(StringIO())):
+                with (self.subTest(opcode=opcode), patch('aiket.instrumentation.standalone.shutil.which', return_value='nvdisasm'),
+                      patch('aiket.instrumentation.standalone.subprocess.run') as run, redirect_stderr(StringIO())):
                     run.return_value.stdout = ('.text.kernel:\n//## File "/src/sample.cu", line 17\n'
                                                f'/*0000*/ {opcode} ;\n/*0010*/ EXIT ;')
                     execute_runtime_splice(cubin, 'kernel', config, root / 'cached.cubin', meta)
@@ -146,7 +146,7 @@ class CaptureMetadataTests(unittest.TestCase):
                     (root / 'trace.bin').write_bytes(raw)
                     html = root / 'view.html'
                     args = ['report', directory, '--cubin', str(cubin), '-o', str(html)]
-                    with patch('aiket.standalone.line_info_listing', return_value=run.return_value.stdout):
+                    with patch('aiket.instrumentation.standalone.line_info_listing', return_value=run.return_value.stdout):
                         main(args)
                     self.assertEqual(json.loads(report_json(html.read_text(), 'code-data'))['sass'], table)
                     cubin.write_bytes(b'wrong image')
@@ -209,8 +209,8 @@ class RuntimeLaunchTests(unittest.TestCase):
             root = Path(directory)
             out, cache = root / 'out', root / 'cache'
             config: SpliceConfig = {'ranges': ['p=demo.cu:10-20'], 'capacity': 8}
-            with (mock.patch('aiket.profile.build_injector_library', return_value=root / 'libaiket_inject_fake.so'),
-                  mock.patch('aiket.profile.subprocess.run', side_effect=write_capture) as run):
+            with (mock.patch('aiket.runtime.profile.build_injector_library', return_value=root / 'libaiket_inject_fake.so'),
+                  mock.patch('aiket.runtime.profile.subprocess.run', side_effect=write_capture) as run):
                 for mode in ({}, {'CUDA_MODULE_LOADING': 'LAZY'}, {'CUDA_MODULE_LOADING': 'EAGER'}):
                     with self.subTest(mode=mode), mock.patch.dict('os.environ', mode, clear=True):
                         run_runtime_trace('demo_kernel', ['echo', 'ok'], splice_config=config, out_dir=out,

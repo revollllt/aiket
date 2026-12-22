@@ -8,9 +8,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from aiket import summarize_standalone_buffer
-from aiket.decode import StandaloneScan, collect_trace, decode_standalone_buffer
-from aiket.report import paired_timings, read_selection
-from aiket.show import format_trace_summary
+from aiket.analysis.decode import StandaloneScan, collect_trace, decode_standalone_buffer
+from aiket.views.report import paired_timings, read_selection
+from aiket.views.show import format_trace_summary
 from tests.fixtures.capture import BLOCK, GRID, capture_bytes, cli, report_json, save_capture
 
 

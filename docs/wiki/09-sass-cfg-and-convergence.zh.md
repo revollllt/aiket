@@ -4,7 +4,7 @@
 >
 > **本章目标**：理解如何把线性排列的 SASS 指令连接成保守完备的控制流图（CFG），掌握条件/无条件 `BRA`、`BRA.U`（统一谓词分支）、`.DIV` 发散分支、`EXIT`、`BRX` 间接跳表与内部子函数 `CALL.REL.NOINC`/`RET.REL.NODEC` 的连边规则，并彻底搞懂 GPU 独有的 `BSSY`/`BSYNC`/`BREAK` 显式收敛栈为何必须用**前向可达绑定数据流**追踪（以及如果偷懒按文本全局合并会怎样制造虚假死循环）。
 >
-> **对应源码**：[aiket/flow.py](../../aiket/flow.py)、[aiket/isa/common.py](../../aiket/isa/common.py)
+> **对应源码**：[aiket/isa/flow.py](../../aiket/isa/flow.py)、[aiket/isa/common.py](../../aiket/isa/common.py)
 
 ---
 
@@ -19,13 +19,13 @@
 
 只要控制流图（CFG）**漏画了哪怕一条合法的后继边**，后续所有分析都会全盘崩塌：活性分析会以为某个分支后面的寄存器再也没人读，探针借来一写，刚好走那条分支的线程数据全毁！反之，如果图里**多画了不存在的虚假回边**，又会把原本已经死掉的寄存器永久拖活，导致根本找不到空闲寄存器。
 
-`control_flow(instructions)`（[aiket/flow.py](../../aiket/flow.py#L53-L174)）的核心任务，就是产出既**绝不漏边（保守完备）**、又**不乱造假环**的映射 `successors: dict[int, set[int]]`。
+`control_flow(instructions)`（[aiket/isa/flow.py](../../aiket/isa/flow.py#L53-L174)）的核心任务，就是产出既**绝不漏边（保守完备）**、又**不乱造假环**的映射 `successors: dict[int, set[int]]`。
 
 ---
 
 ## 9.2 七类 SASS 指令的后继连边规则
 
-先记 `next_pc = instruction.pc + 16`，`fallthrough = {next_pc}`（若 `next_pc` 落在当前代码节内，否则为空集）。精读 [aiket/flow.py](../../aiket/flow.py#L53-L103)，每一类控制指令的连边一目了然：
+先记 `next_pc = instruction.pc + 16`，`fallthrough = {next_pc}`（若 `next_pc` 落在当前代码节内，否则为空集）。精读 [aiket/isa/flow.py](../../aiket/isa/flow.py#L53-L103)，每一类控制指令的连边一目了然：
 
 | 指令类别 | `flow` 字段 | 后继集合 `targets` | 关键细节与容易忽略的坑 |
 | :--- | :--- | :--- | :--- |
@@ -48,7 +48,7 @@
 
 难点在于：**同一份子函数代码可能在主函数里被 3 个不同位置（`0x100`、`0x300`、`0x500`）调用！** 子函数结尾的那条 `RET.REL.NODEC` 究竟能返回到哪里？
 
-[`callee_effects()`](../../aiket/flow.py#L15-L50) 从每个被调函数入口出发，收集可达的返回指令和涉及的汇合屏障。同一条返回指令可以对应多个调用点。
+[`callee_effects()`](../../aiket/isa/flow.py#L15-L50) 从每个被调函数入口出发，收集可达的返回指令和涉及的汇合屏障。同一条返回指令可以对应多个调用点。
 
 ```text
   主函数调用点 A (0x100: CALL.REL 0x800) ──► 返回点 0x110 ──┐
@@ -58,7 +58,7 @@
                                             successors[0x860] |= {0x110, 0x310}
 ```
 
-[`control_flow()`](../../aiket/flow.py#L155-L164) 会在补齐 `BSYNC` 边后重新检查被调函数的可达返回点。带谓词的 `RET` 保留顺序执行路径。如果仍有 `RET.REL` 找不到对应调用点，分析就会报错。
+[`control_flow()`](../../aiket/isa/flow.py#L155-L164) 会在补齐 `BSYNC` 边后重新检查被调函数的可达返回点。带谓词的 `RET` 保留顺序执行路径。如果仍有 `RET.REL` 找不到对应调用点，分析就会报错。
 
 ---
 
@@ -97,7 +97,7 @@
 
 ### 核心源码精读：`flow.py` 的前向可达绑定数据流（Reaching Bindings）
 
-打开 [aiket/flow.py](../../aiket/flow.py#L107-L169)，看 AIKET 如何用短短 40 行前向不动点算法精准追踪每个 PC 上 `B0..B15` 当前到底绑定了哪个目标：
+打开 [aiket/isa/flow.py](../../aiket/isa/flow.py#L107-L169)，看 AIKET 如何用短短 40 行前向不动点算法精准追踪每个 PC 上 `B0..B15` 当前到底绑定了哪个目标：
 
 ```python
 bindings: dict[int, frozenset[tuple[int, int]]] = {pc: frozenset() for pc in by_pc}

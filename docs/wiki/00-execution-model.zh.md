@@ -49,11 +49,11 @@ SM 有四个子分区。每个子分区的调度器从自己管理的驻留 Warp
 
 | 问题 | AIKET 组件 | 结果 |
 | --- | --- | --- |
-| 编译后的代码在哪里可以安全插桩？ | [指令解码](../../aiket/isa/)、[控制流与活跃性](../../aiket/flow.py)、[依赖检查](../../aiket/hazards.py) | 控制流、寄存器与插桩限制 |
-| 观测哪些区间，要带什么载荷？ | [自动选点](../../aiket/auto_sites.py)、[异步选点](../../aiket/async_sites.py)、[源码映射](../../aiket/lines.py) | `sites.json` |
-| 每个 Warp 实际记录了什么？ | [二进制插桩](../../aiket/standalone.py)、[运行时注入](../../aiket/runtime/)、[解码](../../aiket/decode.py) | `patched.json`、`launch.json`、`trace.bin` 和解码后的事件 |
-| 哪些区间重叠，哪些操作有依赖？ | [时钟校准](../../aiket/calibration.py)、[时间线](../../aiket/diagnostics.py)、[异步分析](../../aiket/async_trace.py) | 逐 Warp 区间、可确认的依赖和证据不足的项目 |
-| 怎么查看结果？ | [终端](../../aiket/show.py)、[比较](../../aiket/compare.py)、[HTML](../../aiket/report.py)、[Perfetto](../../aiket/pftrace.py) | 采集摘要、版本差异与时间线 |
+| 编译后的代码在哪里可以安全插桩？ | [指令解码](../../aiket/isa/)、[控制流与活跃性](../../aiket/isa/flow.py)、[依赖检查](../../aiket/isa/hazards.py) | 控制流、寄存器与插桩限制 |
+| 观测哪些区间，要带什么载荷？ | [自动选点](../../aiket/placement/auto_sites.py)、[异步选点](../../aiket/placement/async_sites.py)、[源码映射](../../aiket/placement/lines.py) | `sites.json` |
+| 每个 Warp 实际记录了什么？ | [二进制插桩](../../aiket/instrumentation/standalone.py)、[运行时注入](../../aiket/runtime/)、[解码](../../aiket/analysis/decode.py) | `patched.json`、`launch.json`、`trace.bin` 和解码后的事件 |
+| 哪些区间重叠，哪些操作有依赖？ | [时钟校准](../../aiket/timeline/calibration.py)、[时间线](../../aiket/analysis/diagnostics.py)、[异步分析](../../aiket/analysis/async_trace.py) | 逐 Warp 区间、可确认的依赖和证据不足的项目 |
+| 怎么查看结果？ | [终端](../../aiket/views/show.py)、[比较](../../aiket/views/compare.py)、[HTML](../../aiket/views/report.py)、[Perfetto](../../aiket/views/pftrace.py) | 采集摘要、版本差异与时间线 |
 
 `--pipeline` 默认按线程束组与区间名称序列选择至多 8 条代表轨道。要看图中的全部 Warp，在具有相同布局的采集目录上运行以下命令。
 

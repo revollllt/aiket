@@ -3,7 +3,7 @@
 > 语言：**中文** | [English](01-intro.md) | [目录首页](README.zh.md)
 >
 > **本章目标**：即使没有写过底层 SASS 汇编，也能在 10 分钟内建立完整的 GPU 执行与观测心智模型——看清 `nsys` / `ncu` 为什么不够、源码插桩（官方 IKET）为什么会拖慢内核，以及 AIKET 为什么选择「在干净机器码上做二进制拼接」。
-> **对应源码**：[README.md](../../README.md)、[aiket/standalone.py](../../aiket/standalone.py)
+> **对应源码**：[README.md](../../README.md)、[aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py)
 
 ---
 

@@ -4,7 +4,7 @@
 >
 > **Chapter Goal**: Understand how Hopper (SM90) dynamic register reallocation (`USETMAXREG`) gives different warpgroups inside the same kernel vastly different usable GPR limits; walk through the path-sensitive finite-state machine in `register_budgets()`; learn the empirically grounded SM90/SM120 tail-reservation rule (`guaranteed_cap - 2`); and master AIKET's three escape hatches that preserve `+0 GPR` even at saturated PCs—scoreboard reclamation, `SEL`/`ISETP` borrowing when all 7 predicates are live, and observation-safe `±3`-instruction local window shifting.
 >
-> **Source**: [aiket/roles.py](../../aiket/roles.py), [aiket/standalone.py](../../aiket/standalone.py)
+> **Source**: [aiket/isa/roles.py](../../aiket/isa/roles.py), [aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py)
 
 ---
 
@@ -25,7 +25,7 @@ Consider what happens if static analysis ignores dynamic budgets:
 
 ## 12.2 Path-Sensitive Budget State Machine: Tracking the `TRY_ALLOC` Retry Loop in `register_budgets()`
 
-Look at the real SASS sequence emitted for Hopper's `setmaxnreg.inc` (see the comments in [aiket/roles.py](../../aiket/roles.py#L35)):
+Look at the real SASS sequence emitted for Hopper's `setmaxnreg.inc` (see the comments in [aiket/isa/roles.py](../../aiket/isa/roles.py#L35)):
 
 ```text
   ┌──► 0x10: USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 232    # try growing to 232; UP0=True on success, False on failure
@@ -36,7 +36,7 @@ Look at the real SASS sequence emitted for Hopper's `setmaxnreg.inc` (see the co
 
 A naive path-insensitive dataflow merge arriving at `0x30` would conclude that the failure state (`cap = 168`) can also fall through to `0x40`, computing `guaranteed_caps[0x40] = min(168, 232) = 168` and losing the expansion completely.
 
-`register_budgets()` ([aiket/roles.py](../../aiket/roles.py#L81)) solves this cleanly by carrying **both the active quota and live boolean predicate facts in each finite state `(cap, facts)`**:
+`register_budgets()` ([aiket/isa/roles.py](../../aiket/isa/roles.py#L81)) solves this cleanly by carrying **both the active quota and live boolean predicate facts in each finite state `(cap, facts)`**:
 
 1. **Split into two correlated states at `USETMAXREG.TRY_ALLOC.CTAPOOL UPk, requested`**:
    - Failure state: `(cap, retained | {UPk: False})` (keeps `cap`, records `UPk == False`).

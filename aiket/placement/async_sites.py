@@ -3,14 +3,14 @@ from __future__ import annotations
 
 import re
 
-from .isa import PredicateInstruction
-from .isa.arch import SM90
-from .isa.common import DISABLED_GUARDS
-from .isa.opcodes import ASYNC_TENSOR_FAMILIES, PHASE_CHECK_OPCODES
-from .isa.sm90 import WARPGROUP_WAIT, WGMMA_COMMIT, wgmma_keep
-from .isa.wgmma import wgmma_wait as wgmma_wait, wgmma_work as wgmma_work
-from .lineinfo import SourceRow
-from .operands import decode_register_instruction
+from ..isa import PredicateInstruction
+from ..isa.arch import SM90
+from ..isa.common import DISABLED_GUARDS
+from ..isa.opcodes import ASYNC_TENSOR_FAMILIES, PHASE_CHECK_OPCODES
+from ..isa.sm90 import WARPGROUP_WAIT, WGMMA_COMMIT, wgmma_keep
+from ..isa.wgmma import wgmma_wait as wgmma_wait, wgmma_work as wgmma_work
+from ..isa.lineinfo import SourceRow
+from ..isa.operands import decode_register_instruction
 
 
 def successful_wait(check: SourceRow, rows: list[SourceRow], instructions: list[PredicateInstruction],

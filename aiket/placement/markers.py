@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 
-from .elf import discover_single_kernel
+from ..isa.elf import discover_single_kernel
 from .sites import MAX_STANDALONE_SITES, WARP_HEADER_BYTES, WARP_RECORD_BYTES
 
 AIKET_SITE_META_RE = re.compile(rb'AIKET_SITE:(\d+):([a-zA-Z_]+):([^\x00]{1,128})\x00')

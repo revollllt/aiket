@@ -10,8 +10,8 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from aiket.decode import Capture, align_trace_clocks, summarize_captures, summarize_standalone_buffer
-from aiket.pftrace import write_merged_pftrace
+from aiket.analysis.decode import Capture, align_trace_clocks, summarize_captures, summarize_standalone_buffer
+from aiket.views.pftrace import write_merged_pftrace
 
 
 class MultiGpuMergeTests(unittest.TestCase):

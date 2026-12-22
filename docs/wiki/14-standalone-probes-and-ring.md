@@ -4,7 +4,7 @@
 >
 > **Chapter Goal**: Master the per-warp slab binary buffer layout and `UR` global cursor allocation policy in AIKET's Standalone mode; dissect instruction-by-instruction the `INIT`, `RECORD` (standard / 64-bit coalesced / zero-payload elided / predicate-borrowed), inline 16-byte `SYNC`, unconditional and cold-stub deduplicated `EXIT` probes, and the branchless 3-instruction `ring` overflow mechanism.
 >
-> **Source**: [aiket/trace_format.py](../../aiket/trace_format.py), [aiket/standalone.py](../../aiket/standalone.py)
+> **Source**: [aiket/timeline/trace_format.py](../../aiket/timeline/trace_format.py), [aiket/instrumentation/standalone.py](../../aiket/instrumentation/standalone.py)
 
 ---
 
@@ -21,7 +21,7 @@ AIKET Standalone eliminates this bottleneck with a minimalist design:
 
 ## 14.2 Per-Warp Slab Memory Layout and `tag` Bit Packing
 
-Each warp's slab has a 32-byte header, `capacity` 8-byte event slots, and any padding required by the overflow mode. The logical limit `L` is `32 + 8 * capacity`. [Trace format](../../aiket/trace_format.py)
+Each warp's slab has a 32-byte header, `capacity` 8-byte event slots, and any padding required by the overflow mode. The logical limit `L` is `32 + 8 * capacity`. [Trace format](../../aiket/timeline/trace_format.py)
 
 ```text
 slab base for warp_id = trace_buf + warp_id * slab_bytes

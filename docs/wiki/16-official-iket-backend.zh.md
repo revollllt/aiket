@@ -6,7 +6,7 @@
 >
 > **本章目标**：理解官方 IKET 兼容后端与 Standalone 后端的本质分工，掌握 `restore_original_compute()` 如何把未插桩生产内核 `U` 的原生计算流装回普通 IKET 产物 `M` 的 ELF 躯壳，精读占位地址复用（`UR` 缓存 vs `R` 簇地址搬运）、观测态 `ELECT` 13 周期守卫间隔、`store_retirement_frontier()` 延迟退休前沿，以及 `iket.Context` 元数据守恒验收。
 >
-> **对应源码**：[aiket/restore.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py)、[aiket/native.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/native.py)、[aiket/flow.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/flow.py)、[aiket/pipeline.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/pipeline.py)
+> **对应源码**：[aiket/restore.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py)、[aiket/native.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/native.py)、[aiket/isa/flow.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/flow.py)、[aiket/pipeline.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/pipeline.py)
 
 ---
 
@@ -65,7 +65,7 @@
 - `native_election_form()` 按文本匹配筛选 `M` 中全部 `ELECT P[0-6], URZ, PT` 指令，断言它们屏蔽控制字与目的谓词位后的编码集合恰好等于 `{0x380000000000000003f782f}`，遇到其他形态直接拒绝；
 - `preserve_guard_readiness()` 从 `ELECT` 往后找到第一条低 3 位守卫编号 `(word >> 12) & 7 == predicate` 的指令，累计中间 `stall` 周期 `elapsed`，若不足 **`minimum_age = 13`**（面向该已观测 SM90 形态的保守规则），则把差额补进 `ELECT` 自身的 `stall` 字段（且 `> 11` 时同步打开 `yield_flag=True`；若补完超过 15 则 fail-closed 报错）。
 
-### 2. 延迟退休前沿：`store_retirement_frontier()`（[aiket/flow.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/flow.py#L151-L184) & [restore.py:576-603](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L576-L603)）
+### 2. 延迟退休前沿：`store_retirement_frontier()`（[aiket/isa/flow.py](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/flow.py#L151-L184) & [restore.py:576-603](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/restore.py#L576-L603)）
 
 相比 Standalone 每次都在探针末尾当场等 `STG` 源捕获退休，官方 IKET 后端更进一步：**把 `STS` 的 `read_barrier = slot` 放飞出去，沿原内核 CFG 向下游推进，直到碰上必须回收 `read_barrier`（等待 store 源操作数捕获完毕）的前沿（frontier）才插等待！**
 

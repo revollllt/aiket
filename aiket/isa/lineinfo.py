@@ -43,8 +43,8 @@ class SourceRow:
 
 def instruction_form(arch: int, word: int, text: str) -> tuple[str, tuple[tuple[int, str], ...]]:
     """Match the original disassembly and word. Ambiguous aliases keep the saved layout."""
-    from .isa.common import split_instruction_guard
-    from .isa.denvdis import matching_forms, operand_fields
+    from .common import split_instruction_guard
+    from .denvdis import matching_forms, operand_fields
 
     body = split_instruction_guard(text)[1]
     family = body.split()[0].partition('.')[0]

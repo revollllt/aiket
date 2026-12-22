@@ -4,7 +4,7 @@
 >
 > **Chapter Goal**: Open the `.cubin` black box—understand the five coordinate systems inside a GPU binary, the ELF64 header and CUDA ABI v7/v8 differences, the `.nv.info` (`EIATTR`) binary attribute stream, how AIKET appends a 64-bit `trace_buf` parameter to a compiled kernel without recompiling, and the exact ELF structures patched by the caller, `replace_text()`, and `to_bytes()` when machine code grows.
 >
-> **Source**: [aiket/elf.py](../../aiket/elf.py)
+> **Source**: [aiket/isa/elf.py](../../aiket/isa/elf.py)
 
 ---
 
@@ -68,7 +68,7 @@ Also note that a single `.cubin` can package multiple kernels (such as `.text.ke
 
 ## 4.3 Walking the ELF64 Header: The Hidden Split Between ABI v7 and v8
 
-In [aiket/elf.py](../../aiket/elf.py#L155), `Cubin.parse(image, kernel)` unpacks the 64-byte ELF64 file header via `struct.unpack_from("<16sHHIQQQIHHHHHH", image)`. Notice which fields are validated immediately in `parse()` versus deferred until `to_bytes()` after a modification:
+In [aiket/isa/elf.py](../../aiket/isa/elf.py#L155), `Cubin.parse(image, kernel)` unpacks the 64-byte ELF64 file header via `struct.unpack_from("<16sHHIQQQIHHHHHH", image)`. Notice which fields are validated immediately in `parse()` versus deferred until `to_bytes()` after a modification:
 
 ```text
 Unpack idx  Byte off  Format  Field         Validation timing & meaning
@@ -94,7 +94,7 @@ When debugging parse failures, matching exception types by stage pinpoints the c
 
 ### Why Do CUDA ABI v7 and v8 Read Different Bitfields of `e_flags`?
 
-This is a subtle detail that shows up in real CUDA 13.1 inputs and is hard to guess without reading the specification (see [aiket/elf.py](../../aiket/elf.py#L184), referencing LLVM `BinaryFormat/ELF.h` constants `ELFABIVERSION_CUDA_V1=7` and `V2=8`):
+This is a subtle detail that shows up in real CUDA 13.1 inputs and is hard to guess without reading the specification (see [aiket/isa/elf.py](../../aiket/isa/elf.py#L184), referencing LLVM `BinaryFormat/ELF.h` constants `ELFABIVERSION_CUDA_V1=7` and `V2=8`):
 
 ```python
 if header[0][8] == 8:
@@ -127,7 +127,7 @@ e_shstrndx ──► .shstrtab (section name string table)
                   └──► .nv.shared.<kernel>    (if present, reads sh_size as static shared memory size)
 ```
 
-Watch out for a classic ELF pitfall here: **`SHT_NOBITS` (`sh_type == 8`)**. The static shared-memory section `.nv.shared.<kernel>` is allocated in SMEM by hardware at runtime and occupies **zero bytes on disk** inside the `.cubin` file, yet its `sh_size` is non-zero. Without checking `sh_type == 8`, bounds-checking `values[4] + values[5] > len(image)` falsely rejects valid binaries as truncated (and slicing past EOF in Python would silently return truncated bytes). That is why [aiket/elf.py](../../aiket/elf.py#L165) explicitly sets `body = b""` when `values[1] == 8` while preserving `Section.size`.
+Watch out for a classic ELF pitfall here: **`SHT_NOBITS` (`sh_type == 8`)**. The static shared-memory section `.nv.shared.<kernel>` is allocated in SMEM by hardware at runtime and occupies **zero bytes on disk** inside the `.cubin` file, yet its `sh_size` is non-zero. Without checking `sh_type == 8`, bounds-checking `values[4] + values[5] > len(image)` falsely rejects valid binaries as truncated (and slicing past EOF in Python would silently return truncated bytes). That is why [aiket/isa/elf.py](../../aiket/isa/elf.py#L165) explicitly sets `body = b""` when `values[1] == 8` while preserving `Section.size`.
 
 ---
 
@@ -143,7 +143,7 @@ Byte off   0          1          2          3          4 .. (4 + value_size - 1)
          |<------------ Fixed 4-byte header (<BBH) ->|<--- only format == 4 --->|
 ```
 
-Keep the specification meaning aligned with how `decode_attributes()` ([aiket/elf.py](../../aiket/elf.py#L63)) actually decodes entries:
+Keep the specification meaning aligned with how `decode_attributes()` ([aiket/isa/elf.py](../../aiket/isa/elf.py#L63)) actually decodes entries:
 - `format == 4` (`EIFMT_SVAL`): bytes 2–3 hold `value_size`, the byte length of the trailing payload, and `NvAttribute.value` is decoded as `bytes`;
 - `format in (1, 2, 3)` (the spec's `NVAL` no-value, `BVAL` 1-byte, and `HVAL` 2-byte formats): `decode_attributes()` passes the full 16-bit unsigned integer from bytes 2–3 directly to the caller as `int`, leaving higher-level code to interpret it by `kind`. For instance, `parse()` checks only that `0x19` has `isinstance(parameter_size, int)` and equals `bank_size` from `0x0A`.
 
@@ -190,7 +190,7 @@ The standalone backend needs to write trace events into a device buffer `trace_b
 // arg 0 (0x00..0x0F, 16 B) + arg 1 (0x10..0x13, 4 B)
 ```
 
-`append_u64_parameter()` in [aiket/elf.py](../../aiket/elf.py#L347) directly edits the `.cubin`'s parameter metadata and constant bank 0, turning the kernel into one that natively takes an extra 8-byte-aligned `uint64_t` argument:
+`append_u64_parameter()` in [aiket/isa/elf.py](../../aiket/isa/elf.py#L347) directly edits the `.cubin`'s parameter metadata and constant bank 0, turning the kernel into one that natively takes an extra 8-byte-aligned `uint64_t` argument:
 
 ```text
 Before append (c[0x0] parameter area, parameter_base = 0x160, old_size = 20 = 0x14):
@@ -202,7 +202,7 @@ After append (aligned_offset = ((20 + 7) // 8) * 8 = 24 = 0x18, new_size = 32 = 
   0x178..0x17F  arg 2 (trace_buf, 8 B)  ◄── c0_offset = 0x160 + 0x18 = 0x178
 ```
 
-Walk through the core logic in [aiket/elf.py](../../aiket/elf.py#L347):
+Walk through the core logic in [aiket/isa/elf.py](../../aiket/isa/elf.py#L347):
 
 ```python
 constant_symbol, parameter_base, old_size = struct.unpack('<IHH', bank_payload)
@@ -244,7 +244,7 @@ Connecting this device-side coordinate chain to the host-side injector ([aiket_i
 
 ## 4.6 When Machine Code Grows: Who Rewrites What?
 
-It is easy to blur "machine-code branch relocation" and "ELF container rewriting." The division of responsibility below maps out all three parties precisely (see [aiket/elf.py](../../aiket/elf.py#L406) and [aiket/instrumentation/relocation.py](../../aiket/instrumentation/relocation.py#L262)):
+It is easy to blur "machine-code branch relocation" and "ELF container rewriting." The division of responsibility below maps out all three parties precisely (see [aiket/isa/elf.py](../../aiket/isa/elf.py#L406) and [aiket/instrumentation/relocation.py](../../aiket/instrumentation/relocation.py#L262)):
 
 | Stage / Owner | What It Rewrites | Key Boundaries & Rejection Conditions |
 | :--- | :--- | :--- |

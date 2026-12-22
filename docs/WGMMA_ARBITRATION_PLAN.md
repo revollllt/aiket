@@ -421,7 +421,7 @@ overlapping service as alternatives when no exclusive-slot model fits.
 
 ### 6.3 Test completion with capacity, then test the observer
 
-Use the [existing capacity bounds](../aiket/tensor.py) and the latest
+Use the [existing capacity bounds](../aiket/analysis/tensor.py) and the latest
 post-wait clock D for each confirmed prefix. Set t0 to the earliest
 pre-first stamp in the CTA. If a candidate completion order requires W
 peak-equivalent cycles by D and `W > D − t0 + e`, reject it under the

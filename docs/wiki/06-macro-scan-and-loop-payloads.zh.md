@@ -6,7 +6,7 @@
 >
 > **本章目标**：理解 AIKET 如何做到「源码里写语义化宏，同时在默认构建下不发射任何哨兵指令」，分清三类宏族在参数求值上的差异，拆解 `scan_source_markers()` 的注释剥离、跨文件声明与单行语法边界，并逐行推演**循环归纳变量启发式推断算法**（包括它为什么能推出 `UR4 - 1`，以及它在什么条件下会静默失准）。
 >
-> **对应源码**：[aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh)、[aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh)、[aiket/lines.py](../../aiket/lines.py)
+> **对应源码**：[aiket/include/aiket_markers.cuh](../../aiket/include/aiket_markers.cuh)、[aiket/include/aiket_iket_compat.cuh](https://github.com/revollllt/aiket/blob/archive/official-iket-compat/aiket/include/aiket_iket_compat.cuh)、[aiket/lines.py](../../aiket/placement/lines.py)
 
 ---
 
@@ -57,7 +57,7 @@
   产出 LineRangeSpec[] + LinePointSpec[]（origin='source_macro'，file_hint 为 basename）
 ```
 
-精读 [aiket/lines.py](../../aiket/lines.py#L540) 时，有五条决定实际行为的边界必须记牢：
+精读 [aiket/placement/lines.py](../../aiket/placement/lines.py#L540) 时，有五条决定实际行为的边界必须记牢：
 
 1. **自动发现没有扩展名筛选**：`discover_source_files_from_listing()` 只检查 `Path(full_path).is_file()`，并跳过路径含 `/cuda/`、以 `/usr/` 开头、或 basename 恰好为 `aiket_markers.cuh` / `aiket_iket_compat.cuh` / `iket.cuh` 的文件。找不到任何可读文件时抛 `ValueError` 提示显式传 `--source` 或 `--range`。
 2. **注释剥离的细节**：`_strip_c_comments()` 会维护 `in_str` / `in_chr` 状态机以避开普通字符串里的 `"http://..."` 或 `"/*...*/"`；对 `/* ... */` 块注释用等长空格替代并保留其中的 `\n`，而对 `//` 行注释会删掉 `//` 这两个字符、把后续内容换为空格并保留行尾 `\n`（行号仍绝对不变）。
@@ -150,7 +150,7 @@ addend = -step if site_pc > inc_pc else 0
 
 ## 6.5 另外两种 Payload 路径：字面量与 `--payload` 覆写
 
-在 `apply_payload_binding()`（[aiket/placement/payload.py](../../aiket/placement/payload.py#L254)）与 `resolve_line_sites_from_listing()`（[lines.py:388](../../aiket/lines.py#L388)）中，优先级从高到低为：
+在 `apply_payload_binding()`（[aiket/placement/payload.py](../../aiket/placement/payload.py#L254)）与 `resolve_line_sites_from_listing()`（[lines.py:388](../../aiket/placement/lines.py#L388)）中，优先级从高到低为：
 
 1. **CLI 显式覆写 `--payload NAME=UR4-1` / `NAME=R12+0`**：按站点 `name` 覆写（同一个 `name` 传多次时最后一项生效），同时作用于范围的 `start`/`end` 两个端点以及非 `sync` 单点；并通过 `validate_register(arch)` 校验寄存器可编码范围（SM90 `UR0..UR62`，SM120 `UR0..UR79`，GPR `R0..R254`）；
 2. **纯整型字面量（如 `AIKET_POINT("done", 99)`）**：设置 `payload_register=None, payload_ur=None, payload_addend=99`，不读任何寄存器，离线解码按 `0 + 99` 还原（注：设备端是否能省掉写载荷字的 store，还取决于整份计划是否同时满足 `stop` 模式、无 `sync` 与全站点无寄存器载荷，见第 14 章）；

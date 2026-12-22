@@ -4,9 +4,9 @@ from pathlib import Path
 import re
 from typing import cast
 
-from ..diagnostics import compare_warp_visit
+from .diagnostics import compare_warp_visit
 from ..timeline.capture import captures_from_dir
-from ..trace_format import Warp
+from ..timeline.trace_format import Warp
 
 
 def read_selection(directory: Path, token: str, *, peer_warp: int | None = None) -> dict[str, object]:

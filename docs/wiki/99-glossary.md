@@ -146,7 +146,7 @@ These names belong to [AIKET](../ARCHITECTURE.md). Keep spelling and case when q
 
 ## 7. Reading summary fields
 
-The following labels describe [summary generation](../../aiket/decode.py) and [diagnostic calculations](../../aiket/diagnostics.py). A missing or null measurement is unknown. Check filters and coverage before comparing captures.
+The following labels describe [summary generation](../../aiket/analysis/decode.py) and [diagnostic calculations](../../aiket/analysis/diagnostics.py). A missing or null measurement is unknown. Check filters and coverage before comparing captures.
 
 | Name or identifier | 中文 | Definition and usage |
 | --- | --- | --- |
@@ -160,5 +160,5 @@ The following labels describe [summary generation](../../aiket/decode.py) and [d
 | `launch_tail.drain_tail_ns` | 首个与末个 CTA 的退出时间差 | Last CTA exit minus first CTA exit. This can include several waves of blocks. |
 | `launch_tail.peak_active_sms` | 同时存在活跃线程束的 SM 数峰值 | Maximum number of SMs simultaneously covered by observed warp lifetimes. Activity here means a warp is present, regardless of instruction issue. |
 | `launch_tail.time_weighted_active_sm_pct` | 时间加权平均活跃 SM 数占观测峰值的比例 | 100 × time-weighted mean active SM count / peak active SM count in this trace. One SM present throughout can yield 100%. |
-| `phase_stats` | 分阶段耗时统计 | Groups recorded intervals by name. [Compare](../../aiket/compare.py) matches names across captures. Verify the instructions and endpoints before interpreting a difference. |
+| `phase_stats` | 分阶段耗时统计 | Groups recorded intervals by name. [Compare](../../aiket/views/compare.py) matches names across captures. Verify the instructions and endpoints before interpreting a difference. |
 | `visit_dynamics` | 重复执行的耗时统计 | For at least three visits per warp and site pair, compares first, interior and last visits. The interior median alone cannot establish steady state. |
