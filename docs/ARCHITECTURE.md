@@ -133,8 +133,9 @@ All SASS frontends resolve to `sites.json`. Both backends use the same
 capture files (`trace.bin`, `launch.json`, `patched.json`, `summary.json`).
 The `backend` field distinguishes `standalone_sm_clock` from `source_sm_clock`.
 
-1. **Level 0 — Auto-profile (shipped in M3).** `aiket trace --auto` selects
-   `skeleton`. It uses the SASS CFG to find up to three loops by exclusive work
+1. **Level 0 — Auto-profile.** With no site flags, `aiket trace` resolves
+   readable AIKET markers first and uses `skeleton` if none exist.
+   `--auto` forces skeleton discovery. It uses the SASS CFG to find up to three loops by exclusive work
    or straight-line work. Its default 16-site budget prioritizes SM90 async
    boundaries. Ordinary ranges require a single reachable basic block and
    unique fallthrough edges. TMA waits require a verified retry path to a
@@ -142,6 +143,12 @@ The `backend` field distinguishes `standalone_sm_clock` from `source_sm_clock`.
    observations. Convergence targets are excluded.
    `--auto cta` records only INIT and EXIT warp headers. Skeleton discovery
    warns and uses this layout when it cannot prove a safe range.
+   On implicit skeleton requests, L3 can report a specific record allocation
+   conflict to L2, remove the dependent sites and recheck the remaining
+   placement before execution. The proposed plan stays intact. The emitted
+   report records the IDs, omissions and effective mode. L4 groups complete
+   CTAs by observed per-site counts per local warp. L5 projects coverage,
+   last exits and peer comparisons with `show` and `show --brief`.
 2. **Level 1 — Named markers.** `AIKET_START`, `AIKET_END` and `AIKET_POINT`
    work with both backends. The default `--backend sass` inserts probes after
    compilation. Inspect resolved PCs, snapped lines and static wait warnings

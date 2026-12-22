@@ -47,6 +47,10 @@ class CursorBounds(NamedTuple):
     limit_bytes: int
 
 
+class RecordBoundsUnavailable(ValueError):
+    """The record cursor cannot be bounded. Header-only storage has no such cursor check."""
+
+
 @dataclass(frozen=True)
 class WarpSlab:
     """Per-warp trace storage and its uniform registers, shared by INIT, records and EXIT."""
@@ -92,10 +96,10 @@ def allocate_warp_slab(
     # INIT finishes before the first bounds check. Its UR can hold the offset
     # on every visit only if the original kernel never uses it.
     if f'UR{init_ur}' in used:
-        raise ValueError(f'{overflow_mode} mode requires one untouched UR outside the slab base and cursor pairs')
+        raise RecordBoundsUnavailable(f'{overflow_mode} mode requires one untouched UR outside the slab base and cursor pairs')
     predicate = next((p for p in range(6, -1, -1) if f'UP{p}' not in used), None)
     if predicate is None:
-        raise ValueError(f'{overflow_mode} mode requires one untouched UP0..UP6')
+        raise RecordBoundsUnavailable(f'{overflow_mode} mode requires one untouched UP0..UP6')
     bounds = CursorBounds(base_pair, init_ur, predicate, limit)
     if overflow_mode == 'ring':
         return WarpSlab(base_pair, cursor_pair, init_ur, size, elide_zero_payload=False, ring_wrap=bounds)

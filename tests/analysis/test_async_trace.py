@@ -168,6 +168,15 @@ class AsyncTests(unittest.TestCase):
         with redirect_stdout(raw):
             main(['show', str(self.root), '--async-plan', str(self.plan)])
         self.assertEqual(json.loads(raw.getvalue())['wait_summary'], [first, second])
+        query = ['show', str(self.root), '--async-plan', str(self.plan)]
+        with redirect_stdout(StringIO()) as output:
+            main([*query, '--brief', '--top', '1'])
+        brief = json.loads(output.getvalue())
+        self.assertEqual((brief['wait_summary'], brief['omitted'], brief['tracks']), ([first], 1, ['K']))
+        for key, cycles in (('representative_visit', 15), ('max_wait_visit', 16)):
+            with redirect_stdout(StringIO()) as detail:
+                main([*query, '--visit', str(first[key])])
+            self.assertEqual(json.loads(detail.getvalue())['visit']['waits'][0]['cycles'], cycles)
         later_acquire = [*producer[:2], (10, 38, 0), *producer[3:]]
         partial = self.analyze([later_acquire, consumer, consumer], {'tma': [transfer]})
         self.assertEqual(summarize_async_waits(partial)[0]['uncovered']['p50'], 4)

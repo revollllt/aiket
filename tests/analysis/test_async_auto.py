@@ -14,7 +14,7 @@ from aiket.__main__ import main
 from aiket.isa.wgmma import wgmma_work
 from aiket.tensor import analyze_execution
 from aiket.async_trace import Analysis, Plan, select_cta
-from aiket.auto_sites import discover_auto_sites_from_listing
+from aiket.auto_sites import discover_auto_sites_from_listing, omit_auto_sites
 from aiket.decode import Capture
 from aiket.report import export_report
 from aiket.site_format import SITE_ID_BITS
@@ -213,6 +213,25 @@ class AutomaticAsyncTests(unittest.TestCase):
         self.assertEqual(self.replay(body, paths, {1: 128}).inference['tma'], 'inferred')
         body[7] = body[7].replace('0x80', '0x90')
         self.assertEqual(self.replay(body, paths, {1: 128}).inference['tma'], 'unknown')
+
+    def test_omissions_preserve_independent_async_histories(self) -> None:
+        listing, text = assemble(['@P1 BRA 3', load, 'EXIT', 'NOP', poll, '@P0 BRA 7', 'BRA 4',
+                                  mma, 'WARPGROUP.DEPBAR.LE gsb0, 0x0', 'EXIT'])
+        plan = discover_auto_sites_from_listing(listing, 'test', text)
+        no_start = omit_auto_sites(plan, {'wgmma_first_0'}, 'scratch')
+        self.assertNotIn('starts', no_start['async_bindings']['wgmma'])
+        self.assertEqual(no_start['async_bindings']['wgmma']['commits'], [1])
+        no_wait = omit_auto_sites(plan, {'wgmma_wait_0'}, 'scratch')
+        self.assertNotIn('wgmma', no_wait['async_bindings'])
+        self.assertEqual(no_wait['async_bindings']['tma'], dict(issues=[3], waits=[[4, 5]]))
+        self.assertEqual([site['site_id'] for site in no_wait['sites']], [3, 4, 5, 7, 8])
+        no_tma = omit_auto_sites(plan, {'tma_issue_0'}, 'scratch')
+        self.assertNotIn('tma', no_tma['async_bindings'])
+        self.assertEqual(no_tma['async_bindings']['wgmma']['starts'], [6])
+        self.assertEqual([site['site_id'] for site in no_tma['omitted']], [3, 4, 5])
+        reversed_plan = dict(plan, sites=list(reversed(plan['sites'])))
+        both = omit_auto_sites(reversed_plan, {'wgmma_first_0', 'wgmma_wait_0'}, 'scratch')
+        self.assertEqual(both['async_bindings'], no_wait['async_bindings'])
 
     def test_combined_capture_and_legacy_unknown(self) -> None:
         body = ['@P1 BRA 3', load, 'EXIT', 'NOP', poll, '@P0 BRA 7', 'BRA 4',

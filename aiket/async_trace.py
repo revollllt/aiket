@@ -680,12 +680,14 @@ def summarize_async_waits(analysis: Analysis) -> list[dict[str, object]]:
     reuse = {(v.track, v.slot, v.generation + 1): v.next_acquire for v in analysis.visits
              if v.generation is not None and v.releases and v.next_acquire is not None}
     samples: dict[tuple[str, int], dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
-    for visit in analysis.visits:
+    visit_ids: dict[tuple[str, int], list[int]] = defaultdict(list)
+    for index, visit in enumerate(analysis.visits):
         acquire = reuse.get((visit.track, visit.slot, visit.generation)) if visit.generation is not None else None
         # The last confirmed group can have four different commit clocks.
         marker = max(p.cycle for p in visit.confirmed[-1]) if visit.confirmed else None
         for wait in visit.waits:
             parts = samples[visit.track, wait.begin.warp]
+            visit_ids[visit.track, wait.begin.warp].append(index)
             parts['wait_cycles'].append(wait.cycles)
             if marker is None:
                 parts['uncovered'].append(wait.cycles)
@@ -702,7 +704,14 @@ def summarize_async_waits(analysis: Analysis) -> list[dict[str, object]]:
                 parts['waiting_slot'].append(waiting)
                 parts['slot_to_marker'].append(gap)
                 parts['uncovered'].append(before - waiting - gap)
-    return [dict(track=track, warp=warp, visits=len(parts['wait_cycles']),
-                 **{name: dict(visits=len(values), p50=median(values), max=max(values))
-                    for name, values in parts.items()})
-            for (track, warp), parts in sorted(samples.items())]
+    summary: list[dict[str, object]] = []
+    for (track, warp), parts in sorted(samples.items()):
+        stats = {name: dict(visits=len(values), p50=median(values), max=max(values)) for name, values in parts.items()}
+        durations = parts['wait_cycles']
+        indices = visit_ids[track, warp]
+        # Keep the original CTA-wide --visit index, even for interleaved tracks.
+        typical = min(range(len(durations)), key=lambda i: abs(durations[i] - stats['wait_cycles']['p50']))
+        longest = durations.index(max(durations))
+        summary.append(dict(track=track, warp=warp, visits=len(durations), representative_visit=indices[typical],
+                            max_wait_visit=indices[longest], **stats))
+    return summary

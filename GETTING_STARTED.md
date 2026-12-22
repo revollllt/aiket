@@ -48,7 +48,7 @@ into CUDA C++, see the [nvcc source recorder](#nvcc-source-recorder).
 
 | Mode | Source edits? | Extra compile? | Best for |
 | :--- | :---: | :---: | :--- |
-| **Automatic tracing (`--auto`)** | None | None | Unmodified kernels with or without line information |
+| **Automatic tracing (default)** | None | None | Unmodified kernels with or without line information |
 | **Option 1: Source line ranges (`--range` / `--mark`)** | None | None | Triton Python kernels, third-party CUDA / FlashInfer cubins |
 | **Option 2: Zero-intrusion CUDA macros (`aiket_markers.cuh`)** | Lightweight macros | None (single `U.cubin`) | Your own CUDA C++ kernels (recommended) |
 | **Option 3. Numbered AIKET sentinels (`--marked`)** | Explicit marker IDs | Companion `M.cubin` | Offline site and payload matching against `U.cubin` |
@@ -71,20 +71,75 @@ Use `aiket match U.cubin M.cubin -o sites.json` to generate one for review.
 
 ### Automatic tracing
 
+Start with the target symbol and the original workload. If the SASS frontend
+finds AIKET macros in readable sources referenced by line information, it
+uses them (128 records per warp). Otherwise it selects a skeleton (1024).
+Malformed or ambiguous markers still fail. An explicit site source or
+`--capacity` takes precedence. Offline and intercepted cubins share this logic.
+
 ```bash
+# No site flags needed. The capture prints its own summary.
+aiket trace --kernel my_kernel -o work -- python3 run_workload.py
+aiket show work --brief
+
 # Inspect sites.json, the SASS preview and the verified splice without launching a kernel.
-aiket trace --cubin U.cubin --auto --dry-run --out-dir preview
+aiket trace --cubin U.cubin --dry-run --out-dir preview
 
 # Trace the same cubin with a smaller probe budget.
-aiket trace --cubin U.cubin --auto skeleton --max-auto-ranges 4 --out-dir work -- ./launcher
+aiket trace --cubin U.cubin --auto skeleton --max-auto-ranges 4 --out-dir smaller -- ./launcher
 
 # Intercept a JIT launch and record warp entry and exit only.
 aiket trace --kernel my_kernel --auto cta --out-dir lifetimes -- python3 run_workload.py
 aiket show lifetimes
 ```
 
-All automatic modes use the SASS backend and require `nvdisasm`. Choose one site
-source per trace. Automatic discovery needs no markers or `-lineinfo`.
+Only the implicit skeleton can remove a range on a local record allocation
+failure. It drops dependent async histories together, retaining independent
+bindings. A missing UR or UP for record bounds triggers a fresh check of
+the 32-byte lifetime layout. Unsupported instruction effects, unsafe control
+flow or unavailable header resources still fail. Selection happens before
+execution without replay, added GPRs or moved boundaries. Check
+`patched.json` for the emitted IDs (possibly sparse), `auto_selection`
+and warnings. The offline `sites.json` describes the original proposal.
+
+`show` groups complete CTA histories within each launch by the observed
+counts of each non-SYNC site per local warp. The counts can include retries.
+They do not establish equal useful work. `work_groups` lists coverage, ties,
+the latest complete exits, and duration and entry differences against the
+other group members. The latest exit with a hit can differ from the last
+exit overall. `cta_work.equal_work_tail` retains its historical range-count
+definition. The SM activity percentage uses the observed peak as denominator.
+For complete lifetime coverage, `launch_tail.largest_exit_gap` describes
+the widest positive spacing between adjacent CTA exits. Tied maxima leave
+`later_ctas` unknown. An exit gap can also reflect launch order or multiple
+waves. It does not identify a stalled phase. Inspect `latest_ctas` in
+`--brief` or raise `--top` for more examples.
+For unfiltered launches, `launch_tail.exit_ctas` counts the CTAs with all
+warp lifetimes and a consistent SM. Exit quantiles and `last_exit_ctas`
+use that population. Partial or mixed-SM CTAs can still contribute valid
+individual warp observations. Missing lifetimes or a mixed SM suppress
+the largest-gap estimate.
+
+Use `aiket show work --brief --work-sites 1,2` to regroup a single raw
+capture using IDs verified in its site table. Use
+`aiket show work --async --brief` for a selected SM90 CTA when bindings
+exist. Pass `representative_visit` (nearest the median) or `max_wait_visit`
+to `--visit` with the same CTA and bindings. These queries only
+read existing records. Older complete directories can be analyzed in place.
+Filtered or standalone summaries cannot recover missing event histories.
+After overflow or ring wrap, `suggested_capacity` is a trial size for a
+separate run. Verify coverage again. AIKET never relaunches the target to
+size its trace buffer.
+
+Both `trace.bin` and its `.gz` archive are readable in a capture directory.
+For one rank of a multi-GPU capture, pair the rank's `launch_TAG.json`
+with `aiket show OUT/ranks/trace_TAG.bin.gz --brief` (or its uncompressed
+file). This same path accepts `--async` or `--work-sites`. Keep the
+directory's `patched.json` in place. When both files exist for the same
+tag, directory queries prefer the uncompressed version.
+
+All automatic modes require `nvdisasm`. Use an explicit mode to bypass
+marker discovery and request a specific layout.
 
 - **`--auto` or `--auto skeleton`** picks up to three loops by exclusive
   work, or straight-line work when no substantive loop is available. The

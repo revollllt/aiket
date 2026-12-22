@@ -74,13 +74,26 @@ class Capture:
                                  cluster=self.cluster_override, launch_cluster=cast(Sequence[int] | None, self.launch.get('cluster')))
 
 
+def root_buffer(directory: Path) -> Path:
+    """Prefer the uncompressed capture if its archival copy is also present."""
+    raw = directory / 'trace.bin'
+    archived = directory / 'trace.bin.gz'
+    return archived if not raw.is_file() and archived.is_file() else raw
+
+
+def rank_buffers(directory: Path) -> dict[str, Path]:
+    return {path.name.removesuffix('.gz').removesuffix('.bin')[6:]: path
+            for pattern in ('trace_*.bin.gz', 'trace_*.bin') for path in directory.glob(pattern)}
+
+
 def rank_captures(directory: Path, report: Mapping[str, object], cluster: Dimensions | None = None) -> list[Capture]:
     captures: list[Capture] = []
-    for path in sorted(directory.glob('trace_*.bin')):
-        launch_path = directory / f'launch_{path.stem[6:]}.json'
+    buffers = rank_buffers(directory)
+    for tag, path in sorted(buffers.items()):
+        launch_path = directory / f'launch_{tag}.json'
         captures.append(Capture(path, report, json.loads(launch_path.read_text()), cluster))
     for path in directory.glob('launch_*.json'):
-        if not (directory / f'trace_{path.stem[7:]}.bin').is_file():
+        if path.stem[7:] not in buffers:
             raise FileNotFoundError(f'Missing rank buffer for {path}')
     captures.sort(key=lambda c: (int(cast(int | str, c.launch['rank'])) if c.launch.get('rank') is not None else 10**9,
                                  int(cast(int | str, c.launch.get('device', 0)))))
@@ -93,7 +106,12 @@ def read_capture(
     report: Mapping[str, object] | None = None,
 ) -> Capture:
     """Resolve raw buffer metadata and command-line dimension overrides before mapping the trace."""
-    launch_file = launch_path or path.with_name('launch.json')
+    if path.parent.name == 'ranks' and path.name.startswith('trace_'):
+        tag = path.name.removesuffix('.gz').removesuffix('.bin')[6:]
+        launch_file = launch_path or path.with_name(f'launch_{tag}.json')
+        meta = meta or path.parent.parent / 'patched.json'
+    else:
+        launch_file = launch_path or path.with_name('launch.json')
     try:
         launch = json.loads(launch_file.read_text()) if launch_path or launch_file.exists() else {}
     except json.JSONDecodeError as error:
@@ -112,5 +130,5 @@ def captures_from_dir(directory: Path, *, cluster: Dimensions | None = None, met
     """Prefer sorted rank files over the shared copy of the first launch."""
     report = json.loads((meta or directory / 'patched.json').read_text())
     return rank_captures(directory / 'ranks', report, cluster) or [
-        read_capture(directory / 'trace.bin', report=report, grid=grid, block=block, cluster=cluster)
+        read_capture(root_buffer(directory), report=report, grid=grid, block=block, cluster=cluster)
     ]

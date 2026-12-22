@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import cast
 
+from aiket.auto_sites import discover_auto_sites_from_listing
 from aiket.flow import control_flow, register_definitions
 from aiket.hazards import unbarriered_async_reads
 from aiket.instrumentation.scratch import CursorBounds, pick_free_gprs, usable_gpr_cap
@@ -16,6 +17,15 @@ from aiket.sites import StandaloneSite
 from tests.fixtures.cubin import SpliceTestCase
 
 
+def skeleton(body: list[tuple[str, int]]) -> tuple[dict[str, object], list[StandaloneSite]]:
+    listing = '.text.k:\n' + '\n'.join(f'/*{i*16:04x}*/ {asm} ;' for i, (asm, _) in enumerate(body))
+    text = b''.join(word.to_bytes(16, 'little') for _, word in body)
+    plan = discover_auto_sites_from_listing(listing, 'k', text)
+    entries = cast(list[dict[str, int | str]], plan['sites'])
+    return plan, [StandaloneSite(int(s['original_pc']), str(s['meaning']), str(s['name']), str(s['phase']))
+                  for s in entries]
+
+
 class ScratchTests(SpliceTestCase):
     def test_local_register_links_stop_at_conditional_writes_and_control_flow(self) -> None:
         body = ['MOV R1, R0', 'FADD R2, R1, R1', '@P0 MOV R1, R3', 'FADD R4, R1, R2',
@@ -26,8 +36,6 @@ class ScratchTests(SpliceTestCase):
         self.assertEqual(register_definitions(rows, cfg), {16: {'R1': 0}, 48: {'R2': 16}})
 
     def test_unreachable_allocation_path_rejects_manual_and_drops_auto_pair(self) -> None:
-        from aiket.auto_sites import discover_auto_sites_from_listing
-
         control = Control()
         nop = encode_nop(control)
         body = [('USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0xa0', nop),
@@ -41,10 +49,9 @@ class ScratchTests(SpliceTestCase):
         for with_work in (False, True):
             if with_work:
                 body.insert(-1, ('LDG.E R4, desc[UR2][R2.64]', nop))
-            listing = '.text.k:\n' + '\n'.join(f'/*{i*16:04x}*/ {asm} ;' for i, (asm, _) in enumerate(body))
-            text = b''.join(word.to_bytes(16, 'little') for _, word in body)
-            plan = discover_auto_sites_from_listing(listing, 'k', text)
-            sites = [StandaloneSite(s['original_pc'], s['meaning'], s['name'], s['phase']) for s in plan['sites']]
+            plan, sites = skeleton(body)
+            with self.assertRaisesRegex(ValueError, 'unreachable'):
+                self.splice_kernel(90, body, sites, site_plan=plan, register_count=128, site_policy='explicit')
             _, report = self.splice_kernel(90, body, sites, site_plan=plan, register_count=128)
             self.assertIn('unreachable', report['warnings'][0])
             self.assertEqual([s['site_id'] for s in report['sites']], [1, 2] if with_work else [])
@@ -54,6 +61,36 @@ class ScratchTests(SpliceTestCase):
             else:
                 self.assertEqual(report['warp_slab_bytes'], WARP_HEADER_BYTES)
                 self.assertIn('CTA lifetimes only', report['warnings'][0])
+
+    def test_only_implicit_placement_reduces_a_register_starved_plan(self) -> None:
+        control = Control(stall=1)
+        clears = [(f'MOV R{reg}, RZ', control.apply(0)) for reg in range(4)]
+        body = [*clears, ('STS.128 [RZ], R0', control.apply(0)), *clears,
+                ('MUFU.EX2 R1, R0', control.apply(0)), ('EXIT', encode_exit(7, False, control))]
+        plan, sites = skeleton(body)
+        for policy in ('explicit', 'auto'):
+            with self.assertRaisesRegex(ValueError, '0x40.*physically free GPRs'):
+                self.splice_kernel(90, body, sites, site_plan=plan, register_count=6, site_policy=policy)
+        _, report = self.splice_kernel(90, body, sites, site_plan=plan, register_count=6, site_policy='implicit')
+        self.assertEqual([s['site_id'] for s in report['sites']], [3, 4])
+        self.assertEqual([s['site_id'] for s in report['auto_selection']['omitted']], [1, 2])
+        self.assertEqual([audit['name'] for audit in report['range_audits']], ['body_sfu_0'])
+        self.assertEqual([s['site_id'] for s in plan['sites']], [1, 2, 3, 4])
+
+    def test_implicit_header_only_still_requires_two_uniform_pairs(self) -> None:
+        control = Control()
+        body = [(f'ULDC UR{reg}, c[0x0][0x10]', encode_uldc_u32(reg, 0x10, control)) for reg in range(4, 63)]
+        body.extend([('MUFU.EX2 R0, R1', control.apply(0)), ('EXIT', encode_exit(7, False, control))])
+        plan, sites = skeleton(body)
+        _, report = self.splice_kernel(90, body, sites, site_plan=plan, site_policy='implicit')
+        self.assertEqual((report['sites'], report['capacity_per_warp'], report['warp_slab_bytes']),
+                         ([], 0, WARP_HEADER_BYTES))
+        self.assertEqual(report['auto_selection']['effective_mode'], 'auto_cta')
+        self.assertIn('untouched UR', report['warnings'][0])
+        body.insert(0, ('ULDC UR3, c[0x0][0x10]', encode_uldc_u32(3, 0x10, control)))
+        plan, sites = skeleton(body)
+        with self.assertRaisesRegex(ValueError, 'two untouched even UR pairs'):
+            self.splice_kernel(90, body, sites, site_plan=plan, site_policy='implicit')
 
     def test_native_record_preserves_predicate_until_masked_bank_read(self) -> None:
         ctrl = Control(stall=1)

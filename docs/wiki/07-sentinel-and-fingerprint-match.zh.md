@@ -290,7 +290,7 @@ Round 3 (wrong magic) : PC=0x0030 payload=None conf=0.8648 margin=0.1517 review=
 - **极端大核按需精调**：只有当极端模板展开、激进跨行调度或多分支汇聚的第三方大核在 `--dry-run` 中触发 `reordered` / `loop_mismatch` / `needs_review` / 异步无等待告警，或采集后出现 `Unmatched > 0` / 低于硬件理论周期下界时，才由工程师或 Coding Agent 阅读 `nvdisasm` 精调 `sites.json`；
 - **下游引擎完全统一**：修改后的 `sites.json`（需保留顶层精确 `kernel` 字段与每个站点的 `original_pc`/`meaning`）传入 `aiket trace --cubin U.cubin --sites sites.json --dry-run` 同样会执行 `audit_site_ranges()` 静态指令核对（见 [aiket/__main__.py](../../aiket/__main__.py#L244)），随后进入完全相同的 SASS 拼接、CUPTI 注入与采集解码引擎。
 
-补充两点字段语义：第一，若某个站点没有绑定载荷寄存器，`payload_register` 和 `payload_ur` 均为 `null`（纯字面量则只填 `payload_addend`）；第二，交到后续 `standalone.py` 拼接时，如果 `original_pc` 寄存器完全饱和并触发了局部 ±3 指令窗口微移，拼接报告会分别记录用户请求的 `requested_pc` 和实际落点的 `original_pc`（见 [`RecordProbe.to_report()`](../../aiket/instrumentation/schedule.py#L31)）。
+补充两点字段语义：第一，若某个站点没有绑定载荷寄存器，`payload_register` 和 `payload_ur` 均为 `null`（纯字面量则只填 `payload_addend`）；第二，交到后续 `standalone.py` 拼接时，如果 `original_pc` 寄存器完全饱和并触发了局部 ±3 指令窗口微移，拼接报告会分别记录用户请求的 `requested_pc` 和实际落点的 `original_pc`（见 [`RecordProbe.to_report()`](../../aiket/instrumentation/schedule.py#L34)）。
 
 ---
 

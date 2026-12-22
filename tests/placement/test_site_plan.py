@@ -66,6 +66,46 @@ class TraceOptionTests(unittest.TestCase):
 
 
 class SitePlanTests(unittest.TestCase):
+    def test_implicit_sass_follows_readable_markers_or_discovers_ranges(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, original = root / 'kernel.cu', root / 'u.cubin'
+            original.write_bytes(two_instruction_cubin())
+            listing = f'.text.kernel:\n//## File "{source}", line 1\n/*0000*/ MUFU.EX2 R0, R1 ;\n/*0010*/ EXIT ;'
+            with (patch('shutil.which', return_value='nvdisasm'), patch('subprocess.run') as disassemble,
+                  redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+                disassemble.return_value.stdout = listing
+                command = ['trace', '--cubin', str(original), '--kernel', 'kernel', '--dry-run', '-o', directory]
+                for contents, flags, mode, capacity in (
+                    (None, [], 'auto_skeleton', 1024),
+                    ('// AIKET_POINT(comment)', [], 'auto_skeleton', 1024),
+                    ('int n;', ['--capacity', '47'], 'auto_skeleton', 47),
+                    ('AIKET_POINT(math);', [], 'source_macro_lineinfo', 128),
+                    ('AIKET_POINT(math);', ['--auto'], 'auto_skeleton', 1024),
+                ):
+                    if contents is None:
+                        self.assertFalse(source.exists())
+                    else:
+                        source.write_text(contents)
+                    with self.subTest(source=contents, flags=flags):
+                        main([*command, *flags])
+                        report = json.loads((root / 'patched.json').read_text())
+                        self.assertEqual((report['resolution_mode'], report['capacity_per_warp']), (mode, capacity))
+                        with patch('aiket.__main__.run_runtime_trace') as trace, patch('aiket.__main__.collect_and_write_outputs'):
+                            main(['trace', '--kernel', 'kernel', *flags, '--', 'target'])
+                        config = root / 'splice_config.json'
+                        config.write_text(json.dumps(trace.call_args.kwargs['splice_config']))
+                        runtime = execute_runtime_splice(original, 'kernel', config, root / 'jit.cubin', root / 'jit.json')
+                        self.assertEqual((runtime['resolution_mode'], runtime['capacity_per_warp']), (mode, capacity))
+                        self.assertEqual((root / 'jit.cubin').read_bytes(), (root / 'patched.cubin').read_bytes())
+                source.write_text('AIKET_START(unclosed);')
+                with self.assertRaisesRegex(SystemExit, 'Unclosed'):
+                    main(command)
+                source.write_text('int n;')
+                for flags in (['--source', str(source)], ['--payload', 'tile=R11']):
+                    with self.assertRaisesRegex(SystemExit, 'No AIKET'):
+                        main([*command, *flags])
+
     def test_automatic_plans_match_across_offline_and_jit(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

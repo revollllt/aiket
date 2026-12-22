@@ -9,11 +9,48 @@ from aiket.diagnostics import (
     MeasuredSpan, VisitDynamics, WarpLifetime, align_group_iterations, resolve_cluster, summarize_clock_coverage,
     summarize_fidelity, summarize_launch_tail, summarize_visit_dynamics,
 )
-from aiket.show import format_pipeline_ascii
+from aiket.show import brief_summary, format_pipeline_ascii
 from aiket.trace_format import Interval
+from tests.fixtures.capture import warp_slab
 
 
 class LaunchDiagnosticsTests(unittest.TestCase):
+    def test_point_only_tail_peers_use_site_and_local_warp_counts(self) -> None:
+        report = dict(kernel='work', capacity_per_warp=4, warp_slab_bytes=64, warp_header_bytes=32,
+                      warp_record_bytes=8, sites=[dict(site_id=1, name='work', phase='mark'),
+                                                  dict(site_id=2, name='retry', phase='mark')])
+        raw = b''.join(warp_slab(4, sm, (1000, 100), (1000 + duration, 100 + duration),
+                                 [(site, 110 + i, 0) for i, site in enumerate(sites)])
+                       for sm, (duration, sites) in enumerate([(100, [1]), (200, [1, 1]), (220, [1, 1])]))
+        scan = StandaloneScan(raw, report, (3, 1, 1), (32, 1, 1))
+        summary = collect_trace(scan)
+        self.assertEqual(summary['cta_work']['equal_work_tail'][0]['duration_vs_peer_p50_ns'], 70)
+        groups = summary['work_groups']
+        self.assertEqual(groups['group_sizes'], {'1': 1, '2': 1})
+        self.assertEqual(groups['sites'][0]['hits'], 5)
+        self.assertEqual(groups['tail'][0]['duration_vs_peer_p50_ns'], 20)
+        self.assertEqual(groups['tail'][0]['representative_cta'], [1, 0, 0])
+        self.assertIsNone(groups['tail'][2]['duration_vs_peer_p50_ns'])
+        self.assertEqual(collect_trace(scan, work_sites={2})['work_groups']['coverage']['unseen'], 3)
+        self.assertNotIn('work_groups', collect_trace(scan, cta_filter=(0, 0, 0)))
+        with self.assertRaisesRegex(ValueError, 'site IDs'):
+            collect_trace(scan, work_sites={3})
+
+    def test_ties_partial_hits_and_different_warp_roles(self) -> None:
+        report = dict(kernel='work', capacity_per_warp=2, warp_slab_bytes=48, warp_header_bytes=32,
+                      warp_record_bytes=8, sites=[dict(site_id=1, name='work', phase='mark')])
+        hit = warp_slab(2, 0, (1000, 20), (1200, 220), [(1, 30, 0)])
+        empty = warp_slab(2, 0, (1000, 20), (1200, 220), [])
+        raw = (hit + empty) * 2 + empty + hit + hit + bytes(48) + bytes(96)
+        scan = StandaloneScan(raw, report, (5, 1, 1), (64, 1, 1))
+        groups = collect_trace(scan, top_k=1)['work_groups']
+        self.assertEqual(groups['coverage'], dict(launched=5, hit=3, unseen=0, partial_hit=1, unknown=1))
+        self.assertEqual(groups['last_exit_ties'], 3)
+        self.assertEqual(groups['last_exit_ctas'], [[0, 0, 0]])
+        self.assertEqual(groups['tail'][0]['peers'], 1)
+        self.assertEqual(groups['tail'][0]['other_last_exit_peers'], 1)
+        self.assertEqual(groups['group_sizes'], {'2': 1, '1': 1})
+
     def test_tail_integrates_sm_union_and_preserves_exit_ties(self) -> None:
         epoch = 2**60
         rows = [WarpLifetime(epoch, epoch+32, 5, (0, 0, 0), 0, 'load', 'recorded'),
@@ -26,11 +63,50 @@ class LaunchDiagnosticsTests(unittest.TestCase):
         self.assertEqual((tail['post_last_entry_ns'], tail['drain_tail_ns']), (64, 32))
         self.assertEqual(tail['last_exiting_warp_counts'], {'11': 1, 'tied': 1})
         self.assertEqual(tail['partial_observation_reasons'], ['warp_filtered', 'missing_warp_lifetimes'])
+        self.assertIsNone(tail['largest_exit_gap'])
         first, second = tail['tail_ctas']
         self.assertEqual((first['last_phase'], first['cluster_partner_exit_skew_ns'], first['cluster_observed_members']),
                          ('store', 32, 2))
         self.assertEqual((first['exit_lag_from_p50_ns'], second['exit_lag_from_p50_ns']), (16, -16))
         self.assertEqual(summarize_launch_tail([rows[0], rows[2]], 2, 0)['time_since_last_peak_ns'], 0)
+
+    def test_lifetime_exit_spacing_separates_unique_gaps_from_ties(self) -> None:
+        epoch = 2**60
+        rows = [WarpLifetime(epoch, epoch + offset, cta, (cta, 0, 0), 0, None, 'no_recorded_range')
+                for cta, offset in enumerate((32, 64, 96, 320, 320))]
+        tail = summarize_launch_tail(rows, 5, 0)
+        self.assertEqual(tail['largest_exit_gap'], dict(ns=224, ties=1, later_ctas=2))
+        self.assertEqual(summarize_launch_tail(rows[:3], 3, 0)['largest_exit_gap'],
+                         dict(ns=32, ties=2, later_ctas=None))
+        self.assertIsNone(summarize_launch_tail(rows[-2:], 2, 0)['largest_exit_gap'])
+
+    def test_last_recorded_hit_can_precede_the_last_cta_exit(self) -> None:
+        report = dict(kernel='marks', capacity_per_warp=2, warp_slab_bytes=48, warp_header_bytes=32,
+                      warp_record_bytes=8, sites=[dict(site_id=3, name='entry', phase='mark')])
+        hit = warp_slab(2, 0, (1000, 20), (1200, 220), [(3, 30, 0)])
+        latest = warp_slab(2, 1, (1000, 20), (1300, 320), [])
+        scan = StandaloneScan(hit + hit + latest, report, (3, 1, 1), (32, 1, 1))
+        groups = collect_trace(scan)['work_groups']
+        self.assertEqual((groups['last_exit_ctas'], groups['last_hit_ties']), ([[2, 0, 0]], 2))
+        self.assertEqual(groups['tail'][0]['other_last_exit_peers'], 0)
+        self.assertEqual(groups['equal_useful_work'], 'unknown')
+
+    def test_incomplete_and_mixed_ctas_do_not_decide_the_last_exit(self) -> None:
+        report = dict(kernel='lifetimes', capacity_per_warp=0, warp_slab_bytes=32, warp_header_bytes=32,
+                      warp_record_bytes=8, sites=[])
+        short = warp_slab(0, 1, (1000, 10), (1100, 110), [])
+        late = warp_slab(0, 1, (1000, 10), (1200, 210), [])
+        latest = warp_slab(0, 2, (1000, 10), (1400, 410), [])
+        inverted = warp_slab(0, 2, (1000, 10), (0, 0), [])
+        for invalid in (bytes(32), inverted, short):
+            scan = StandaloneScan(short*2 + late*2 + latest + invalid, report, (3, 1, 1), (64, 1, 1))
+            brief = brief_summary(collect_trace(scan), 3)
+            self.assertEqual(brief['launch_tail']['observed_ctas'], 3)
+            self.assertEqual(brief['launch_tail']['exit_ctas'], 2)
+            self.assertEqual(brief['launch_tail']['median_to_last_exit_ns'], 50)
+            self.assertIsNone(brief['launch_tail']['largest_exit_gap'])
+            self.assertEqual(brief['latest_ctas'], [[1, 0, 0], [0, 0, 0]])
+            self.assertEqual(brief['work_groups']['last_exit_ctas'], [[1, 0, 0]])
 
     def test_early_cta_exits_and_long_plateau(self) -> None:
         origin = 2**60

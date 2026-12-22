@@ -95,6 +95,7 @@ class SpliceTestCase(unittest.TestCase):
         self, arch: int, body: list[tuple[str, int]], sites: list[StandaloneSite], *,
         attributes: tuple[NvAttribute, ...] = (), register_count: int = 10, overflow_mode: str = 'stop', window_shift: int = 0,
         native_listing: str | None = None, capacity: int = 64, site_plan: dict[str, object] | None = None,
+        site_policy: Literal['implicit', 'auto', 'explicit'] = 'auto',
         probe_schedule: str = 'immediate', extra_registers: int | Literal['auto'] = 0,
         occupancy: OccupancyQuery | None = None,
     ) -> tuple[list[int], dict[str, object]]:
@@ -129,7 +130,7 @@ class SpliceTestCase(unittest.TestCase):
         candidate, report = splice_standalone_sm_clock(
             original, listing if native_listing is None else native_listing, sites,
             window_shift=window_shift, overflow_mode=overflow_mode, native_effects=native_listing is not None,
-            capacity=capacity, site_plan=site_plan, probe_schedule=probe_schedule,
+            capacity=capacity, site_plan=site_plan, site_policy=site_policy, probe_schedule=probe_schedule,
             extra_registers=extra_registers, occupancy=occupancy,
         )
         self.assertEqual(report['original_cubin_sha256'], hashlib.sha256(original.original).hexdigest())

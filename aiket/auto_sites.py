@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
+from typing import cast
 
 from .async_sites import discover_async_sites
 from .flow import control_flow as build_cfg
@@ -22,6 +24,50 @@ WORK_FAMILIES = {
     'LDGSTS': 'copy', 'LDSM': 'ldsm', 'MUFU': 'sfu', 'LDG': 'mem', 'STG': 'mem', 'LDS': 'mem', 'STS': 'mem',
 }
 LIFETIME_HINT = 'CTA lifetimes only. Try explicit markers for phase timing or NCU for throughput.'
+
+
+def omit_auto_sites(plan: Mapping[str, object], failed: set[str], reason: str) -> dict[str, object]:
+    """Remove complete ranges and dependent async boundaries, keeping the original site IDs."""
+    sites = cast(Sequence[Mapping[str, object]], plan['sites'])
+    bindings = dict(cast(Mapping[str, object], plan['async_bindings']))
+    unknown = list(cast(Sequence[str], bindings['unknown']))
+    # Ordinary ranges share a name across both boundaries. Async families
+    # share a history across many ranges and marks. First MMA samples are
+    # optional as a set, independent of commit/wait accounting.
+    groups: dict[str, set[str]] = defaultdict(set)
+    wgmma = cast(Mapping[str, object], bindings.get('wgmma', {}))
+    starts = cast(Sequence[int], wgmma.get('starts', ()))
+    for entry in sites:
+        resolution = cast(Mapping[str, object], entry['auto_resolution'])
+        if 'loop_bounds' in resolution:
+            continue
+        family = 'starts' if entry['site_id'] in starts else str(resolution['family'])
+        groups[family].add(str(entry['name']))
+    removed = failed.copy()
+    for family in ('wgmma', 'tma', 'starts'):
+        names = groups[family]
+        if not names & failed:
+            continue
+        removed.update(names)
+        if family == 'starts':
+            if 'wgmma' in bindings:
+                bindings['wgmma'] = {key: value for key, value in wgmma.items() if key != 'starts'}
+            else:
+                continue
+            unknown.append(f'WGMMA: first MMA boundaries omitted ({reason})')
+        else:
+            del bindings[family]
+            removed.update(groups.get('starts', ()) if family == 'wgmma' else ())
+            unknown.append(f'{family.upper()}: dependent boundaries omitted ({reason})')
+    kept = [entry for entry in sites if entry['name'] not in removed]
+    omitted = [dict(site_id=entry['site_id'], name=entry['name'], phase=entry['phase'],
+                    original_pc=entry['original_pc'], reason=reason) for entry in sites if entry['name'] in removed]
+    audits = cast(Sequence[Mapping[str, object]], plan['range_audits'])
+    warning = f'Skipped {", ".join(sorted(removed))} ({reason}).'
+    return dict(plan, sites=kept, async_bindings=dict(bindings, unknown=unknown),
+                range_audits=[audit for audit in audits if audit['name'] not in removed],
+                omitted=[*cast(Sequence[object], plan.get('omitted', ())), *omitted],
+                warnings=[*cast(Sequence[str], plan['warnings']), warning if kept else warning + ' CTA lifetimes only.'])
 
 
 @dataclass(frozen=True)

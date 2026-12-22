@@ -1,6 +1,6 @@
 ---
 name: optimize-kernel
-description: Use AIKET to investigate per-warp GPU kernel timing, CTA/SM balance, async pipelines, and version/reference diffs without compiler intrusion.
+description: Use AIKET to collect or inspect NVIDIA kernel traces, including Attention stages, MegaMoE tails, per-warp waits and version comparisons. Start with automatic probes or reuse an existing capture.
 ---
 
 # Optimize GPU Kernels with AIKET
@@ -10,22 +10,40 @@ description: Use AIKET to investigate per-warp GPU kernel timing, CTA/SM balance
 | Question | Tool |
 | :--- | :--- |
 | Roofline, occupancy, register spills, L2/HBM bandwidth, coalescing, bank conflicts | **NCU / benchmark** (start here for macro bottlenecks) |
-| Active vs. idle CTAs, SM balance, co-residency, tail skew, warp roles, async overlap, cross-warp waits, diff vs. reference | **AIKET** |
+| CTA coverage, SM balance, co-residency, tail skew, warp roles, async overlap, cross-warp waits, diff vs. reference | **AIKET** |
 
-Keep the uninstrumented production binary (`U.cubin`). Check correctness and benchmark it first. Pick one hypothesis and the cheapest measurement that could disprove it. For a simple kernel, start with throughput against the roofline. Use `--auto cta` for launch balance, `--auto` for internal phases, or markers for a specific source region.
+Keep the uninstrumented production binary (`U.cubin`). Check correctness and benchmark it first. Pick one hypothesis and the cheapest measurement that could disprove it. For a simple kernel, start with throughput against the roofline. Use the default capture for a first look or `--auto cta` if only launch balance matters.
 
-## 2. Three-Tier Capture Workflow
+## 2. Start with one automatic capture
 
-Start at the lowest-friction level that answers your question:
+If a matching capture exists, start with `aiket show OUT --brief`. For a new capture, use the target symbol and the existing workload command, preserving its arguments, launch geometry, routing and working directory. Choose a fresh output directory. Do not ask the user to select PCs, site IDs, warps, roles, capacity or register counts. Respect explicit markers or a requested plan. A capture needs an authorized GPU environment. A JIT launch cannot be previewed without a cubin.
 
-- **Level 0 — Zero-edit auto-profile** (any unmodified CUDA, CUTLASS, Triton, CuTe DSL, or closed-source cubin):
+```bash
+out=$(mktemp -d "${TMPDIR:-/tmp}/aiket.XXXXXXXX") &&
+  python3 -m aiket trace --kernel "$kernel" -o "$out" -- "${workload[@]}"
+```
+
+Here `kernel` is the target symbol and `workload` is the original Bash argument array, including the executable. Use the workload's Python environment with the intended AIKET checkout importable. The examples below abbreviate `python3 -m aiket` as `aiket`. The trace already prints the summary. Return the capture path. Check the actual symbol, rank, grid and coverage. If the caller wants a plan only, use the offline preview when a cubin is available. Do not launch a workload for that request.
+
+### When to add detail
+
+1. Check `placement`, `fidelity`, `work_groups.coverage` and `launch_tail` for each rank. The default honors discoverable AIKET macros, then uses a SASS skeleton if none exist. Only implicit skeleton placement can drop conflicting record probes before launch. Check `patched.json` for final IDs, PCs, reasons and missing evidence. A zero-capacity result gives lifetimes only. Insufficient URs for cursor bounds cannot be fixed by adding GPRs or changing the site budget.
+2. Use `work_groups.tail` and `work_groups.last_exit_ctas` separately. Check the number of CTAs used for exits (`launch_tail.exit_ctas`) against those observed. Compare entry lag and duration against other CTAs with the same observed site counts per local warp. Matching counts do not prove equal tasks. If retry visits obscure a useful grouping, rerun only the analysis with `aiket show OUT --brief --work-sites IDS` on one raw capture. Pass comma-separated IDs from that capture.
+3. For Attention, inspect `aiket show OUT --async --brief` and repeat with `--cta X,Y,Z` for a peer and a late CTA. Check the actual same-visit boundaries in the existing events before adding clocks. WGMMA waits and EX2 windows alone cannot identify a full Softmax. If the budget omitted TMA or first MMA boundaries and they would decide the next edit, use a separate `--auto async` capture. A missing role or iteration may need a targeted source range or payload.
+4. For MegaMoE, report late exits, ties and participation independently per rank. Obtain the routing and task counts for this input before attributing a tail to expert imbalance. If a final barrier could hide the cause, measure arrivals or task IDs with a safe targeted layout. For a templated C++ kernel, check for an opt-in recorder in the library. AIKET's `--backend source` requires a C-linkage kernel. Treat recompiled instrumentation as a separate experiment.
+
+For a multi-rank capture, select a single `OUT/ranks/trace_TAG.bin` or `.bin.gz` by its paired `launch_TAG.json` before using `--work-sites` or `--async`. Pass the actual file as the input to `show`. Verify the rank and kernel. Do not pool clocks or combine evidence from different binaries.
+
+Stop if the required evidence cannot be obtained safely. Do not silently replay a workload, escalate register budgets or infer performance from the instrumented span.
+
+- **Level 0 — Automatic discovery** (supported SM90 and SM120 binaries)
   ```bash
-  aiket trace --kernel NAME --auto -o OUT -- ./workload      # runtime splice
-  aiket trace --cubin U.cubin --auto -o OUT -- ./workload    # offline splice
+  aiket trace --kernel NAME -o OUT -- ./workload             # runtime splice
+  aiket trace --cubin U.cubin -o OUT -- ./workload           # offline splice
   aiket trace --kernel NAME --auto cta -o OUT -- ./workload  # CTA lifetimes only (0 interior probes)
   ```
-  `--auto` selects `skeleton`. It considers contiguous arithmetic runs in kernels without reachable MMA, TMA, LDGSTS or LDSM. Check `auto_resolution.opcode_counts` in `patched.json` for address arithmetic. If only lifetimes are available, use markers for phases or NCU for throughput.
-  `--capacity` defaults to 1024 records per warp for `--auto skeleton` and `--auto async`, and 128 otherwise. For an offline preview, run `aiket trace --cubin U.cubin --auto --dry-run -o OUT`. If a static-allocation kernel has 0 free GPRs, try `--extra-registers 2` and check `GPR Δ` in `fidelity`.
+  Explicit `--auto` forces `skeleton` even when macros exist. It considers contiguous arithmetic runs in kernels without reachable MMA, TMA, LDGSTS or LDSM. Check `auto_resolution.opcode_counts` in `patched.json` for address arithmetic.
+  The default skeleton and async capacity is 1024 records per warp. CTA mode records only lifetimes. For an offline preview, run `aiket trace --cubin U.cubin --dry-run -o OUT`. Compare `sites.json` with `patched.json`, including actual PCs, omissions and warnings. A successful splice does not establish dynamic coverage. Only test extra GPRs as a separate experiment on eligible kernels.
 - **Level 1 — Write markers once** (your own CUDA C++ kernel with `AIKET_START("phase", iter)` / `AIKET_END("phase")` / `AIKET_POINT("pt")`):
   ```bash
   aiket trace --cubin U.cubin --source kernel.cu --out-dir OUT --dry-run
@@ -45,13 +63,19 @@ aiket report OUT -o OUT/report.html              # GPU → SM → CTA → warp �
 aiket export OUT -o OUT/trace.pftrace            # Perfetto binary timeline
 ```
 
-1. **Trust `fidelity` first**: check line 1 (`ok` / `caution` / `incomplete`), backend (`standalone_sm_clock` vs `source_sm_clock`), GPR delta, shifted sites, unmatched/overflow/wrap counts, ambiguous 26/32-bit clocks, mixed-SM CTAs, and fallback calibration segments. Increase `--capacity` if truncated (`--sync` uses 2 slots each).
-2. **Diagnose top-down**: check `cta_work` (active vs. idle CTAs, SM balance, co-residency, equal-work tail peers) → `launch_tail` & `visit_dynamics` → `show --pipeline` (overlap & gaps) → `aiket compare` against baseline or reference.
-3. **SM90 asynchronous waits.** Run `aiket show OUT --async` on an automatic capture. Check `inference` and `findings`. If the budget excluded a family, recapture with `--auto async`. Keep unresolved dependencies and slot reuse `unknown`. See [explicit bindings](../../../GETTING_STARTED.md#async-waits-and-slot-reuse) for expert overrides.
+1. **Check record coverage.** Inspect `fidelity`, the backend, GPR delta, shifted sites, truncated histories, ambiguous clocks, mixed-SM CTAs and calibration fallbacks. For overflow or wrap, `--brief` supplies a trial `suggested_capacity`. If complete histories would change the decision, use that capacity in a separate run with the same layout, then verify coverage again.
+2. **Read exit times separately from work.** Start with `launch_tail`, `work_groups` and `visit_dynamics`. A unique `largest_exit_gap` gives the number of CTAs after that gap. Check their IDs with `--brief --top N`. This can reflect waves or late entry. Check rank-local clocks and host alignment slack before comparing devices. Legacy `equal_work_tail` groups by range count. SM activity uses the observed peak as denominator.
+3. **SM90 asynchronous waits.** On a single capture with bindings, use `aiket show OUT --async --brief`. Check the selected CTA, `inference` and `findings`. Inspect `representative_visit` or `max_wait_visit` with `--async --cta X,Y,Z --visit K` and the same bindings. The default example may differ from the tail. Keep unconfirmed dependencies and slot reuse unknown. See [explicit bindings](../../../GETTING_STARTED.md#async-waits-and-slot-reuse) for expert overrides.
 4. **Inspect individual intervals.** Click an instruction or its Control comment to inspect the original word, register sources and possible waits (`patched.json` → `sass.encoding` v1). If fidelity flags a deferred CTA barrier, compare the sampled and written sites in `probe_barriers` v1. A probe store can move the wait. Stall counts and inferred warp priority cannot establish elapsed time. Match event ordinals in `aiket show OUT --select "$TOKEN"`. Add `--peers W` for a unique named interval. Use `report --cubin U.cubin` for older captures with a matching cubin identity.
 5. **Measure perturbation.** On SM90 compare `--probe-schedule immediate` (default), `deferred` and `interleaved` with the same sites and capacity. Check [actual pairs and fallback](../../../GETTING_STARTED.md#experimental-probe-scheduling) in `patched.json`. Validate the enclosing interval and next iteration before attributing a shorter phase to an improvement. Supply [paired device timings](../../../GETTING_STARTED.md#measurement-perturbation) with `aiket report OUT --timings pairs.csv -o OUT/report.html`. Check latency deltas and candidate ranking reversals. Without matched runs, overhead stays unknown.
 
-## 4. Validate & Harden
+## 4. Interpret the requested workload
+
+- **Attention**. Report MMA boundaries separately from the reduction and exponentiation windows. Check the flow from scores to row maxima, shifted exponentials, row sums and the subsequent MMA. A lone `MUFU.EX2` or a gap between two waits does not establish a complete softmax. Interleaved iterations can overlap.
+- **MegaMoE**. Show per-rank exit spread, latest CTA entry lag and duration, then compare arrivals at the same synchronization point when recorded. A common exit can hide earlier stragglers. Without a verified task mapping, do not assign an expert to a CTA. A single launch cannot establish request p99.
+- **Report** the measured scope, the most relevant observation, its limitations and one experiment that distinguishes competing explanations. If the existing trace answers the question, stop collecting.
+
+## 5. Validate & Harden
 
 - Change one variable at a time. Verify numerical equivalence and warmed, order-swapped timing on **uninstrumented `U`**; report **latency (µs), TFLOPS, and MFU** with measurement scope.
 - Record one result per change, e.g. `{"result":"unknown"}`. Use `good` for a correct improvement beyond noise, `bad` for incorrect output or a clear slowdown, and `unknown` for inconclusive evidence.

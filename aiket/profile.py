@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import AbstractContextManager, nullcontext
 import hashlib
 import json
 import os
@@ -14,7 +15,7 @@ import tempfile
 
 from .elf import Cubin
 from .markers import source_report
-from .placement.plan import resolve_sites, validate_sources
+from .placement.plan import implicit_sites, resolve_sites, validate_sources
 from .placement.ranges import format_line_site_preview
 from .sites import SpliceConfig, check_plan_output, default_trace_capacity
 from .standalone import init_slab_bytes, splice_plan
@@ -245,13 +246,17 @@ def run_runtime_trace(
     out_dir.mkdir(parents=True, exist_ok=True)
     config_path = out_dir / 'splice_config.json'
     # Invalidate cached plans after changes to control flow, placement or range audits.
-    config = {**splice_config, 'input_digests': input_digests, 'site_resolution_version': 6}
-    config.setdefault('capacity', default_trace_capacity(splice_config.get('auto_mode')))
-    config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
+    config = {**splice_config, 'input_digests': input_digests, 'site_resolution_version': 7}
+    cache: AbstractContextManager[str]
+    if implicit_sites(splice_config):
+        # Macro discovery depends on source files only known after loading
+        # the cubin. Share the splice between ranks within this run only.
+        cache = tempfile.TemporaryDirectory(dir=splice_cache_dir)
+    else:
+        cache = nullcontext(str(splice_cache_dir))
+        config.setdefault('capacity', default_trace_capacity(splice_config.get('auto_mode')))
     patched_meta = out_dir / 'patched.json'
     patched_cubin = out_dir / 'patched.cubin'
-    patched_meta.unlink(missing_ok=True)
-    patched_cubin.unlink(missing_ok=True)
     env = dict(os.environ)
     env['AIKET_AUTO_SPLICE'] = '1'
     if target_cubin_sha256 is not None:
@@ -259,10 +264,15 @@ def run_runtime_trace(
     env['AIKET_KERNEL_MATCH_SUBSTR'] = '1' if match_substr else '0'
     env['AIKET_SPLICE_PYTHON'] = sys.executable
     env['AIKET_SPLICE_CONFIG'] = str(config_path.resolve())
-    env['AIKET_CACHE_DIR'] = str(splice_cache_dir.resolve())
     env['AIKET_PATCHED_META_OUT'] = str(patched_meta.resolve())
     env['AIKET_PATCHED_CUBIN_OUT'] = str(patched_cubin.resolve())
-    if not run_injected(command, env, lib_path, kernel, out_dir) or not patched_meta.is_file():
+    with cache as directory:
+        config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
+        patched_meta.unlink(missing_ok=True)
+        patched_cubin.unlink(missing_ok=True)
+        env['AIKET_CACHE_DIR'] = str(Path(directory).resolve())
+        captured = run_injected(command, env, lib_path, kernel, out_dir)
+    if not captured or not patched_meta.is_file():
         raise RuntimeError(
             f'Target kernel was not captured or runtime-spliced (missing trace/meta under {out_dir}). '
             f'Check stderr for splicer or injector errors, and verify the command launches a kernel matching {kernel!r}.'

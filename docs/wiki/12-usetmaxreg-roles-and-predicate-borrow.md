@@ -70,7 +70,7 @@ cap = max(0, min(guaranteed_cap - RESERVED_TAIL_GPRS, 255))
 
 In 240- or 255-register production kernels, even with exact dynamic budgets and the six-way hazard union, a hot PC can still hit three forms of resource exhaustion: **all 6 scoreboard slots occupied**, **all 7 predicates live**, or **zero free GPRs at that exact PC**.
 
-[`place_records()`](../../aiket/instrumentation/schedule.py#L59) tries safe observation boundaries in order of distance. [`Scratch.allocate_record()`](../../aiket/instrumentation/scratch.py#L283) selects temporary registers, a predicate and a scoreboard slot at each candidate. Only resource exhaustion permits a retry. Encoding failures propagate to the caller.
+[`place_records()`](../../aiket/instrumentation/schedule.py#L62) tries safe observation boundaries in order of distance. [`Scratch.allocate_record()`](../../aiket/instrumentation/scratch.py#L283) selects temporary registers, a predicate and a scoreboard slot at each candidate. Only resource exhaustion permits a retry. Encoding failures propagate to the caller.
 
 ### Escape Hatch 1: Scoreboard Slot Reclamation (`pick_free_scoreboard`)
 

@@ -21,6 +21,7 @@ from .timeline.scan import Buffer, HEADER as HEADER, MASK26 as MASK26, RECORD as
 def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_events: bool = False,
                   cta_filter: Dimensions | None = None, sm_filter: set[int] | None = None,
                   warp_filter: set[int] | None = None, top_k: int = 10,
+                  work_sites: set[int] | None = None,
                   launch_meta: Mapping[str, object] | None = None, cluster: Dimensions | None = None,
                   combined_durations: dict[str, list[int]] | None = None) -> dict[str, object]:
     cluster, cluster_source = resolve_cluster(scan.grid, cluster,
@@ -30,7 +31,9 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
     cycles: dict[str, list[int]] = defaultdict(list)
     slowest: list[tuple[int, int, Interval, int, Dimensions, int]] = []
     payloads: set[int] = set()
-    work = TraceWork()
+    if work_sites is not None and (not work_sites or not work_sites <= scan.sites.keys() - scan.sync_ids):
+        raise ValueError('Expected non-sync work site IDs from this capture')
+    work = TraceWork(work_sites)
     lifetimes: list[int] = []
     lifetime_rows: list[dict[str, object]] = []
     event_rows: list[dict[str, object]] = []
@@ -125,15 +128,18 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
         warp_lifetime_summary=lifetime_stats,
     )
     filtered = any(value is not None for value in (cta_filter, sm_filter, warp_filter))
-    diagnostics, _ = work.diagnostics(scan, filtered=filtered)
+    diagnostics, _ = work.diagnostics(scan, filtered=filtered, top_k=top_k)
     result.update(diagnostics)
+    result['placement'] = {key: scan.report[key] for key in
+                           ('resolution_mode', 'warnings', 'async_bindings', 'auto_selection') if key in scan.report}
     missing_headers = scan.missing_headers
     reasons = [reason for reason, applies in (
         ('cta_filtered', cta_filter is not None), ('sm_filtered', sm_filter is not None),
         ('warp_filtered', warp_filter is not None),
     ) if applies] + work.partial_reasons(missing_headers)
-    result['launch_tail'] = summarize_launch_tail(warp_lifetimes, scan.num_warps, missing_headers,
-                                                  cluster, scan.grid, reasons, min(5, top_k), windows=work.windows)
+    result['launch_tail'] = summarize_launch_tail(
+        warp_lifetimes, scan.num_warps, missing_headers, cluster, scan.grid, reasons, top_k,
+        windows=work.windows if filtered else work.exit_windows(scan))
     result['visit_dynamics'] = summarize_visit_dynamics(visits)
     clock_summary = summarize_clock_coverage(
         scan.mhz, {sm: 1000 / rate for sm, cal in scan.calibrators.items()
@@ -332,12 +338,13 @@ def combined_phase_statistics(combined_durs: Mapping[str, list[int]], traces: Se
 def summarize_captures(
     captures: Sequence[Capture],
     align: str = 'auto',
+    *, top_k: int = 10,
 ) -> dict[str, object]:
     pooled: dict[str, list[int]] = {}
     summaries: list[dict[str, object]] = []
     for capture in captures:
         with capture.scan() as scan:
-            summary = collect_trace(scan, launch_meta=capture.launch, combined_durations=pooled)
+            summary = collect_trace(scan, launch_meta=capture.launch, combined_durations=pooled, top_k=top_k)
         summaries.append(summary)
     merged = align_trace_clocks(summaries, align=align)
     merged['schema_version'] = 2

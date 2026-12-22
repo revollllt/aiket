@@ -537,6 +537,10 @@ def clean_payload_expr(raw: str | None) -> str | None:
     return expr
 
 
+class NoSourceMarkers(ValueError):
+    """Implicit discovery found no source markers. Invalid declarations still fail."""
+
+
 def scan_source_markers(source_paths: Sequence[Path]) -> tuple[list[LineRangeSpec], list[LinePointSpec]]:
     """Scan CUDA source files for stripped AIKET_* macros without invoking nvcc."""
     if not source_paths:
@@ -625,7 +629,7 @@ def scan_source_markers(source_paths: Sequence[Path]) -> tuple[list[LineRangeSpe
             raise ValueError(f'Unclosed start macro(s) in {file_hint}: {unclosed}')
     if not ranges and not points:
         names = ', '.join(p.name for p in source_paths)
-        raise ValueError(
+        raise NoSourceMarkers(
             f'No AIKET_* macros found in {names}; add AIKET_START/AIKET_END markers '
             f'or pass explicit --range NAME=FILE:L1-L2'
         )
@@ -672,7 +676,7 @@ def resolve_markers(
 ) -> dict[str, object]:
     paths = sources or discover_source_files_from_listing(image.listing, image.symbol)
     if not paths:
-        raise ValueError(
+        raise NoSourceMarkers(
             f'Could not auto-discover readable CUDA source files from {image.path} -lineinfo; '
             'pass --source path/to/kernel.cu or explicit --range NAME=FILE:L1-L2'
         )

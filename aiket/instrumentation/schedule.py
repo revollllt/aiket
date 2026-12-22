@@ -59,6 +59,14 @@ class RecordProbe:
         }
 
 
+class RecordUnavailable(ScratchUnavailable):
+    """No safe placement for this record at any allowed boundary."""
+
+    def __init__(self, site: StandaloneSite, reason: ScratchUnavailable) -> None:
+        self.site = site
+        super().__init__(f'{site.meaning} at {site.original_pc:#x}: {reason}')
+
+
 def place_records(sites: Sequence[StandaloneSite], scratch: Scratch, window_shift: int) -> list[RecordProbe]:
     """Resolve each requested site to the nearest safe PC before scheduling any pairs."""
     records: list[RecordProbe] = []
@@ -78,7 +86,7 @@ def place_records(sites: Sequence[StandaloneSite], scratch: Scratch, window_shif
             break
         else:
             assert first_error is not None
-            raise first_error
+            raise RecordUnavailable(site, first_error) from first_error
     return records
 
 

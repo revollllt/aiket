@@ -22,13 +22,13 @@ from .timeline.scan import dimensions
 from .trace_format import Dimensions
 from .views.pipeline import build_pipeline_view
 from .lineinfo import parse_source_rows
-from .placement.plan import resolve_sites, validate_sources
+from .placement.plan import implicit_sites, resolve_sites, validate_sources
 from .placement.ranges import RangeAudit, audit_site_ranges, format_line_site_preview
 from .match import match_cubin_files
 from .pftrace import TrackWriter, packet_stream, write_aligned_captures
 from .profile import execute_runtime_splice, run_runtime_trace, run_standalone_profile
 from .report import export_report
-from .show import format_merged_summary, format_pipeline_ascii, format_trace_summary, load_decoded_or_raw
+from .show import brief_summary, format_merged_summary, format_pipeline_ascii, format_trace_summary, load_decoded_or_raw
 from .sites import MAX_STANDALONE_SITES, SpliceConfig, default_trace_capacity
 from .standalone import PROBE_SCHEDULES, recover_instruction_table, splice_plan
 
@@ -205,7 +205,11 @@ def instrument(options: argparse.Namespace) -> None:
     else:
         if options.nvcc_command or options.compile_commands:
             raise SystemExit('Build options require --backend source')
-        print(f'Backend: sass (capacity={capacity}, overflow={options.overflow_mode})')
+        if options.capacity is None and options.marked is None and implicit_sites(config):
+            del config['capacity']
+            print(f'Backend: sass (capacity by resolved mode, overflow={options.overflow_mode})')
+        else:
+            print(f'Backend: sass (capacity={capacity}, overflow={options.overflow_mode})')
         if options.cubin is None:
             if options.dry_run:
                 raise SystemExit('--dry-run requires --cubin U.cubin (runtime auto-splice intercepts cubins during execution)')
@@ -328,6 +332,8 @@ def main(argv: list[str] | None = None) -> None:
     p_compare.add_argument('--json', action='store_true', help='Print structured comparison JSON')
 
     p_show = sub.add_parser('show', help='Render terminal latency summary for a decoded or raw trace')
+    p_show.add_argument('--brief', action='store_true', help='Print compact JSON for the selected launch or async CTA')
+    p_show.add_argument('--work-sites', metavar='IDS', help='Group CTAs by hits at these comma-separated ordinary site IDs')
     p_show.add_argument('trace', type=Path, help='Capture directory, decoded .json or raw .bin/.bin.gz trace')
     p_show.add_argument('--meta', type=Path, default=None, help='Metadata JSON (required if trace is raw)')
     p_show.add_argument('--grid', type=int, nargs=3, default=None, metavar=('GX', 'GY', 'GZ'))
@@ -378,7 +384,8 @@ def main(argv: list[str] | None = None) -> None:
     p_trace.add_argument('--kernel', type=str, default=None,
                          help='Kernel name (exact or substring in runtime auto-splice mode; auto-detected if single in --cubin)')
     p_trace.add_argument('--auto', nargs='?', choices=('cta', 'skeleton', 'async'), const='skeleton', default=None,
-                         help='Trace CTA lifetimes plus automatic ranges (skeleton), async boundaries (async), or lifetimes only (cta)')
+                         help='Force SASS discovery (cta lifetimes, skeleton ranges or async boundaries). '
+                              'Default: discover AIKET markers, otherwise select safe skeleton sites')
     p_trace.add_argument('--max-auto-ranges', type=int, metavar='N',
                          help='Range budget for --auto skeleton (default 8)')
     p_trace.add_argument('--source', dest='sources', type=Path, action='append', default=[],
@@ -395,7 +402,7 @@ def main(argv: list[str] | None = None) -> None:
     p_trace.add_argument('--allow-review', action='store_true', help='Splice even if marked sites need review')
     p_trace.add_argument('--sites', type=Path, default=None, help='Existing sites.json plan')
     p_trace.add_argument('--capacity', type=int, default=None,
-                         help='Records per warp (default: 1024 for --auto skeleton/async, 128 otherwise)')
+                         help='Records per warp (default: 1024 for implicit skeleton or --auto skeleton/async, 128 otherwise)')
     p_trace.add_argument('--cache-dir', type=Path, default=None,
                          help='Optional cache directory for libaiket_inject.so and runtime auto-spliced cubins')
     p_trace.add_argument('--out-dir', '--out', '-o', dest='out_dir', type=Path,
@@ -426,6 +433,14 @@ def main(argv: list[str] | None = None) -> None:
     p_rt.add_argument('--out-meta', type=Path, required=True)
 
     options = parser.parse_args(argv or ['--help'])
+    if options.command == 'show':
+        if options.top < 0:
+            parser.error('--top cannot be negative')
+        if (options.brief or options.work_sites is not None) and (
+                options.pipeline or options.select or options.visit is not None or options.peers is not None):
+            parser.error('Use --brief or --work-sites separately from pipeline, selection and visit detail')
+        if options.work_sites is not None and (options.infer_async or options.async_plan):
+            parser.error('--work-sites selects a launch, not an async visit')
     if options.command in ('trace', 'profile') and options.target_cmd[:1] == ['--']:
         options.target_cmd = options.target_cmd[1:]
     if options.command == 'compare':
@@ -499,7 +514,10 @@ def main(argv: list[str] | None = None) -> None:
         if options.command == 'export' and (options.sm is not None or options.include_events):
             parser.error('Async export uses one whole CTA. Use --cta to select it')
         try:
-            selected = captures_from_dir(options.trace)
+            if options.command == 'show' and options.trace.is_file():
+                selected = [read_capture(options.trace, meta=options.meta, grid=options.grid, block=options.block)]
+            else:
+                selected = captures_from_dir(options.trace)
             if len(selected) != 1:
                 parser.error('Select a single capture directory for async analysis')
             with selected[0].scan() as scan:
@@ -509,7 +527,15 @@ def main(argv: list[str] | None = None) -> None:
                     parser.error(f'Invalid async bindings in {options.async_plan or options.trace}: {error}')
                 analysis = select_cta(scan, bindings, options.cta)
                 if options.command == 'show':
-                    if options.visit is None:
+                    if options.brief:
+                        waits = summarize_async_waits(analysis)
+                        print(json.dumps(dict(version=1, cta=analysis.cta, selection=analysis.selection,
+                                              inference=analysis.inference, findings=analysis.findings, health=analysis.health,
+                                              unseen_sites=analysis.unseen_sites,
+                                              tracks=sorted({str(row['track']) for row in waits}),
+                                              visits=len(analysis.visits), wait_summary=waits[:options.top],
+                                              omitted=max(0, len(waits) - options.top))))
+                    elif options.visit is None:
                         print(json.dumps({'wait_summary': summarize_async_waits(analysis), **asdict(analysis)}, indent=2))
                     elif 0 <= options.visit < len(analysis.visits):
                         visit = analysis.visits[options.visit]
@@ -561,14 +587,22 @@ def main(argv: list[str] | None = None) -> None:
     elif options.command == 'show' and options.peers is not None:
         parser.error('--peers requires --select with the endpoints of one interval')
     elif options.command == 'show':
-        decoded = load_decoded_or_raw(
-            options.trace,
-            meta=options.meta,
-            grid=tuple(options.grid) if options.grid is not None else None,
-            cluster=tuple(options.cluster) if options.cluster is not None else None,
-            block=tuple(options.block) if options.block is not None else None,
-        )
-        print(format_trace_summary(decoded, top_slowest=options.top))
+        try:
+            sites = None if options.work_sites is None else {int(i) for i in options.work_sites.split(',')}
+            decoded = load_decoded_or_raw(
+                options.trace, meta=options.meta, work_sites=sites, top_k=max(10, options.top),
+                grid=tuple(options.grid) if options.grid else None,
+                block=tuple(options.block) if options.block else None,
+                cluster=tuple(options.cluster) if options.cluster else None,
+            )
+        except json.JSONDecodeError:
+            raise
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        if options.brief:
+            print(json.dumps(brief_summary(decoded, options.top)))
+        else:
+            print(format_trace_summary(decoded, top_slowest=options.top))
     elif options.command == 'merge':
         captures: list[Capture] = []
         for path in options.traces:

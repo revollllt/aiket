@@ -237,6 +237,7 @@ class StandaloneScan:
             named: dict[str, deque[tuple[int, int, int, int, int]]] = defaultdict(deque)
             stack: list[tuple[str, int, int, int, int, int]] = []
             events: list[Event] = []
+            site_counts: dict[int, int] = {}
             intervals: list[Interval] = []
             start_order: list[int] = []
             end_order: list[int] = []
@@ -283,6 +284,7 @@ class StandaloneScan:
                         used += 2
                         continue
                     payload = ((raw_payload if site.has_payload else 0) + site.addend) & 0xffffffff
+                    site_counts[site_id] = site_counts.get(site_id, 0) + 1
                     count += 1
                     used += 1
                     first = ns if first is None or ns < first else first
@@ -322,4 +324,4 @@ class StandaloneScan:
             else:
                 overflow = False
             yield Warp(index, cta, local, sm, entry, exit_ns, events, intervals, count, unmatched,
-                       overflow, wrapped, first, last, slot, start_order, end_order)
+                       overflow, wrapped, first, last, slot, start_order, end_order, site_counts)

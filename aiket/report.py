@@ -127,7 +127,7 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int, cta
                         cycles[bisect_right(totals, int(count * .95))], cycles[-1]]
     tail = summarize_launch_tail(
         lifetimes, scan.num_warps, scan.missing_headers, scan.cluster, scan.grid,
-        work.partial_reasons(scan.missing_headers), windows=work.windows,
+        work.partial_reasons(scan.missing_headers), windows=work.exit_windows(scan),
     ) if cta is None else None
     diagnostics, peaks = work.diagnostics(scan, filtered=cta is not None)
     return dict(

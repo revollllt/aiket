@@ -1,6 +1,7 @@
 """Command discovery, capture arguments and terminal queries."""
 from __future__ import annotations
 
+import gzip
 import json
 import subprocess
 import sys
@@ -15,10 +16,87 @@ from unittest.mock import patch
 import aiket
 from aiket.__main__ import main
 from aiket.standalone import optimize_standalone
-from tests.fixtures.capture import save_capture
+from tests.fixtures.capture import capture_bytes, save_capture
 
 
 class QueryTests(unittest.TestCase):
+    def test_brief_recomputes_old_directory_but_keeps_filtered_or_bare_summaries(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_capture(root)
+            saved = root / 'summary.json'
+            old = dict(kernel='example', fidelity={'status': 'unknown'})
+            saved.write_text(json.dumps(old))
+            with redirect_stdout(StringIO()) as output:
+                main(['show', directory, '--brief', '--top', '1'])
+            brief = json.loads(output.getvalue())
+            self.assertEqual(brief['work_groups']['sites_considered'], 5)
+            self.assertEqual(brief['work_groups']['sites_hit'], 5)
+            self.assertEqual(brief['suggested_capacity'], 256)
+            self.assertEqual(brief['work_groups']['omitted_sites'], 4)
+            self.assertEqual(brief['work_groups']['coverage']['partial_hit'], 2)
+            self.assertIn('reported_mhz_sms', brief['clock_summary'])
+            self.assertEqual(json.loads(saved.read_text()), old)
+            with redirect_stdout(StringIO()) as output:
+                main(['show', directory, '--brief', '--work-sites', '5'])
+            groups = json.loads(output.getvalue())['work_groups']
+            self.assertEqual([s['site_id'] for s in groups['sites']], [5])
+            self.assertEqual(groups['group_by'], 'selected_site_and_local_warp_counts')
+            with redirect_stdout(StringIO()) as output:
+                main(['show', str(saved), '--brief'])
+            self.assertIsNone(json.loads(output.getvalue())['work_groups'])
+            saved.write_text(json.dumps(dict(old, launch_tail=dict(partial_observation_reasons=['sm_filtered']))))
+            with redirect_stdout(StringIO()) as output:
+                main(['show', directory, '--brief'])
+            self.assertEqual(json.loads(output.getvalue())['grouping_unavailable'], ['sm_filtered'])
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                main(['show', directory, '--work-sites', '1'])
+            saved.write_text(json.dumps(old))
+            for flags in (['--work-sites', '6'], ['--work-sites', '5', '--async'],
+                          ['--brief', '--pipeline'], ['--brief', '--async', '--visit', '0']):
+                with self.subTest(flags=flags), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                    main(['show', directory, *flags])
+
+    def test_brief_recovers_compressed_records_without_overwriting_legacy_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw, report, launch = capture_bytes('stop')
+            (root / 'summary.json').write_text('{}')
+            (root / 'patched.json').write_text(json.dumps(report))
+            (root / 'launch.json').write_text(json.dumps(launch))
+            (root / 'trace.bin.gz').write_bytes(gzip.compress(raw))
+            for flags, count in (([], 5), (['--work-sites', '5'], 1)):
+                with redirect_stdout(StringIO()) as output:
+                    main(['show', directory, '--brief', *flags])
+                self.assertEqual(json.loads(output.getvalue())['work_groups']['sites_considered'], count)
+            self.assertEqual((root / 'summary.json').read_text(), '{}')
+
+    def test_brief_keeps_rank_scopes_and_rejects_a_shared_site_override(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ranks = root / 'ranks'
+            ranks.mkdir()
+            for rank in (1, 0):
+                raw, report, launch = capture_bytes('stop', rank)
+                (ranks / f'trace_{rank}.bin.gz').write_bytes(gzip.compress(raw))
+                (ranks / f'launch_{rank}.json').write_text(json.dumps(launch))
+                (root / 'patched.json').write_text(json.dumps(report))
+            (root / 'summary.json').write_text('{}')
+            with redirect_stdout(StringIO()) as output:
+                main(['show', directory, '--brief'])
+            entries = json.loads(output.getvalue())['ranks']
+            self.assertEqual([entry['rank'] for entry in entries], [0, 1])
+            self.assertEqual([entry['work_groups']['coverage']['launched'] for entry in entries], [2, 2])
+            with redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit):
+                main(['show', directory, '--work-sites', '1'])
+            self.assertIn('requires one rank', error.getvalue())
+            with redirect_stdout(StringIO()) as output:
+                main(['show', str(ranks / 'trace_1.bin.gz'), '--brief', '--work-sites', '5'])
+            self.assertEqual(json.loads(output.getvalue())['rank'], 1)
+            with redirect_stdout(StringIO()) as output:
+                main(['show', str(ranks / 'trace_1.bin.gz'), '--async', '--brief'])
+            self.assertEqual(json.loads(output.getvalue())['visits'], 0)
+
     def test_pipeline_and_compare(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import json
 from math import ceil
 from pathlib import Path
@@ -10,7 +10,7 @@ from typing import cast
 import warnings
 
 from .decode import collect_trace, summarize_captures
-from .timeline.capture import InvalidLaunch, captures_from_dir, read_capture
+from .timeline.capture import InvalidLaunch, captures_from_dir, rank_buffers, read_capture, root_buffer
 from .analysis.fidelity import observation_filters
 from .views.pipeline import PipelineView
 
@@ -130,6 +130,52 @@ def format_fidelity(decoded: Mapping[str, object]) -> list[str]:
             *(f'  ! {message}' for message in health['issues'])]
 
 
+def suggested_capacity(decoded: Mapping[str, object]) -> int | None:
+    """Offer the existing next power-of-two trial after overflow. The required size is unknown."""
+    if not (decoded.get('overflow_warps') or decoded.get('ring_wrapped_warps')):
+        return None
+    capacity = trace_int(decoded.get('capacity_per_warp', 64))
+    return 1 << (max(4 * capacity, 256) - 1).bit_length()
+
+
+def brief_summary(decoded: Mapping[str, object], top: int) -> dict[str, object]:
+    """Project a saved or freshly decoded summary without mixing rank-local events."""
+    if decoded.get('kind') == 'merged_multi_gpu_trace':
+        ranks = cast(list[Mapping[str, object]], decoded['ranks'])
+        return dict(version=1, align_resolved=decoded['align_resolved'], align_reason=decoded['align_reason'],
+                    ranks=[brief_summary(rank, top) for rank in ranks])
+    launch = cast(Mapping[str, object], decoded.get('launch_meta', {}))
+    tail = cast(Mapping[str, object], decoded.get('launch_tail', {}))
+    groups = decoded.get('work_groups')
+    if isinstance(groups, Mapping) and groups.get('version') == 1:
+        groups = dict(groups, tail=groups['tail'][:top], last_exit_ctas=groups['last_exit_ctas'][:top],
+                      sites_hit=sum(site['hits'] > 0 for site in groups['sites']), sites=groups['sites'][:top],
+                      omitted_sites=max(0, len(groups['sites']) - top))
+    else:
+        groups = None
+    phases = cast(Mapping[str, Mapping[str, int]], decoded.get('phase_stats', {}))
+    longest = sorted(phases, key=lambda key: -phases[key].get('p50_cycles', phases[key].get('median_sm_cycles', 0)))
+    latest = cast(Sequence[Mapping[str, object]], tail.get('tail_ctas', ()))
+    return dict(
+        version=1, kernel=decoded.get('kernel'), backend=decoded.get('backend'),
+        rank=launch.get('rank', decoded.get('rank')), device=launch.get('device', decoded.get('device')),
+        host_bracket_slack_ns=decoded.get('host_bracket_slack_ns'),
+        grid=decoded.get('grid'), block=decoded.get('block'), fidelity=decoded.get('fidelity'),
+        capacity_per_warp=decoded.get('capacity_per_warp'), suggested_capacity=suggested_capacity(decoded),
+        launch_count=launch.get('launch_count'), total_events=decoded.get('total_events'),
+        total_ranges=decoded.get('total_ranges'), active_warps=decoded.get('active_warps'),
+        placement=decoded.get('placement'), clock_summary=decoded.get('clock_summary'),
+        latest_ctas=[row['cta_id'] for row in latest[:top]],
+        launch_tail={key: tail.get(key) for key in (
+            'partial_observation_reasons', 'kernel_span_ns', 'median_to_last_exit_ns', 'p90_to_last_exit_ns',
+            'observed_ctas', 'exit_ctas', 'expected_ctas', 'observed_warps', 'expected_warps', 'drain_tail_ns',
+            'peak_active_sms', 'time_weighted_active_sms', 'largest_exit_gap')},
+        work_groups=groups, phases={name: phases[name] for name in longest[:top]},
+        **({'grouping_unavailable': observation_filters(decoded) or ['missing_site_counts']} if groups is None else {}),
+        omitted_phases=max(0, len(phases) - top),
+    )
+
+
 def format_launch_diagnostics(decoded: Mapping[str, object], top_slowest: int) -> list[str]:
     lines: list[str] = []
     clock = decoded.get('clock_summary')
@@ -146,13 +192,26 @@ def format_launch_diagnostics(decoded: Mapping[str, object], top_slowest: int) -
         else:
             coverage += ", insufficient anchor separation for drift"
         lines.append(coverage)
+    placement = cast(Mapping[str, object], decoded.get('placement', {}))
+    selection = placement.get('auto_selection')
+    if isinstance(selection, Mapping) and selection.get('version') == 1:
+        lines.append(f"Automatic placement: {selection['effective_mode']} · "
+                     f"{selection['emitted_sites']}/{selection['requested_sites']} proposed sites emitted")
+    elif placement.get('resolution_mode'):
+        lines.append(f"Placement: {placement['resolution_mode']}")
+    for warning in cast(Sequence[str], placement.get('warnings', ())):
+        lines.append(f'  ! {warning}')
+    bindings = cast(Mapping[str, object], placement.get('async_bindings', {}))
+    for reason in cast(Sequence[str], bindings.get('unknown', ())):
+        lines.append(f'  ! {reason}')
     work = decoded.get('cta_work')
     if isinstance(work, Mapping):
         counts = f"CTAs  {work['launched_ctas']} launched · {work['observed_ctas']} observed"
         if decoded.get('capacity_per_warp') == 0:
             lines.extend(['', 'CTA Lifetimes & SM Residency', counts])
         else:
-            activity = f"{work['active_ctas']} active · {work['idle_ctas']} idle · {work['active_sms']} active SMs"
+            activity = (f"{work['active_ctas']} with activity markers · {work['idle_ctas']} without "
+                        f"· {work['active_sms']} marked SMs")
             lines.extend(['', 'CTA & SM Work Distribution', f'{counts} · {activity}'])
         for key, label in (('active_ctas_per_sm', 'Active CTAs / SM'), ('ranges_per_active_cta', 'Ranges / active CTA')):
             if not work[key]:
@@ -161,28 +220,55 @@ def format_launch_diagnostics(decoded: Mapping[str, object], top_slowest: int) -
         peaks = work['co_residency_peaks']
         lines.append('Peak resident CTAs → SMs  ' + ('unknown' if peaks is None else
                      '  '.join(f'{n} → {count}' for n, count in peaks.items())))
-        for row in work['equal_work_tail'][:top_slowest]:
-            comparison = (f"{row['peer_count']} peers · duration Δ {row['duration_vs_peer_p50_ns']:+g} ns · "
-                          f"entry lag {row['entry_lag_vs_peer_p50_ns']:+g} ns" if row['peer_count'] else 'no peers')
-            lines.append(f"CTA {row['cta_id']} · {row['range_count']} ranges · {format_ns(row['duration_ns'])} · "
-                         f"equal-work p50 · {comparison}")
+        groups = decoded.get('work_groups')
+        if isinstance(groups, Mapping) and groups.get('version') == 1 and not groups['sites_considered']:
+            lines.append(f"CTAs at last exit: {groups['last_exit_ties']} · no work sites for peer comparison")
+        elif isinstance(groups, Mapping) and groups.get('version') == 1:
+            coverage = groups['coverage']
+            basis = 'Selected' if groups['group_by'] == 'selected_site_and_local_warp_counts' else 'Observed'
+            lines.append(f"{basis} site counts by local warp ({groups.get('sites_hit', 'unknown')}/"
+                         f"{groups['sites_considered']} sites hit, useful work unknown): "
+                         f"{coverage['hit']} complete hits, {coverage['unseen']} unseen, "
+                         f"{coverage['partial_hit']} partial hits, {coverage['unknown']} unknown")
+            lines.append(f"CTAs at last exit: {groups['last_exit_ties']} · at last complete hit: "
+                         f"{groups['last_hit_ties']} · hit groups (size: count): {groups['group_sizes']}")
+            for row in groups['tail'][:top_slowest]:
+                comparison = (f"{row['peers']} peers · duration Δ {row['duration_vs_peer_p50_ns']:+g} ns · "
+                              f"entry lag {row['entry_lag_vs_peer_p50_ns']:+g} ns · typical {row['representative_cta']}"
+                              if row['peers'] else 'no peers')
+                lines.append(f"CTA {row['cta_id']} · {row['hits']} hits · {format_ns(row['duration_ns'])} · {comparison}")
+        else:
+            lines.append('Site-count groups unavailable for this selection or summary')
+            for row in work['equal_work_tail'][:top_slowest]:
+                comparison = (f"{row['peer_count']} peers · duration Δ {row['duration_vs_peer_p50_ns']:+g} ns · "
+                              f"entry lag {row['entry_lag_vs_peer_p50_ns']:+g} ns" if row['peer_count'] else 'no peers')
+                lines.append(f"CTA {row['cta_id']} · {row['range_count']} ranges · {format_ns(row['duration_ns'])} · "
+                             f"same range count · {comparison}")
     tail = decoded.get('launch_tail')
     if isinstance(tail, Mapping):
         lines.extend(('', 'Launch Tail & SM Balance',
                       f"Observed warp lifetimes: {tail['observed_warps']}/{tail['expected_warps']}, "
                       f"Peak active SMs: {tail['peak_active_sms']}, time-weighted mean: {tail['time_weighted_active_sms']:.2f} "
-                      f"({tail['time_weighted_active_sm_pct']:.1f}%)"))
+                      f"({tail['time_weighted_active_sm_pct']:.1f}% of observed peak)"))
         history_reasons = {'ring_wrapped', 'overflow', 'unmatched_events'}
         header_limits = [r for r in tail['partial_observation_reasons'] if r not in history_reasons]
         if header_limits:
-            lines.append('Lifetime coverage: ' + ', '.join(header_limits))
+            lines.append(f"Lifetime coverage: {tail.get('exit_ctas', 'unknown')} CTAs used for exits · "
+                         + ', '.join(header_limits))
         history_limits = [r for r in tail['partial_observation_reasons'] if r in history_reasons]
         if history_limits:
             lines.append('Incomplete event histories: ' + ', '.join(history_limits))
+        gap = tail.get('largest_exit_gap')
+        if isinstance(gap, Mapping):
+            later = (f"{gap['later_ctas']} CTAs exited later" if gap['later_ctas'] is not None
+                     else f"{gap['ties']} equal gaps, no unique split")
+            spacing = f" · widest spacing: {format_ns(gap['ns'])} ({later})"
+        else:
+            spacing = ''
         if tail['drain_tail_ns'] is not None:
             lines.append(f"CTA exits — first-to-last: {format_ns(tail['drain_tail_ns'])}, "
                          f"median-to-last: {format_ns(tail['median_to_last_exit_ns'])}, "
-                         f"p90-to-last: {format_ns(tail['p90_to_last_exit_ns'])}")
+                         f"p90-to-last: {format_ns(tail['p90_to_last_exit_ns'])}{spacing}")
             lines.append(f"Last-exiting warp counts: {tail['last_exiting_warp_counts']}")
         for cta in tail['tail_ctas'][:top_slowest]:
             winners = cta['last_warp_evidence']
@@ -249,13 +335,9 @@ def format_trace_summary(decoded: Mapping[str, object], *, top_slowest: int = 5)
     elif overflow_warps > 0:
         raw_cap = decoded.get('capacity_per_warp')
         cap = int(raw_cap) if isinstance(raw_cap, int) and raw_cap > 0 else 64
-        recommended = 1
-        target = max(cap * 4, 256)
-        while recommended < target:
-            recommended <<= 1
         lines.append(
-            f'WARNING: {overflow_warps} warp(s) hit slab capacity ({cap} slots); '
-            f're-run with --capacity {recommended} to avoid truncation.'
+            f'WARNING: {overflow_warps} warp(s) hit slab capacity ({cap} slots). '
+            f'For a separate capture, try --capacity {suggested_capacity(decoded)} and check coverage again.'
         )
 
     phase_stats_obj = decoded.get('phase_stats')
@@ -301,22 +383,38 @@ def load_decoded_or_raw(
     grid: tuple[int, int, int] | None = None,
     block: tuple[int, int, int] | None = None,
     cluster: tuple[int, int, int] | None = None,
+    work_sites: set[int] | None = None,
+    top_k: int = 10,
 ) -> dict[str, object]:
     """Load a pre-decoded JSON file, or decode a raw .bin/.bin.gz trace on the fly."""
     if primary.suffix == '.json' and not primary.is_dir():
+        if work_sites is not None:
+            raise ValueError('--work-sites requires raw records, not a summary')
         if cluster is not None:
             raise ValueError('A cluster override requires a raw capture')
         return json.loads(primary.read_text())
 
-    saved = None
     if primary.is_dir():
         summary = primary / 'summary.json'
-        if summary.is_file() and cluster is None:
+        if not summary.is_file() or any(value is not None for value in (cluster, meta, grid, block)):
+            saved = None
+        else:
             saved = json.loads(summary.read_text())
             if not isinstance(saved, dict):
                 raise ValueError(f'{summary} must be a JSON summary object')
-            if ('fidelity' in saved or 'ranks' in saved or observation_filters(saved)
-                    or not (primary / 'trace.bin').is_file()):
+            ranks = cast(list[Mapping[str, object]], saved.get('ranks', [saved]))
+            filtered = any(observation_filters(rank) for rank in ranks)
+            raw = (primary / 'patched.json').is_file() and (
+                root_buffer(primary).is_file() or bool(rank_buffers(primary / 'ranks')))
+            ready = top_k <= 10 and all(
+                'work_groups' in rank and 'fidelity' in rank
+                and 'exit_ctas' in cast(Mapping[str, object], rank.get('launch_tail', {}))
+                for rank in ranks)
+            if work_sites is not None:
+                if filtered or not raw:
+                    raise ValueError('--work-sites requires an unfiltered raw capture')
+                saved = None
+            elif filtered or not raw or ready:
                 return saved
         try:
             captures = captures_from_dir(primary, meta=meta, grid=grid, block=block, cluster=cluster)
@@ -326,9 +424,12 @@ def load_decoded_or_raw(
             warnings.warn(f'Using saved summary because {error}', stacklevel=2)
             return saved
         capture = captures[0]
-        if capture.path.parent == primary / 'ranks':
-            return summarize_captures(captures)
+        if work_sites is not None and len(captures) != 1:
+            raise ValueError('--work-sites requires one rank')
+        if capture.path.parent == primary / 'ranks' and work_sites is None:
+            return summarize_captures(captures, top_k=top_k)
     else:
+        saved = None
         capture = read_capture(primary, meta=meta, grid=grid, block=block, cluster=cluster)
     launch = capture.launch
     if saved is not None and (not isinstance(launch, dict) or any(
@@ -336,7 +437,7 @@ def load_decoded_or_raw(
             for shape in (launch.get('grid'), launch.get('block')))):
         return saved
     with capture.scan() as scan:
-        return collect_trace(scan, launch_meta=launch)
+        return collect_trace(scan, launch_meta=launch, work_sites=work_sites, top_k=top_k)
 
 
 def format_pipeline_ascii(view: PipelineView) -> str:

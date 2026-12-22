@@ -25,6 +25,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Literal, cast
 
+from .auto_sites import omit_auto_sites
 from .elf import Cubin
 from .flow import ScoreboardHolds, control_flow, issue_constraints, register_definitions, scoreboard_holds
 from .instrumentation.occupancy import OccupancyQuery, check_residency, register_headroom
@@ -32,14 +33,15 @@ from .instrumentation.probes import build_init_words
 from .instrumentation.probes import init_slab_bytes as init_slab_bytes
 from .instrumentation.relocation import place_exits, plan_brx_jump_tables, plan_call_rel_returns, relocate
 from .instrumentation.schedule import (
-    PENDING_WAIT, PROBE_SCHEDULES, ProbeSchedule, encode_records, place_records, writeback_candidates,
+    PENDING_WAIT, PROBE_SCHEDULES, ProbeSchedule, RecordUnavailable, encode_records, place_records, writeback_candidates,
 )
-from .instrumentation.scratch import Scratch, allocate_warp_slab, pick_free_gprs, usable_gpr_cap
+from .instrumentation.scratch import RecordBoundsUnavailable, Scratch, allocate_warp_slab, pick_free_gprs, usable_gpr_cap
 from .isa import Instruction, UnsupportedStaticDecodeError, arch_spec
 from .isa.common import DISABLED_GUARDS
 from .isa.opcodes import QUALIFIED_CALL_RET_OPCODES, UNSUPPORTED_CONTROL_OPCODES
 from .lineinfo import KernelImage, line_info_listing, parse_source_rows
 from .operands import parse_life_listing, parse_listing
+from .placement.plan import implicit_sites
 from .placement.ranges import audit_site_ranges
 from .roles import register_budgets
 from .sites import (
@@ -131,6 +133,7 @@ def splice_standalone_sm_clock(
     sites: Sequence[StandaloneSite],
     *,
     site_plan: Mapping[str, object] | None = None,
+    site_policy: Literal['implicit', 'auto', 'explicit'] = 'auto',
     capacity: int = 64,
     extra_registers: int | Literal['auto'] = 0,
     occupancy: OccupancyQuery | None = None,
@@ -207,18 +210,47 @@ def splice_standalone_sm_clock(
     # The listing CFG includes paths ruled out by correlated TRY_ALLOC
     # results. Only here do we have the actual entry quota and full effects.
     unavailable_pcs = site_pcs - budgets.guaranteed_caps.keys()
-    skipped: set[str] = set()
-    if unavailable_pcs:
-        if site_plan is None or site_plan.get('resolution_mode') not in ('auto_skeleton', 'auto_async'):
-            raise ValueError(f'Site at {min(unavailable_pcs):#x} is unreachable under register-budget analysis')
-        skipped = {site.name for site in sites if site.original_pc in unavailable_pcs}
-        sites = [site for site in sites if site.name not in skipped]
-
-    scratch = Scratch(rows, successors, budgets.guaranteed_caps, sites)
     entry_pc = rows[0].pc
-    entry_live = frozenset() if entry_is_branch_target else scratch.live[entry_pc]
-    slab = allocate_warp_slab(rows, sites, entry_live, capacity=capacity, overflow_mode=overflow_mode,
-                              max_scratch_ur=spec.max_scratch_ur)
+    requested_count = len(sites)
+    retained_ids: list[int] = []
+    # Every reduction drops at least one complete unit. Recompute payload
+    # liveness and storage before encoding anything or launching the target.
+    while True:
+        if unavailable_pcs:
+            if (site_policy == 'explicit' or site_plan is None
+                    or site_plan.get('resolution_mode') not in ('auto_skeleton', 'auto_async')):
+                raise ValueError(f'Site at {min(unavailable_pcs):#x} is unreachable under register-budget analysis')
+            failed = {site.name for site in sites if site.original_pc in unavailable_pcs}
+            reason = 'unreachable under register-budget analysis at ' + ', '.join(map(hex, sorted(unavailable_pcs)))
+            unavailable_pcs.clear()
+        else:
+            scratch = Scratch(rows, successors, budgets.guaranteed_caps, sites)
+            entry_live = frozenset() if entry_is_branch_target else scratch.live[entry_pc]
+            try:
+                slab = allocate_warp_slab(rows, sites, entry_live, capacity=capacity, overflow_mode=overflow_mode,
+                                          max_scratch_ur=spec.max_scratch_ur)
+                placed = place_records(sites, scratch, window_shift)
+            except (RecordBoundsUnavailable, RecordUnavailable) as error:
+                if site_policy != 'implicit' or site_plan is None:
+                    raise
+                failed = {error.site.name} if isinstance(error, RecordUnavailable) else {site.name for site in sites}
+                reason = str(error)
+            else:
+                if not retained_ids:
+                    break
+                for record, site_id in zip(placed, retained_ids, strict=True):
+                    record.site_id = site_id
+                break
+        site_plan = omit_auto_sites(site_plan, failed, reason)
+        retained = cast(Sequence[Mapping[str, object]], site_plan['sites'])
+        kept = {entry['name'] for entry in retained}
+        sites = [site for site in sites if site.name in kept]
+        # Existing --auto plans without bindings number reachable records densely.
+        bindings = cast(Mapping[str, object], site_plan['async_bindings'])
+        if site_policy == 'implicit' or 'wgmma' in bindings or 'tma' in bindings:
+            retained_ids = [cast(int, entry['site_id']) for entry in retained]
+        else:
+            retained_ids = []
     brx_plans = plan_brx_jump_tables(original, rows, successors)
 
     # INIT runs once at kernel entry, before any backedge targeting PC 0.
@@ -234,7 +266,6 @@ def splice_standalone_sm_clock(
         raise ValueError('No free predicate at kernel entry PC 0x0 for INIT probe')
     required_dims = original.required_cta_dims()
     init_1d_cta = required_dims is not None and required_dims[0] > 0 and required_dims[1:] == (1, 1)
-    placed = place_records(sites, scratch, window_shift)
     constraints = issue_constraints(rows, successors, arch) if placed else None
     barrier_origins = constraints[0] if constraints else {}
     if probe_schedule == 'immediate':
@@ -346,28 +377,21 @@ def splice_standalone_sm_clock(
         'cold_exit_stub_count': len(exits.stubs),
         'deduplicated_cold_exit_stubs': len(exits.redirects) - len(exits.stubs),
         'sites': site_reports,
+        **({'auto_selection': dict(version=1, requested_sites=requested_count, emitted_sites=len(sites),
+                                   effective_mode=site_plan['resolution_mode'] if sites else 'auto_cta',
+                                   omitted=site_plan.get('omitted', []))}
+           if site_policy == 'implicit' and site_plan is not None else {}),
         'sass': instruction_table(rows, successors, original_listing, original.kernel, arch, holds=scratch.holds,
                                   constraints=constraints) if sites else None,
         **({'probe_barriers': dict(version=1, boundaries=boundaries)} if boundaries else {}),
         'exits': exits.reports,
     }
     if site_plan is not None:
-        report.update({key: site_plan[key] for key in ('resolution_mode', 'warnings', 'range_audits')
+        report.update({key: site_plan[key] for key in ('resolution_mode', 'warnings', 'range_audits', 'async_bindings')
                        if key in site_plan})
-        if 'async_bindings' in site_plan:
-            report['async_bindings'] = (dict(version=1, unknown=['Unreachable sites removed during splicing'])
-                                        if skipped else site_plan['async_bindings'])
         planned = cast(Sequence[Mapping[str, object]], site_plan['sites'])
-        kept = (entry for entry in planned if entry.get('name') not in skipped)
-        for entry, emitted_site in zip(kept, site_reports, strict=True):
+        for entry, emitted_site in zip(planned, site_reports, strict=True):
             emitted_site.update({key: entry[key] for key in ('auto_resolution', 'source_resolution') if key in entry})
-        if skipped:
-            audits = cast(Sequence[Mapping[str, object]], site_plan['range_audits'])
-            report['range_audits'] = [audit for audit in audits if audit['name'] not in skipped]
-            pcs = ', '.join(hex(pc) for pc in sorted(unavailable_pcs))
-            warning = f'Skipped unreachable ranges {", ".join(sorted(skipped))} (no register budget at {pcs}).'
-            report['warnings'] = [*cast(Sequence[str], site_plan.get('warnings', ())),
-                                  warning if sites else warning + ' CTA lifetimes only.']
     if window_shifted_sites:
         audit_site_ranges(report, parse_source_rows(original_listing, original.kernel))
     static_cluster = original.required_cluster_dims()
@@ -424,6 +448,10 @@ def splice_plan(
         raise ValueError('native_effects must be a boolean')
     auto_fallback = native_effects is None and not plan_native
     use_native_effects = plan_native if native_effects is None else native_effects
+    implicit = implicit_sites(config) and plan.get('resolution_mode') == 'auto_skeleton'
+    policy: Literal['implicit', 'auto', 'explicit'] = (
+        'implicit' if implicit else 'auto' if config.get('auto_mode') else 'explicit')
+    capacity = config.get('capacity', default_trace_capacity('skeleton' if implicit else config.get('auto_mode')))
     standalone_sites: list[StandaloneSite] = []
     for entry in cast(Sequence[dict[str, object]], plan['sites']):
         name, phase = infer_phase_and_name(entry)
@@ -449,8 +477,8 @@ def splice_plan(
         listing = life_listing(image.path, image.cubin) if native_mode else image.listing
         return splice_standalone_sm_clock(
             image.cubin, listing, standalone_sites,
-            site_plan=plan,
-            capacity=config.get('capacity', default_trace_capacity(config.get('auto_mode'))),
+            site_plan=plan, site_policy=policy,
+            capacity=capacity,
             extra_registers=config.get('extra_registers', 0), occupancy=occupancy,
             native_effects=native_mode,
             # The CFG proof applies to the selected endpoints only.

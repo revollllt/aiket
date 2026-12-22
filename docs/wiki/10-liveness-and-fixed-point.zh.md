@@ -147,7 +147,7 @@ live = register_liveness([
 - `INIT` 探针被插在**硬件内核入口之前**，而回边 `@P0 BRA 0x0` 经重定位后会跳到 `branch_entry_map[0]`——也就是 **`INIT` 之后、原 `PC 0x0` 之前**（如果用户在 `PC 0x0` 恰好还放了一个事件探针，回边会先经过该事件探针，再执行 `pc_map[0]` 处的原指令！）；
 - 也就是说，**`INIT` 在整个内核生命周期里只在最初启动那一刻执行 1 次**，此时没有任何业务指令跑过，GPR 和谓词上还不存在业务活值！
 
-因此 [aiket/standalone.py](../../aiket/standalone.py#L184) & [standalone.py:209](../../aiket/standalone.py#L209) 显式检测 `entry_is_branch_target = any(0 in targets for targets in successors.values())`：一旦为真，入口 `INIT` 的 `entry_unavailable` 设为空集（同时 `ur_base_pair`/`ur_cursor_pair` 依然严格要求全内核未使用，确保回边后绝不冲突）。
+因此 [aiket/standalone.py](../../aiket/standalone.py#L203) & [standalone.py:226](../../aiket/standalone.py#L226) 显式检测 `entry_is_branch_target = any(0 in targets for targets in successors.values())`：一旦为真，入口 `INIT` 的 `entry_unavailable` 设为空集（同时 `ur_base_pair`/`ur_cursor_pair` 依然严格要求全内核未使用，确保回边后绝不冲突）。
 
 ---
 

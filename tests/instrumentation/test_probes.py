@@ -93,6 +93,8 @@ class ProbesTests(SpliceTestCase):
                 terminal = format_trace_summary(summary)
                 self.assertIn('Observed warp lifetimes: 3/3', terminal)
                 self.assertEqual(terminal.count('Lifetimes only'), 1)
+                self.assertIn('no work sites for peer comparison', terminal)
+                self.assertEqual(summary['work_groups']['coverage']['unknown'], 3)
                 self.assertNotIn('point-only', terminal)
                 self.assertNotIn('3 idle', terminal)
                 self.assertIn(b'warp_lifetime', (root / 'trace.pftrace').read_bytes())

@@ -43,6 +43,21 @@ class RuntimeSpliceTests(unittest.TestCase):
                   self.assertRaisesRegex(RuntimeError, "Check stderr for splicer or injector errors.*matching 'demo'")):
                 run_runtime_trace('demo', ['target'], splice_config={}, out_dir=root / 'out', cache_dir=root)
 
+    def test_default_discovers_markers_afresh_without_replaying_the_target(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (patch('aiket.profile.build_injector_library', return_value=root / 'inject.so'),
+                  patch('aiket.profile.subprocess.run', side_effect=subprocess.CalledProcessError(1, 'target')) as target):
+                for invocation, payloads in enumerate(([], [], ['tag=R4'], ['tag=R4']), 1):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        run_runtime_trace('demo', ['target'], splice_config={'payloads': payloads},
+                                          out_dir=root / 'out', cache_dir=root)
+                    self.assertEqual(target.call_count, invocation)
+                    self.assertNotIn('capacity', json.loads((root / 'out' / 'splice_config.json').read_text()))
+            paths = [Path(call.kwargs['env']['AIKET_CACHE_DIR']) for call in target.call_args_list]
+            self.assertEqual(len(set(paths)), 4)
+            self.assertFalse(any(path.exists() for path in paths))
+
     def test_runtime_cache_config_materializes_skeleton_capacity(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -85,7 +100,7 @@ class RuntimeSpliceTests(unittest.TestCase):
                                 main()
                             config = (root / 'splice_config.json').read_text()
                             parsed = json.loads(config)
-                            self.assertEqual(parsed['site_resolution_version'], 6)
+                            self.assertEqual(parsed['site_resolution_version'], 7)
                             self.assertEqual(parsed['input_digests'],
                                              {str(input_path.resolve()): hashlib.sha256(contents).hexdigest()})
                             configs.append(config)

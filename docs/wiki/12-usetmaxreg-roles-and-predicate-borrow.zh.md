@@ -70,7 +70,7 @@ cap = max(0, min(guaranteed_cap - RESERVED_TAIL_GPRS, 255))
 
 在 240 / 255 寄存器吃满的生产内核里，哪怕精确算出了配额与六路禁用集合，某些热点 PC 依然可能撞上三种极端资源枯竭：**6 块记分牌全占满**、**7 个谓词全活**、或者**当前 PC 恰好连 1 个空闲 GPR 都没有**。
 
-[`place_records()`](../../aiket/instrumentation/schedule.py#L59) 按距离依次尝试安全的观测位置。[`Scratch.allocate_record()`](../../aiket/instrumentation/scratch.py#L283) 在每个候选位置分配临时寄存器、谓词和记分板槽位。只有资源不足时才会换位置。编码失败会直接报错。
+[`place_records()`](../../aiket/instrumentation/schedule.py#L62) 按距离依次尝试安全的观测位置。[`Scratch.allocate_record()`](../../aiket/instrumentation/scratch.py#L283) 在每个候选位置分配临时寄存器、谓词和记分板槽位。只有资源不足时才会换位置。编码失败会直接报错。
 
 ### 逃生阀 1：记分牌槽位回收（`pick_free_scoreboard`）
 

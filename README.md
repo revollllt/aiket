@@ -72,19 +72,26 @@ aiket --version
 
 ```bash
 # Offline preview on CPU (no GPU required)
-aiket trace --cubin U.cubin --auto --dry-run -o preview_out
+aiket trace --cubin U.cubin --dry-run -o preview_out
 
-# Auto-discover main-loop work and waits on a live workload (default: 1024 slots/warp)
-aiket trace --kernel my_kernel_name --auto -o trace_out -- python3 run_workload.py
+# Use discoverable AIKET markers or select SASS ranges and waits automatically
+aiket trace --kernel my_kernel_name -o trace_out -- python3 run_workload.py
 
 # CTA lifetimes only (0 interior probes, 32 B/warp slab)
 aiket trace --kernel my_kernel_name --auto cta -o lifetimes -- python3 run_workload.py
 ```
 
+Without markers, the default plans up to 16 sites and 1024 records per warp.
+It can omit resource-conflicting intervals before launch, down to lifetimes only.
+Inspect the actual sites and omissions in `patched.json`. Explicit `--auto`
+forces skeleton discovery and reports scratch allocation failures.
+See [automatic tracing](GETTING_STARTED.md#automatic-tracing).
+
 ### Inspect, Compare, and Export
 
 ```bash
 aiket show trace_out                              # Fidelity banner, phase latencies, and CTA/SM balance
+aiket show trace_out --brief                      # JSON coverage, last exits, same-count peers and limitations
 aiket show trace_out --pipeline                   # Measured SM-cycle ASCII pipeline (median active CTA)
 aiket show trace_out --pipeline --cta tail        # Latest active CTA to exit
 aiket compare baseline_out candidate_out --json   # Side-by-side capture or summary diff

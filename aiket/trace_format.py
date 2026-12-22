@@ -50,3 +50,4 @@ class Warp:
     entry_hw_warp_id: int | None = None
     range_start_order: list[int] = field(default_factory=list)
     range_end_order: list[int] = field(default_factory=list)
+    site_counts: dict[int, int] = field(default_factory=dict)

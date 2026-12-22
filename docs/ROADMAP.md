@@ -122,9 +122,15 @@ FlashMLA, dual-slot async kernels) plus full CPU regression tests.
 
 **Delivered in M3**
 
-- `aiket trace --auto` discovers balanced work and synchronization ranges
-  from SASS in offline cubins and intercepted modules. `--auto cta` captures
+- `aiket trace` uses discoverable AIKET markers or selects SASS ranges
+  in offline cubins and intercepted modules. The default can remove
+  conflicting ranges before launch. `--auto` forces the skeleton layout.
+  `--auto cta` captures
   warp lifetimes, SM co-residency and launch tail with zero interior probes.
+- `aiket show --brief` reports per-rank coverage, exit spacing and peers
+  with matching site counts per local warp. `--work-sites` changes the
+  grouping on a single raw capture. Async queries can reference individual
+  visits from their summaries.
 - Line and macro anchors account for same-loop barriers. The preview explains
   skipped setup, explicit occurrence overrides and `barrier_line_leak` warnings.
   Missing-line diagnostics include nearby opcodes and region counts.

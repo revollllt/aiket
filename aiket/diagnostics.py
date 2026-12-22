@@ -3,9 +3,10 @@
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from math import ceil, prod
 from statistics import median
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, cast
 
 from .trace_format import Dimensions, Interval, Site, Warp
 from .analysis.fidelity import (
@@ -24,9 +25,14 @@ def cluster_location(cta: Dimensions, cluster: Dimensions) -> tuple[Dimensions, 
 class TraceWork:
     """Bounded per-CTA state shared by summary and streaming report readers."""
 
-    def __init__(self) -> None:
+    def __init__(self, work_sites: set[int] | None = None) -> None:
         self.windows: dict[Dimensions, tuple[int, int, int]] = {}
         self.ranges: Counter[Dimensions] = Counter()
+        self.work_sites = work_sites
+        self.hits: Counter[int] = Counter()
+        self.counts: dict[Dimensions, list[tuple[int, int, int]]] = defaultdict(list)
+        self.valid_warps: Counter[Dimensions] = Counter()
+        self.complete_history: dict[Dimensions, bool] = {}
         self.overflow = self.wrapped = self.unmatched = 0
         self.has_ranges = False
 
@@ -35,12 +41,19 @@ class TraceWork:
         self.wrapped += warp.wrapped
         self.unmatched += warp.unmatched
         self.has_ranges |= bool(warp.ranges)
+        for site, count in warp.site_counts.items():
+            if self.work_sites is not None and site not in self.work_sites:
+                continue
+            self.hits[site] += count
+            self.counts[warp.cta].append((warp.local, site, count))
         if not warp.entry or warp.exit < warp.entry:
             return
+        self.valid_warps[warp.cta] += 1
         start, end, sm = self.windows.get(warp.cta, (warp.entry, warp.exit, warp.sm))
         self.windows[warp.cta] = min(start, warp.entry), max(end, warp.exit), sm
-
-        # Zero records a non-sync event on a warp with a valid lifetime.
+        intact = not (warp.overflow or warp.wrapped or warp.unmatched)
+        self.complete_history[warp.cta] = self.complete_history.get(warp.cta, True) and intact
+        # A mark without a complete range contributes zero to the count.
         if not warp.event_count:
             return
         self.ranges[warp.cta] += len(warp.ranges)
@@ -71,7 +84,8 @@ class TraceWork:
             peaks[sm] = peak
         return peaks
 
-    def diagnostics(self, scan: StandaloneScan, *, filtered: bool = False) -> tuple[dict[str, object], dict[int, int]]:
+    def diagnostics(self, scan: StandaloneScan, *, filtered: bool = False,
+                    top_k: int = 5) -> tuple[dict[str, object], dict[int, int]]:
         mixed_sm_ctas = len(scan.mixed_sm_ctas)
         peaks = None if filtered or scan.missing_headers or mixed_sm_ctas else self.sm_max_concurrent_ctas()
         fidelity = summarize_fidelity(
@@ -84,7 +98,67 @@ class TraceWork:
         )
         cta_work = summarize_cta_work(self, scan.grid, peaks, scan.mixed_sm_ctas, filtered=filtered,
                                       lifetime_only=scan.capacity == 0)
-        return dict(fidelity=fidelity, cta_work=cta_work), peaks or {}
+        result: dict[str, object] = dict(fidelity=fidelity, cta_work=cta_work)
+        if filtered:
+            return result, peaks or {}
+        result['work_groups'] = self.work_groups(scan, top_k)
+        return result, peaks or {}
+
+    def exit_windows(self, scan: StandaloneScan) -> Mapping[Dimensions, tuple[int, int, int]]:
+        """Only complete, single-SM lifetimes establish the exit of a CTA."""
+        if not scan.missing_headers and not scan.mixed_sm_ctas:
+            return self.windows
+        return {cta: window for cta, window in self.windows.items()
+                if self.valid_warps[cta] == scan.warps_per_cta and cta not in scan.mixed_sm_ctas}
+
+    def work_groups(self, scan: StandaloneScan, top_k: int) -> dict[str, object]:
+        """Compare complete CTA histories by observed counts, never by elapsed time."""
+        selected = set(scan.sites) - scan.sync_ids if self.work_sites is None else self.work_sites
+        complete = self.exit_windows(scan)
+        eligible = {cta for cta in complete if self.complete_history[cta]}
+        hits = self.counts.keys()
+        covered = eligible & hits
+        unseen = len(eligible - hits) if selected and scan.capacity else 0
+        launched = prod(scan.grid)
+        groups: dict[tuple[tuple[int, int, int], ...], list[Dimensions]] = defaultdict(list)
+        for cta in covered:
+            self.counts[cta].sort()
+            groups[tuple(self.counts[cta])].append(cta)
+        last_exit = max((self.windows[c][1] for c in complete), default=None)
+        last_hit = max((self.windows[c][1] for c in covered), default=None)
+        tail = []
+        for cta in sorted(covered, key=lambda c: (-self.windows[c][1], c))[:max(0, top_k)]:
+            start, end, sm = self.windows[cta]
+            group = groups[tuple(self.counts[cta])]
+            peers = sorted((self.windows[c][1] - self.windows[c][0], c) for c in group if c != cta)
+            typical = median(duration for duration, c in peers) if peers else None
+            tail.append(dict(
+                cta_id=list(cta), sm_id=sm, duration_ns=end - start,
+                hits=sum(count for warp, site, count in self.counts[cta]),
+                peers=len(peers), peer_p50_ns=typical,
+                representative_cta=list(peers[len(peers) // 2][1]) if peers else None,
+                duration_vs_peer_p50_ns=end - start - typical if typical is not None else None,
+                entry_lag_vs_peer_p50_ns=median(start - self.windows[c][0] for duration, c in peers) if peers else None,
+                other_last_exit_peers=sum(self.windows[c][1] == end == last_exit for duration, c in peers),
+            ))
+        entries = cast(Sequence[Mapping[str, object]], scan.report['sites'])
+        sites = [dict(site_id=sid, name=scan.sites[sid].name, phase=scan.sites[sid].phase,
+                      requested_pc=entry.get('requested_pc'), original_pc=entry.get('original_pc'),
+                      hits=self.hits[sid]) for entry in entries
+                 if (sid := int(cast(int, entry['site_id']))) in selected]
+        return dict(
+            version=1, group_by='all_site_and_local_warp_counts' if self.work_sites is None else 'selected_site_and_local_warp_counts',
+            equal_useful_work='unknown', sites=sites, sites_considered=len(selected), sites_hit=len(self.hits),
+            coverage=dict(launched=launched, hit=len(covered), unseen=unseen,
+                          partial_hit=len(hits - covered), unknown=launched - len(hits) - unseen),
+            hit_sms=len({self.windows[c][2] for c in covered}),
+            group_sizes=dict(Counter(str(len(group)) for group in groups.values())),
+            complete_lifetimes=len(complete),
+            last_exit_ties=sum(self.windows[c][1] == last_exit for c in complete),
+            last_hit_ties=sum(self.windows[c][1] == last_hit for c in covered),
+            last_exit_ctas=[list(c) for c in sorted(c for c in complete if self.windows[c][1] == last_exit)[:max(0, top_k)]],
+            tail=tail,
+        )
 
 
 def summarize_cta_work(work: TraceWork, grid: Dimensions | None,
@@ -181,7 +255,8 @@ def summarize_launch_tail(
     cluster_exits: dict[Dimensions, list[int]] = defaultdict(list)
     counts: Counter[str] = Counter()
     winners: dict[Dimensions, list[WarpLifetime]] = {}
-    for cta, rows in by_cta.items():
+    for cta in exits:
+        rows = by_cta[cta]
         winners[cta] = sorted((w for w in rows if w.exit_ns == exits[cta]), key=lambda w: w.warp_in_cta)
         if len(winners[cta]) == 1:
             counts[str(winners[cta][0].warp_in_cta)] += 1
@@ -191,9 +266,20 @@ def summarize_launch_tail(
             cluster_exits[cluster_location(cta, cluster)[0]].append(exits[cta])
     tail_ctas: list[dict[str, object]] = []
     origin = times[0] if times else 0
-    offsets = sorted(t - origin for t in exits.values())
+    latest_first = sorted(exits, key=lambda c: (-exits[c], c))
+    offsets = [exits[cta] - origin for cta in reversed(latest_first)]
     p50_exit_offset = median(offsets) if offsets else 0
-    for cta in sorted(exits, key=lambda c: (-exits[c], c))[: max(0, top_k)]:
+    observed_warps = sum(map(len, by_cta.values()))
+    # A gap is descriptive. Equal spacings do not identify a unique set
+    # of late CTAs, and missing headers can manufacture a gap.
+    gaps = [end - start for start, end in pairwise(offsets)]
+    widest = max(gaps, default=0)
+    if widest and observed_warps == expected_warps and not missing_headers and len(exits) == len(by_cta):
+        ties = gaps.count(widest)
+        exit_gap = dict(ns=widest, ties=ties, later_ctas=len(gaps) - gaps.index(widest) if ties == 1 else None)
+    else:
+        exit_gap = None
+    for cta in latest_first[: max(0, top_k)]:
         last = winners[cta]
         row: dict[str, object] = dict(
             cta_id=list(cta),
@@ -230,12 +316,13 @@ def summarize_launch_tail(
         reasons = list(partial_reasons)
     return dict(
         observed_sms=len({w.sm_id for rows in by_cta.values() for w in rows}),
-        observed_ctas=len(entries),
+        observed_ctas=len(by_cta),
+        exit_ctas=len(exits),
         expected_ctas=prod(grid) if grid else None,
-        observed_warps=sum(map(len, by_cta.values())),
+        observed_warps=observed_warps,
         expected_warps=expected_warps,
         missing_headers=missing_headers,
-        partial_observation_reasons=reasons,
+        partial_observation_reasons=reasons if len(exits) == len(by_cta) else [*reasons, 'excluded_cta_lifetimes'],
         kernel_span_ns=span,
         peak_active_sms=peak,
         time_weighted_active_sms=mean_active_sms,
@@ -245,6 +332,7 @@ def summarize_launch_tail(
         first_cta_exit_ns=min(exits.values(), default=None),
         last_cta_exit_ns=max(exits.values(), default=None),
         drain_tail_ns=max(exits.values()) - min(exits.values()) if exits else None,
+        largest_exit_gap=exit_gap,
         median_to_last_exit_ns=offsets[-1] - p50_exit_offset if offsets else None,
         p90_to_last_exit_ns=offsets[-1] - offsets[ceil(0.90 * len(offsets)) - 1] if offsets else None,
         post_last_entry_ns=max(exits.values()) - max(entries.values()) if exits else None,

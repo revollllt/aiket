@@ -6,9 +6,15 @@ from pathlib import Path
 
 from ..auto_sites import discover_auto_sites_from_listing
 from ..lineinfo import KernelImage
-from ..lines import parse_point_spec, parse_range_spec, resolve_line_sites_from_listing, resolve_markers
+from ..lines import NoSourceMarkers, parse_point_spec, parse_range_spec, resolve_line_sites_from_listing, resolve_markers
 from ..match import match_marked
 from ..sites import SpliceConfig
+
+
+def implicit_sites(config: SpliceConfig) -> bool:
+    """These requests discover sources from the loaded cubin, even with a payload override."""
+    return not (config.get('auto_mode') or config.get('sources') or config.get('sites') is not None
+                or config.get('ranges') or config.get('marks') or config.get('syncs'))
 
 
 def validate_sources(config: SpliceConfig, *, marked: Path | None = None, source_backend: bool = False) -> None:
@@ -46,7 +52,13 @@ def resolve_sites(
     image = KernelImage(cubin, kernel)
     if marked is not None:
         return image, match_marked(image, marked, audit)
-    mode = config.get('auto_mode')
+    if implicit_sites(config) and not config.get('payloads'):
+        try:
+            return image, resolve_markers(image, (), ())
+        except NoSourceMarkers:
+            mode = 'skeleton'
+    else:
+        mode = config.get('auto_mode')
     if mode:
         plan = discover_auto_sites_from_listing(
             '' if mode == 'cta' else image.listing, image.symbol, image.cubin.text,
