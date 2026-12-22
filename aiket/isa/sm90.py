@@ -35,8 +35,17 @@ WARPGROUP_WAIT_FIELDS = (
     (71, 'Wait operands'), (74, 'Groups to keep'), (104, 'Wait modifiers'),  # [74:72] Pending groups.
 )
 
-HGMMA_F32 = re.compile(r'HGMMA\.64x(64|128|192|256)x16\.F32(?:\.BF16)?')
+HGMMA_F32 = re.compile(r'HGMMA\.64x([0-9]+)x16\.F32(?:\.BF16)?')
 WGMMA_COMMIT = re.compile(r',\s*gsb0(?:,|$)')
+
+
+def hgmma_f32_n(mnemonic: str) -> int | None:
+    """Return the N dimension for a qualified SM90 FP32-accumulating HGMMA form."""
+    match = HGMMA_F32.fullmatch(mnemonic)
+    if match is None:
+        return None
+    n = int(match[1])
+    return n if n in range(8, 257, 8) else None
 
 
 def uldc(ur_dst: int, c0_offset: int) -> int:
@@ -61,7 +70,7 @@ def wgmma_keep(text: str) -> int | None:
 def wgmma_operand_widths(pc: int, mnemonic: str, operands: list[str]) -> dict[int, int]:
     """Register counts by operand index for qualified SM90 SS and RS forms."""
     # nvdisasm omits the input-type suffix on the native FP16 form.
-    shape = HGMMA_F32.fullmatch(mnemonic)
+    n = hgmma_f32_n(mnemonic)
     fp8_shape = re.fullmatch(r'QGMMA\.64x([0-9]+)x32\.F32\.E4M3\.E4M3', mnemonic)
     if commit_only(mnemonic, operands):
         return {0: 2, 1: 4, 2: 2}  # All zero operands, gsb0 commits the preceding group.
@@ -69,8 +78,8 @@ def wgmma_operand_widths(pc: int, mnemonic: str, operands: list[str]) -> dict[in
         if not operands[1].startswith('gdesc['):
             raise ValueError(f'Unqualified FP8 register-A operand at {pc:#x}')
         accumulator_width = int(fp8_shape[1]) // 2
-    elif shape is not None:
-        accumulator_width = int(shape[1]) // 2
+    elif n is not None:
+        accumulator_width = n // 2
     else:
         raise ValueError(f'Unqualified tensor operand shape: {mnemonic}')
     if operands[1].startswith('gdesc['):

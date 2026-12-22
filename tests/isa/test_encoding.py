@@ -5,9 +5,10 @@ import unittest
 from aiket.isa import Control, branch_target
 from aiket.isa.emit import (
     SR_CTAID_Z, SR_VIRTUALSMID, encode_bra, encode_cs2r_clock32, encode_cs2r_globaltimer64, encode_elect,
-    encode_exit, encode_imad_ru, encode_isetp_pred_from_gpr, encode_lea_imm, encode_mov_r_ur, encode_r2ur, encode_s2r,
-    encode_sel_save_pred, encode_shf_r_u32_hi, encode_stg_ur, encode_uiadd3_64_imm, encode_uiadd3_sub_ur,
-    encode_uimad_wide_u32_imm, encode_uisetp_ge_u32_imm, encode_uldc_u32, encode_uldc_u64,
+    encode_exit, encode_imad_ru, encode_isetp_ge_u32_imm, encode_isetp_pred_from_gpr, encode_lea_imm,
+    encode_lop3_and_imm, encode_mov_r_ur, encode_r2ur, encode_s2r, encode_sel_save_pred, encode_shf_r_u32_hi,
+    encode_stg_ur, encode_uiadd3_64_imm, encode_uiadd3_sub_ur, encode_uimad_wide_u32_imm, encode_uisetp_ge_u32_imm,
+    encode_uldc_u32, encode_uldc_u64,
 )
 
 
@@ -123,4 +124,20 @@ class EncodingTests(unittest.TestCase):
         self.assertEqual(
             encode_mov_r_ur(5, 10, ctrl),
             ctrl.apply((0x0000000008000F00 << 64) | (10 << 32) | (5 << 16) | 0x7C02),
+        )
+
+    def test_compact_slab_instruction_words(self) -> None:
+        """Observed CUDA 13.2 SM90a/SM120a words for compact 2-UR, 0-UP bounds checks."""
+        ctrl = Control(stall=6, yield_flag=False)
+        self.assertEqual(
+            encode_isetp_ge_u32_imm(2, 4, 0x1FE0, Control(stall=13, yield_flag=True)),
+            Control(stall=13, yield_flag=True).apply((0x0000000003F46070 << 64) | (0x1FE0 << 32) | (4 << 24) | 0x780C),
+        )
+        self.assertEqual(
+            encode_lea_imm(4, 4, 8, 0, ctrl, pred_guard=2, negated=True),
+            ctrl.apply((0x00000000078E00FF << 64) | (8 << 32) | (4 << 24) | (4 << 16) | (0xA << 12) | 0x811),
+        )
+        self.assertEqual(
+            encode_lop3_and_imm(4, 4, 0xFFFFE000, ctrl, pred_guard=2),
+            ctrl.apply((0x00000000078EC0FF << 64) | (0xFFFFE000 << 32) | (4 << 24) | (4 << 16) | (2 << 12) | 0x812),
         )

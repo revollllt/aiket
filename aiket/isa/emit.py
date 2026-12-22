@@ -195,13 +195,24 @@ def encode_elect(pred_dst: int, control: Control, *, arch: int = 90) -> int:
     return control.apply(base | (pred_dst << 81))  # [83:81] Destination predicate.
 
 
-def encode_lea_imm(r_dst: int, r_src: int, imm32: int, shift: int, control: Control) -> int:
-    """Encode `LEA Rd, Rsrc, imm32, shift` -> `(Rsrc << shift) + imm32`."""
+def encode_lea_imm(
+    r_dst: int,
+    r_src: int,
+    imm32: int,
+    shift: int,
+    control: Control,
+    *,
+    pred_guard: int = 7,
+    negated: bool = False,
+) -> int:
+    """Encode `[@[!]P] LEA Rd, Rsrc, imm32, shift` -> `(Rsrc << shift) + imm32`."""
     check_gpr(r_dst)
     check_gpr(r_src, allow_rz=True)
+    check_pred(pred_guard, allow_pt=True)
     if not 0 <= shift <= 31:
         raise ValueError(f'Unsupported LEA shift amount: {shift}')
-    lo = ((imm32 & 0xFFFFFFFF) << 32) | (r_src << 24) | (r_dst << 16) | 0x7811
+    guard_field = pred_guard | (8 if negated and pred_guard < 7 else 0)
+    lo = ((imm32 & 0xFFFFFFFF) << 32) | (r_src << 24) | (r_dst << 16) | (guard_field << 12) | 0x811
     hi = 0x00000000078E00FF | (shift << 11)  # [79:75] Left shift applied before adding imm32.
     return control.apply((hi << 64) | lo)
 
@@ -218,11 +229,21 @@ def encode_lea_rr(r_dst: int, r_a: int, r_b: int, shift: int, control: Control) 
     return control.apply((hi << 64) | lo)
 
 
-def encode_lop3_and_imm(r_dst: int, r_src: int, imm32: int, control: Control) -> int:
-    """Encode `LOP3.LUT Rd, Rsrc, imm32, RZ, 0xC0, !PT` -> `Rsrc & imm32` (verified SM90)."""
+def encode_lop3_and_imm(
+    r_dst: int,
+    r_src: int,
+    imm32: int,
+    control: Control,
+    *,
+    pred_guard: int = 7,
+    negated: bool = False,
+) -> int:
+    """Encode `[@[!]P] LOP3.LUT Rd, Rsrc, imm32, RZ, 0xC0, !PT` -> `Rsrc & imm32`."""
     check_gpr(r_dst)
     check_gpr(r_src, allow_rz=True)
-    lo = ((imm32 & 0xFFFFFFFF) << 32) | (r_src << 24) | (r_dst << 16) | 0x7812
+    check_pred(pred_guard, allow_pt=True)
+    guard_field = pred_guard | (8 if negated and pred_guard < 7 else 0)
+    lo = ((imm32 & 0xFFFFFFFF) << 32) | (r_src << 24) | (r_dst << 16) | (guard_field << 12) | 0x812
     hi = 0x00000000078EC0FF
     return control.apply((hi << 64) | lo)
 
@@ -261,6 +282,15 @@ def encode_isetp_pred_from_gpr(pred_dst: int, r_src: int, control: Control) -> i
     check_gpr(r_src)
     lo = (255 << 32) | (r_src << 24) | 0x720C
     hi = 0x0000000003F05270 | (pred_dst << 17)  # [83:81] Predicate destination.
+    return control.apply((hi << 64) | lo)
+
+
+def encode_isetp_ge_u32_imm(pred_dst: int, r_src: int, imm32: int, control: Control) -> int:
+    """Encode `ISETP.GE.U32.AND Pd, PT, Rsrc, imm32, PT` (verified SM90/SM120)."""
+    check_pred(pred_dst)
+    check_gpr(r_src)
+    lo = ((imm32 & 0xFFFFFFFF) << 32) | (r_src << 24) | 0x780C
+    hi = 0x0000000003F06070 | (pred_dst << 17)  # [83:81] Predicate destination.
     return control.apply((hi << 64) | lo)
 
 

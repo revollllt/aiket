@@ -94,8 +94,12 @@ class StandaloneScan:
             has_payload = info.get('has_payload', bound)
             if type(has_payload) is not bool:
                 raise ValueError(f'Invalid has_payload for site {site_id}')
-            self.sites[site_id] = Site(name, phase, range_name or name, addend, has_payload)
+            payload_width = int(cast(int | str, info.get('payload_width', 32)))
+            if payload_width not in (32, 64):
+                raise ValueError(f'Invalid payload_width for site {site_id}: {payload_width}')
+            self.sites[site_id] = Site(name, phase, range_name or name, addend, has_payload, payload_width)
         self.sync_ids = {i for i, site in self.sites.items() if site.phase == 'sync'}
+        self.wide_ids = {i for i, site in self.sites.items() if site.payload_width == 64 and site.phase != 'sync'}
         self.site_table = [self.sites.get(i) for i in range(SITE_ID_MASK + 1)]
         anchors: dict[int, list[ClockAnchor]] = defaultdict(list)
         raw_headers = [HEADER.unpack_from(raw, i * self.slab) for i in range(self.num_warps)]
@@ -170,6 +174,10 @@ class StandaloneScan:
 
     def slot_spans(self, index: int, head: int) -> tuple[tuple[range, ...], bool]:
         head_slot = (head - HEADER.size) // RECORD.size
+        if self.mode == 'ring' and self.wide_ids:
+            has_narrow = any(sid not in self.wide_ids and sid not in self.sync_ids for sid in self.sites)
+            if has_narrow or self.capacity % 2 != 0:
+                raise ValueError('Mixed-width or odd-capacity 64-bit ring traces cannot be safely reconstructed')
         if self.mode == 'ring' and 0 <= head_slot < self.capacity:
             word, _payload = RECORD.unpack_from(self.raw, index * self.slab + HEADER.size + head_slot * RECORD.size)
             if word:
@@ -203,6 +211,14 @@ class StandaloneScan:
                         clock, high = RECORD.unpack_from(view, offset)
                         yield word, payload, clock, high
                         skip_next = slot != self.capacity - 1
+                    elif word & SITE_ID_MASK in self.wide_ids:
+                        offset = base + (slot + 1) * RECORD.size
+                        if offset + RECORD.size > (index + 1) * self.slab:
+                            self.truncated_sync_warps.add(index)
+                            return
+                        high, _pad = RECORD.unpack_from(view, offset)
+                        yield word, (high << 32) | payload, None, 0
+                        skip_next = slot != self.capacity - 1
                     else:
                         yield word, payload, None, 0
 
@@ -210,7 +226,7 @@ class StandaloneScan:
               warp_filter: set[int] | None = None, *, include_events: bool = False,
               marks_only: bool = False, visit_order: bool = False) -> Iterator[Warp]:
         site_table = self.site_table
-        has_sync = bool(self.sync_ids)
+        has_two_slot = bool(self.sync_ids or self.wide_ids)
         ring = self.mode == 'ring'
         gx, gy, gz = self.grid
         if cta_filter is None:
@@ -250,7 +266,7 @@ class StandaloneScan:
             # Release the per-warp view before yielding to the caller.
             with memoryview(self.raw) as raw_view:
                 for record in (
-                    self.records(index, spans) if has_sync else chain.from_iterable(
+                    self.records(index, spans) if has_two_slot else chain.from_iterable(
                         RECORD.iter_unpack(raw_view[base + span.start * RECORD.size:base + span.stop * RECORD.size])
                         for span in spans
                     )
@@ -283,10 +299,11 @@ class StandaloneScan:
                     if sync_clock is not None:
                         used += 2
                         continue
-                    payload = ((raw_payload if site.has_payload else 0) + site.addend) & 0xffffffff
+                    mask = 0xFFFFFFFFFFFFFFFF if site.payload_width == 64 else 0xFFFFFFFF
+                    payload = ((raw_payload if site.has_payload else 0) + site.addend) & mask
                     site_counts[site_id] = site_counts.get(site_id, 0) + 1
                     count += 1
-                    used += 1
+                    used += 2 if site.payload_width == 64 else 1
                     first = ns if first is None or ns < first else first
                     last = ns if last is None or ns > last else last
                     if include_events or (marks_only and site.phase in ('mark', 'point')):

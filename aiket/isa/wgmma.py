@@ -3,7 +3,7 @@ from collections.abc import Mapping
 
 from .common import split_instruction_guard
 from .opcodes import ASYNC_TENSOR_FAMILIES, FALLTHROUGH_FAMILIES
-from .sm90 import HGMMA_F32, WGMMA_COMMIT, commit_only, wgmma_keep
+from .sm90 import WGMMA_COMMIT, commit_only, hgmma_f32_n, wgmma_keep
 
 
 def wgmma_wait(instructions: Mapping[int, str], begin: int, end: int) -> int | None:
@@ -29,8 +29,8 @@ def wgmma_work(instructions: Mapping[int, str], start: int, commit: int) -> dict
             return {}
         if commit_only(opcode, [operand.strip() for operand in args.split(',')]):
             continue
-        shape = HGMMA_F32.fullmatch(opcode)
-        if not shape or not opcode.endswith('.BF16') or 'gdesc[URZ]' in args:
+        n = hgmma_f32_n(opcode)
+        if n is None or not opcode.endswith('.BF16') or 'gdesc[URZ]' in args:
             return {}
-        work[pc] = 2 * 64 * int(shape[1]) * 16
+        work[pc] = 2 * 64 * n * 16
     return work

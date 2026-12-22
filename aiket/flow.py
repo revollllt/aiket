@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 from collections import Counter, deque
-
 from collections.abc import Mapping, Sequence, Set
-
 from dataclasses import dataclass
+import re
 
 from .isa import Instruction, PredicateInstruction
-from .isa.common import DISABLED_GUARDS
+from .isa.common import DISABLED_GUARDS, split_instruction_guard
 
 
 def callee_effects(
@@ -310,7 +309,19 @@ def scoreboard_holds(
         reads = {hold for hold in pending[pc].reads if not released & (1 << hold[0])}
         writes = {hold for hold in pending[pc].writes if not released & (1 << hold[0])}
         if control.read_barrier < 6:
-            reads.update((control.read_barrier, register) for register in instruction.reads)
+            # The issue-stage guard predicate is evaluated before pipe entry and
+            # is not held by a variable-latency read barrier unless also read in
+            # the instruction operands (e.g. LDGSTS zfill predicate).
+            guard = instruction.predicate.lstrip('!') if instruction.predicate else None
+            if guard is not None:
+                _, body = split_instruction_guard(instruction.text)
+                if re.search(rf'\b{guard}\b', body):
+                    guard = None
+            reads.update(
+                (control.read_barrier, register)
+                for register in instruction.reads
+                if register != guard
+            )
         if control.write_barrier < 6:
             writes.update((control.write_barrier, register) for register in instruction.writes)
         visited.add(pc)

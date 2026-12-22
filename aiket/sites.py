@@ -25,7 +25,7 @@ class StandaloneSite:
     payload_ur: int | None = None
     payload_addend: int | None = None
     preserve_predicate: int | None = None
-
+    payload_width: int = 32  # 32 | 64
 
     @property
     def payload_name(self) -> str | None:
@@ -36,6 +36,22 @@ class StandaloneSite:
         if self.payload_register is not None and self.payload_register < 255:
             return f'R{self.payload_register}'
         return None
+
+    @property
+    def payload_names(self) -> tuple[str, ...]:
+        if self.payload_width not in (32, 64):
+            raise ValueError(f'Site at {self.original_pc:#x} has unsupported payload_width: {self.payload_width}')
+        if self.payload_ur is not None:
+            if self.payload_register is not None:
+                raise ValueError(f'Site at {self.original_pc:#x} cannot specify both payload_register and payload_ur')
+            if self.payload_width == 64:
+                return (f'UR{self.payload_ur}', f'UR{self.payload_ur + 1}')
+            return (f'UR{self.payload_ur}',)
+        if self.payload_register is not None and self.payload_register < 255:
+            if self.payload_width == 64:
+                return (f'R{self.payload_register}', f'R{self.payload_register + 1}')
+            return (f'R{self.payload_register}',)
+        return ()
 
 
 class SpliceConfig(TypedDict, total=False):

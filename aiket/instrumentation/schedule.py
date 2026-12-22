@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
 from ..isa.opcodes import ARITHMETIC, ASYNC_TENSOR_FAMILIES, OBSERVATION_CUT_FAMILIES
-from ..isa.sm90 import HGMMA_F32, WGMMA_COMMIT
+from ..isa.sm90 import WGMMA_COMMIT, hgmma_f32_n
 from ..sites import StandaloneSite
 from .probes import build_record_words, build_sync_anchor_words
 from .scratch import (
@@ -46,6 +46,7 @@ class RecordProbe:
             'payload_register': site.payload_register,
             'payload_ur': site.payload_ur,
             'payload_addend': site.payload_addend or 0,
+            **({'payload_width': site.payload_width} if site.payload_width != 32 else {}),
             'has_payload': (site.payload_register is not None or site.payload_ur is not None
                             or site.payload_addend is not None),
             'scratch_gpr': allocation.clock_gpr,
@@ -73,7 +74,7 @@ def place_records(sites: Sequence[StandaloneSite], scratch: Scratch, window_shif
     site_pcs = {site.original_pc for site in sites}
     for site_id, site in enumerate(sites, start=1):
         candidates = observation_safe_window_pcs(
-            site.original_pc, scratch.by_pc, scratch.branch_targets, site_pcs, site.payload_name, window_shift,
+            site.original_pc, scratch.by_pc, scratch.branch_targets, site_pcs, site.payload_names, window_shift,
         )
         first_error: ScratchUnavailable | None = None
         for pc in candidates:
@@ -124,7 +125,7 @@ def sample_registers(
 def schedule_writebacks(
     records: Sequence[RecordProbe], scratch: Scratch, *, arch: int, growth: int,
     elide_zero_payload: bool, barrier_origins: Mapping[int, list[int]], text_size: int,
-    previous: ProbeSchedule | None, guard_waits: bool,
+    previous: ProbeSchedule | None, guard_waits: bool, compact: bool = False,
 ) -> tuple[list[Writeback], dict[int, str]]:
     """Choose store boundaries and resources without moving clocks or renumbering events."""
     by_pc = scratch.by_pc
@@ -135,6 +136,8 @@ def schedule_writebacks(
     def pair_resources(start: int, sample: int, end: int) -> tuple[ProbeResources, ProbeResources] | str:
         if arch != 90:
             return 'requires SM90'
+        if compact:
+            return 'requires 2-pair uniform slab'
         if not elide_zero_payload:
             return 'requires stop mode without SYNC or stored payloads'
         if start == sample:
@@ -166,7 +169,7 @@ def schedule_writebacks(
             family = row.family
             # Only SS descriptors may bypass the arithmetic memory-operand check.
             if hgmma and family == 'HGMMA':
-                allowed = (row.opcode.endswith('.BF16') and HGMMA_F32.fullmatch(row.opcode) is not None
+                allowed = (row.opcode.endswith('.BF16') and hgmma_f32_n(row.opcode) is not None
                            and re.match(r'gdesc\[UR\d+\]', row.operands[1]) is not None)
             else:
                 allowed = ((family in arithmetic and '[' not in row.text) or (hgmma and row.opcode == 'NOP')
@@ -267,7 +270,7 @@ def schedule_writebacks(
 def writeback_candidates(
     records: list[RecordProbe], scratch: Scratch, *, arch: int, max_growth: int,
     elide_zero_payload: bool, barrier_origins: Mapping[int, list[int]], text_size: int,
-    automatic: bool,
+    automatic: bool, compact: bool = False,
 ) -> list[ProbeSchedule]:
     """Try distinct improvements in order of pair coverage, with the original plan last."""
     choices: dict[int, ProbeSchedule] = {}
@@ -283,7 +286,7 @@ def writeback_candidates(
         pairs, fallback = schedule_writebacks(
             trial, scratch, arch=arch, growth=growth, elide_zero_payload=elide_zero_payload,
             barrier_origins=barrier_origins, text_size=text_size, previous=previous,
-            guard_waits=automatic and previous is not None,
+            guard_waits=automatic and previous is not None, compact=compact,
         )
         if growth and previous is not None and len(pairs) == len(previous.pairs):
             previous.fallback.update(fallback)
@@ -312,9 +315,9 @@ def encode_records(
             payload = site.payload_register if site.payload_register is not None else 255
             record.words = build_record_words(
                 record.site_id, slab.cursor_pair, regs.clock_gpr, payload, regs.guard_predicate, regs.scoreboard_slot,
-                payload_ur=site.payload_ur, coalesced=regs.coalesced, elide_zero_payload=slab.elide_zero_payload,
-                r_save_pred=regs.predicate_save_gpr, reclaim_entry_wait=wait,
-                ring_wrap=slab.ring_wrap, stop_clamp=slab.stop_clamp, arch=arch,
+                payload_ur=site.payload_ur, payload_width=site.payload_width, coalesced=regs.coalesced,
+                elide_zero_payload=slab.elide_zero_payload, r_save_pred=regs.predicate_save_gpr,
+                reclaim_entry_wait=wait, ring_wrap=slab.ring_wrap, stop_clamp=slab.stop_clamp, arch=arch,
             )
 
     for pair in pairs:

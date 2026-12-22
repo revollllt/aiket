@@ -26,7 +26,7 @@ RANGE_SPEC_RE = re.compile(
     r'^([^=]+)=(?:([^:]+):)?(\d+)(?:@(\d+))?-(\d+)(?:@(\d+))?$'
 )
 POINT_SPEC_RE = re.compile(
-    r'^([^=]+)=(?:([^:]+):)?(\d+)(?:@(\d+))?$'
+    r'^([^=]+)=(?:(0x[0-9a-fA-F]+)|(?:([^:]+):)?(\d+)(?:@(\d+))?)(?:@(addr|reg=[^@\s]+))?$'
 )
 RUN_MERGE_GAP = 3  # Tolerate up to 3 interleaved instructions under -O3
 
@@ -56,6 +56,7 @@ class LinePointSpec:
     origin: str = 'cli_line'  # 'cli_line' | 'source_macro'
     payload_expr: str | None = None
     explicit_occ: bool = False
+    pc: int | None = None
 
 
 def parse_range_spec(spec: str) -> LineRangeSpec:
@@ -79,22 +80,37 @@ def parse_range_spec(spec: str) -> LineRangeSpec:
 
 
 def parse_point_spec(spec: str, phase: str) -> LinePointSpec:
-    """Parse `name=[file.cu:]line[@occ]` into a LinePointSpec."""
+    """Parse `name=[file.cu:]line[@occ][@addr|@reg=EXPR]` or `name=0xPC[@addr|@reg=EXPR]`."""
     if phase not in ('mark', 'sync'):
         raise ValueError(f'Unsupported point phase: {phase}')
     match = POINT_SPEC_RE.fullmatch(spec.strip())
     if match is None:
         raise ValueError(
-            f'Invalid --{phase} spec {spec!r}; expected NAME=[FILE:]LINE[@OCC] '
-            f'(e.g. iter_{phase}=kernel.cu:40)'
+            f'Invalid --{phase} spec {spec!r}; expected NAME=[FILE:]LINE[@OCC][@addr|@reg=EXPR] '
+            f'or NAME=0xPC[@addr|@reg=EXPR] (e.g. iter_{phase}=kernel.cu:40 or ptr=0x2230@addr)'
         )
     name = match.group(1).strip()
-    file_hint = match.group(2).strip() if match.group(2) is not None else None
-    line_no = int(match.group(3))
-    occ = int(match.group(4)) if match.group(4) is not None else 1
+    pc_hex = match.group(2)
+    file_hint = match.group(3).strip() if match.group(3) is not None else None
+    line_no = int(match.group(4)) if match.group(4) is not None else 0
+    occ = int(match.group(5)) if match.group(5) is not None else 1
+    payload_tag = match.group(6)
+    payload_expr: str | None = None
+    if payload_tag == 'addr':
+        payload_expr = 'mem_addr'
+    elif payload_tag is not None and payload_tag.startswith('reg='):
+        payload_expr = payload_tag[4:]
+    if payload_expr is not None and phase == 'sync':
+        raise ValueError(f'--sync does not accept @addr/@reg payload suffix in {spec!r}')
+    if pc_hex is not None:
+        pc = int(pc_hex, 16)
+        if not name or pc < 0 or pc % 16 != 0:
+            raise ValueError(f'Invalid --{phase} PC in {spec!r}: require non-negative 16-byte aligned hex PC')
+        return LinePointSpec(name, phase, None, 0, 1, origin='cli_pc', payload_expr=payload_expr, pc=pc)
     if not name or line_no < 1 or occ < 1:
         raise ValueError(f'Invalid --{phase} values in {spec!r}: require line >= 1 and occ >= 1')
-    return LinePointSpec(name, phase, file_hint, line_no, occ, explicit_occ=match[4] is not None)
+    return LinePointSpec(name, phase, file_hint, line_no, occ, payload_expr=payload_expr,
+                         explicit_occ=match[5] is not None)
 
 
 def detect_natural_loops(rows: Sequence[SourceRow], text_bytes: bytes) -> list[tuple[int, int]]:
@@ -469,22 +485,51 @@ def resolve_line_sites_from_listing(
             )
         sites.append(start_site)
         sites.append(end_site)
+    by_pc = {row.pc: row for row in rows}
     for pspec in points:
-        point_snap = (max(1, pspec.line - 6), pspec.line + 6) if pspec.origin == 'source_macro' else None
-        psite = resolve_single_anchor(
-            rows,
-            loops,
-            name=pspec.name,
-            phase=pspec.phase,
-            file_hint=pspec.file_hint,
-            requested_line=pspec.line,
-            occ=pspec.occ,
-            explicit_occ=pspec.explicit_occ or pspec.occ != 1,
-            snap_bounds=point_snap,
-            snap_direction=0,
-            targets=targets,
-            origin=pspec.origin,
-        )
+        if pspec.pc is not None:
+            if pspec.pc not in by_pc:
+                raise ValueError(f'Requested --{pspec.phase} PC {pspec.pc:#x} does not exist in {kernel}')
+            row = by_pc[pspec.pc]
+            file_name = Path(row.frames[0][0]).name if row.frames else '<pc>'
+            line_no = row.frames[0][1] if row.frames else 0
+            psite: dict[str, object] = {
+                'original_pc': pspec.pc,
+                'name': pspec.name,
+                'phase': pspec.phase,
+                'meaning': f'{pspec.name} {pspec.phase}; PC {pspec.pc:#x}',
+                'payload_register': None,
+                'payload_ur': None,
+                'payload_addend': 0,
+                'source_resolution': {
+                    'origin': 'cli_pc',
+                    'file': row.frames[0][0] if row.frames else None,
+                    'file_name': file_name,
+                    'requested_line': line_no,
+                    'resolved_line': line_no,
+                    'occurrence': 1,
+                    'occurrence_count': 1,
+                    'instruction': row.text,
+                    'enclosing_loops': [[h, t] for h, t in loops if h <= pspec.pc <= t],
+                    'warnings': [],
+                },
+            }
+        else:
+            point_snap = (max(1, pspec.line - 6), pspec.line + 6) if pspec.origin == 'source_macro' else None
+            psite = resolve_single_anchor(
+                rows,
+                loops,
+                name=pspec.name,
+                phase=pspec.phase,
+                file_hint=pspec.file_hint,
+                requested_line=pspec.line,
+                occ=pspec.occ,
+                explicit_occ=pspec.explicit_occ or pspec.occ != 1,
+                snap_bounds=point_snap,
+                snap_direction=0,
+                targets=targets,
+                origin=pspec.origin,
+            )
         if pspec.phase != 'sync':
             apply_payload_binding(
                 psite, rows, text_bytes,

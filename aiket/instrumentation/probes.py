@@ -8,9 +8,9 @@ from ..elf import Cubin
 from ..isa import SUPPORTED_ARCHS, Control, arch_spec, encode_nop
 from ..isa.emit import (
     SR_CTAID_X, SR_CTAID_Y, SR_CTAID_Z, SR_TID_X, SR_TID_Y, SR_TID_Z, SR_VIRTID, SR_VIRTUALSMID,
-    encode_cs2r_clock32, encode_cs2r_globaltimer64, encode_elect, encode_imad_ru, encode_isetp_pred_from_gpr,
-    encode_lea_imm, encode_lea_rr, encode_lop3_and_imm, encode_mov_r_ur, encode_r2ur, encode_s2r,
-    encode_sel_save_pred, encode_shf_r_u32_hi, encode_stg_ur, encode_uiadd3_64_imm, encode_uiadd3_sub_ur,
+    encode_cs2r_clock32, encode_cs2r_globaltimer64, encode_elect, encode_imad_ru, encode_isetp_ge_u32_imm,
+    encode_isetp_pred_from_gpr, encode_lea_imm, encode_lea_rr, encode_lop3_and_imm, encode_mov_r_ur, encode_r2ur,
+    encode_s2r, encode_sel_save_pred, encode_shf_r_u32_hi, encode_stg_ur, encode_uiadd3_64_imm, encode_uiadd3_sub_ur,
     encode_uimad_wide_u32_imm, encode_uisetp_ge_u32_imm, encode_uldc_u32, encode_uldc_u64,
 )
 from ..sites import SITE_ID_BITS, WARP_HEADER_BYTES, WARP_RECORD_BYTES, WARP_SYNC_RECORD_BYTES
@@ -46,37 +46,70 @@ def build_ring_wrap_words(
 def build_record_tag(
     site_id: int, clock: int, tag: int, cursor: int, stop_clamp: CursorBounds | None, *, arch: int,
 ) -> list[int]:
-    """Pack clock and site ID. In stop mode, use five cycles of tag latency for the cursor offset."""
-    if stop_clamp is None:
+    """Pack clock and site ID. In standard stop mode, overlap the uniform offset subtract."""
+    if stop_clamp is None or stop_clamp.offset_ur is None:
         return [encode_lea_imm(tag, clock, site_id, SITE_ID_BITS, Control(stall=6, yield_flag=False))]
-    base, offset, _, _ = stop_clamp
     return [
         encode_lea_imm(tag, clock, site_id, SITE_ID_BITS, Control(stall=1, yield_flag=False)),
-        encode_uiadd3_sub_ur(offset, cursor, base, Control(stall=5, yield_flag=False), arch=arch),
+        encode_uiadd3_sub_ur(stop_clamp.offset_ur, cursor, stop_clamp.base_pair,
+                             Control(stall=5, yield_flag=False), arch=arch),
     ]
 
 
 def advance_cursor(
     cursor: int, record_bytes: int, store_slot: int, *, arch: int,
     stop_clamp: CursorBounds | None, ring_wrap: CursorBounds | None,
+    scratch_gpr: int | None = None, guard_pred: int | None = None,
 ) -> list[int]:
     """Retire store source reads before moving the cursor for either RECORD or SYNC."""
     wait = 1 << store_slot
     if stop_clamp is not None:
+        if stop_clamp.offset_ur is None:
+            assert scratch_gpr is not None and guard_pred is not None
+            mask = stop_clamp.slab_bytes - 1
+            return [
+                encode_mov_r_ur(scratch_gpr, cursor, Control(stall=6, yield_flag=False, wait_mask=wait), arch=arch),
+                encode_lop3_and_imm(scratch_gpr, scratch_gpr, mask, Control(stall=6, yield_flag=False)),
+                encode_isetp_ge_u32_imm(guard_pred, scratch_gpr, stop_clamp.limit_bytes,
+                                        Control(stall=13, yield_flag=True)),
+                encode_mov_r_ur(scratch_gpr, cursor, Control(stall=6, yield_flag=False), arch=arch),
+                encode_lea_imm(scratch_gpr, scratch_gpr, record_bytes, 0, Control(stall=6, yield_flag=False),
+                               pred_guard=guard_pred, negated=True),
+                encode_r2ur(cursor, scratch_gpr, Control(stall=13, yield_flag=True), arch=arch),
+            ]
         # The probe computed the offset before its first store.
-        _, offset, predicate, limit = stop_clamp
+        assert stop_clamp.limit_predicate is not None
         return [
-            encode_uisetp_ge_u32_imm(predicate, offset, limit, Control(wait_mask=wait), arch=arch),
+            encode_uisetp_ge_u32_imm(stop_clamp.limit_predicate, stop_clamp.offset_ur,
+                                     stop_clamp.limit_bytes, Control(wait_mask=wait), arch=arch),
             encode_uiadd3_64_imm(cursor, cursor, record_bytes, Control(stall=6, yield_flag=False),
-                                 up_guard=predicate, negated=True, arch=arch),
+                                 up_guard=stop_clamp.limit_predicate, negated=True, arch=arch),
         ]
     stall = 6 if ring_wrap is not None else 2
     advance = encode_uiadd3_64_imm(cursor, cursor, record_bytes,
                                   Control(stall=stall, yield_flag=False, wait_mask=wait), arch=arch)
     if ring_wrap is None:
         return [advance]
-    base, offset, predicate, limit = ring_wrap
-    return [advance, *build_ring_wrap_words(base, cursor, offset, predicate, limit, arch=arch)]
+    if ring_wrap.offset_ur is None:
+        assert scratch_gpr is not None and guard_pred is not None
+        mask = ring_wrap.slab_bytes - 1
+        base_mask = (~mask) & 0xFFFFFFFF
+        return [
+            advance,
+            encode_mov_r_ur(scratch_gpr, cursor, Control(stall=6, yield_flag=False), arch=arch),
+            encode_lop3_and_imm(scratch_gpr, scratch_gpr, mask, Control(stall=6, yield_flag=False)),
+            encode_isetp_ge_u32_imm(guard_pred, scratch_gpr, ring_wrap.limit_bytes,
+                                    Control(stall=13, yield_flag=True)),
+            encode_mov_r_ur(scratch_gpr, cursor, Control(stall=6, yield_flag=False), arch=arch),
+            encode_lop3_and_imm(scratch_gpr, scratch_gpr, base_mask, Control(stall=6, yield_flag=False),
+                                pred_guard=guard_pred),
+            encode_lea_imm(scratch_gpr, scratch_gpr, WARP_HEADER_BYTES, 0, Control(stall=6, yield_flag=False),
+                           pred_guard=guard_pred),
+            encode_r2ur(cursor, scratch_gpr, Control(stall=13, yield_flag=True), arch=arch),
+        ]
+    assert ring_wrap.limit_predicate is not None
+    return [advance, *build_ring_wrap_words(ring_wrap.base_pair, cursor, ring_wrap.offset_ur,
+                                            ring_wrap.limit_predicate, ring_wrap.limit_bytes, arch=arch)]
 
 
 def build_init_words(
@@ -140,10 +173,13 @@ def build_init_words(
         # prevent the slab multiply from reading the previous warp-index register value.
         words.extend([pointer_load, encode_r2ur(ur_tmp, r_acc, Control(stall=13, yield_flag=True), arch=arch)])
         base_wait = 0
+    single_pair = ur_base_pair == ur_cursor_pair
+    words.append(encode_uimad_wide_u32_imm(ur_base_pair, ur_tmp, slab_bytes, ur_cursor_pair,
+                                           Control(stall=6, yield_flag=False, wait_mask=base_wait), arch=arch))
+    if not single_pair:
+        words.append(encode_uiadd3_64_imm(ur_cursor_pair, ur_base_pair, WARP_HEADER_BYTES,
+                                          Control(stall=1, yield_flag=False), arch=arch))
     words.extend([
-        encode_uimad_wide_u32_imm(ur_base_pair, ur_tmp, slab_bytes, ur_cursor_pair,
-                                  Control(stall=6, yield_flag=False, wait_mask=base_wait), arch=arch),
-        encode_uiadd3_64_imm(ur_cursor_pair, ur_base_pair, WARP_HEADER_BYTES, Control(stall=1, yield_flag=False), arch=arch),
         encode_elect(p_init, Control(stall=2, yield_flag=False), arch=arch),
         encode_cs2r_globaltimer64(r_gt_pair, Control(stall=13, yield_flag=True)),
         encode_cs2r_clock32(r_acc, Control(stall=6, yield_flag=False)),
@@ -175,8 +211,12 @@ def build_init_words(
             encode_stg_ur(r_acc, ur_base_pair, 0x08, p_init, 32, Control(stall=1, yield_flag=False, read_barrier=sb_stg), arch=arch),
             encode_stg_ur(r_tmp, ur_base_pair, 0x0C, p_init, 32, ready_smid, arch=arch),
         ])
-    # Retire STG source capture before original kernel overwrites entry scratch GPRs.
-    words.append(encode_nop(Control(stall=1, yield_flag=False, wait_mask=w_stg)))
+    # Retire STG source/address capture before original kernel runs (and before advancing single-pair cursor).
+    if single_pair and slab_bytes > WARP_HEADER_BYTES:
+        words.append(encode_uiadd3_64_imm(ur_cursor_pair, ur_cursor_pair, WARP_HEADER_BYTES,
+                                          Control(stall=6, yield_flag=False, wait_mask=w_stg), arch=arch))
+    else:
+        words.append(encode_nop(Control(stall=1, yield_flag=False, wait_mask=w_stg)))
     return words
 
 
@@ -189,10 +229,56 @@ def build_exit_anchor_words(
     *,
     reclaim_entry_wait: int = 0,
     ring_head: tuple[int, int] | None = None,
+    compact_slab_bytes: int | None = None,
+    compact_ring: bool = False,
+    r_save_cursor: int | None = None,
     arch: int = 90,
 ) -> list[int]:
     """Build exit anchor capturing (exit_globaltimer, exit_sm_clock[, ring_head_offset])."""
     stg_wait_stall = arch_spec(arch).stg_wait_stall
+    if compact_slab_bytes is not None and compact_slab_bytes > WARP_HEADER_BYTES:
+        mask = compact_slab_bytes - 1
+        base_mask = (~mask) & 0xFFFFFFFF
+        cursor_src = r_save_cursor if r_save_cursor is not None else r_gt_pair
+        if compact_ring:
+            words = [
+                encode_elect(p_exit, Control(stall=2, yield_flag=False, wait_mask=reclaim_entry_wait), arch=arch),
+                encode_mov_r_ur(cursor_src, ur_base_pair, Control(stall=6, yield_flag=False), arch=arch),
+                encode_lop3_and_imm(r_clk, cursor_src, base_mask, Control(stall=6, yield_flag=False)),
+                encode_lop3_and_imm(r_gt_pair, cursor_src, mask, Control(stall=6, yield_flag=False)),
+                encode_r2ur(ur_base_pair, r_clk, Control(stall=13, yield_flag=True), arch=arch),
+                encode_stg_ur(r_gt_pair, ur_base_pair, 0x1C, p_exit, 32,
+                              Control(stall=stg_wait_stall, yield_flag=False, read_barrier=sb_slot), arch=arch),
+                encode_cs2r_globaltimer64(r_gt_pair, Control(stall=13, yield_flag=True, wait_mask=1 << sb_slot)),
+                encode_cs2r_clock32(r_clk, Control(stall=6, yield_flag=False)),
+                encode_stg_ur(r_gt_pair, ur_base_pair, 0x10, p_exit, 64,
+                              Control(stall=1, yield_flag=False, read_barrier=sb_slot), arch=arch),
+                encode_stg_ur(r_clk, ur_base_pair, 0x18, p_exit, 32,
+                              Control(stall=stg_wait_stall, yield_flag=False, read_barrier=sb_slot), arch=arch),
+            ]
+        else:
+            src_reg = r_save_cursor if r_save_cursor is not None else r_clk
+            words = [
+                encode_elect(p_exit, Control(stall=2, yield_flag=False, wait_mask=reclaim_entry_wait), arch=arch),
+                encode_mov_r_ur(src_reg, ur_base_pair, Control(stall=6, yield_flag=False), arch=arch),
+                encode_lop3_and_imm(r_clk, src_reg, base_mask, Control(stall=6, yield_flag=False)),
+                encode_r2ur(ur_base_pair, r_clk, Control(stall=13, yield_flag=True), arch=arch),
+                encode_cs2r_globaltimer64(r_gt_pair, Control(stall=13, yield_flag=True)),
+                encode_cs2r_clock32(r_clk, Control(stall=6, yield_flag=False)),
+                encode_stg_ur(r_gt_pair, ur_base_pair, 0x10, p_exit, 64,
+                              Control(stall=1, yield_flag=False, read_barrier=sb_slot), arch=arch),
+                encode_stg_ur(r_clk, ur_base_pair, 0x18, p_exit, 32,
+                              Control(stall=stg_wait_stall, yield_flag=False, read_barrier=sb_slot), arch=arch),
+            ]
+        if r_save_cursor is not None:
+            # Divergent conditional EXIT leaves other lanes alive; restore the warp-uniform cursor
+            # after header STGs finish reading ur_base_pair.
+            words.append(encode_r2ur(
+                ur_base_pair, r_save_cursor,
+                Control(stall=13, yield_flag=True, wait_mask=1 << sb_slot),
+                arch=arch,
+            ))
+        return words
     clk_store_stall = 1 if ring_head is not None else stg_wait_stall
     words = [
         encode_elect(p_exit, Control(stall=2, yield_flag=False, wait_mask=reclaim_entry_wait), arch=arch),
@@ -220,6 +306,7 @@ def build_record_words(
     sb_slot: int,
     *,
     payload_ur: int | None = None,
+    payload_width: int = 32,
     coalesced: bool = False,
     elide_zero_payload: bool = False,
     r_save_pred: int | None = None,
@@ -228,7 +315,7 @@ def build_record_words(
     stop_clamp: CursorBounds | None = None,
     arch: int = 90,
 ) -> list[int]:
-    """Build one SM-clock probe with a paired, scalar, or implicit-zero payload.
+    """Build one SM-clock probe with a 32-bit paired/scalar/zero or 64-bit 2-slot payload.
 
     Retire STG source reads within the probe. In stop mode the bounds comparison
     waits unconditionally and the cursor increment is predicated on its result.
@@ -247,7 +334,25 @@ def build_record_words(
     stg_wait_stall = arch_spec(arch).stg_wait_stall
     store_control = Control(stall=1, yield_flag=False, read_barrier=sb_slot)
     wait_store_control = Control(stall=stg_wait_stall, yield_flag=False, read_barrier=sb_slot)
-    if coalesced:
+    record_bytes = WARP_SYNC_RECORD_BYTES if payload_width == 64 else WARP_RECORD_BYTES
+    if payload_width == 64:
+        if payload_ur is not None:
+            words.append(encode_stg_ur(r_clk, ur_cursor_pair, 0, p_guard, 32, wait_store_control, arch=arch))
+            words.append(encode_mov_r_ur(r_clk, payload_ur,
+                                         Control(stall=6, yield_flag=False, wait_mask=1 << sb_slot), arch=arch))
+            words.append(encode_stg_ur(r_clk, ur_cursor_pair, 4, p_guard, 32, wait_store_control, arch=arch))
+            words.append(encode_mov_r_ur(r_clk, payload_ur + 1,
+                                         Control(stall=6, yield_flag=False, wait_mask=1 << sb_slot), arch=arch))
+            hi_ctrl = store_control if ring_wrap is not None else wait_store_control
+            words.append(encode_stg_ur(r_clk, ur_cursor_pair, 8, p_guard, 32, hi_ctrl, arch=arch))
+        else:
+            words.append(encode_stg_ur(r_clk, ur_cursor_pair, 0, p_guard, 32, store_control, arch=arch))
+            words.append(encode_stg_ur(r_payload, ur_cursor_pair, 4, p_guard, 32, store_control, arch=arch))
+            hi_ctrl = store_control if ring_wrap is not None else wait_store_control
+            words.append(encode_stg_ur(r_payload + 1, ur_cursor_pair, 8, p_guard, 32, hi_ctrl, arch=arch))
+        if ring_wrap is not None:
+            words.append(encode_stg_ur(255, ur_cursor_pair, 12, p_guard, 32, wait_store_control, arch=arch))
+    elif coalesced:
         if payload_ur is not None:
             words.append(encode_mov_r_ur(r_clk + 1, payload_ur, Control(stall=6, yield_flag=False), arch=arch))
         words.append(encode_stg_ur(r_clk, ur_cursor_pair, 0, p_guard, 64, wait_store_control, arch=arch))
@@ -260,8 +365,9 @@ def build_record_words(
             r_payload = r_clk
         if not elide_zero_payload:
             words.append(encode_stg_ur(r_payload, ur_cursor_pair, 4, p_guard, 32, wait_store_control, arch=arch))
-    words.extend(advance_cursor(ur_cursor_pair, WARP_RECORD_BYTES, sb_slot, arch=arch,
-                                stop_clamp=stop_clamp, ring_wrap=ring_wrap))
+    words.extend(advance_cursor(ur_cursor_pair, record_bytes, sb_slot, arch=arch,
+                                stop_clamp=stop_clamp, ring_wrap=ring_wrap,
+                                scratch_gpr=r_clk, guard_pred=p_guard))
     if r_save_pred is not None:
         words.append(encode_isetp_pred_from_gpr(p_guard, r_save_pred, Control(stall=13, yield_flag=True)))
     return words
@@ -312,14 +418,15 @@ def build_sync_anchor_words(
         encode_stg_ur(r_gt_pair + 1, ur_cursor_pair, 0x0C, p_guard, 32, Control(stall=stg_wait_stall, yield_flag=False, read_barrier=sb_slot), arch=arch),
     ])
     words.extend(advance_cursor(ur_cursor_pair, WARP_SYNC_RECORD_BYTES, sb_slot, arch=arch,
-                                stop_clamp=stop_clamp, ring_wrap=ring_wrap))
+                                stop_clamp=stop_clamp, ring_wrap=ring_wrap,
+                                scratch_gpr=r_clk, guard_pred=p_guard))
     if r_save_pred is not None:
         words.append(encode_isetp_pred_from_gpr(p_guard, r_save_pred, Control(stall=13, yield_flag=True)))
     return words
 
 
 def init_slab_bytes(cubin: Cubin) -> int | None:
-    """Read the slab stride from the INIT multiply and cursor setup."""
+    """Read the slab stride from either standard 2-pair or compact 1-pair INIT."""
     if cubin.arch not in SUPPORTED_ARCHS:
         return None
     operand_mask = 0x000001FFFFFFFFFF
@@ -329,14 +436,31 @@ def init_slab_bytes(cubin: Cubin) -> int | None:
         offset = 16 * slot
         if len(text) < offset + 32:
             continue
-        mad_lo, mad_hi, add_lo, add_hi = struct.unpack_from('<QQQQ', text, offset)
+        mad_lo, mad_hi, next_lo, next_hi = struct.unpack_from('<QQQQ', text, offset)
         ur_base = (mad_lo >> 16) & 0xFF
         ur_cursor = mad_hi & 0xFF
-        if ((mad_lo & 0xFFFF) != 0x78A5 or (mad_hi & operand_mask & ~0xFF) != 0x0F8E0000
-                or (add_lo & 0xFFFF) != 0x7897 or ((add_lo >> 16) & 0xFF) != ur_cursor
-                or ((add_lo >> 24) & 0xFF) != ur_base or (add_lo >> 32) != WARP_HEADER_BYTES
-                or (add_hi & operand_mask) != (0x0FFFE000 | urz)):
+        if (mad_lo & 0xFFFF) != 0x78A5 or (mad_hi & operand_mask & ~0xFF) != 0x0F8E0000:
             continue
         slab = mad_lo >> 32
-        return slab if WARP_HEADER_BYTES <= slab < (1 << 31) and slab % WARP_RECORD_BYTES == 0 else None
+        if not (WARP_HEADER_BYTES <= slab < (1 << 31) and slab % WARP_RECORD_BYTES == 0):
+            continue
+        # Standard 2-pair INIT: immediate UIADD3.64 ur_cursor, ur_base, 32, URZ.
+        if ((next_lo & 0xFFFF) == 0x7897 and ((next_lo >> 16) & 0xFF) == ur_cursor
+                and ((next_lo >> 24) & 0xFF) == ur_base and (next_lo >> 32) == WARP_HEADER_BYTES
+                and (next_hi & operand_mask) == (0x0FFFE000 | urz)):
+            return slab
+        # Compact 1-pair INIT: ur_base == ur_cursor, ELECT follows immediately, and tail UIADD3.64 / NOP closes INIT.
+        if ur_base == ur_cursor and (next_lo & 0xFFFF) == 0x782F and (slab & (slab - 1)) == 0:
+            for delta in (7, 8, 10, 11):
+                tail_off = offset + 16 * delta
+                if len(text) < tail_off + 16:
+                    continue
+                tail_lo, tail_hi = struct.unpack_from('<QQ', text, tail_off)
+                if slab > WARP_HEADER_BYTES:
+                    if ((tail_lo & 0xFFFF) == 0x7897 and ((tail_lo >> 16) & 0xFF) == ur_cursor
+                            and ((tail_lo >> 24) & 0xFF) == ur_cursor and (tail_lo >> 32) == WARP_HEADER_BYTES
+                            and (tail_hi & operand_mask) == (0x0FFFE000 | urz)):
+                        return slab
+                elif (tail_lo & 0xFFFF) == 0x7918:
+                    return slab
     return None

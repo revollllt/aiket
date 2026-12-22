@@ -77,19 +77,33 @@ class ScratchTests(SpliceTestCase):
         self.assertEqual([audit['name'] for audit in report['range_audits']], ['body_sfu_0'])
         self.assertEqual([s['site_id'] for s in plan['sites']], [1, 2, 3, 4])
 
-    def test_implicit_header_only_still_requires_two_uniform_pairs(self) -> None:
+    def test_compact_slab_handles_single_ur_pair_and_zero_ups_and_rejects_zero_pairs(self) -> None:
         control = Control()
+        # Saturate UR4..UR62 and all 7 UP0..UP6 (matching MegaMoE register pressure).
         body = [(f'ULDC UR{reg}, c[0x0][0x10]', encode_uldc_u32(reg, 0x10, control)) for reg in range(4, 63)]
+        body.extend((f'UISETP.GE.U32.AND UP{pred}, UPT, UR8, 0x20, UPT',
+                     encode_uisetp_ge_u32_imm(pred, 8, 32, control)) for pred in range(7))
         body.extend([('MUFU.EX2 R0, R1', control.apply(0)), ('EXIT', encode_exit(7, False, control))])
         plan, sites = skeleton(body)
         _, report = self.splice_kernel(90, body, sites, site_plan=plan, site_policy='implicit')
-        self.assertEqual((report['sites'], report['capacity_per_warp'], report['warp_slab_bytes']),
-                         ([], 0, WARP_HEADER_BYTES))
-        self.assertEqual(report['auto_selection']['effective_mode'], 'auto_cta')
-        self.assertIn('untouched UR', report['warnings'][0])
+        self.assertEqual(report['slab_mode'], 'compact')
+        self.assertEqual(report['ur_base_pair'], report['ur_cursor_pair'])
+        self.assertEqual(len(cast(list[object], report['sites'])), 2)
+        slab = cast(int, report['warp_slab_bytes'])
+        self.assertEqual(slab & (slab - 1), 0)
+        self.assertEqual(report['slab_alignment_bytes'], slab)
+        # Even with UR2..UR62 all used (only UR0:UR1 untouched, UR2 dead at entry), compact mode still succeeds.
         body.insert(0, ('ULDC UR3, c[0x0][0x10]', encode_uldc_u32(3, 0x10, control)))
+        body.insert(0, ('ULDC UR2, c[0x0][0x10]', encode_uldc_u32(2, 0x10, control)))
         plan, sites = skeleton(body)
-        with self.assertRaisesRegex(ValueError, 'two untouched even UR pairs'):
+        _, report = self.splice_kernel(90, body, sites, site_plan=plan, site_policy='implicit')
+        self.assertEqual(report['slab_mode'], 'compact')
+        self.assertEqual(report['ur_cursor_pair'], [0, 1])
+        self.assertEqual(len(cast(list[object], report['sites'])), 2)
+        # With zero untouched even UR pairs left (UR0 also used), splicing must fail explicitly.
+        body.insert(0, ('ULDC UR0, c[0x0][0x10]', encode_uldc_u32(0, 0x10, control)))
+        plan, sites = skeleton(body)
+        with self.assertRaisesRegex(ValueError, 'at least one untouched even UR pair'):
             self.splice_kernel(90, body, sites, site_plan=plan, site_policy='implicit')
 
     def test_native_record_preserves_predicate_until_masked_bank_read(self) -> None:
@@ -246,21 +260,35 @@ class ScratchTests(SpliceTestCase):
             with self.subTest(arch=arch), self.assertRaisesRegex(ValueError, 'Payload R3 at 0x10 has an unretired'):
                 self.splice_kernel(arch, body, [StandaloneSite(16, 'record', payload_register=3)])
 
-    def test_bounds_temps_require_untouched_ur_and_up(self) -> None:
+    def test_bounds_temps_fallback_to_compact_mode_when_ur_or_up_exhausted(self) -> None:
         control = Control()
         exit_row = ('EXIT', encode_exit(7, False, control))
-        for mode in ('stop', 'ring'):
-            with self.subTest(mode=mode, exhausted='UR'):
-                # Only UR0..UR3 are eligible for the two pairs, and the site uses UR62.
-                body = [(f'ULDC UR{reg}, c[0x0][0x10]', encode_uldc_u32(reg, 0x10, control)) for reg in range(4, 62)]
-                site = StandaloneSite(16 * len(body), 'record', payload_ur=62)
-                with self.assertRaisesRegex(ValueError, f'^{mode} mode requires one untouched UR outside the slab base and cursor pairs$'):
-                    self.splice_kernel(90, [*body, exit_row], [site], overflow_mode=mode)
-            with self.subTest(mode=mode, exhausted='UP'):
-                body = [(f'UISETP.GE.U32.AND UP{pred}, UPT, UR8, 0x20, UPT',
-                         encode_uisetp_ge_u32_imm(pred, 8, 32, control)) for pred in range(7)]
-                with self.assertRaisesRegex(ValueError, rf'^{mode} mode requires one untouched UP0\.\.UP6$'):
-                    self.splice_kernel(90, [*body, exit_row], [StandaloneSite(0, 'record')], overflow_mode=mode)
+        for arch in (90, 120):
+            for mode in ('stop', 'ring'):
+                with self.subTest(arch=arch, mode=mode, exhausted='UR'):
+                    # Use UR4..UR61 (and UR62..UR68 on SM120) so no untouched 5th UR exists outside 2 pairs.
+                    top = 69 if arch == 120 else 62
+                    body = [(f'ULDC UR{reg}, c[0x0][0x10]', encode_uldc_u32(reg, 0x10, control, arch=arch))
+                            for reg in range(4, top)]
+                    site = StandaloneSite(16 * len(body), 'record', payload_ur=top)
+                    _, report = self.splice_kernel(arch, [*body, exit_row], [site], capacity=1020, overflow_mode=mode)
+                    self.assertEqual(report['slab_mode'], 'compact')
+                    self.assertEqual(report['ur_base_pair'], report['ur_cursor_pair'])
+                    # capacity=1020 -> limit=8192. Ring raw_size=8192 must round strictly > 8192 -> 16384.
+                    # Stop raw_size=8200 also rounds to 16384.
+                    self.assertEqual(report['warp_slab_bytes'], 16384)
+                with self.subTest(arch=arch, mode=mode, exhausted='UP'):
+                    body = [(f'UISETP.GE.U32.AND UP{pred}, UPT, UR8, 0x20, UPT',
+                             encode_uisetp_ge_u32_imm(pred, 8, 32, control, arch=arch)) for pred in range(7)]
+                    # capacity=1019 -> limit=8184. Stop raw_size=8192 fits in 8192; ring raw_size=8184 fits in 8192.
+                    _, report = self.splice_kernel(arch, [*body, exit_row], [StandaloneSite(0, 'record')],
+                                                   capacity=1019, overflow_mode=mode)
+                    self.assertEqual(report['slab_mode'], 'compact')
+                    self.assertEqual(report['warp_slab_bytes'], 8192)
+                    # capacity=1020 -> ring raw_size=8192 must round strictly up to 16384 so new_offset < slab.
+                    _, ring_edge = self.splice_kernel(arch, [*body, exit_row], [StandaloneSite(0, 'record')],
+                                                      capacity=1020, overflow_mode='ring')
+                    self.assertEqual(ring_edge['warp_slab_bytes'], 16384)
 
     def test_stg_read_barrier_wait_stall(self) -> None:
         """Every recorder store has enough spacing before an unconditional wait."""
@@ -315,6 +343,27 @@ class ScratchTests(SpliceTestCase):
                             self.assertEqual(Control.from_word(advance), Control(stall=6, yield_flag=False))
             exit_words = build_exit_anchor_words(2, 4, 6, 0, 1, arch=arch)
             assert_stg_wait_spacing([*exit_words, encode_exit(7, False, Control(wait_mask=2))])
+            # Verify compact 2-UR, 0-UP INIT, RECORD, SYNC, and EXIT STG wait spacing too.
+            assert_stg_wait_spacing(build_init_words(0x390 if arch == 120 else 0x160, 1024, 0, 0, 2, 4, 6, 7, 0, arch=arch))
+            assert_stg_wait_spacing(build_init_words(0x390 if arch == 120 else 0x160, 32, 0, 0, 2, 4, 6, 7, 0, arch=arch))
+            cbounds = CursorBounds(0, None, None, 544, 1024)
+            for mode in ('stop', 'ring'):
+                c_ring = cbounds if mode == 'ring' else None
+                c_stop = cbounds if mode == 'stop' else None
+                for saved in (None, 8):
+                    for probe in (
+                        build_sync_anchor_words(1, 0, 4, 6, 7, 0, 1, r_save_pred=saved,
+                                                ring_wrap=c_ring, stop_clamp=c_stop, arch=arch),
+                        build_record_words(1, 0, 4, 255, 0, 1, elide_zero_payload=(mode == 'stop'),
+                                           r_save_pred=saved, reclaim_entry_wait=2,
+                                           ring_wrap=c_ring, stop_clamp=c_stop, arch=arch),
+                        build_record_words(1, 0, 4, 5, 0, 1, coalesced=True,
+                                           r_save_pred=saved, ring_wrap=c_ring, stop_clamp=c_stop, arch=arch),
+                    ):
+                        assert_stg_wait_spacing(probe)
+                c_exit = build_exit_anchor_words(0, 4, 6, 0, 1, compact_slab_bytes=1024,
+                                                 compact_ring=(mode == 'ring'), arch=arch)
+                assert_stg_wait_spacing([*c_exit, encode_exit(7, False, Control(wait_mask=2))])
 
     def test_unbarriered_dead_ldc_register_excluded_from_record_and_exit_scratch(self) -> None:
         """Dead prologue LDC with write_barrier=7 stays excluded from RECORD/EXIT scratch GPRs."""

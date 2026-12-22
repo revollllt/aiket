@@ -11,6 +11,7 @@ class Site(NamedTuple):
     range_name: str
     addend: int
     has_payload: bool
+    payload_width: int = 32
 
 
 class Event(NamedTuple):

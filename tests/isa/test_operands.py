@@ -10,6 +10,12 @@ class OperandsTests(unittest.TestCase):
         mma = decode_register_instruction(0, 0, 'QGMMA.64x32x32.F32.E4M3.E4M3 R16, gdesc[UR4], R16')
         self.assertEqual(mma.writes, {f'R{i}' for i in range(16, 32)})
         self.assertEqual(mma.reads, mma.writes | {'UR4', 'UR5', 'UR6', 'UR7'})
+        fa3_d256_ss = decode_register_instruction(8, 0, 'HGMMA.64x80x16.F32.BF16 R152, gdesc[UR48], RZ, !UPT')
+        self.assertEqual(fa3_d256_ss.writes, {f'R{i}' for i in range(152, 192)})
+        self.assertEqual(fa3_d256_ss.reads, {'UR48', 'UR49', 'UR50', 'UR51'})
+        fa3_d256_rs = decode_register_instruction(12, 0, 'HGMMA.64x80x16.F32.BF16 R24, R208, gdesc[UR4].tnspB, R24')
+        self.assertEqual(fa3_d256_rs.writes, {f'R{i}' for i in range(24, 64)})
+        self.assertEqual(fa3_d256_rs.reads, fa3_d256_rs.writes | {'R208', 'R209', 'R210', 'R211', 'UR4', 'UR5', 'UR6', 'UR7'})
         commit = decode_register_instruction(16, 0, 'HGMMA.64x8x16.F16 RZ, gdesc[URZ], RZ, !UPT, gsb0')
         self.assertEqual((commit.reads, commit.writes), (set(), set()))
 
@@ -17,6 +23,7 @@ class OperandsTests(unittest.TestCase):
         for text, reads, writes in (
             ('SGXT.U32 R0, R1, 0x8', 'R1', 'R0'),
             ('USGXT.U32 UR0, UR1, 0x8', 'UR1', 'UR0'),
+            ('FLO.U32 R10, UR8', 'UR8', 'R10'),
             ('IADD R3, R2, -R47', 'R2 R47', 'R3'),
             ('I2FP.F32.S32 R3, R47', 'R47', 'R3'),
             ('UI2FP.F32.U32 UR5, UR4', 'UR4', 'UR5'),

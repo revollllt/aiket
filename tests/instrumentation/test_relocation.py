@@ -186,3 +186,20 @@ class RelocationTests(SpliceTestCase):
         words, _ = self.splice_kernel(90, body, [StandaloneSite(0, 'before')])
         branch, = [word for word in words if word & 0xfff == 0x947]
         self.assertEqual(branch >> 105, conditional >> 105)
+
+    def test_unconditional_exit_drains_scoreboard_held_predicate(self) -> None:
+        # Define P0..P6 after entry, then hold all seven via explicit LDGSTS read barriers before EXIT.
+        defs = [(f'ISETP.EQ.AND P{p}, PT, R0, RZ, PT', encode_nop(Control())) for p in range(7)]
+        holds = [
+            (f'LDGSTS.E.BYPASS.128 [R4], desc[UR0][R8.64], P{p}',
+             encode_nop(Control(stall=1, read_barrier=p % 5)))
+            for p in range(7)
+        ]
+        body = defs + holds + [('EXIT', encode_exit(7, False, Control()))]
+        words, report = self.splice_kernel(90, body, [])
+        exits = cast(list[dict[str, object]], report['exits'])
+        self.assertEqual(len(exits), 1)
+        guard_pred = cast(int, exits[0]['guard_predicate'])
+        # ELECT preceding EXIT must wait on the scoreboard slot holding guard_pred.
+        elect_word = words[cast(int, report['init_instruction_count']) + 14]
+        self.assertTrue(Control.from_word(elect_word).wait_mask & (1 << (guard_pred % 5)))

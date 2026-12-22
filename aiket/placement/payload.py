@@ -12,40 +12,127 @@ from ..lineinfo import SourceRow
 from ..operands import decode_register_instruction
 
 PAYLOAD_OVERRIDE_RE = re.compile(
-    r'^([^=]+)=(U?R)(\d+)(?:([+-](?:0x[0-9a-fA-F]+|\d+)))?$'
+    r'^([^=]+)=(?:(mem_addr)|(U?R)(\d+)(?::(U?R)(\d+))?(?:([+-](?:0x[0-9a-fA-F]+|\d+)))?)$'
 )
+MEM_ADDR_OPERAND_RE = re.compile(
+    r'^(?:desc\[UR\d+\])?\[(U?R)(\d+)(\.64)?(?:\s*([+-]\s*(?:0x[0-9a-fA-F]+|\d+)))?\]$'
+)
+MEM_ADDR_OPCODE_PREFIXES = frozenset({
+    'LD', 'LDG', 'LDL', 'LDS', 'LDSM', 'LDGSTS', 'LDC', 'LDCU',
+    'ST', 'STG', 'STL', 'STS', 'STSM',
+    'ATOM', 'ATOMG', 'ATOMS', 'RED', 'REDG', 'REDS',
+    'UTMALDG', 'UTMASTG', 'UTMACCTL', 'UTMAPF', 'CCTL', 'CCTLL',
+})
+PRED_PREFIX_RE = re.compile(r'^@!?U?P\d+\s+')
 
 
 @dataclass(frozen=True)
 class PayloadOverride:
     name: str
-    reg_kind: str  # 'R' | 'UR'
-    reg_num: int
+    reg_kind: str  # 'R' | 'UR' | 'MEM_ADDR'
+    reg_num: int = 0
     addend: int = 0
+    width: int = 32  # 32 | 64
 
     def validate_register(self, arch: int) -> None:
+        if self.reg_kind == 'MEM_ADDR':
+            return
         limit = arch_spec(arch).max_encodable_ur if self.reg_kind == 'UR' else 254
-        if not 0 <= self.reg_num <= limit:
+        if self.width == 64:
+            if self.reg_num % 2 != 0 or not 0 <= self.reg_num + 1 <= limit:
+                raise ValueError(
+                    f'Invalid 64-bit --payload register pair for SM{arch}: '
+                    f'{self.reg_kind}{self.reg_num}:{self.reg_kind}{self.reg_num + 1}'
+                )
+        elif not 0 <= self.reg_num <= limit:
             raise ValueError(f'Invalid --payload register for SM{arch}: {self.reg_kind}{self.reg_num} out of range')
 
 
+def resolve_mem_addr_operand(insn_text: str, *, arch: int = 90) -> tuple[str, int, int, int]:
+    """Extract (reg_kind, base_reg, imm_offset, width_bits) from a SASS memory instruction."""
+    body = PRED_PREFIX_RE.sub('', insn_text.strip().rstrip(';').strip())
+    parts = body.split(None, 1)
+    if len(parts) < 2:
+        raise ValueError(f'Cannot resolve mem_addr operand from SASS instruction {insn_text!r}')
+    base_opcode = parts[0].split('.', 1)[0].upper()
+    if base_opcode not in MEM_ADDR_OPCODE_PREFIXES:
+        raise ValueError(
+            f'Unsupported instruction {parts[0]!r} for mem_addr payload (expected a memory load/store/atomic instruction)'
+        )
+    operands = [tok.strip() for tok in parts[1].split(',')]
+    matches: list[tuple[str, str, str, str]] = []
+    for op in operands:
+        m = MEM_ADDR_OPERAND_RE.fullmatch(op)
+        if m is not None:
+            matches.append((m.group(1), m.group(2), m.group(3) or '', m.group(4) or ''))
+        elif '[' in op and not op.startswith('desc['):
+            raise ValueError(
+                f'Unsupported compound or indirect mem_addr operand {op!r} in SASS instruction {insn_text!r}'
+            )
+    if len(matches) != 1:
+        raise ValueError(
+            f'Cannot uniquely resolve mem_addr operand from SASS instruction {insn_text!r} '
+            f'(found {len(matches)} address operand(s))'
+        )
+    kind, reg_s, is_64, off_s = matches[0]
+    reg_num = int(reg_s)
+    width = 64 if is_64 else 32
+    offset = int(off_s.replace(' ', ''), 0) if off_s else 0
+    PayloadOverride('mem_addr', kind, reg_num, offset, width).validate_register(arch)
+    return kind, reg_num, offset, width
+
+
 def parse_payload_override(spec: str, *, arch: int = 90) -> PayloadOverride:
-    """Parse `NAME=R<n>[±addend]` or `NAME=UR<n>[±addend]` into a PayloadOverride."""
+    """Parse `NAME=R<n>[±A]`, `NAME=R<e>:R<o>[±A]`, `NAME=UR<n>[:UR<o>][±A]`, or `NAME=mem_addr`."""
     match = PAYLOAD_OVERRIDE_RE.fullmatch(spec.strip())
     if match is None:
         raise ValueError(
-            f'Invalid --payload spec {spec!r}; expected NAME=R<n>[±A] or NAME=UR<n>[±A] '
-            f'(e.g. smem_load=UR4 or tile=R12-1)'
+            f'Invalid --payload spec {spec!r}; expected NAME=R<n>[±A], NAME=UR<n>[±A], '
+            f'NAME=R<even>:R<odd>[±A], NAME=UR<even>:UR<odd>[±A], or NAME=mem_addr'
         )
     name = match.group(1).strip()
-    reg_kind = match.group(2)
-    reg_num = int(match.group(3))
-    addend = int(match.group(4), 0) if match.group(4) is not None else 0
     if not name:
         raise ValueError(f'Empty --payload name in {spec!r}')
-    override = PayloadOverride(name, reg_kind, reg_num, addend)
+    if match.group(2) == 'mem_addr':
+        return PayloadOverride(name, 'MEM_ADDR', 0, 0, 64)
+    reg_kind = match.group(3)
+    reg_num = int(match.group(4))
+    width = 32
+    if match.group(5) is not None:
+        hi_kind = match.group(5)
+        hi_num = int(match.group(6))
+        if hi_kind != reg_kind or hi_num != reg_num + 1 or reg_num % 2 != 0:
+            raise ValueError(
+                f'64-bit payload register pair must be consecutive even:odd in {spec!r}'
+            )
+        width = 64
+    addend = int(match.group(7), 0) if match.group(7) is not None else 0
+    override = PayloadOverride(name, reg_kind, reg_num, addend, width)
     override.validate_register(arch)
     return override
+
+
+def resolve_explicit_payload_expr(
+    expr: str,
+    insn_text: str,
+    *,
+    arch: int = 90,
+) -> tuple[int | None, int | None, int, int, str]:
+    """Resolve `R<n>`, `UR<n>`, `R<e>:R<o>`, `UR<e>:UR<o>`, or `mem_addr` against one SASS row."""
+    override = parse_payload_override(f'_={expr.strip()}', arch=arch)
+    if override.reg_kind == 'MEM_ADDR':
+        kind, reg_num, addend, width = resolve_mem_addr_operand(insn_text, arch=arch)
+        add_str = f' {addend:+d}' if addend else ''
+        pair_str = f'{kind}{reg_num}:{kind}{reg_num + 1}' if width == 64 else f'{kind}{reg_num}'
+        note = f'{pair_str}{add_str} (mem_addr from {insn_text.strip()})'
+        return (reg_num if kind == 'R' else None, reg_num if kind == 'UR' else None, addend, width, note)
+    add_str = f' {override.addend:+d}' if override.addend else ''
+    pair_str = (f'{override.reg_kind}{override.reg_num}:{override.reg_kind}{override.reg_num + 1}'
+                if override.width == 64 else f'{override.reg_kind}{override.reg_num}')
+    note = f'{pair_str}{add_str} (explicit payload_expr)'
+    return (override.reg_num if override.reg_kind == 'R' else None,
+            override.reg_num if override.reg_kind == 'UR' else None,
+            override.addend, override.width, note)
 
 
 UIADD3_SELF_INC_RE = re.compile(
@@ -264,6 +351,20 @@ def apply_payload_binding(
         return
     site['has_payload'] = override is not None or payload_expr is not None
     if override is not None:
+        if override.reg_kind == 'MEM_ADDR':
+            pc = int(cast(int | str, site['original_pc']))
+            row_map = {row.pc: row.text for row in rows}
+            if pc not in row_map:
+                raise ValueError(f'Cannot resolve mem_addr at unknown PC {pc:#x}')
+            kind, reg_num, addend, width = resolve_mem_addr_operand(row_map[pc])
+            site['payload_register'] = reg_num if kind == 'R' else None
+            site['payload_ur'] = reg_num if kind == 'UR' else None
+            site['payload_addend'] = addend
+            site['payload_width'] = width
+            add_str = f' {addend:+d}' if addend else ''
+            pair_str = f'{kind}{reg_num}:{kind}{reg_num + 1}' if width == 64 else f'{kind}{reg_num}'
+            res['payload_resolution'] = f'{pair_str}{add_str} (CLI --payload mem_addr)'
+            return
         if override.reg_kind == 'UR':
             site['payload_ur'] = override.reg_num
             site['payload_register'] = None
@@ -271,12 +372,29 @@ def apply_payload_binding(
             site['payload_register'] = override.reg_num
             site['payload_ur'] = None
         site['payload_addend'] = override.addend
+        if override.width != 32:
+            site['payload_width'] = override.width
         add_str = f' {override.addend:+d}' if override.addend else ''
-        res['payload_resolution'] = f'{override.reg_kind}{override.reg_num}{add_str} (CLI --payload override)'
+        pair_str = (f'{override.reg_kind}{override.reg_num}:{override.reg_kind}{override.reg_num + 1}'
+                    if override.width == 64 else f'{override.reg_kind}{override.reg_num}')
+        res['payload_resolution'] = f'{pair_str}{add_str} (CLI --payload override)'
         return
     if not payload_expr:
         return
     stripped_expr = payload_expr.strip()
+    if stripped_expr == 'mem_addr' or PAYLOAD_OVERRIDE_RE.fullmatch(f'_={stripped_expr}') is not None:
+        pc = int(cast(int | str, site['original_pc']))
+        row_map = {row.pc: row.text for row in rows}
+        if pc not in row_map:
+            raise ValueError(f'Cannot resolve payload {stripped_expr!r} at unknown PC {pc:#x}')
+        reg_num, ur_num, addend, width, note = resolve_explicit_payload_expr(stripped_expr, row_map[pc])
+        site['payload_register'] = reg_num
+        site['payload_ur'] = ur_num
+        site['payload_addend'] = addend
+        if width != 32:
+            site['payload_width'] = width
+        res['payload_resolution'] = note
+        return
     if re.fullmatch(r'-?(?:0x[0-9a-fA-F]+|\d+)', stripped_expr):
         const_val = int(stripped_expr, 0)
         site['payload_register'] = None

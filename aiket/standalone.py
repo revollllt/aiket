@@ -41,6 +41,7 @@ from .isa.common import DISABLED_GUARDS
 from .isa.opcodes import QUALIFIED_CALL_RET_OPCODES, UNSUPPORTED_CONTROL_OPCODES
 from .lineinfo import KernelImage, line_info_listing, parse_source_rows
 from .operands import parse_life_listing, parse_listing
+from .placement.payload import resolve_explicit_payload_expr
 from .placement.plan import implicit_sites
 from .placement.ranges import audit_site_ranges
 from .roles import register_budgets
@@ -93,12 +94,21 @@ def instruction_table(rows: Sequence[Instruction], successors: Mapping[int, set[
                       constraints: tuple[dict[int, list[int]], dict[int, str]] | None = None) -> dict[str, object]:
     """Keep one lossless original word per PC and share repeated field layouts."""
     lines = {}
+    files: list[str] = []
+    file_index: dict[str, int] = {}
+    file_lines: dict[int, list[int]] = {}
     if '//##' in listing:
         for row in parse_source_rows(listing, kernel):
             if not row.frames:
                 continue
             path, line = row.frames[0]
             lines[row.pc] = f'{Path(path).name}:{line}'
+            idx = file_index.get(path)
+            if idx is None:
+                idx = len(files)
+                file_index[path] = idx
+                files.append(path)
+            file_lines[row.pc] = [idx, line]
     pending, priorities = constraints or issue_constraints(rows, successors, arch)
     holds = scoreboard_holds(rows, successors=successors) if holds is None else holds
     waits = {}
@@ -123,8 +133,12 @@ def instruction_table(rows: Sequence[Instruction], successors: Mapping[int, set[
                     forms=[dict(fields=fields, pipeline=pipe, asynchronous=asynchronous,
                                 deferred_barrier=effect, reuse_mask=mask, scheduling_mark=mark)
                            for fields, pipe, asynchronous, effect, mask, mark in forms])
-    return dict(version=1, instructions={row.pc: row.text for row in rows}, encoding=encoding,
-                definitions=register_definitions(rows, successors), lines=lines)
+    table: dict[str, object] = dict(version=1, instructions={row.pc: row.text for row in rows}, encoding=encoding,
+                                    definitions=register_definitions(rows, successors), lines=lines)
+    if files:
+        table['files'] = files
+        table['file_lines'] = file_lines
+    return table
 
 
 def splice_standalone_sm_clock(
@@ -160,6 +174,14 @@ def splice_standalone_sm_clock(
         raise ValueError('extra_registers must be a nonnegative integer or auto')
     if overflow_mode not in {'stop', 'ring'}:
         raise ValueError(f'overflow_mode must be "stop" or "ring"; got {overflow_mode!r}')
+    has_wide = any(site.payload_width == 64 for site in sites)
+    if has_wide and overflow_mode == 'ring':
+        has_narrow = any(site.payload_width != 64 and site.phase != 'sync' for site in sites)
+        if has_narrow or capacity % 2 != 0:
+            raise ValueError(
+                '64-bit wide payloads in ring mode require uniform 2-slot records and even capacity '
+                '(or use --overflow stop)'
+            )
     if probe_schedule not in PROBE_SCHEDULES:
         raise ValueError(f'Unknown probe schedule {probe_schedule!r}')
     reader = parse_life_listing if native_effects else parse_listing
@@ -274,6 +296,7 @@ def splice_standalone_sm_clock(
         plans = writeback_candidates(
             placed, scratch, arch=arch, max_growth=max_growth, elide_zero_payload=slab.elide_zero_payload,
             barrier_origins=barrier_origins, text_size=len(original.text), automatic=extra_registers == 'auto',
+            compact=slab.compact,
         )
         if max_growth and len(plans) == 1 and PENDING_WAIT in plans[0].fallback.values():
             selection['reason'] = PENDING_WAIT
@@ -292,8 +315,13 @@ def splice_standalone_sm_clock(
 
         insertion = {entry_pc: init_words.copy()}
         encode_records(records, pairs, insertion, arch=arch, slab=slab, interleaved=probe_schedule == 'interleaved')
-        ring_head = (slab.cursor_pair, slab.ring_wrap.offset_ur) if slab.ring_wrap else None
-        exits = place_exits(scratch, insertion, arch=arch, ur_base_pair=slab.base_pair, ring_head=ring_head)
+        ring_head = ((slab.cursor_pair, slab.ring_wrap.offset_ur)
+                     if slab.ring_wrap is not None and slab.ring_wrap.offset_ur is not None else None)
+        exits = place_exits(
+            scratch, insertion, arch=arch, ur_base_pair=slab.base_pair, ring_head=ring_head,
+            compact_slab_bytes=slab.size_bytes if slab.compact else None,
+            compact_ring=slab.compact and slab.ring_wrap is not None,
+        )
         entry_map, relocated_branches, relocated_calls = relocate(
             container, rows, insertion, exits, init_bytes=16 * len(init_words),
             target_register_count=target_register_count + plan.growth, brx_plans=brx_plans,
@@ -357,6 +385,8 @@ def splice_standalone_sm_clock(
         'appended_param_c0_offset': c0_param_offset,
         'ur_base_pair': [slab.base_pair, slab.base_pair + 1],
         'ur_cursor_pair': [slab.cursor_pair, slab.cursor_pair + 1],
+        'slab_mode': 'compact' if slab.compact else 'standard',
+        **({'slab_alignment_bytes': slab.size_bytes} if slab.compact else {}),
         'warp_header_bytes': WARP_HEADER_BYTES,
         'warp_record_bytes': WARP_RECORD_BYTES,
         'header_smid_encoding': 'smid16_warpid16' if pack_entry_warpid else 'smid32',
@@ -453,21 +483,37 @@ def splice_plan(
         'implicit' if implicit else 'auto' if config.get('auto_mode') else 'explicit')
     capacity = config.get('capacity', default_trace_capacity('skeleton' if implicit else config.get('auto_mode')))
     standalone_sites: list[StandaloneSite] = []
+    source_rows_by_pc: dict[int, str] | None = None
     for entry in cast(Sequence[dict[str, object]], plan['sites']):
         name, phase = infer_phase_and_name(entry)
+        original_pc = int(cast(int | str, entry['original_pc']))
+        payload_reg = cast(int | None, entry.get('payload_register'))
+        payload_ur = cast(int | None, entry.get('payload_ur'))
+        payload_width = int(cast(int | str, entry.get('payload_width', 32)))
         raw_addend = entry.get('payload_addend')
         addend = int(cast(int | str, raw_addend)) if raw_addend is not None else 0
-        # Old plans wrote zero for unbound sites as well as register bindings.
+        raw_expr = entry.get('payload_expr')
         has_literal = entry.get('has_payload', addend != 0) is True
+        if isinstance(raw_expr, str) and raw_expr.strip() and payload_reg is None and payload_ur is None:
+            if source_rows_by_pc is None:
+                source_rows_by_pc = {r.pc: r.text for r in parse_source_rows(image.listing, image.symbol)}
+            if original_pc not in source_rows_by_pc:
+                raise ValueError(f'Cannot resolve payload_expr {raw_expr!r}: PC {original_pc:#x} not in listing')
+            payload_reg, payload_ur, expr_addend, payload_width, _ = resolve_explicit_payload_expr(
+                raw_expr, source_rows_by_pc[original_pc], arch=image.cubin.arch,
+            )
+            addend = expr_addend
+            has_literal = True
         standalone_sites.append(StandaloneSite(
-            original_pc=int(cast(int | str, entry['original_pc'])),
+            original_pc=original_pc,
             meaning=str(entry['meaning']),
             name=name,
             phase=phase,
-            payload_register=cast(int | None, entry.get('payload_register')),
-            payload_ur=cast(int | None, entry.get('payload_ur')),
+            payload_register=payload_reg,
+            payload_ur=payload_ur,
             payload_addend=addend if has_literal else None,
             preserve_predicate=cast(int | None, entry.get('preserve_predicate')),
+            payload_width=payload_width,
         ))
     disassembler = shutil.which('nvdisasm')
     if disassembler is None:

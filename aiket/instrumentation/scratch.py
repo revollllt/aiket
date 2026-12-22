@@ -39,12 +39,17 @@ def select_unused_ur_pairs(
 
 
 class CursorBounds(NamedTuple):
-    """Uniform operands for wrapping a ring or clamping the cursor at the stop slot."""
+    """Operands for wrapping a ring or clamping the cursor at the stop slot.
+
+    In compact 2-UR / 0-UP mode, ``offset_ur`` and ``limit_predicate`` are None
+    and ``slab_bytes`` holds the power-of-2 slab stride used for bitmask recovery.
+    """
 
     base_pair: int
-    offset_ur: int
-    limit_predicate: int
+    offset_ur: int | None
+    limit_predicate: int | None
     limit_bytes: int
+    slab_bytes: int = 0
 
 
 class RecordBoundsUnavailable(ValueError):
@@ -62,50 +67,96 @@ class WarpSlab:
     elide_zero_payload: bool
     stop_clamp: CursorBounds | None = None
     ring_wrap: CursorBounds | None = None
+    compact: bool = False
+
+
+def _select_init_ur(
+    reserved: set[int],
+    used_registers: set[str],
+    entry_live_registers: frozenset[str],
+    max_scratch_ur: int,
+) -> int:
+    """Pick an untouched UR if available, otherwise an entry-dead UR for INIT."""
+    singles = [reg for reg in range(max_scratch_ur, -1, -1) if reg not in reserved]
+    for unavailable in (used_registers, entry_live_registers):
+        for reg in singles:
+            if f'UR{reg}' not in unavailable:
+                return reg
+    raise ValueError('Standalone splicer requires one temporary UR dead at kernel entry for INIT')
 
 
 def allocate_warp_slab(
     rows: Sequence[Instruction], sites: Sequence[StandaloneSite], entry_live: frozenset[str], *,
     capacity: int, overflow_mode: str, max_scratch_ur: int,
 ) -> WarpSlab:
-    """Size the record area and reserve the registers required by the overflow mode."""
+    """Size the record area and reserve the registers required by the overflow mode.
+
+    Prefers the fast 5-UR + 1-UP uniform-datapath bounds check when two untouched
+    even UR pairs, one extra untouched UR, and one untouched UP0..UP6 exist.
+    Automatically falls back to the compact 2-UR + 0-UP power-of-2 aligned slab
+    when uniform registers or uniform predicates are exhausted.
+    """
     limit = WARP_HEADER_BYTES + capacity * WARP_RECORD_BYTES
-    has_sync = any(site.phase == 'sync' for site in sites)
+    has_wide = any(site.phase == 'sync' or site.payload_width == 64 for site in sites)
     if not sites:
-        size = WARP_HEADER_BYTES
+        raw_size = WARP_HEADER_BYTES
     elif overflow_mode == 'ring':
-        # The second half of a retained SYNC can cross the logical limit.
-        size = limit + (WARP_RECORD_BYTES if has_sync else 0)
+        # The second half of a retained 2-slot record (SYNC or 64-bit payload) can cross the logical limit.
+        raw_size = limit + (WARP_RECORD_BYTES if has_wide else 0)
     else:
-        # An overflowing SYNC may follow a retained SYNC that straddles the limit.
-        size = limit + (3 if has_sync else 1) * WARP_RECORD_BYTES
-    if size >= 1 << 31:
-        raise ValueError(f'{overflow_mode} mode warp slab size must be less than 2^31 bytes; got {size}')
+        # An overflowing 2-slot record may follow a retained 2-slot record that straddles the limit.
+        raw_size = limit + (3 if has_wide else 1) * WARP_RECORD_BYTES
+    if raw_size >= 1 << 31:
+        raise ValueError(f'{overflow_mode} mode warp slab size must be less than 2^31 bytes; got {raw_size}')
 
     used = {reg for row in rows for reg in row.reads | row.writes if reg.startswith('U')}
-    used.update(f'UR{site.payload_ur}' for site in sites if site.payload_ur is not None)
+    for site in sites:
+        if site.payload_ur is not None:
+            used.add(f'UR{site.payload_ur}')
+            if site.payload_width == 64:
+                used.add(f'UR{site.payload_ur + 1}')
     # Reserve descriptor pairs even when nvdisasm omits a half from its life table.
     for row in rows:
         for match in re.finditer(r'g?desc\[UR(\d+)\]', row.text):
             base = int(match[1])
             used.update((f'UR{base}', f'UR{base + 1}'))
 
-    base_pair, cursor_pair, init_ur = select_unused_ur_pairs(used, entry_live, max_scratch_ur=max_scratch_ur)
+    pairs = [reg for reg in range(0, max_scratch_ur, 2)
+             if f'UR{reg}' not in used and f'UR{reg + 1}' not in used]
+    if not pairs:
+        raise ValueError(f'Standalone splicer requires at least one untouched even UR pair; found {pairs}')
+
+    elide = (overflow_mode == 'stop' and bool(sites) and not has_wide
+             and all(site.payload_register is None and site.payload_ur is None for site in sites))
+
+    # Fast 5-UR + 1-UP path (or 2-pair header-only path).
+    if len(pairs) >= 2:
+        cursor_pair, base_pair = pairs[:2]
+        init_ur = _select_init_ur({cursor_pair, cursor_pair + 1, base_pair, base_pair + 1},
+                                  used, entry_live, max_scratch_ur)
+        if not sites:
+            return WarpSlab(base_pair, cursor_pair, init_ur, raw_size, elide_zero_payload=False)
+        predicate = next((p for p in range(6, -1, -1) if f'UP{p}' not in used), None)
+        if f'UR{init_ur}' not in used and predicate is not None:
+            bounds = CursorBounds(base_pair, init_ur, predicate, limit)
+            if overflow_mode == 'ring':
+                return WarpSlab(base_pair, cursor_pair, init_ur, raw_size, elide_zero_payload=False, ring_wrap=bounds)
+            return WarpSlab(base_pair, cursor_pair, init_ur, raw_size, elide_zero_payload=elide, stop_clamp=bounds)
+
+    # Compact 2-UR + 0-UP power-of-2 aligned slab path.
+    cursor_pair = pairs[0]
+    init_ur = _select_init_ur({cursor_pair, cursor_pair + 1}, used, entry_live, max_scratch_ur)
     if not sites:
-        return WarpSlab(base_pair, cursor_pair, init_ur, size, elide_zero_payload=False)
-    # INIT finishes before the first bounds check. Its UR can hold the offset
-    # on every visit only if the original kernel never uses it.
-    if f'UR{init_ur}' in used:
-        raise RecordBoundsUnavailable(f'{overflow_mode} mode requires one untouched UR outside the slab base and cursor pairs')
-    predicate = next((p for p in range(6, -1, -1) if f'UP{p}' not in used), None)
-    if predicate is None:
-        raise RecordBoundsUnavailable(f'{overflow_mode} mode requires one untouched UP0..UP6')
-    bounds = CursorBounds(base_pair, init_ur, predicate, limit)
+        return WarpSlab(cursor_pair, cursor_pair, init_ur, WARP_HEADER_BYTES, elide_zero_payload=False, compact=True)
+    # Compact stop mode needs max_cursor_offset < size and max_written <= size (raw_size <= size).
+    # Compact ring mode advances before checking, so max_new_offset == raw_size must stay strictly < size.
+    size = 1 << (raw_size.bit_length() if overflow_mode == 'ring' else (raw_size - 1).bit_length())
+    if size >= 1 << 31:
+        raise ValueError(f'{overflow_mode} mode compact warp slab size must be less than 2^31 bytes; got {size}')
+    bounds = CursorBounds(cursor_pair, None, None, limit, size)
     if overflow_mode == 'ring':
-        return WarpSlab(base_pair, cursor_pair, init_ur, size, elide_zero_payload=False, ring_wrap=bounds)
-    # A zeroed slab keeps the payload zero only if no record can ever overwrite it.
-    elide = not has_sync and all(site.payload_register is None and site.payload_ur is None for site in sites)
-    return WarpSlab(base_pair, cursor_pair, init_ur, size, elide_zero_payload=elide, stop_clamp=bounds)
+        return WarpSlab(cursor_pair, cursor_pair, init_ur, size, elide_zero_payload=False, ring_wrap=bounds, compact=True)
+    return WarpSlab(cursor_pair, cursor_pair, init_ur, size, elide_zero_payload=elide, stop_clamp=bounds, compact=True)
 
 
 def usable_gpr_cap(guaranteed_cap: int) -> int:
@@ -167,11 +218,13 @@ def try_exit_resources(
     cap: int,
     occupied: set[int],
     needs_reclaim: bool,
+    *,
+    gpr_count: int = 3,
 ) -> tuple[list[int], int, int, int] | None:
-    """Return (gt_pair_and_clk, pred, sb_slot, reclaim_wait) for a cold EXIT group, or None."""
+    """Return (gt_pair_and_extras, pred, sb_slot, reclaim_wait) for a cold EXIT group, or None."""
     free_gprs = [index for index in range(cap) if f'R{index}' not in unavailable]
     pairs = even_gpr_pairs(free_gprs)
-    if not pairs or len(free_gprs) < 3:
+    if not pairs or len(free_gprs) < gpr_count:
         return None
     preds = [p for p in range(7) if f'P{p}' not in unavailable]
     if not preds:
@@ -180,9 +233,9 @@ def try_exit_resources(
     if reclaimed != needs_reclaim:
         return None
     pair_base = pairs[0]
-    clk_gpr = next(reg for reg in free_gprs if reg not in {pair_base, pair_base + 1})
+    rest = [reg for reg in free_gprs if reg not in {pair_base, pair_base + 1}]
     reclaim_wait = (1 << sb_slot) if reclaimed else 0
-    return [pair_base, pair_base + 1, clk_gpr], preds[0], sb_slot, reclaim_wait
+    return [pair_base, pair_base + 1, *rest[:gpr_count - 2]], preds[0], sb_slot, reclaim_wait
 
 
 def non_fallthrough_targets(
@@ -203,12 +256,18 @@ def observation_safe_window_pcs(
     by_pc: Mapping[int, Instruction],
     branch_targets: set[int],
     site_pcs: set[int],
-    payload_name: str | None,
+    payload_name: str | Sequence[str] | None,
     max_shift: int,
 ) -> list[int]:
     """Return [origin_pc, ...] within ±max_shift instructions without crossing observation cuts."""
     if max_shift <= 0:
         return [origin_pc]
+    if payload_name is None:
+        protected: frozenset[str] = frozenset()
+    elif isinstance(payload_name, str):
+        protected = frozenset((payload_name,))
+    else:
+        protected = frozenset(payload_name)
     forward: list[int] = []
     cur = origin_pc
     for _ in range(max_shift):
@@ -217,7 +276,7 @@ def observation_safe_window_pcs(
         if (nxt not in by_pc or nxt in branch_targets or nxt in site_pcs
                 or row.flow != 'fallthrough'
                 or row.family in OBSERVATION_CUT_FAMILIES
-                or (payload_name is not None and payload_name in row.writes)):
+                or bool(protected & row.writes)):
             break
         forward.append(nxt)
         cur = nxt
@@ -231,7 +290,7 @@ def observation_safe_window_pcs(
         prev_row = by_pc[prev_pc]
         if (prev_row.flow != 'fallthrough'
                 or prev_row.family in OBSERVATION_CUT_FAMILIES
-                or (payload_name is not None and payload_name in prev_row.writes)):
+                or bool(protected & prev_row.writes)):
             break
         backward.append(prev_pc)
         cur = prev_pc
@@ -263,8 +322,7 @@ class Scratch:
         # Each payload is an extra use *before* its original instruction.
         reads: dict[int, set[str]] = {}
         for site in sites:
-            name = site.payload_name
-            if name is not None:
+            for name in site.payload_names:
                 reads.setdefault(site.original_pc, set()).add(name)
         self.live = register_liveness(
             [replace(row, reads=row.reads | reads[row.pc]) if row.pc in reads else row for row in rows],
@@ -288,10 +346,23 @@ class Scratch:
         """Allocate a complete RECORD or SYNC probe at one original instruction boundary."""
         cap = usable_gpr_cap(self.caps[pc])
         unavailable, held = self.unavailable_at(pc)
-        payload = site.payload_name
-        if payload is not None and any(reg == payload for _, reg in self.holds[pc].writes):
-            raise ScratchUnavailable(f'Payload {payload} at {pc:#x} has an unretired scoreboard write')
-        unavailable.update((payload,) if payload is not None else ())
+        tensors = self.tensors[pc]
+        future = self.future[pc]
+        late_writes = self.late_writes[pc]
+        for payload in site.payload_names:
+            if payload.startswith('R'):
+                reg_idx = int(payload[1:])
+                if not 0 <= reg_idx < cap:
+                    raise ScratchUnavailable(
+                        f'Payload {payload} at {pc:#x} exceeds guaranteed GPR allocation R{cap}'
+                    )
+            if any(reg == payload for _, reg in self.holds[pc].writes):
+                raise ScratchUnavailable(f'Payload {payload} at {pc:#x} has an unretired scoreboard write')
+            if payload in tensors.open or payload in tensors.committed:
+                raise ScratchUnavailable(f'Payload {payload} at {pc:#x} has a pending WGMMA tensor operation')
+            if payload in future or payload in late_writes:
+                raise ScratchUnavailable(f'Payload {payload} at {pc:#x} has an unbarriered async/fence-sensitive write')
+            unavailable.add(payload)
         slot, reclaimed = pick_free_scoreboard(self.occupied_slots(pc))
 
         # A live predicate may be saved and restored. An outstanding access forbids borrowing it.
@@ -325,7 +396,9 @@ class Scratch:
             )
         # A single 64-bit store needs an even pair: clock in the low half, payload in the high half.
         payload_gpr = site.payload_register
-        if site.payload_ur is not None and len(free) > required:
+        if site.payload_width == 64:
+            pair = None
+        elif site.payload_ur is not None and len(free) > required:
             pair = next(iter(even_gpr_pairs(free)), None)
         elif payload_gpr is not None and payload_gpr < 255 and payload_gpr % 2 and payload_gpr - 1 in free:
             pair = payload_gpr - 1

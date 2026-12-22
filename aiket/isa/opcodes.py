@@ -47,7 +47,7 @@ def opcode13(word: int) -> int:
 SCALAR_FAMILIES = frozenset({
     'S2R', 'S2UR', 'MOV', 'UMOV', 'SEL', 'USEL', 'FSEL', 'PRMT', 'UPRMT', 'SHF', 'USHF',
     'IADD', 'VIADD', 'VIMNMX', 'FFMA', 'HFMA2', 'FMUL', 'FADD', 'FMNMX',
-    'F2FP', 'F2I', 'I2F', 'I2FP', 'IABS', 'MUFU',
+    'F2FP', 'F2I', 'I2F', 'I2FP', 'IABS', 'MUFU', 'FLO', 'UFLO', 'POPC', 'UPOPC', 'BREV', 'UBREV',
 }) | sm90.SCALAR_FAMILIES | sm120.SCALAR_FAMILIES
 
 # A value result can be preceded or followed by carry/predicate outputs.

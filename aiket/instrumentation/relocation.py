@@ -175,6 +175,8 @@ class ExitProbes:
 def place_exits(
     scratch: Scratch, insertion: dict[int, list[int]], *, arch: int, ur_base_pair: int,
     ring_head: tuple[int, int] | None,
+    compact_slab_bytes: int | None = None,
+    compact_ring: bool = False,
 ) -> ExitProbes:
     """Keep predicated exits off the fall-through path and share compatible cold stubs."""
     exit_reports_by_pc: dict[int, dict[str, object]] = {}
@@ -198,11 +200,31 @@ def place_exits(
         if row.predicate is None:
             gprs = pick_free_gprs(unavailable, cap, 3)
             preds = [p for p in range(7) if f'P{p}' not in unavailable]
-            if not preds:
-                raise ValueError(f'No free predicate at unconditional EXIT {pc:#x}')
+            if preds:
+                guard_pred = preds[0]
+                exit_wait = reclaim_wait
+            else:
+                # Drain scoreboard-only holds before ELECT overwrites a dead exit predicate.
+                fixed = scratch.late_reads[pc] | scratch.late_writes[pc] | tensors.open | tensors.committed
+                holds = scratch.holds[pc].reads | scratch.holds[pc].writes
+                drainable = [
+                    (
+                        {slot for slot, reg in holds if reg == f'P{p}'},
+                        p,
+                    )
+                    for p in range(7)
+                    if f'P{p}' not in fixed
+                ]
+                if not drainable:
+                    raise ValueError(f'No free predicate at unconditional EXIT {pc:#x}')
+                wait_slots, guard_pred = min(drainable, key=lambda item: (len(item[0]), item[1]))
+                exit_wait = reclaim_wait
+                for slot in wait_slots:
+                    exit_wait |= 1 << slot
             anchor_words = build_exit_anchor_words(
-                ur_base_pair, gprs[0], gprs[2], preds[0], sb_slot,
-                reclaim_entry_wait=reclaim_wait, ring_head=ring_head, arch=arch,
+                ur_base_pair, gprs[0], gprs[2], guard_pred, sb_slot,
+                reclaim_entry_wait=exit_wait, ring_head=ring_head,
+                compact_slab_bytes=compact_slab_bytes, compact_ring=compact_ring, arch=arch,
             )
             insertion.setdefault(pc, []).extend(anchor_words)
             exit_ctrl = row.control
@@ -212,12 +234,13 @@ def place_exits(
                 'kind': 'unconditional_inline',
                 'gt_pair': [gprs[0], gprs[0] + 1],
                 'clk_gpr': gprs[2],
-                'guard_predicate': preds[0],
+                'guard_predicate': guard_pred,
                 'scoreboard_slot': sb_slot,
             }
         else:
+            cold_gprs = 4 if (compact_slab_bytes is not None and compact_slab_bytes > 32) else 3
             # Validate individual feasibility with descriptive errors before group merging.
-            pick_free_gprs(unavailable, cap, 3)
+            pick_free_gprs(unavailable, cap, cold_gprs)
             if not any(f'P{p}' not in unavailable for p in range(7)):
                 raise ValueError(f'No free predicate for cold exit stub of {pc:#x}')
             for group_idx, (g_cap, g_unavail, g_occ, g_reclaim, g_members) in enumerate(cold_groups):
@@ -226,21 +249,24 @@ def place_exits(
                 cand_cap = min(g_cap, cap)
                 cand_unavail = g_unavail | unavailable
                 cand_occ = g_occ | occupied_slots
-                if try_exit_resources(cand_unavail, cand_cap, cand_occ, g_reclaim) is not None:
+                if try_exit_resources(cand_unavail, cand_cap, cand_occ, g_reclaim, gpr_count=cold_gprs) is not None:
                     g_members.append((pc, row.predicate))
                     cold_groups[group_idx] = (cand_cap, cand_unavail, cand_occ, g_reclaim, g_members)
                     break
             else:
                 cold_groups.append((cap, unavailable, occupied_slots, reclaimed, [(pc, row.predicate)]))
 
+    cold_gprs = 4 if (compact_slab_bytes is not None and compact_slab_bytes > 32) else 3
     for g_cap, g_unavail, g_occ, g_reclaim, g_members in cold_groups:
-        allocated = try_exit_resources(g_unavail, g_cap, g_occ, g_reclaim)
+        allocated = try_exit_resources(g_unavail, g_cap, g_occ, g_reclaim, gpr_count=cold_gprs)
         if allocated is None:
             raise ValueError('Failed to allocate shared cold EXIT stub resources')
         gprs, pred, sb_slot, reclaim_wait = allocated
         stub_words = build_exit_anchor_words(
             ur_base_pair, gprs[0], gprs[2], pred, sb_slot,
-            reclaim_entry_wait=reclaim_wait, ring_head=ring_head, arch=arch,
+            reclaim_entry_wait=reclaim_wait, ring_head=ring_head,
+            compact_slab_bytes=compact_slab_bytes, compact_ring=compact_ring,
+            r_save_cursor=gprs[3] if len(gprs) > 3 else None, arch=arch,
         )
         stub_words.append(encode_exit(7, False, Control(stall=1, yield_flag=False, wait_mask=1 << sb_slot)))
         stub_index = cold_stubs.setdefault(tuple(stub_words), len(cold_stubs))

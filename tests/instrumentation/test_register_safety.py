@@ -94,13 +94,22 @@ class AnalysisSafetyTests(unittest.TestCase):
                 instruction(0x40, 'NOP', control=Control(stall=1, wait_mask=wait_mask)),
                 instruction(0x50, 'EXIT')]
         holds = pending_register_holds(rows)
-        expected_reads = frozenset((2, register) for register in ('P2', 'R4', 'UR0', 'UR1'))
+        # Issue-stage guard @P2 is evaluated before pipe entry and is not held by read_barrier.
+        expected_reads = frozenset((2, register) for register in ('R4', 'UR0', 'UR1'))
         expected_writes = frozenset({(3, 'R8'), (3, 'R9')})
         self.assertEqual(holds[0x20].reads, expected_reads)
         self.assertEqual(holds[0x20].writes, expected_writes)
         self.assertEqual(holds[0x40].reads, expected_reads)
         self.assertEqual(holds[0x40].writes, expected_writes)
         self.assertEqual(holds[0x50].reads | holds[0x50].writes, frozenset())
+
+        # An explicit predicate operand (such as LDGSTS zfill predicate) stays held on read_barrier.
+        zfill = [instruction(0x00, '@P1 LDGSTS.E.BYPASS.128 [R4], desc[UR0][R8.64], P2',
+                             control=Control(stall=1, read_barrier=2)),
+                 instruction(0x10, 'EXIT')]
+        zfill_reads = pending_register_holds(zfill)[0x10].reads
+        self.assertIn((2, 'P2'), zfill_reads)
+        self.assertNotIn((2, 'P1'), zfill_reads)
 
     def test_tensor_initializer_outputs_survive_partial_wait_and_need_fence_protection(self) -> None:
         rows = [instruction(0x00, 'WARPGROUP.ARRIVE'),
