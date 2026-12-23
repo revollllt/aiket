@@ -269,11 +269,16 @@ def run_pcsamp_prepass(
     # Unlink only the directory entry itself; never follow a symlink to delete external files.
     if pcsamp_path.is_symlink() or pcsamp_path.exists():
         pcsamp_path.unlink()
+    ranks_dir = out_dir_resolved / 'ranks'
+    if ranks_dir.is_dir():
+        for stale in ranks_dir.glob('pcsamp_*.json'):
+            if stale.is_symlink() or stale.is_file():
+                stale.unlink()
     env = dict(os.environ)
     for key in (
         'AIKET_PM_ENABLE', 'AIKET_PM_INTERVAL_NS', 'AIKET_PM_METRICS', 'AIKET_PM_OUT',
         'AIKET_AUTO_SPLICE', 'AIKET_PATCHED_CUBIN', 'AIKET_TRACE_OUT', 'AIKET_LAUNCH_META_OUT',
-        'AIKET_TRACE_DIR', 'AIKET_SOURCE_RECORDER',
+        'AIKET_SOURCE_RECORDER',
     ):
         env.pop(key, None)
     env.update(
@@ -282,6 +287,7 @@ def run_pcsamp_prepass(
         AIKET_KERNEL_MATCH_SUBSTR='1' if match_substr else '0',
         AIKET_PCSAMP_ONLY='1',
         AIKET_PCSAMP_OUT=str(pcsamp_path),
+        AIKET_TRACE_DIR=str(out_dir_resolved),
         AIKET_PCSAMP_PERIOD=str(period_log2),
         AIKET_PCSAMP_MAX_LAUNCHES=str(max_launches),
         AIKET_PCSAMP_CONTINUOUS='1' if continuous else '0',
