@@ -179,6 +179,7 @@ def place_exits(
     compact_ring: bool = False,
     reserved_gprs: Set[str] = frozenset(),
     reg_flush_slots: Sequence[tuple[int, int, int]] = (),
+    reg_flush_exits: Set[int] | None = None,
 ) -> ExitProbes:
     """Keep predicated exits off the fall-through path and share compatible cold stubs."""
     exit_reports_by_pc: dict[int, dict[str, object]] = {}
@@ -186,10 +187,10 @@ def place_exits(
     cold_stubs: dict[tuple[int, ...], int] = {}  # Complete emitted words -> layout index.
     replaced_exit_words: dict[int, int] = {}
     conditional_exit_stub_index: dict[int, int] = {}
-    cold_groups: list[tuple[int, set[str], set[int], bool, list[tuple[int, str]]]] = []
-    has_conditional_exit = any(
+    cold_groups: list[tuple[int, set[str], set[int], bool, bool, list[tuple[int, str]]]] = []
+    has_conditional_flush_exit = any(
         row.flow == 'exit' and row.predicate not in DISABLED_GUARDS and row.predicate is not None
-        and row.pc in scratch.caps
+        and row.pc in scratch.caps and (reg_flush_exits is None or row.pc in reg_flush_exits)
         for row in scratch.by_pc.values()
     )
     for row in scratch.by_pc.values():
@@ -201,9 +202,10 @@ def place_exits(
         occupied_slots = scratch.occupied_slots(pc)
         sb_slot, reclaimed = pick_free_scoreboard(occupied_slots)
         reclaim_wait = (1 << sb_slot) if reclaimed else 0
+        flush_here = bool(reg_flush_slots) and (reg_flush_exits is None or pc in reg_flush_exits)
         # No future uses on the exiting path. Outstanding accesses still matter.
         tensors = scratch.tensors[pc]
-        unavailable = scratch.held(pc) | tensors.open | tensors.committed | reserved_gprs
+        unavailable = scratch.held(pc) | tensors.open | tensors.committed | (reserved_gprs if flush_here else frozenset())
         if row.predicate is None:
             gprs = pick_free_gprs(unavailable, cap, 3)
             preds = [p for p in range(7) if f'P{p}' not in unavailable]
@@ -233,14 +235,14 @@ def place_exits(
                 reclaim_entry_wait=exit_wait, ring_head=ring_head,
                 compact_slab_bytes=compact_slab_bytes, compact_ring=compact_ring, arch=arch,
             )
-            if reg_flush_slots:
+            if flush_here:
                 extra_preds = [p for p in preds if p != guard_pred]
-                if has_conditional_exit and len(reg_flush_slots) > 1 and not extra_preds:
+                if has_conditional_flush_exit and len(reg_flush_slots) > 1 and not extra_preds:
                     raise ValueError(f'Multi-range register-only mode needs an extra free predicate at EXIT {pc:#x}')
                 p_guard = extra_preds[0] if extra_preds else guard_pred
                 anchor_words.extend(build_reg_exit_flush_words(
-                    ur_base_pair, guard_pred, p_guard if has_conditional_exit else None, sb_slot, reg_flush_slots,
-                    conditional_exit=has_conditional_exit, arch=arch,
+                    ur_base_pair, guard_pred, p_guard if has_conditional_flush_exit else None, sb_slot, reg_flush_slots,
+                    conditional_exit=has_conditional_flush_exit, arch=arch,
                 ))
             insertion.setdefault(pc, []).extend(anchor_words)
             exit_ctrl = row.control
@@ -259,23 +261,23 @@ def place_exits(
             pick_free_gprs(unavailable, cap, cold_gprs)
             if not any(f'P{p}' not in unavailable for p in range(7)):
                 raise ValueError(f'No free predicate for cold exit stub of {pc:#x}')
-            for group_idx, (g_cap, g_unavail, g_occ, g_reclaim, g_members) in enumerate(cold_groups):
-                if g_reclaim != reclaimed:
+            for group_idx, (g_cap, g_unavail, g_occ, g_reclaim, g_flush, g_members) in enumerate(cold_groups):
+                if g_reclaim != reclaimed or g_flush != flush_here:
                     continue
                 cand_cap = min(g_cap, cap)
                 cand_unavail = g_unavail | unavailable
                 cand_occ = g_occ | occupied_slots
                 if (try_exit_resources(cand_unavail, cand_cap, cand_occ, g_reclaim, gpr_count=cold_gprs) is not None
-                        and (len(reg_flush_slots) <= 1
+                        and (not flush_here or len(reg_flush_slots) <= 1
                              or sum(f'P{p}' not in cand_unavail for p in range(7)) >= 2)):
                     g_members.append((pc, row.predicate))
-                    cold_groups[group_idx] = (cand_cap, cand_unavail, cand_occ, g_reclaim, g_members)
+                    cold_groups[group_idx] = (cand_cap, cand_unavail, cand_occ, g_reclaim, g_flush, g_members)
                     break
             else:
-                cold_groups.append((cap, unavailable, occupied_slots, reclaimed, [(pc, row.predicate)]))
+                cold_groups.append((cap, unavailable, occupied_slots, reclaimed, flush_here, [(pc, row.predicate)]))
 
     cold_gprs = 4 if (compact_slab_bytes is not None and compact_slab_bytes > 32) else 3
-    for g_cap, g_unavail, g_occ, g_reclaim, g_members in cold_groups:
+    for g_cap, g_unavail, g_occ, g_reclaim, g_flush, g_members in cold_groups:
         allocated = try_exit_resources(g_unavail, g_cap, g_occ, g_reclaim, gpr_count=cold_gprs)
         if allocated is None:
             raise ValueError('Failed to allocate shared cold EXIT stub resources')
@@ -286,7 +288,7 @@ def place_exits(
             compact_slab_bytes=compact_slab_bytes, compact_ring=compact_ring,
             r_save_cursor=gprs[3] if len(gprs) > 3 else None, arch=arch,
         )
-        if reg_flush_slots:
+        if g_flush:
             extra_preds = [p for p in range(7) if p != pred and f'P{p}' not in g_unavail]
             if len(reg_flush_slots) > 1 and not extra_preds:
                 raise ValueError('Multi-range register-only mode needs an extra free predicate at conditional EXIT')

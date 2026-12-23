@@ -221,6 +221,161 @@ def _validate_original_payload_registers(
             )
 
 
+def _compute_immediate_dominators(
+    entry_pc: int,
+    successors: Mapping[int, set[int]],
+    allowed_pcs: set[int] | None = None,
+) -> tuple[dict[int, int], list[int]]:
+    """Compute exact immediate dominators (Cooper-Harvey-Kennedy) and RPO order iteratively."""
+    postorder: list[int] = []
+    visited: set[int] = {entry_pc}
+    stack: list[tuple[int, list[int]]] = [(entry_pc, sorted(
+        nxt for nxt in successors.get(entry_pc, ()) if allowed_pcs is None or nxt in allowed_pcs
+    ))]
+    while stack:
+        node, children = stack[-1]
+        if children:
+            nxt = children.pop()
+            if nxt not in visited:
+                visited.add(nxt)
+                stack.append((nxt, sorted(
+                    c for c in successors.get(nxt, ()) if allowed_pcs is None or c in allowed_pcs
+                )))
+        else:
+            stack.pop()
+            postorder.append(node)
+    rpo = list(reversed(postorder))
+    rpo_num = {pc: idx for idx, pc in enumerate(rpo)}
+    preds: dict[int, list[int]] = {pc: [] for pc in rpo}
+    for pc in rpo:
+        for nxt in successors.get(pc, ()):
+            if nxt in rpo_num:
+                preds[nxt].append(pc)
+
+    idom: dict[int, int] = {entry_pc: entry_pc}
+
+    def intersect(b1: int, b2: int) -> int:
+        while b1 != b2:
+            while rpo_num[b1] > rpo_num[b2]:
+                b1 = idom[b1]
+            while rpo_num[b2] > rpo_num[b1]:
+                b2 = idom[b2]
+        return b1
+
+    changed = True
+    while changed:
+        changed = False
+        for pc in rpo[1:]:
+            processed = [p for p in preds[pc] if p in idom]
+            if not processed:
+                continue
+            new_idom = processed[0]
+            for p in processed[1:]:
+                new_idom = intersect(p, new_idom)
+            if idom.get(pc) != new_idom:
+                idom[pc] = new_idom
+                changed = True
+    return idom, rpo
+
+
+def _forward_reachable(
+    start_pc: int,
+    successors: Mapping[int, set[int]],
+    allowed_pcs: set[int] | None = None,
+) -> set[int]:
+    """Return all CFG PCs reachable from ``start_pc`` (restricted to ``allowed_pcs`` if given)."""
+    seen: set[int] = {start_pc}
+    worklist = [start_pc]
+    while worklist:
+        cur = worklist.pop()
+        for nxt in successors.get(cur, ()):
+            if (allowed_pcs is None or nxt in allowed_pcs) and nxt not in seen:
+                seen.add(nxt)
+                worklist.append(nxt)
+    return seen
+
+
+def _find_reg_scopes(
+    entry_pc: int,
+    endpoints: Sequence[int],
+    active_exit_pcs: set[int],
+    rows_by_pc: Mapping[int, Instruction],
+    successors: Mapping[int, set[int]],
+    guaranteed_caps: Mapping[int, int],
+    scratch: Scratch,
+) -> list[tuple[int, int, set[int], list[int]]]:
+    """Discover provably safe (init_pc, min_cap, flush_exits, unused_gprs) scopes for register-only probes.
+
+    Always considers global scope (``entry_pc``) first, then role-scoped dominator regions
+    (e.g. post-``USETMAXREG.TRY_ALLOC`` warpgroup regions) where:
+      1. ``init_pc`` strictly dominates every range endpoint and every EXIT reachable from ``init_pc``;
+      2. ``init_pc`` is never re-entered on any cycle (executes at most once per warp);
+      3. Every returned GPR is below ``usable_gpr_cap(min_cap(region))``, never read/written anywhere
+         in the region, and not held by an in-flight async instruction entering ``init_pc``.
+    """
+    valid_pcs = set(guaranteed_caps.keys())
+    idom, rpo = _compute_immediate_dominators(entry_pc, successors, valid_pcs)
+    rpo_num = {pc: idx for idx, pc in enumerate(rpo)}
+
+    def dom_set(pc: int) -> set[int]:
+        out: set[int] = set()
+        cur = pc
+        while cur in idom:
+            out.add(cur)
+            nxt = idom[cur]
+            if nxt == cur:
+                break
+            cur = nxt
+        return out
+
+    common = dom_set(endpoints[0])
+    for ep in endpoints[1:]:
+        common &= dom_set(ep)
+    ordered_doms = sorted(common, key=lambda pc: rpo_num[pc])
+
+    # Keep strategic dominator boundaries: entry_pc, cap-increase boundaries (USETMAXREG TRY_ALLOC),
+    # branch-dispatch targets, and the deepest non-loop common dominator.
+    candidates: list[int] = [entry_pc]
+    deepest_acyclic: int | None = None
+    for pc in ordered_doms[1:]:
+        if _can_reach(list(successors.get(pc, ())), pc, successors, blocked=entry_pc):
+            continue
+        deepest_acyclic = pc
+        parent = idom[pc]
+        cap_increased = guaranteed_caps[pc] > guaranteed_caps[parent]
+        is_branch_split = len(successors.get(parent, ())) > 1
+        if cap_increased or is_branch_split:
+            candidates.append(pc)
+    if deepest_acyclic is not None and deepest_acyclic not in candidates:
+        candidates.append(deepest_acyclic)
+
+    scopes: list[tuple[int, int, set[int], list[int]]] = []
+    seen_keys: set[tuple[int, frozenset[int], tuple[int, ...]]] = set()
+    for dom_pc in candidates:
+        region = _forward_reachable(dom_pc, successors, valid_pcs)
+        flush_exits = {pc for pc in region if pc in active_exit_pcs}
+        if not flush_exits:
+            continue
+        # Every flush EXIT must be dominated by dom_pc so no uninitialized path can flush garbage.
+        if dom_pc != entry_pc and any(dom_pc not in dom_set(epc) for epc in flush_exits):
+            continue
+        min_cap = min(guaranteed_caps[pc] for pc in region)
+        usable = usable_gpr_cap(min_cap)
+        used_in_region = {
+            reg for pc in region
+            for reg in rows_by_pc[pc].reads | rows_by_pc[pc].writes
+            if reg.startswith('R')
+        }
+        held_at_dom = (scratch.held(dom_pc) | scratch.tensors[dom_pc].open | scratch.tensors[dom_pc].committed
+                       if dom_pc != entry_pc else frozenset())
+        unused = [g for g in range(usable) if f'R{g}' not in used_in_region and f'R{g}' not in held_at_dom]
+        dedup_key = (min_cap, frozenset(flush_exits), tuple(unused))
+        if dedup_key not in seen_keys:
+            seen_keys.add(dedup_key)
+            scopes.append((dom_pc, min_cap, flush_exits, unused))
+    return scopes
+
+
 def _splice_register_only(
     original: Cubin,
     original_listing: str,
@@ -230,11 +385,15 @@ def _splice_register_only(
     *,
     record_mode: str,
     site_plan: Mapping[str, object] | None,
+    site_policy: Literal['implicit', 'auto', 'explicit'],
     extra_registers: int | Literal['auto'],
     occupancy: OccupancyQuery | None,
     pack_entry_warpid: bool,
 ) -> tuple[bytes, dict[str, object]]:
     """Splice register-only precision recorder (reg-sum or reg-last): 0 in-loop STGs, EXIT flush."""
+    if site_policy in ('implicit', 'auto'):
+        # Auto skeleton/async plans attach point marks (e.g. wgmma_commit_0); keep paired start/end ranges only.
+        sites = [s for s in sites if s.phase in ('start', 'end')]
     if not sites:
         raise ValueError(f'{record_mode} mode requires at least one start/end range pair')
     starts: dict[str, StandaloneSite] = {}
@@ -267,12 +426,7 @@ def _splice_register_only(
     entry_is_branch_target = any(0 in targets for targets in successors.values())
     exit_rows = [row for row in rows if row.flow == 'exit' and row.predicate not in DISABLED_GUARDS]
     exit_pcs = [row.pc for row in exit_rows]
-    has_conditional_exit = any(row.predicate is not None for row in exit_rows)
-    if record_mode == 'reg-last' and has_conditional_exit:
-        raise ValueError(
-            'reg-last mode refuses kernels with conditional/divergent EXITs (t_end == 0 is a valid wrapped clock); '
-            'use --record-mode reg-sum instead'
-        )
+    exit_pred_by_pc = {row.pc: row.predicate for row in exit_rows}
     for name, s_site, e_site in paired:
         _verify_reg_range_pairing(
             name, s_site.original_pc, e_site.original_pc, entry_pc, exit_pcs, successors, record_mode,
@@ -280,6 +434,8 @@ def _splice_register_only(
     brx_plans = plan_brx_jump_tables(original, rows, successors)
     call_return_movs = plan_call_rel_returns(rows, successors)
     is_dynamic_regs = any(row.family == 'USETMAXREG' for row in rows)
+    rows_by_pc = {row.pc: row for row in rows}
+    endpoints = [pc for _, s_site, e_site in paired for pc in (s_site.original_pc, e_site.original_pc)]
 
     # Needs only 1 untouched even UR pair (2 UR + 0 UP) + 1 init_ur.
     used_urs = {reg for row in rows for reg in row.reads | row.writes if reg.startswith('U')}
@@ -293,7 +449,6 @@ def _splice_register_only(
         raise ValueError(f'{record_mode} mode requires one untouched even UR pair; none free')
     ur_base_pair = ur_pairs[0]
     slab_bytes = WARP_HEADER_BYTES + WARP_RECORD_BYTES * len(paired)
-    used_gprs = {reg for row in rows for reg in row.reads | row.writes if reg.startswith('R')}
 
     neutral_headroom, neutral_reason = occupancy_neutral_gpr_headroom(original, is_dynamic_regs)
     static_headroom, static_reason = register_headroom(original, is_dynamic_regs)
@@ -309,54 +464,16 @@ def _splice_register_only(
     per_range = 3 if record_mode == 'reg-sum' else 2
     needed_persistent = per_range * len(paired)
     chosen: tuple[int, Scratch, list[int], int, list[int], list[dict[str, object]],
-                  list[tuple[int, int, int]], list[int], int] | None = None
+                  list[tuple[int, int, int]], list[int], int, int, int, set[int], list[int]] | None = None
     last_error = f'need {needed_persistent} persistent GPRs'
 
     growth_candidates = [0, *range(1, max_extra + 1)] if extra_registers == 'auto' else [extra_registers]
     for growth in growth_candidates:
         cand_regs = original.register_count + growth
         cand_budgets = register_budgets(rows, cand_regs, successors=successors)
-        if any(s.original_pc not in cand_budgets.guaranteed_caps for _, s, e in paired for s in (s, e)):
+        if any(ep not in cand_budgets.guaranteed_caps for ep in endpoints):
             last_error = 'site unreachable under register-budget analysis'
             continue
-        min_usable = min(usable_gpr_cap(c) for c in cand_budgets.guaranteed_caps.values())
-        free_pool = [g for g in range(min_usable) if f'R{g}' not in used_gprs]
-        if len(free_pool) < needed_persistent:
-            last_error = (f'need {needed_persistent} persistent GPRs below R{min_usable}, '
-                          f'found {len(free_pool)} (growth=+{growth})')
-            continue
-
-        # Prefer even pairs for (r_sum, r_cnt) or (r_start, r_end) so EXIT uses STG.64.
-        avail = list(free_pool)
-        alloc_ranges: list[dict[str, object]] = []
-        flush_slots: list[tuple[int, int, int]] = []
-        persistent_list: list[int] = []
-        for idx, (name, s_site, e_site) in enumerate(paired):
-            pairs_avail = even_gpr_pairs(avail)
-            if pairs_avail:
-                r_lo = pairs_avail[0]
-                r_hi = r_lo + 1
-                avail.remove(r_lo)
-                avail.remove(r_hi)
-            else:
-                r_lo, r_hi = avail.pop(0), avail.pop(0)
-            offset = WARP_HEADER_BYTES + WARP_RECORD_BYTES * idx
-            flush_slots.append((offset, r_lo, r_hi))
-            if record_mode == 'reg-sum':
-                r_start = avail.pop(0)
-                persistent_list.extend([r_start, r_lo, r_hi])
-                alloc_ranges.append(dict(
-                    range_index=idx, name=name, start_pc=s_site.original_pc, end_pc=e_site.original_pc,
-                    offset_bytes=offset, r_start=r_start, r_sum=r_lo, r_cnt=r_hi,
-                ))
-            else:
-                persistent_list.extend([r_lo, r_hi])
-                alloc_ranges.append(dict(
-                    range_index=idx, name=name, start_pc=s_site.original_pc, end_pc=e_site.original_pc,
-                    offset_bytes=offset, r_start=r_lo, r_end=r_hi,
-                ))
-
-        reserved_gprs = {f'R{g}' for g in persistent_list}
         cand_scratch = Scratch(rows, successors, cand_budgets.guaranteed_caps, sites)
         entry_live = frozenset() if entry_is_branch_target else cand_scratch.live[entry_pc]
         init_urs = [r for r in range(spec.max_scratch_ur, -1, -1) if r not in {ur_base_pair, ur_base_pair + 1}]
@@ -364,52 +481,109 @@ def _splice_register_only(
                        next((r for r in init_urs if f'UR{r}' not in entry_live), None))
         if init_ur is None:
             raise ValueError(f'{record_mode} mode requires one temporary UR dead at kernel entry for INIT')
-        entry_cap = usable_gpr_cap(cand_scratch.caps[entry_pc])
-        if entry_is_branch_target:
-            entry_unavail = set(reserved_gprs)
-        else:
-            e_holds = cand_scratch.holds[entry_pc]
-            entry_unavail = set(entry_live) | {r for _, r in e_holds.reads | e_holds.writes} | reserved_gprs
-        try:
-            entry_gprs = pick_free_gprs(entry_unavail, entry_cap, 4, prefer_second_pair=True)
-        except ScratchUnavailable as err:
-            last_error = f'INIT scratch unavailable (growth=+{growth}): {err}'
-            continue
-        entry_preds = [p for p in range(7) if f'P{p}' not in entry_unavail]
-        if not entry_preds:
-            raise ValueError('No free predicate at kernel entry PC 0x0 for INIT probe')
 
-        end_tmps: list[int] = []
-        tmp_ok = True
-        if record_mode == 'reg-sum':
-            for item in alloc_ranges:
-                epc = cast(int, item['end_pc'])
-                unavail_end, _ = cand_scratch.unavailable_at(epc)
-                cap_end = usable_gpr_cap(cand_scratch.caps[epc])
-                free_tmp = [g for g in range(cap_end) if f'R{g}' not in (unavail_end | reserved_gprs)]
-                if not free_tmp:
-                    last_error = f'no local scratch GPR at end PC {epc:#x} (growth=+{growth})'
-                    tmp_ok = False
-                    break
-                end_tmps.append(free_tmp[0])
-                item['r_tmp'] = free_tmp[0]
-        if not tmp_ok:
-            continue
+        active_exits = {pc for pc in exit_pcs if pc in cand_budgets.guaranteed_caps}
+        scopes = _find_reg_scopes(
+            entry_pc, endpoints, active_exits, rows_by_pc, successors, cand_budgets.guaranteed_caps, cand_scratch,
+        )
+        # Prefer global scope when it has enough unused GPRs; otherwise try role-scoped regions with largest pool.
+        scopes.sort(key=lambda sc: (0 if (sc[0] == entry_pc and len(sc[3]) >= needed_persistent) else 1, -len(sc[3]), sc[0]))
 
-        # Test EXIT allocation (keeping persistent GPRs intact) before committing to this growth.
-        test_ins: dict[int, list[int]] = {}
-        try:
-            place_exits(
-                cand_scratch, test_ins, arch=arch, ur_base_pair=ur_base_pair, ring_head=None,
-                reserved_gprs=reserved_gprs, reg_flush_slots=flush_slots,
-            )
-        except (ScratchUnavailable, ValueError) as err:
-            last_error = f'EXIT scratch unavailable (growth=+{growth}): {err}'
-            continue
+        for reg_init_pc, scope_min_cap, flush_exits, free_pool in scopes:
+            if record_mode == 'reg-last' and any(exit_pred_by_pc.get(epc) is not None for epc in flush_exits):
+                last_error = (
+                    'reg-last mode refuses kernels with conditional/divergent EXITs in the measured scope '
+                    '(t_end == 0 is a valid wrapped clock); use --record-mode reg-sum instead'
+                )
+                continue
+            if len(free_pool) < needed_persistent:
+                last_error = (f'need {needed_persistent} persistent GPRs below R{usable_gpr_cap(scope_min_cap)} '
+                              f'(scope init {reg_init_pc:#x}), found {len(free_pool)} (growth=+{growth})')
+                continue
 
-        chosen = (growth, cand_scratch, entry_gprs, entry_preds[0], persistent_list,
-                  alloc_ranges, flush_slots, end_tmps, init_ur)
-        break
+            # Prefer even pairs for (r_sum, r_cnt) or (r_start, r_end) so EXIT uses STG.64.
+            avail = list(free_pool)
+            alloc_ranges: list[dict[str, object]] = []
+            flush_slots: list[tuple[int, int, int]] = []
+            persistent_list: list[int] = []
+            for idx, (name, s_site, e_site) in enumerate(paired):
+                pairs_avail = even_gpr_pairs(avail)
+                if pairs_avail:
+                    r_lo = pairs_avail[0]
+                    r_hi = r_lo + 1
+                    avail.remove(r_lo)
+                    avail.remove(r_hi)
+                else:
+                    r_lo, r_hi = avail.pop(0), avail.pop(0)
+                offset = WARP_HEADER_BYTES + WARP_RECORD_BYTES * idx
+                flush_slots.append((offset, r_lo, r_hi))
+                if record_mode == 'reg-sum':
+                    r_start = avail.pop(0)
+                    persistent_list.extend([r_start, r_lo, r_hi])
+                    alloc_ranges.append(dict(
+                        range_index=idx, name=name, start_pc=s_site.original_pc, end_pc=e_site.original_pc,
+                        offset_bytes=offset, r_start=r_start, r_sum=r_lo, r_cnt=r_hi,
+                    ))
+                else:
+                    persistent_list.extend([r_lo, r_hi])
+                    alloc_ranges.append(dict(
+                        range_index=idx, name=name, start_pc=s_site.original_pc, end_pc=e_site.original_pc,
+                        offset_bytes=offset, r_start=r_lo, r_end=r_hi,
+                    ))
+
+            reserved_gprs = {f'R{g}' for g in persistent_list}
+            # Only reserve persistent GPRs at PC 0 INIT if zeroing occurs at entry_pc; role-scoped GPRs
+            # are initialized later at reg_init_pc (after USETMAXREG.TRY_ALLOC).
+            entry_reserved = reserved_gprs if reg_init_pc == entry_pc else frozenset()
+            entry_cap = usable_gpr_cap(cand_scratch.caps[entry_pc])
+            if entry_is_branch_target:
+                entry_unavail = set(entry_reserved)
+            else:
+                e_holds = cand_scratch.holds[entry_pc]
+                entry_unavail = set(entry_live) | {r for _, r in e_holds.reads | e_holds.writes} | entry_reserved
+            try:
+                entry_gprs = pick_free_gprs(entry_unavail, entry_cap, 4, prefer_second_pair=True)
+            except ScratchUnavailable as err:
+                last_error = f'INIT scratch unavailable (growth=+{growth}): {err}'
+                continue
+            entry_preds = [p for p in range(7) if f'P{p}' not in entry_unavail]
+            if not entry_preds:
+                raise ValueError('No free predicate at kernel entry PC 0x0 for INIT probe')
+
+            end_tmps: list[int] = []
+            tmp_ok = True
+            if record_mode == 'reg-sum':
+                for item in alloc_ranges:
+                    epc = cast(int, item['end_pc'])
+                    unavail_end, _ = cand_scratch.unavailable_at(epc)
+                    cap_end = usable_gpr_cap(cand_scratch.caps[epc])
+                    free_tmp = [g for g in range(cap_end) if f'R{g}' not in (unavail_end | reserved_gprs)]
+                    if not free_tmp:
+                        last_error = f'no local scratch GPR at end PC {epc:#x} (growth=+{growth})'
+                        tmp_ok = False
+                        break
+                    end_tmps.append(free_tmp[0])
+                    item['r_tmp'] = free_tmp[0]
+            if not tmp_ok:
+                continue
+
+            # Test EXIT allocation (flushing only at flush_exits) before committing.
+            test_ins: dict[int, list[int]] = {}
+            try:
+                place_exits(
+                    cand_scratch, test_ins, arch=arch, ur_base_pair=ur_base_pair, ring_head=None,
+                    reserved_gprs=reserved_gprs, reg_flush_slots=flush_slots, reg_flush_exits=flush_exits,
+                )
+            except (ScratchUnavailable, ValueError) as err:
+                last_error = f'EXIT scratch unavailable (growth=+{growth}): {err}'
+                continue
+
+            chosen = (growth, cand_scratch, entry_gprs, entry_preds[0], persistent_list,
+                      alloc_ranges, flush_slots, end_tmps, init_ur, reg_init_pc, scope_min_cap,
+                      flush_exits, free_pool)
+            break
+        if chosen is not None:
+            break
 
     if chosen is None:
         raise ValueError(
@@ -417,7 +591,8 @@ def _splice_register_only(
             f'Try fewer ranges or --extra-registers auto.'
         )
 
-    growth, scratch, entry_gprs, entry_pred, persistent_list, alloc_ranges, flush_slots, end_tmps, init_ur = chosen
+    (growth, scratch, entry_gprs, entry_pred, persistent_list, alloc_ranges, flush_slots,
+     end_tmps, init_ur, reg_init_pc, scope_min_cap, flush_exits, scope_free_pool) = chosen
     target_register_count = original.register_count + growth
     reserved_gprs = {f'R{g}' for g in persistent_list}
     required_dims = original.required_cta_dims()
@@ -431,9 +606,12 @@ def _splice_register_only(
         init_1d_cta=init_1d_cta, arch=arch, pack_entry_warpid=pack_entry_warpid,
         advance_cursor=False,
     )
-    init_words.extend(build_reg_init_words(persistent_list))
-
-    insertion: dict[int, list[int]] = {entry_pc: init_words.copy()}
+    reg_zero_words = build_reg_init_words(persistent_list)
+    if reg_init_pc == entry_pc:
+        init_words.extend(reg_zero_words)
+        insertion: dict[int, list[int]] = {entry_pc: init_words.copy()}
+    else:
+        insertion = {entry_pc: init_words.copy(), reg_init_pc: reg_zero_words}
     site_reports: list[dict[str, object]] = []
     site_id = 1
     for idx, (name, s_site, e_site) in enumerate(paired):
@@ -465,7 +643,7 @@ def _splice_register_only(
 
     exits = place_exits(
         scratch, insertion, arch=arch, ur_base_pair=ur_base_pair, ring_head=None,
-        reserved_gprs=reserved_gprs, reg_flush_slots=flush_slots,
+        reserved_gprs=reserved_gprs, reg_flush_slots=flush_slots, reg_flush_exits=flush_exits,
     )
     _, relocated_branches, relocated_calls = relocate(
         container, rows, insertion, exits, init_bytes=16 * len(init_words),
@@ -501,6 +679,12 @@ def _splice_register_only(
         'backend': 'standalone_sm_clock',
         'record_mode': record_mode,
         'reg_ranges': alloc_ranges,
+        'reg_scope': {
+            'init_pc': reg_init_pc,
+            'min_guaranteed_cap': scope_min_cap,
+            'flush_exits': sorted(flush_exits),
+            'allocated_unused_gprs': scope_free_pool,
+        },
         'original_kernel_sha256': hashlib.sha256(identity).hexdigest() if identity is not None else None,
         'original_cubin_sha256': hashlib.sha256(original.original).hexdigest(),
         'arch': original.arch,
@@ -617,7 +801,7 @@ def splice_standalone_sm_clock(
             raise ValueError(f'Standalone splicer refuses unmodeled indirect/call control flow ({sample})')
         return _splice_register_only(
             original, original_listing, rows, control_flow(rows), sites,
-            record_mode=record_mode, site_plan=site_plan,
+            record_mode=record_mode, site_plan=site_plan, site_policy=site_policy,
             extra_registers=extra_registers, occupancy=occupancy,
             pack_entry_warpid=pack_entry_warpid,
         )

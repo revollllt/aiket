@@ -233,18 +233,18 @@ class RegisterOnlyAndOccupancyTests(SpliceTestCase):
                  StandaloneSite(0x00, 'r end', name='r', phase='end')],
                 register_count=20, record_mode='reg-last',
             )
-        # H3: reg-last refused on conditional EXIT!
+        # H3: reg-last refused on conditional EXIT (put @P0 EXIT after end so pairing check passes first)!
         body_cexit = [
             ('FADD R0, R1, R2', ctrl.apply(0)),
+            ('FADD R0, R0, R1', ctrl.apply(1)),
             ('@P0 EXIT', encode_exit(0, False, ctrl)),
-            ('FADD R0, R0, R1', ctrl.apply(2)),
             ('EXIT', encode_exit(7, False, ctrl)),
         ]
         with self.assertRaisesRegex(ValueError, 'conditional/divergent EXIT'):
             self.splice_kernel(
                 90, body_cexit,
                 [StandaloneSite(0x00, 'r start', name='r', phase='start'),
-                 StandaloneSite(0x20, 'r end', name='r', phase='end')],
+                 StandaloneSite(0x10, 'r end', name='r', phase='end')],
                 register_count=20, record_mode='reg-last',
             )
 
@@ -292,19 +292,18 @@ class RegisterOnlyAndOccupancyTests(SpliceTestCase):
         self.assertTrue(cast(dict[str, dict[str, object]], summary['reg_summary'])['r']['wrap_warning'])
 
     def test_reg_sum_auto_grows_occupancy_neutral_gprs_and_guards_conditional_exit(self) -> None:
-        # Kernel uses R0..R15 -> at register_count=18 (usable=16), 0 persistent GPRs at +0!
+        # Kernel uses R0..R15 inside the measured region -> at register_count=18 (usable=16), 0 unused GPRs at +0!
         # SM90 plateau for 18 is 32 (+14 free), so auto grows just enough for 3 persistent GPRs + scratch.
         ctrl = Control(stall=1)
         body = [
+            ('FADD R0, R0, R1', ctrl.apply(50)),
             *[(f'FADD R{i}, RZ, RZ', ctrl.apply(i)) for i in range(16)],
             ('@P0 EXIT', encode_exit(0, False, ctrl)),
-            ('FADD R0, R0, R1', ctrl.apply(50)),
-            ('FADD R0, R0, R2', ctrl.apply(51)),
             ('EXIT', encode_exit(7, False, ctrl)),
         ]
         sites = [
-            StandaloneSite(17 * 16, 'loop start', name='loop', phase='start'),
-            StandaloneSite(18 * 16, 'loop end', name='loop', phase='end'),
+            StandaloneSite(0x00, 'loop start', name='loop', phase='start'),
+            StandaloneSite(16 * 16, 'loop end', name='loop', phase='end'),
         ]
         words, report = self.splice_kernel(
             90, body, sites, register_count=18, extra_registers='auto', record_mode='reg-sum',
@@ -327,3 +326,89 @@ class RegisterOnlyAndOccupancyTests(SpliceTestCase):
         self.assertEqual(p & 0xFFF, 0x20C)
         self.assertEqual((p >> 81) & 7, 2)
         self.assertEqual((p >> 87) & 7, 1)
+
+    def test_usetmaxreg_role_scoped_unused_gprs_succeeds_at_plus_zero_gpr(self) -> None:
+        # Realistic FA3/MegaMoE warpgroup-specialized CFG:
+        # 0x00: @!P0 BRA 0x90 (Producer WG0 -> DEALLOC 24 -> EXIT)
+        # 0x10: USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0x30 (48 regs -> usable R0..R45)
+        # 0x20: PLOP3.LUT P1, PT, PT, PT, UP0, 0x80, 0x0
+        # 0x30: @!P1 BRA 0x10 (retry loop)
+        # 0x40: FADD R0, R1, R2       <-- post-TRY_ALLOC dom_pc (cap=48, dominates consumer + exits!)
+        # 0x50: @P2 EXIT              <-- consumer early exit (cap=48)
+        # 0x60: FADD R39, R0, R1      <-- range start (uses R39, leaving R40..R45 allocated-but-unused!)
+        # 0x70: FADD R39, R39, R2     <-- range end
+        # 0x80: EXIT                  <-- consumer exit (cap=48)
+        # 0x90: USETMAXREG.DEALLOC.CTAPOOL 0x18 (24 regs)
+        # 0xa0..0xf0+: Producer uses R0..R21 so global min_usable=22 has 0 free persistent GPRs!
+        ctrl = Control(stall=1)
+        # Consumer loop touches ALL R0..R39 so ONLY R40..R45 (6 allocated-but-unused GPRs!) are free.
+        # 0x00 BRA prod, 0x10 TRY_ALLOC 48, 0x20 PLOP3, 0x30 BRA retry,
+        # 0x40 FADD (preheader dom_pc!), 0x50 @P2 EXIT,
+        # 0x60.. loop body: start, consumer_ops (R0..R39), end, @P3 BRA 0x60, EXIT
+        consumer_ops = [(f'FADD R{i}, RZ, RZ', ctrl.apply(100 + i)) for i in range(40)]
+        c_start_pc = 0x60
+        c_end_pc = c_start_pc + (1 + len(consumer_ops)) * 16
+        c_back_pc = c_end_pc + 16
+        c_exit_pc = c_back_pc + 16
+        prod_start_pc = c_exit_pc + 16
+        body: list[tuple[str, int]] = [
+            (f'@!P0 BRA {prod_start_pc:#x}', encode_bra(0, True, 0x00, prod_start_pc, ctrl)),
+            ('USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0x30', ctrl.apply(1)),
+            ('PLOP3.LUT P1, PT, PT, PT, UP0, 0x80, 0x0', ctrl.apply(2)),
+            ('@!P1 BRA 0x10', encode_bra(1, True, 0x30, 0x10, ctrl)),
+            ('FADD R0, R1, R2', ctrl.apply(4)),
+            ('@P2 EXIT', encode_exit(2, False, ctrl)),
+            ('FADD R39, R0, R1', ctrl.apply(6)),
+            *consumer_ops,
+            ('FADD R39, R39, R2', ctrl.apply(7)),
+            (f'@P3 BRA {c_start_pc:#x}', encode_bra(3, False, c_back_pc, c_start_pc, ctrl)),
+            ('EXIT', encode_exit(7, False, ctrl)),
+            ('USETMAXREG.DEALLOC.CTAPOOL 0x18', ctrl.apply(9)),
+            *[(f'FADD R{i}, RZ, RZ', ctrl.apply(10 + i)) for i in range(22)],
+            ('@P3 EXIT', encode_exit(3, False, ctrl)),
+            ('EXIT', encode_exit(7, False, ctrl)),
+        ]
+        sites = [
+            StandaloneSite(c_start_pc, 'wgmma_wait start', name='wgmma_wait', phase='start'),
+            StandaloneSite(c_end_pc, 'wgmma_wait end', name='wgmma_wait', phase='end'),
+        ]
+        _, report = self.splice_kernel(
+            90, body, sites, register_count=32, extra_registers='auto', record_mode='reg-sum',
+        )
+        self.assertEqual(report['extra_registers'], 0)
+        scope = cast(dict[str, object], report['reg_scope'])
+        self.assertEqual(scope['init_pc'], 0x40)
+        self.assertEqual(scope['min_guaranteed_cap'], 48)
+        self.assertEqual(scope['flush_exits'], [0x50, c_exit_pc])
+        self.assertEqual(scope['allocated_unused_gprs'], [40, 41, 42, 43, 44, 45])
+        self.assertEqual(len(cast(list[object], report['exits'])), 4)
+        rinfo = cast(list[dict[str, object]], report['reg_ranges'])[0]
+        for key in ('r_start', 'r_sum', 'r_cnt'):
+            reg = cast(int, rinfo[key])
+            self.assertIn(reg, (40, 41, 42, 43, 44, 45))
+
+    def test_usetmaxreg_shared_exit_refuses_unsafe_high_gpr(self) -> None:
+        # If Producer WG0 (24 regs) jumps into Consumer's EXIT, post-TRY_ALLOC does NOT dominate
+        # the shared EXIT and min_cap drops to 24 -> must refuse allocating R22..R45!
+        ctrl = Control(stall=1)
+        body: list[tuple[str, int]] = [
+            ('@!P0 BRA 0x80', encode_bra(0, True, 0x00, 0x80, ctrl)),
+            ('USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0x30', ctrl.apply(1)),
+            ('PLOP3.LUT P1, PT, PT, PT, UP0, 0x80, 0x0', ctrl.apply(2)),
+            ('@!P1 BRA 0x10', encode_bra(1, True, 0x30, 0x10, ctrl)),
+            ('FADD R0, R1, R2', ctrl.apply(4)),
+            ('FADD R39, R0, R1', ctrl.apply(5)),
+            ('FADD R39, R39, R2', ctrl.apply(6)),
+            ('EXIT', encode_exit(7, False, ctrl)),  # 0x70: shared EXIT!
+            ('USETMAXREG.DEALLOC.CTAPOOL 0x18', ctrl.apply(8)),
+            *[(f'FADD R{i}, RZ, RZ', ctrl.apply(10 + i)) for i in range(22)],
+            ('BRA 0x70', encode_bra(7, False, 0x80 + 23 * 16, 0x70, ctrl)),
+        ]
+        sites = [
+            StandaloneSite(0x50, 'w start', name='w', phase='start'),
+            StandaloneSite(0x60, 'w end', name='w', phase='end'),
+        ]
+        with self.assertRaisesRegex(ValueError, 'could not allocate 3 persistent GPRs'):
+            self.splice_kernel(
+                90, body, sites, register_count=32, extra_registers='auto', record_mode='reg-sum',
+            )
