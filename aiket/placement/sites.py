@@ -75,6 +75,7 @@ class SpliceConfig(TypedDict, total=False):
     probe_schedule: str
     force_compact: bool
     record_mode: str
+    quiet: bool
 
 
 def default_trace_capacity(auto_mode: str | None) -> int:

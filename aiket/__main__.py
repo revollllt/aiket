@@ -15,7 +15,7 @@ from .analysis.async_trace import Plan, select_cta, summarize_async_waits
 from .timeline.calibration import DEFAULT_SM_CLOCK_MHZ
 from .views.compare import compare_traces, format_comparison
 from .analysis.decode import collect_trace, summarize_captures, write_json
-from .analysis.agent_summary import build_agent_summary, select_target_capture
+from .analysis.agent_summary import build_agent_summary, format_agent_summary, select_target_capture
 from .analysis.fidelity import describe_probe_schedule, observation_filters, paired_timings
 from .analysis.selection import read_selection
 from .timeline.capture import Capture, captures_from_dir, read_capture
@@ -34,7 +34,8 @@ from .placement.sites import MAX_STANDALONE_SITES, RECORD_MODES, SpliceConfig, c
 from .instrumentation.standalone import PROBE_SCHEDULES, recover_instruction_table, splice_plan
 
 
-def collect_and_write_outputs(out_dir: Path, *, emit_pftrace: bool = False) -> dict[str, object]:
+def collect_and_write_outputs(out_dir: Path, *, emit_pftrace: bool = False,
+                              agent_output: bool = False, quiet: bool = False) -> dict[str, object]:
     """Finalize the injector's rank files and render the requested views."""
     trace_bin = out_dir / 'trace.bin'
     launch_meta = out_dir / 'launch.json'
@@ -42,11 +43,12 @@ def collect_and_write_outputs(out_dir: Path, *, emit_pftrace: bool = False) -> d
     ranks_dir = out_dir / 'ranks'
     captures = captures_from_dir(out_dir)
     report = captures[0].report
-    for warning in cast(Sequence[str], report.get('warnings', ())):
-        print(f'WARNING: {warning}', file=sys.stderr)
-    for audit in cast(Sequence[RangeAudit], report.get('range_audits', ())):
-        for warning in audit['warnings']:
-            print(f"WARNING: {audit['name']}: {warning}", file=sys.stderr)
+    if not quiet:
+        for warning in cast(Sequence[str], report.get('warnings', ())):
+            print(f'WARNING: {warning}', file=sys.stderr)
+        for audit in cast(Sequence[RangeAudit], report.get('range_audits', ())):
+            for warning in audit['warnings']:
+                print(f"WARNING: {audit['name']}: {warning}", file=sys.stderr)
     if len(captures) > 1:
         # The injector also writes a shared root file. Alias a complete rank
         # there so the root pair is consistent and consumes no extra slabs.
@@ -79,7 +81,10 @@ def collect_and_write_outputs(out_dir: Path, *, emit_pftrace: bool = False) -> d
                 with packet_stream(out_dir / 'trace.pftrace') as stream:
                     TrackWriter(stream).scan(scan, None, None, None, 0, None)
     write_json(out_dir / 'summary.json', summary)
-    print(format_trace_summary(summary))
+    if agent_output:
+        print(format_agent_summary(build_agent_summary(out_dir)))
+    elif not quiet:
+        print(format_trace_summary(summary))
     return summary
 
 
@@ -171,6 +176,7 @@ def instrument(options: argparse.Namespace) -> None:
     if extra_regs is None:
         extra_regs = 'auto' if (options.record_mode != 'timeline'
                                 or options.probe_schedule in ('immediate', 'sink')) else 0
+    quiet = bool(getattr(options, 'quiet', False) or getattr(options, 'agent', False))
     config: SpliceConfig = dict(
         capacity=capacity, auto_capacity=options.capacity is None,
         overflow_mode=options.overflow_mode, extra_registers=extra_regs,
@@ -178,6 +184,7 @@ def instrument(options: argparse.Namespace) -> None:
         probe_schedule=options.probe_schedule, force_compact=options.compact_slab,
         record_mode=options.record_mode,
         sites=str(options.sites.resolve()) if options.sites is not None else None,
+        **({'quiet': True} if quiet else {}),
     )
     if options.command == 'splice':
         image, plan = resolve_sites(options.original, None, config)
@@ -239,8 +246,9 @@ def instrument(options: argparse.Namespace) -> None:
             raise SystemExit('Build options require --backend source')
         if options.capacity is None and options.marked is None and implicit_sites(config):
             del config['capacity']
-            print(f'Backend: sass (capacity by resolved mode, overflow={options.overflow_mode})')
-        else:
+            if not quiet:
+                print(f'Backend: sass (capacity by resolved mode, overflow={options.overflow_mode})')
+        elif not quiet:
             print(f'Backend: sass (capacity={capacity}, overflow={options.overflow_mode})')
         if options.cubin is None:
             if options.dry_run:
@@ -259,7 +267,12 @@ def instrument(options: argparse.Namespace) -> None:
                 pm_kwargs = dict(pm_enabled=True, pm_interval_ns=options.pm_interval_ns, pm_metrics=pm_metrics)
             run_runtime_trace(options.kernel, options.target_cmd, splice_config=config, out_dir=options.out_dir,
                               cache_dir=options.cache_dir, **pm_kwargs)  # type: ignore[arg-type]
-            collect_and_write_outputs(options.out_dir, emit_pftrace=options.pftrace)
+            out_kwargs: dict[str, bool] = {'emit_pftrace': options.pftrace}
+            if options.agent:
+                out_kwargs['agent_output'] = True
+            if quiet:
+                out_kwargs['quiet'] = True
+            collect_and_write_outputs(options.out_dir, **out_kwargs)
             return
 
         if options.sites is not None and not options.dry_run:
@@ -282,20 +295,21 @@ def instrument(options: argparse.Namespace) -> None:
             if review and not options.allow_review:
                 raise SystemExit(f'Inspect/edit {sites_path} and re-run with --sites {sites_path}, '
                                  'or pass --allow-review to splice the candidate sites.')
-        elif options.sites is None:
+        elif options.sites is None and not quiet:
             print(format_line_site_preview(plan))
         elif options.dry_run:
             preview = plan.copy()
             audit_site_ranges(preview, parse_source_rows(image.listing, image.symbol))
             print(format_line_site_preview(preview))
         report = splice_plan(image, plan, config, output, metadata_path)
-        print(
-            f'\nSpliced {output} '
-            f'(mode={report.get("analysis_mode", "standard")}, '
-            f'slots={report["original_slots"]}->{report["new_slots"]}, '
-            f'GPR={report["original_register_count"]}->{report["candidate_register_count"]}, '
-            f'slab={report["warp_slab_bytes"]}B)'
-        )
+        if not quiet:
+            print(
+                f'\nSpliced {output} '
+                f'(mode={report.get("analysis_mode", "standard")}, '
+                f'slots={report["original_slots"]}->{report["new_slots"]}, '
+                f'GPR={report["original_register_count"]}->{report["candidate_register_count"]}, '
+                f'slab={report["warp_slab_bytes"]}B)'
+            )
         if options.dry_run:
             for warning in cast(Sequence[str], report.get('warnings', ())):
                 if warning not in cast(Sequence[str], plan.get('warnings', ())):
@@ -312,7 +326,12 @@ def instrument(options: argparse.Namespace) -> None:
         pm_kwargs_p = dict(pm_enabled=True, pm_interval_ns=options.pm_interval_ns, pm_metrics=pm_metrics)
     run_standalone_profile(output, metadata_path, options.target_cmd, out_dir=options.out_dir,
                            cache_dir=options.cache_dir, **pm_kwargs_p)  # type: ignore[arg-type]
-    collect_and_write_outputs(options.out_dir, emit_pftrace=options.pftrace)
+    out_kwargs_p: dict[str, bool] = {'emit_pftrace': options.pftrace}
+    if options.agent:
+        out_kwargs_p['agent_output'] = True
+    if quiet:
+        out_kwargs_p['quiet'] = True
+    collect_and_write_outputs(options.out_dir, **out_kwargs_p)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -477,6 +496,10 @@ def main(argv: list[str] | None = None) -> None:
                              help='Force compact 2-UR + 0-UP power-of-2 aligned slab mode (for controlled A/B tests)')
     for command in (p_trace, p_prof):
         command.add_argument('--pftrace', action='store_true')
+        command.add_argument('--agent', action='store_true',
+                             help='Suppress verbose terminal tables and print only the compact agent JSON brief')
+        command.add_argument('--quiet', action='store_true',
+                             help='Suppress placement preview and terminal trace summary output')
         command.add_argument('--pm', action='store_true',
                              help='Enable single-pass in-process CUPTI PM Sampling aligned to warp timeline')
         command.add_argument('--pm-interval-ns', type=int, default=1000, metavar='NS',
@@ -517,7 +540,7 @@ def main(argv: list[str] | None = None) -> None:
         return
     if options.command == 'show' and options.agent:
         try:
-            print(json.dumps(build_agent_summary(options.trace, rank=options.rank, top=options.top), indent=2))
+            print(format_agent_summary(build_agent_summary(options.trace, rank=options.rank, top=options.top)))
         except (OSError, ValueError) as error:
             parser.error(str(error))
         return
@@ -701,7 +724,12 @@ def main(argv: list[str] | None = None) -> None:
                                    pm_enabled=True, pm_interval_ns=options.pm_interval_ns, pm_metrics=pm_metrics)
         else:
             run_standalone_profile(options.cubin, options.meta, options.target_cmd, out_dir=options.out_dir)
-        collect_and_write_outputs(options.out_dir, emit_pftrace=options.pftrace)
+        prof_out_kwargs: dict[str, bool] = {'emit_pftrace': options.pftrace}
+        if options.agent:
+            prof_out_kwargs['agent_output'] = True
+        if options.quiet or options.agent:
+            prof_out_kwargs['quiet'] = True
+        collect_and_write_outputs(options.out_dir, **prof_out_kwargs)
     elif options.command == '_runtime_splice':
         execute_runtime_splice(
             options.cubin,

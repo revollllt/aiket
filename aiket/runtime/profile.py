@@ -236,7 +236,7 @@ def execute_runtime_splice(
     # JIT stores a force-native switch. Only the direct Python API supports strict static mode.
     config['native_effects'] = True if config.get('native_effects') is True else None
     image, plan = resolve_sites(cubin, kernel, config)
-    if config.get('sites') is None:
+    if config.get('sites') is None and not config.get('quiet'):
         print(format_line_site_preview(plan), file=sys.stderr)
     out_cubin.parent.mkdir(parents=True, exist_ok=True)
     out_meta.parent.mkdir(parents=True, exist_ok=True)

@@ -12,7 +12,7 @@ from ..timeline.capture import Capture, captures_from_dir
 from ..timeline.trace_format import Dimensions
 
 
-def _read_source_snippet(file_path: str, line_no: int, radius: int = 3) -> list[str] | None:
+def _read_source_snippet(file_path: str, line_no: int, radius: int = 2) -> list[str] | None:
     path = Path(file_path)
     if not path.is_file() or line_no <= 0:
         return None
@@ -27,7 +27,7 @@ def _read_source_snippet(file_path: str, line_no: int, radius: int = 3) -> list[
     return [f'{">" if idx == line_no else " "} {idx:4d}: {lines[idx - 1]}' for idx in range(lo, hi + 1)]
 
 
-def _sass_context(sass: Mapping[str, object], pc: int, radius: int = 2) -> list[str]:
+def _sass_context(sass: Mapping[str, object], pc: int, radius: int = 1) -> list[str]:
     raw_insns = sass.get('instructions')
     if not isinstance(raw_insns, Mapping):
         return []
@@ -203,15 +203,19 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
         kernel=focus_summary.get('kernel'),
         grid=focus_summary.get('grid'),
         block=focus_summary.get('block'),
-        anchored_sms=focus_summary.get('anchored_sms'),
-        effective_sm_clock_mhz=focus_summary.get('effective_sm_clock_mhz'),
-        clock_drift_pct=round(float(cast(float, clock['drift_pct'])), 2) if isinstance(clock.get('drift_pct'), (int, float)) else None,
         kernel_span_us=round(int(cast(int, tail.get('kernel_span_ns', 0))) / 1000.0, 2) if tail.get('kernel_span_ns') is not None else None,
         drain_tail_us=round(int(cast(int, tail.get('drain_tail_ns', 0))) / 1000.0, 2) if tail.get('drain_tail_ns') is not None else None,
+        effective_sm_clock_mhz=focus_summary.get('effective_sm_clock_mhz'),
+        clock_drift_pct=round(float(cast(float, clock['drift_pct'])), 2) if isinstance(clock.get('drift_pct'), (int, float)) else None,
+        anchored_sms=focus_summary.get('anchored_sms'),
         gpr_delta=fidelity.get('register_delta'),
         fidelity_status=fidelity.get('status'),
         issues=fidelity.get('issues', []),
     )
+
+    rec_mode = focus_summary.get('record_mode')
+    if isinstance(rec_mode, str) and rec_mode != 'timeline':
+        out['record_mode'] = rec_mode
 
     if merged is not None:
         ranks = cast(list[Mapping[str, object]], merged['ranks'])
@@ -229,6 +233,13 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
 
     if isinstance(hw, Mapping):
         metrics = cast(Mapping[str, Mapping[str, object]], hw.get('metrics', {}))
+        raw_dips = cast(Sequence[Mapping[str, object]], hw.get('dips', ()))[:3]
+        compact_dips: list[dict[str, object]] = []
+        for dip in raw_dips:
+            item = dict(dip)
+            if isinstance(item.get('top_active_phases'), Sequence) and not isinstance(item['top_active_phases'], (str, bytes)):
+                item['top_active_phases'] = list(cast(Sequence[object], item['top_active_phases']))[:3]
+            compact_dips.append(item)
         out['hardware_utilization'] = dict(
             interval_ns=hw.get('requested_interval_ns'),
             samples=hw.get('samples_in_window'),
@@ -236,16 +247,14 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
             anchor_uncertainty_ns=hw.get('anchor_uncertainty_ns'),
             metrics={alias: dict(mean=m['mean'], p10=m['p10'], p95=m['p95']) for alias, m in metrics.items()},
             primary_metric=hw.get('primary_metric'),
-            dips=cast(Sequence[object], hw.get('dips', ()))[:3],
+            dips=compact_dips,
         )
 
-    bubbles = focus_summary.get('bubble_stats')
-    if isinstance(bubbles, Mapping):
-        out['bubbles'] = dict(
-            warps_with_ranges=bubbles.get('warps_with_ranges'),
-            bubble_ratio_pct=bubbles.get('bubble_ratio_pct'),
-            top_gaps=cast(Sequence[object], bubbles.get('top_gaps', ()))[:3],
-        )
+    out['top_bottlenecks'] = top_bottlenecks
+
+    reg_summary = focus_summary.get('reg_summary')
+    if isinstance(reg_summary, Mapping) and reg_summary:
+        out['reg_summary'] = dict(reg_summary)
 
     async_info = focus_summary.get('async_summary')
     if not isinstance(async_info, Mapping):
@@ -253,12 +262,20 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
     if async_info is not None:
         out['async_in_flight'] = async_info
 
-    rec_mode = focus_summary.get('record_mode')
-    if isinstance(rec_mode, str) and rec_mode != 'timeline':
-        out['record_mode'] = rec_mode
-    reg_summary = focus_summary.get('reg_summary')
-    if isinstance(reg_summary, Mapping) and reg_summary:
-        out['reg_summary'] = dict(reg_summary)
+    bubbles = focus_summary.get('bubble_stats')
+    if isinstance(bubbles, Mapping):
+        out['bubbles'] = dict(
+            warps_with_ranges=bubbles.get('warps_with_ranges'),
+            bubble_ratio_pct=bubbles.get('bubble_ratio_pct'),
+            top_gaps=cast(Sequence[object], bubbles.get('top_gaps', ()))[:2],
+        )
 
-    out['top_bottlenecks'] = top_bottlenecks
     return out
+
+
+def format_agent_summary(summary: Mapping[str, object]) -> str:
+    """Format an agent brief as compact, 1-line-per-section valid JSON."""
+    if not summary:
+        return '{}'
+    lines = [f'  {json.dumps(k)}:{json.dumps(v, separators=(",", ":"))}' for k, v in summary.items()]
+    return '{\n' + ',\n'.join(lines) + '\n}'

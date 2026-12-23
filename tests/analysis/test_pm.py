@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from aiket.analysis.agent_summary import build_agent_summary, select_target_capture
+from aiket.analysis.agent_summary import build_agent_summary, format_agent_summary, select_target_capture
 from aiket.analysis.async_trace import Analysis, Wait, Visit, WarpEvent, summarize_async_waits
 from aiket.analysis.pm import PmPhaseAccumulator, fit_pm_clock
 from aiket.views.show import format_trace_summary, load_decoded_or_raw
@@ -262,3 +262,59 @@ class PmAlignmentAndAgentSummaryTests(unittest.TestCase):
             self.assertEqual(t['wait_decomposition']['hidden_p50'], 60)
             self.assertEqual(t['wait_decomposition']['exposed_p50'], 40)
             self.assertEqual(t['wait_decomposition']['exposed_pct'], 40.0)
+
+    def test_format_agent_summary_compact_and_priority_ordered(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            slab = 128
+            raw = bytearray(slab)
+            struct.pack_into('<QIIQII', raw, 0, 1000, 1000, 0, 12_000, 12_000, 0)
+            struct.pack_into('<II', raw, WARP_HEADER_BYTES, (2000 << SITE_ID_BITS) | 1, 0)
+            struct.pack_into('<II', raw, WARP_HEADER_BYTES + 8, (10_000 << SITE_ID_BITS) | 2, 0)
+            report = {
+                'backend': 'standalone_sm_clock',
+                'kernel': 'demo_kernel',
+                'original_register_count': 64,
+                'candidate_register_count': 64,
+                'warp_header_bytes': 32,
+                'warp_record_bytes': 8,
+                'warp_slab_bytes': slab,
+                'capacity_per_warp': 10,
+                'overflow_mode': 'stop',
+                'sites': [
+                    {'site_id': 1, 'name': 'wait_k', 'phase': 'start', 'original_pc': 0x10},
+                    {'site_id': 2, 'name': 'wait_k', 'phase': 'end', 'original_pc': 0x20},
+                ],
+                'sass': {
+                    'instructions': {'0': 'NOP', '16': 'WARPGROUP.DEPBAR.LE gsb0, 0x0', '32': 'FADD R1, R2, R3', '48': 'EXIT'},
+                },
+            }
+            pm = {
+                'version': 1,
+                'chip': 'GH100',
+                'requested_interval_ns': 1000,
+                'truncated': False,
+                'metrics': {'sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed': {'hw_unit': 'sm'}},
+                'clock_anchors': [
+                    {'globaltimer_ns': 1000, 'cupti_before_ns': 1000, 'cupti_after_ns': 1010},
+                    {'globaltimer_ns': 12_000, 'cupti_before_ns': 12_000, 'cupti_after_ns': 12_010},
+                ],
+                'samples': [
+                    {'start_ns': 2000 + i * 1000, 'end_ns': 3000 + i * 1000,
+                     'values': {'sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed': 10.0}}
+                    for i in range(8)
+                ],
+            }
+            (root / 'trace.bin').write_bytes(raw)
+            (root / 'patched.json').write_text(json.dumps(report))
+            (root / 'launch.json').write_text(json.dumps({'grid': [1, 1, 1], 'block': [32, 1, 1]}))
+            (root / 'pm.json').write_text(json.dumps(pm))
+
+            brief = build_agent_summary(root)
+            keys = list(brief.keys())
+            self.assertLess(keys.index('hardware_utilization'), keys.index('top_bottlenecks'))
+            self.assertLess(keys.index('top_bottlenecks'), keys.index('bubbles'))
+            self.assertEqual(len(brief['top_bottlenecks'][0]['context']['sass']), 3)
+            rendered = format_agent_summary(brief)
+            self.assertEqual(json.loads(rendered), brief)
+            self.assertLess(len(rendered), 1500)

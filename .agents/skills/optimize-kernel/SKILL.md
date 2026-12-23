@@ -20,10 +20,10 @@ If a matching capture exists, start with `aiket show OUT --agent` (or `--brief`)
 
 ```bash
 out=$(mktemp -d "${TMPDIR:-/tmp}/aiket.XXXXXXXX") &&
-  python3 -m aiket trace --kernel "$kernel" --pm -o "$out" -- "${workload[@]}"
+  python3 -m aiket trace --agent --kernel "$kernel" --pm -o "$out" -- "${workload[@]}"
 ```
 
-Here `kernel` is the target symbol and `workload` is the original Bash argument array, including the executable. Use the workload's Python environment with the intended AIKET checkout importable. The examples below abbreviate `python3 -m aiket` as `aiket`. The trace already prints the summary. Return the capture path. Check the actual symbol, rank, grid and coverage. If the caller wants a plan only, use the offline preview when a cubin is available. Do not launch a workload for that request.
+Here `kernel` is the target symbol and `workload` is the original Bash argument array, including the executable. Use the workload's Python environment with the intended AIKET checkout importable. The examples below abbreviate `python3 -m aiket` as `aiket`. Pass `--agent` on `aiket trace` (or `aiket show OUT --agent`) to emit a compact `< 3.5 KB` single-JSON diagnostic brief directly without verbose ASCII tables. Return the capture path. Check the actual symbol, rank, grid and coverage. If the caller wants a plan only, use the offline preview when a cubin is available. Do not launch a workload for that request.
 
 ### When to add detail
 
