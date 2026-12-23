@@ -190,7 +190,7 @@ struct ContextState {
     std::string device_uuid;
     bool dirty = false;
     std::unique_ptr<aiket::PmSampler> pm_sampler;
-    std::unique_ptr<aiket::PcSampler> pc_sampler;
+    std::shared_ptr<aiket::PcSampler> pc_sampler;
 };
 
 struct PendingLaunch {
@@ -1403,21 +1403,24 @@ void record_load(CUpti_CallbackId cbid, const CUpti_CallbackData& cb) {
 void record_resource(CUpti_CallbackId cbid, const CUpti_ResourceData& res) {
     if (cbid == CUPTI_CBID_RESOURCE_CONTEXT_DESTROY_STARTING) {
         // Covers explicit destroy and actual primary-context release/reset, even from another current context.
-        std::lock_guard<std::mutex> lock(g_mutex);
-        record_unload({res.context, std::nullopt, nullptr});
-        g_identities.erase(res.context);
-        erase_value(primary_contexts, res.context);
-        auto ctx_it = g_contexts.find(res.context);
-        if (ctx_it != g_contexts.end()) {
-            if (ctx_it->second.pm_sampler) {
-                InternalCall internal;
-                ctx_it->second.pm_sampler->shutdown();
+        std::unique_ptr<aiket::PmSampler> pm;
+        std::shared_ptr<aiket::PcSampler> pc;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            record_unload({res.context, std::nullopt, nullptr});
+            g_identities.erase(res.context);
+            erase_value(primary_contexts, res.context);
+            auto ctx_it = g_contexts.find(res.context);
+            if (ctx_it != g_contexts.end()) {
+                pm = std::move(ctx_it->second.pm_sampler);
+                pc = std::move(ctx_it->second.pc_sampler);
+                g_contexts.erase(ctx_it);
             }
-            if (ctx_it->second.pc_sampler) {
-                InternalCall internal;
-                ctx_it->second.pc_sampler->shutdown();
-            }
-            g_contexts.erase(ctx_it);
+        }
+        if (pm || pc) {
+            InternalCall internal;
+            if (pm) pm->shutdown();
+            if (pc) pc->shutdown();
         }
         return;
     }
@@ -1512,23 +1515,67 @@ void finish_capture(bool success) {
     state.dirty = true;
 }
 
+bool publish_json_exclusive(const std::string& dest, const std::string& payload) {
+    std::string tmpl = dest + ".tmp.XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    int fd = mkstemp(buf.data());
+    if (fd < 0) return false;
+    size_t written = 0;
+    while (written < payload.size()) {
+        ssize_t n = write(fd, payload.data() + written, payload.size() - written);
+        if (n <= 0) {
+            close(fd);
+            std::remove(buf.data());
+            return false;
+        }
+        written += static_cast<size_t>(n);
+    }
+    if (close(fd) != 0 || std::rename(buf.data(), dest.c_str()) != 0) {
+        std::remove(buf.data());
+        return false;
+    }
+    return true;
+}
+
 void finish_pcsamp_launch(bool success) {
     const auto pending = *pending_pcsamp;
     pending_pcsamp.reset();
-    std::lock_guard<std::mutex> lock(g_mutex);
-    auto ctx = g_contexts.find(pending.context);
-    if (ctx == g_contexts.end() || !ctx->second.pc_sampler) return;
-    InternalCall internal;
-    if (success) {
-        (void)cuStreamSynchronize(pending.stream);
+    std::shared_ptr<aiket::PcSampler> sampler;
+    int device_ordinal = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto ctx = g_contexts.find(pending.context);
+        if (ctx == g_contexts.end() || !ctx->second.pc_sampler) return;
+        sampler = ctx->second.pc_sampler;
+        device_ordinal = ctx->second.device_ordinal;
     }
-    if (ctx->second.pc_sampler->end_launch_and_drain(success, pending.kernel) &&
-        !g_pcsamp_out.empty() && ctx->second.pc_sampler->has_data()) {
-        const std::string json = ctx->second.pc_sampler->serialize_json();
-        const std::string temp = g_pcsamp_out + ".tmp." + std::to_string(static_cast<long>(getpid()));
-        if (!write_file_bytes(temp, reinterpret_cast<const uint8_t*>(json.data()), json.size()) ||
-            std::rename(temp.c_str(), g_pcsamp_out.c_str()) != 0) {
-            std::remove(temp.c_str());
+    // Synchronize and drain OUTSIDE g_mutex to avoid deadlocks with concurrent CUDA threads.
+    InternalCall internal;
+    bool launch_ok = success;
+    if (launch_ok) {
+        const CUresult sync_st = cuStreamSynchronize(pending.stream);
+        if (sync_st != CUDA_SUCCESS) {
+            std::fprintf(stderr, "[aiket_pcsamp] cuStreamSynchronize failed (%d); discarding sample\n", int(sync_st));
+            launch_ok = false;
+        }
+    }
+    std::string json;
+    if (!sampler->end_launch_and_drain(launch_ok, pending.kernel, json) || json.empty()) return;
+    int rank_val = -1;
+    const bool has_rank = detect_rank_from_env(rank_val);
+    if (!g_trace_dir.empty()) {
+        std::ostringstream tag;
+        tag << "r" << (has_rank ? std::to_string(rank_val) : "u")
+            << "_d" << device_ordinal << "_p" << static_cast<long>(getpid());
+        const std::string rank_path = g_trace_dir + "/pcsamp_" + tag.str() + ".json";
+        if (!publish_json_exclusive(rank_path, json)) {
+            std::fprintf(stderr, "[aiket_pcsamp] cannot publish %s\n", rank_path.c_str());
+        }
+    }
+    // In multi-rank runs, only rank 0 (or non-ranked single-process runs) writes the shared root pcsamp.json.
+    if (!g_pcsamp_out.empty() && (!has_rank || rank_val == 0)) {
+        if (!publish_json_exclusive(g_pcsamp_out, json)) {
             std::fprintf(stderr, "[aiket_pcsamp] cannot publish %s\n", g_pcsamp_out.c_str());
         }
     }
@@ -1559,11 +1606,15 @@ void intercept_launch_entry(const CUpti_CallbackData& cb, CUfunction& function,
                 state.device_ordinal = static_cast<int>(dev);
             }
         }
+        int rank_val = -1;
+        const bool has_rank = detect_rank_from_env(rank_val);
         if (!state.pc_sampler) {
-            state.pc_sampler = std::make_unique<aiket::PcSampler>();
-            state.pc_sampler->init(cb.context, state.device_ordinal, g_pcsamp_config);
+            state.pc_sampler = std::make_shared<aiket::PcSampler>();
+            state.pc_sampler->init(cb.context, state.device_ordinal, g_pcsamp_config, has_rank, rank_val);
         }
-        if (state.pc_sampler->begin_launch(kernel)) {
+        auto sampler = state.pc_sampler;
+        lock.unlock();
+        if (sampler->begin_launch(kernel)) {
             pending_pcsamp = PendingPcSamp{cb.context, cb.correlationId, stream.first, kernel};
         }
         return;
@@ -1599,7 +1650,7 @@ void intercept_launch_entry(const CUpti_CallbackData& cb, CUfunction& function,
 // Patch only the executable. Templates, clones and other instantiations never
 // inherit the appended pointer, and direct-launch buffers cannot alias it.
 void instrument_graph(CUcontext ctx, CUgraph graph, CUgraphExec exec, unsigned long long flags) {
-    if (g_source_recorder) return;
+    if (g_source_recorder || g_pcsamp_only) return;
     size_t count = 0;
     if (cuGraphGetNodes(graph, nullptr, &count) != CUDA_SUCCESS) {
         std::fprintf(stderr, "[aiket_inject] cannot enumerate graph nodes\n");

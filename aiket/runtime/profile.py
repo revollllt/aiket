@@ -208,6 +208,9 @@ def run_standalone_profile(
     lib_path = build_injector_library(cache_dir=cache_dir)
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    stale_pcsamp = out_dir.resolve() / 'pcsamp.json'
+    if stale_pcsamp.is_symlink() or stale_pcsamp.is_file():
+        stale_pcsamp.unlink()
     if meta.resolve() != (out_dir / 'patched.json').resolve():
         shutil.copyfile(meta, out_dir / 'patched.json')
     env['AIKET_PATCHED_CUBIN'] = str(cubin.resolve())
@@ -261,8 +264,11 @@ def run_pcsamp_prepass(
         raise ValueError('A target command is required after --')
     lib_path = build_injector_library(cache_dir=cache_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    pcsamp_path = (out_dir / 'pcsamp.json').resolve()
-    pcsamp_path.unlink(missing_ok=True)
+    out_dir_resolved = out_dir.resolve()
+    pcsamp_path = out_dir_resolved / 'pcsamp.json'
+    # Unlink only the directory entry itself; never follow a symlink to delete external files.
+    if pcsamp_path.is_symlink() or pcsamp_path.exists():
+        pcsamp_path.unlink()
     env = dict(os.environ)
     for key in (
         'AIKET_PM_ENABLE', 'AIKET_PM_INTERVAL_NS', 'AIKET_PM_METRICS', 'AIKET_PM_OUT',
@@ -318,6 +324,10 @@ def run_runtime_trace(
             effective_config['pcsamp_path'] = str(pcsamp_file)
         else:
             print('WARNING: CUPTI PC sampling produced no data; falling back to static site selection.', file=sys.stderr)
+    elif out_dir.is_dir():
+        stale_pcsamp = out_dir.resolve() / 'pcsamp.json'
+        if stale_pcsamp.is_symlink() or stale_pcsamp.is_file():
+            stale_pcsamp.unlink()
     input_paths = list(effective_config.get('sources', []))
     sites = effective_config.get('sites')
     if sites is not None:

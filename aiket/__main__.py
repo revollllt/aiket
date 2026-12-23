@@ -208,6 +208,10 @@ def instrument(options: argparse.Namespace) -> None:
     config.update(SpliceConfig(auto_mode=auto_mode, sources=[str(path) for path in options.sources],
                                ranges=options.ranges, marks=options.marks, syncs=options.syncs, payloads=options.payloads))
     validate_sources(config, marked=options.marked, source_backend=options.backend == 'source')
+    if pcsamp_enabled and not (5 <= options.pcsamp_period <= 31):
+        raise SystemExit('--pcsamp-period must be between 5 and 31 (2^5..2^31 cycles)')
+    if pcsamp_enabled and options.cubin is not None:
+        raise SystemExit('--pcsamp / --auto pcsamp requires runtime mode (omit --cubin)')
     if options.max_auto_ranges is None:
         config['max_auto_ranges'] = 8
     elif auto_mode not in ('skeleton', 'pcsamp'):

@@ -211,6 +211,21 @@ class RangeBoundaryTests(unittest.TestCase):
         self.assertEqual([s['original_pc'] for s in plan['sites']], [0x10, 0x30])
         self.assertEqual(plan['sites'][1]['source_resolution']['matched_line'], 23)
 
+        # P2-06: Implicit end snapping must never cross into a different source file.
+        cross_file = """.text.k:
+        //## File "kernel.cu", line 24
+        /*0000*/ MOV R1, R2 ;
+        //## File "kernel.cu", line 20
+        /*0010*/ LDG.E R3, [R4.64] ;
+        //## File "inline.h", line 23
+        /*0020*/ FFMA R3, R3, R3, R3 ;
+        //## File "kernel.cu", line 30
+        /*0030*/ EXIT ;"""
+        cross_plan = resolve_line_sites_from_listing(cross_file, 'k', b'', ranges=[parse_range_spec('work=20-25')])
+        self.assertEqual([s['original_pc'] for s in cross_plan['sites']], [0x10, 0x20])
+        self.assertEqual(cross_plan['sites'][1]['source_resolution']['resolved_file'], 'kernel.cu')
+        self.assertEqual(cross_plan['sites'][1]['source_resolution']['matched_line'], 20)
+
     def test_hoisting_never_crosses_files_or_loops(self) -> None:
         listing = """.text.k:
         //## File "kernel.cu", line 20

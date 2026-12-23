@@ -461,13 +461,15 @@ def resolve_line_sites_from_listing(
             targets=targets,
             origin=rspec.origin,
         )
+        start_res_init = cast(dict[str, object], start_site['source_resolution'])
+        end_file_hint = rspec.file_hint or cast(str | None, start_res_init.get('resolved_file'))
         try:
             end_site = resolve_single_anchor(
                 rows,
                 loops,
                 name=rspec.name,
                 phase='end',
-                file_hint=rspec.file_hint,
+                file_hint=end_file_hint,
                 requested_line=rspec.end_line,
                 occ=rspec.end_occ,
                 explicit_occ=end_explicit,
@@ -478,7 +480,7 @@ def resolve_line_sites_from_listing(
                 origin=rspec.origin,
             )
         except ValueError:
-            start_meta = cast(dict[str, object], start_site['source_resolution'])
+            start_meta = start_res_init
             total_starts = cast(int, start_meta['total_occurrences'])
             if start_explicit or end_explicit or 'barrier_hoisted_from_pc' in start_meta or total_starts <= 1:
                 raise
@@ -490,9 +492,11 @@ def resolve_line_sites_from_listing(
                     snap_bounds=(rspec.start_line, rspec.end_line), snap_direction=1,
                     targets=targets, origin=rspec.origin,
                 )
+                alt_start_res = cast(dict[str, object], alt_start['source_resolution'])
+                alt_end_hint = rspec.file_hint or cast(str | None, alt_start_res.get('resolved_file'))
                 try:
                     alt_end = resolve_single_anchor(
-                        rows, loops, name=rspec.name, phase='end', file_hint=rspec.file_hint,
+                        rows, loops, name=rspec.name, phase='end', file_hint=alt_end_hint,
                         requested_line=rspec.end_line, occ=rspec.end_occ, explicit_occ=False,
                         start_pc=cast(int, alt_start['original_pc']),
                         snap_bounds=(rspec.start_line, rspec.end_line), snap_direction=-1,
@@ -501,7 +505,6 @@ def resolve_line_sites_from_listing(
                 except ValueError:
                     continue
                 paired = (alt_start, alt_end)
-                alt_start_res = cast(dict[str, object], alt_start['source_resolution'])
                 alt_end_res = cast(dict[str, object], alt_end['source_resolution'])
                 if alt_start_res['enclosing_loops'] == alt_end_res['enclosing_loops']:
                     break

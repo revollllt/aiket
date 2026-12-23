@@ -134,7 +134,25 @@ class StandaloneScan:
             if first_sm.setdefault(cta, sm) != sm:
                 self.mixed_sm_ctas.add((cta % gx, cta // gx % gy, cta // (gx * gy)))
             anchors[sm].append(ClockAnchor(clock, entry))
-            if not self.sites or self.record_mode != 'timeline':
+            if not self.sites:
+                continue
+            if self.record_mode != 'timeline':
+                if self.record_mode == 'reg-last' and self.reg_ranges:
+                    # 32-bit SM clock wraps every 2^32 cycles; flag multi-epoch lifetimes
+                    # or recorded timestamps falling outside [entry_clock, exit_clock].
+                    ambiguous_reg = exit_ns < entry or (exit_ns - entry) >= (1 << 32) * MIN_NS_PER_CYCLE
+                    if not ambiguous_reg:
+                        lifetime_cyc = u32_delta(clock, exit_clock)
+                        for idx, rinfo in enumerate(self.reg_ranges):
+                            off = int(cast(int | str, rinfo.get('offset_bytes', HEADER.size + idx * RECORD.size)))
+                            t_start, t_end = RECORD.unpack_from(self.raw, i * self.slab + off)
+                            if t_start == 0 and t_end == 0:
+                                continue
+                            if u32_delta(clock, t_start) + u32_delta(t_start, t_end) > lifetime_cyc:
+                                ambiguous_reg = True
+                                break
+                    if ambiguous_reg:
+                        self.ambiguous_clock_warps.add(i)
                 continue
             # Only this warp's full-width SYNC records disambiguate its 26-bit event epochs.
             previous_clock, previous_ns = clock, entry
@@ -328,6 +346,9 @@ class StandaloneScan:
                             end_ns = e_seg[4]
                         s_sid, e_sid = range_sids.get(name, (0, 0))
                         intervals.append(Interval(name, start_ns, end_ns, delta_cyc, 0, s_sid, e_sid))
+                        if include_events:
+                            events.append(Event(s_sid, start_ns, start_cyc, 0, 0))
+                            events.append(Event(e_sid, end_ns, end_cyc, 0, 0))
                         if s_sid:
                             site_counts[s_sid] = site_counts.get(s_sid, 0) + 1
                         if e_sid:
