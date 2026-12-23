@@ -8,7 +8,7 @@ from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import cast
 
-from .async_sites import discover_async_sites, successful_wait
+from .async_sites import discover_async_sites, successful_wait_with_retry_pcs
 from ..isa.flow import control_flow as build_cfg
 from ..isa import PredicateInstruction, arch_spec, decode_predicate_instruction
 from ..isa.common import DISABLED_GUARDS, split_instruction_guard
@@ -77,6 +77,7 @@ class Span:
     end: int
     family: str
     count: int
+    extra_pcs: frozenset[int] = frozenset()
 
 
 def loop_control_flow(instructions: list[PredicateInstruction], full_cfg: dict[int, set[int]]) -> dict[int, set[int]]:
@@ -172,10 +173,11 @@ def natural_loop_bodies(
 
 def discover_auto_sites_from_listing(
     listing: str, kernel: str, text_bytes: bytes, *, mode: str = 'skeleton', max_ranges: int = 8, arch: int = 90,
+    pc_stall_weights: Mapping[int, int] | None = None,
 ) -> dict[str, object]:
     """Select straight-line spans and CFG-verified asynchronous boundaries."""
     arch_spec(arch)
-    if mode not in ('skeleton', 'cta', 'async'):
+    if mode not in ('skeleton', 'cta', 'async', 'pcsamp'):
         raise ValueError(f'Unknown --auto mode {mode!r}')
     if not 1 <= max_ranges <= MAX_STANDALONE_SITES // 2:
         raise ValueError(f'--max-auto-ranges must be in 1..{MAX_STANDALONE_SITES // 2}')
@@ -254,13 +256,13 @@ def discover_auto_sites_from_listing(
                     or instruction.predicate in DISABLED_GUARDS
                     or instruction.opcode not in PHASE_CHECK_OPCODES):
                 continue
-            proven = successful_wait(rows[pc // 16], rows, instructions, full_predecessors, convergence)
+            proven = successful_wait_with_retry_pcs(rows[pc // 16], rows, instructions, full_predecessors, convergence)
             if proven is None:
                 continue
-            wait_start, wait_end, _, _ = proven
+            wait_start, wait_end, _, _, retry_pcs = proven
             if wait_end <= wait_start or wait_start in mbar_starts:
                 continue
-            mbar_spans.append(Span(wait_start, wait_end, 'mbar', 1))
+            mbar_spans.append(Span(wait_start, wait_end, 'mbar', 1, retry_pcs))
             mbar_starts.add(wait_start)
             covered_polls.add(pc)
 
@@ -308,13 +310,35 @@ def discover_auto_sites_from_listing(
                 break
     sync = {'bar', 'mbar', 'wait'}
     blocking_sync = {'mbar', 'wait'}
+
+    def _span_stalls(span: Span) -> int:
+        if not pc_stall_weights:
+            return 0
+        total = sum(pc_stall_weights.get(pc, 0) for pc in range(span.start, span.end, 16))
+        if span.extra_pcs:
+            total += sum(pc_stall_weights.get(pc, 0) for pc in span.extra_pcs if not (span.start <= pc < span.end))
+        return total
+
+    stall_by_start = {span.start: _span_stalls(span) for span in spans}
+    total_matched_stalls = sum(stall_by_start.values())
+    use_pcsamp = bool(pc_stall_weights) and total_matched_stalls >= 50
+    if pc_stall_weights and not use_pcsamp:
+        warnings.append(
+            f'PC sampling matched only {total_matched_stalls} stall samples on candidate spans (< 50); '
+            'fell back to static skeleton ranking.'
+        )
+
     work = {head: sum(s.count for s in group if s.family not in sync) for head, group in loops.items()}
-    dominant = sorted(loops, key=lambda h: (-work[h], -len(loops[h]), h))[:3]
+    if use_pcsamp:
+        loop_stalls = {head: sum(stall_by_start[s.start] for s in group) for head, group in loops.items()}
+        dominant = sorted(loops, key=lambda h: (-loop_stalls[h], -work[h], -len(loops[h]), h))[:3]
+    else:
+        dominant = sorted(loops, key=lambda h: (-work[h], -len(loops[h]), h))[:3]
     selected: dict[int | None, list[Span]] = {head: loops[head] for head in dominant} if dominant else {None: spans}
 
     # Number every family in PC order before ranking. Budget changes must
     # never make compare match two different ranges under the same name.
-    ranked: list[tuple[int, int, int, int, Span]] = []
+    ranked: list[tuple[int, int, int, int, int, Span]] = []
     groups: dict[int, tuple[str, list[int]]] = {}
     for index, (loop_head, candidates) in enumerate(selected.items()):
         prefix, bounds = ('body', []) if loop_head is None else (f'L{index}', [loop_head, tails[loop_head]])
@@ -324,14 +348,18 @@ def discover_auto_sites_from_listing(
             counts[span.family] += 1
             groups[span.start] = name, bounds
 
-        # Reserve a work span per role before polling loops. Then favor
-        # blocking waits (mbarrier/WGMMA), barriers, and long issue runs.
+        # When PC sampling data is available, rank stalled spans globally by
+        # measured hardware stall count while preserving static fallback tiers.
         seen: Counter[str] = Counter()
         for order, span in enumerate(sorted(candidates, key=lambda s: (s.family in sync, -s.count, s.start))):
-            reserve = order == 0 and span.family not in sync
-            priority = 0 if reserve else 1 + seen[span.family]
+            stalls = stall_by_start[span.start]
             sync_tier = 0 if span.family in blocking_sync else 1 if span.family in sync else 2
-            ranked.append((priority, sync_tier, -span.count, span.start, span))
+            if use_pcsamp and stalls > 0:
+                ranked.append((0, -stalls, sync_tier, -span.count, span.start, span))
+            else:
+                reserve = (not use_pcsamp) and order == 0 and span.family not in sync
+                priority = 0 if reserve else 1 + seen[span.family]
+                ranked.append((priority, 0, sync_tier, -span.count, span.start, span))
             seen[span.family] += 1
     located = [row for row in rows if row.frames]
     reserved = {site['original_pc'] for site in sites}
@@ -349,10 +377,15 @@ def discover_auto_sites_from_listing(
                 hint = f'{path}:{line}'
             else:
                 hint = None
+            auto_meta: dict[str, object] = dict(
+                loop_bounds=bounds, family=span.family, opcode_counts=dict(opcodes),
+                source_hint=hint, target_sass=target.text,
+            )
+            if use_pcsamp:
+                auto_meta['pc_stall_samples'] = stall_by_start[span.start]
             sites.append(dict(site_id=len(sites) + 1, original_pc=pc, name=name, phase=phase,
                               meaning=f'{name} {phase}', has_payload=False, payload_register=None,
-                              auto_resolution=dict(loop_bounds=bounds, family=span.family, opcode_counts=dict(opcodes),
-                                                   source_hint=hint, target_sass=target.text)))
+                              auto_resolution=auto_meta))
     if not sites:
         warnings.append(f'No safe substantive SASS ranges found. {LIFETIME_HINT}')
     audit_site_ranges(plan, rows)

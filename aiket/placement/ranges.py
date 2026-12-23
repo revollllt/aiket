@@ -152,7 +152,7 @@ def format_line_site_preview(plan: Mapping[str, object]) -> str:
         '=' * 78,
         f'Kernel : {short_kernel}   Sites : {len(sites_obj)}',
     ]
-    if plan.get('resolution_mode') in ('auto_cta', 'auto_skeleton', 'auto_async'):
+    if plan.get('resolution_mode') in ('auto_cta', 'auto_skeleton', 'auto_async', 'auto_pcsamp'):
         detail = 'CTA lifetimes only (INIT + EXIT)' if not sites_obj else 'CTA lifetimes + SASS ranges'
         lines.append(f"Mode   : {plan['resolution_mode']} — {detail}")
     lines.extend(f'WARNING : {warning}' for warning in cast(Sequence[str], plan.get('warnings', ())))

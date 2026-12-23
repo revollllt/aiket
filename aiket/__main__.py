@@ -169,7 +169,10 @@ def parse_extra_registers(value: str) -> int | str:
 
 def instrument(options: argparse.Namespace) -> None:
     """Dispatch splice and trace after parsing the recorder options once."""
-    capacity = options.capacity if options.capacity is not None else default_trace_capacity(options.auto)
+    pcsamp_enabled = bool(getattr(options, 'pcsamp', False) or getattr(options, 'auto', None) == 'pcsamp')
+    auto_mode = ('pcsamp' if (pcsamp_enabled and getattr(options, 'auto', None) in (None, 'skeleton', 'pcsamp'))
+                 else getattr(options, 'auto', None))
+    capacity = options.capacity if options.capacity is not None else default_trace_capacity(auto_mode)
     if capacity < 1:
         raise SystemExit('--capacity must be a positive integer')
     extra_regs = options.extra_registers
@@ -202,13 +205,13 @@ def instrument(options: argparse.Namespace) -> None:
         }))
         return
 
-    config.update(SpliceConfig(auto_mode=options.auto, sources=[str(path) for path in options.sources],
+    config.update(SpliceConfig(auto_mode=auto_mode, sources=[str(path) for path in options.sources],
                                ranges=options.ranges, marks=options.marks, syncs=options.syncs, payloads=options.payloads))
     validate_sources(config, marked=options.marked, source_backend=options.backend == 'source')
     if options.max_auto_ranges is None:
         config['max_auto_ranges'] = 8
-    elif options.auto != 'skeleton':
-        raise SystemExit('--max-auto-ranges requires --auto skeleton')
+    elif auto_mode not in ('skeleton', 'pcsamp'):
+        raise SystemExit('--max-auto-ranges requires --auto skeleton or --auto pcsamp')
     elif not 1 <= options.max_auto_ranges <= MAX_STANDALONE_SITES // 2:
         raise SystemExit(f'--max-auto-ranges must be in 1..{MAX_STANDALONE_SITES // 2}')
     else:
@@ -265,6 +268,12 @@ def instrument(options: argparse.Namespace) -> None:
             if options.pm:
                 pm_metrics = [m.strip() for m in options.pm_metrics.split(',') if m.strip()] if options.pm_metrics else None
                 pm_kwargs = dict(pm_enabled=True, pm_interval_ns=options.pm_interval_ns, pm_metrics=pm_metrics)
+            if pcsamp_enabled:
+                pm_kwargs.update(
+                    pcsamp_enabled=True,
+                    pcsamp_period_log2=options.pcsamp_period,
+                    pcsamp_continuous=options.pcsamp_continuous,
+                )
             run_runtime_trace(options.kernel, options.target_cmd, splice_config=config, out_dir=options.out_dir,
                               cache_dir=options.cache_dir, **pm_kwargs)  # type: ignore[arg-type]
             out_kwargs: dict[str, bool] = {'emit_pftrace': options.pftrace}
@@ -451,11 +460,17 @@ def main(argv: list[str] | None = None) -> None:
     build.add_argument('--compile-commands', type=Path, help='Path to compile_commands.json for the source backend')
     p_trace.add_argument('--kernel', type=str, default=None,
                          help='Kernel name (exact or substring in runtime auto-splice mode; auto-detected if single in --cubin)')
-    p_trace.add_argument('--auto', nargs='?', choices=('cta', 'skeleton', 'async'), const='skeleton', default=None,
-                         help='Force SASS discovery (cta lifetimes, skeleton ranges or async boundaries). '
+    p_trace.add_argument('--auto', nargs='?', choices=('cta', 'skeleton', 'async', 'pcsamp'), const='skeleton', default=None,
+                         help='Force SASS discovery (cta lifetimes, skeleton ranges, pcsamp-guided ranges, or async boundaries). '
                               'Default: discover AIKET markers, otherwise select safe skeleton sites')
     p_trace.add_argument('--max-auto-ranges', type=int, metavar='N',
-                         help='Range budget for --auto skeleton (default 8)')
+                         help='Range budget for --auto skeleton/pcsamp (default 8)')
+    p_trace.add_argument('--pcsamp', action='store_true',
+                         help='Run a single uninstrumented CUPTI PC Sampling pre-pass to weight automatic probe placement by real hardware stalls and include Top-5 PC stall reasons in --agent')
+    p_trace.add_argument('--pcsamp-period', type=int, default=7, metavar='LOG2',
+                         help='CUPTI PC Sampling period exponent 2^LOG2 cycles (5..31, default 7 = 128 cycles)')
+    p_trace.add_argument('--pcsamp-continuous', action='store_true',
+                         help='Use CONTINUOUS PC sampling instead of KERNEL_SERIALIZED (for concurrent multi-stream/multi-GPU launches)')
     p_trace.add_argument('--source', dest='sources', type=Path, action='append', default=[],
                          help='CUDA source file(s) containing stripped AIKET_* macros (auto-discovered from -lineinfo if omitted)')
     p_trace.add_argument('--range', dest='ranges', action='append', default=[],

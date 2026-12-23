@@ -75,11 +75,12 @@ class SpliceConfig(TypedDict, total=False):
     probe_schedule: str
     force_compact: bool
     record_mode: str
+    pcsamp_path: str | None
     quiet: bool
 
 
 def default_trace_capacity(auto_mode: str | None) -> int:
-    return 1024 if auto_mode in ('skeleton', 'async') else 128
+    return 1024 if auto_mode in ('skeleton', 'async', 'pcsamp') else 128
 
 
 def check_plan_output(sites: str | None, *outputs: Path) -> None:

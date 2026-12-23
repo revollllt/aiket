@@ -100,7 +100,7 @@ class RuntimeSpliceTests(unittest.TestCase):
                                 main()
                             config = (root / 'splice_config.json').read_text()
                             parsed = json.loads(config)
-                            self.assertEqual(parsed['site_resolution_version'], 7)
+                            self.assertEqual(parsed['site_resolution_version'], 8)
                             self.assertEqual(parsed['input_digests'],
                                              {str(input_path.resolve()): hashlib.sha256(contents).hexdigest()})
                             configs.append(config)
