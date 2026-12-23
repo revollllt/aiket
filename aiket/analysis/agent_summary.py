@@ -80,6 +80,10 @@ def _site_context(report: Mapping[str, object], phase_name: str) -> dict[str, ob
     if file_path is not None and line_no is not None:
         snippet = _read_source_snippet(file_path, line_no)
         out: dict[str, object] = dict(file=file_path, line=line_no, pc=hex(pc))
+        auto_res = target.get('auto_resolution')
+        hint = auto_res.get('source_hint') if isinstance(auto_res, Mapping) else None
+        if isinstance(hint, str) and hint and hint != f'{file_path}:{line_no}':
+            out['callsite'] = hint
         if snippet is not None:
             out['snippet'] = snippet
             return out
@@ -192,7 +196,7 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
         )
         if name in phase_hw:
             entry['hardware_mean'] = phase_hw[name]
-        if idx < 3:
+        if idx < top:
             ctx = _site_context(focus_capture.report, name)
             if ctx is not None:
                 entry['context'] = ctx

@@ -136,6 +136,18 @@ class OperandsTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(UnsupportedStaticDecodeError):
                 decode_register_instruction(0, 0, text)
 
+    def test_prefetch_and_cache_control_forms_qualify_for_hazards(self) -> None:
+        from aiket.isa.hazards import pending_register_holds
+
+        ublk = decode_register_instruction(0, 0, 'UBLKPF.L2 [UR6], UR4')
+        self.assertEqual((ublk.reads, ublk.writes), ({'UR6', 'UR7', 'UR4'}, set()))
+        cctl_e = decode_register_instruction(16, 0, 'CCTL.E.PF2 [R2]')
+        self.assertEqual((cctl_e.reads, cctl_e.writes), ({'R2', 'R3'}, set()))
+        cctl_p = decode_register_instruction(32, 0, 'CCTL.PF2 [R4]')
+        self.assertEqual((cctl_p.reads, cctl_p.writes), ({'R4'}, set()))
+        holds = pending_register_holds([ublk, cctl_e, cctl_p, decode_register_instruction(48, 0, 'EXIT')])
+        self.assertIn(0, holds)
+
     def test_unsupported_memory_forms_require_native_effects(self) -> None:
         for opcode in ('UTMALDG.5D [UR8], [UR16]', 'UTMAREDG.4D [UR4], [UR8]', 'LD.E R0, [R2]'):
             with self.subTest(opcode=opcode), self.assertRaises(UnsupportedStaticDecodeError):

@@ -260,6 +260,37 @@ class RangeSelectionTests(unittest.TestCase):
         self.assertEqual([site['name'] for site in sites[::2]], ['body_copy_0', 'body_mma_0', 'body_wait_0'])
         self.assertEqual([site['original_pc'] for site in sites], [0, 48, 48, 96, 96, 112])
 
+    def test_skeleton_wraps_full_out_of_line_mbarrier_wait_and_skips_arrives(self) -> None:
+        # Mirror FlashMLA's hot-path trywait + out-of-line MOV-aliased retry loop
+        # (both when back-edge targets MOV and when MOV is hoisted out of the retry loop),
+        # ensuring BAR.ARV / WARPSYNC do not crowd out real blocking mbarrier waits.
+        for back_target in (9, 10):
+            with self.subTest(back_target=back_target):
+                body = [
+                    'NOP',
+                    'BAR.ARV 0x8, 0x100',
+                    'WARPSYNC.ALL',
+                    'SYNCS.PHASECHK.TRANS64.TRYWAIT P3, [UR32+0x38570], R11',
+                    '@!P3 BRA 9',
+                    'MUFU.EX2 R10, R11',
+                    'WARPGROUP.DEPBAR.LE gsb0, 0x0',
+                    '@P0 BRA 1',
+                    'EXIT',
+                    'MOV R14, UR32',
+                    'SYNCS.PHASECHK.TRANS64.TRYWAIT P3, [R14+URZ+0x38570], R11',
+                    '@!P3 NANOSLEEP.SYNCS 0x989680',
+                    '@!P3 SYNCS.PHASECHK.TRANS64 P3, [R14+URZ+0x38570], R11',
+                    f'@!P3 BRA {back_target}',
+                    'BRA 5',
+                ]
+                plan = discover(body, max_ranges=2)
+                sites = cast(list[dict[str, object]], plan['sites'])
+                names = [s['name'] for s in sites[::2]]
+                self.assertIn('L0_mbar_0', names)
+                mbar_pcs = [s['original_pc'] for s in sites if s['name'] == 'L0_mbar_0']
+                self.assertEqual(mbar_pcs, [0x30, 0x50])
+                self.assertNotIn('L0_bar_0', names)
+
     def test_side_entry_predicated_exit_and_convergence(self) -> None:
         plan = discover(['@P0 BRA 2', 'LDG', 'HMMA', '@P0 EXIT', 'HMMA', 'EXIT', 'LDSM', 'EXIT'])
         self.assertEqual([s['original_pc'] for s in plan['sites']], [32, 48, 64, 80])

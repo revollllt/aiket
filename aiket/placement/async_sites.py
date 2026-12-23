@@ -69,14 +69,20 @@ def successful_wait(check: SourceRow, rows: list[SourceRow], instructions: list[
             pc, retry = branch.pc, branch.target
     cursor = retry
     alias = ''
+    retry_poll: int | None = None
     polled = False
     while cursor in predecessors and cursor not in convergence:
         row = rows[cursor // 16]
         op = instructions[cursor // 16]
         if cursor != retry and predecessors[cursor] != {cursor - 16}:
-            return None
-        if row.opcode == 'IMAD.U32' and cursor == retry and not op.predicate:
-            copy = re.fullmatch(rf'(R\d+), RZ, RZ, UR{base}', row.operands)
+            # When the compiler hoists `MOV/IMAD alias, URbase` out of the spin
+            # loop, the back-edge targets `retry + 16` instead of `retry`.
+            if not (alias and retry_poll is None and cursor == retry + 16 and (cursor - 16) in predecessors[cursor] and len(predecessors[cursor]) == 2):
+                return None
+            retry_poll = cursor
+        if cursor == retry and not op.predicate and row.opcode in ('IMAD.U32', 'MOV'):
+            pattern = rf'(R\d+), RZ, RZ, UR{base}' if row.opcode == 'IMAD.U32' else rf'(R\d+), UR{base}'
+            copy = re.fullmatch(pattern, row.operands)
             if not copy or copy[1] == phase:
                 return None
             alias = copy[1]
@@ -88,8 +94,11 @@ def successful_wait(check: SourceRow, rows: list[SourceRow], instructions: list[
         elif row.opcode == 'NANOSLEEP.SYNCS' and op.predicate in (None, '!' + pred):
             cursor += 16
             continue
-        elif polled and row.opcode == 'BRA' and op.predicate == '!' + pred and op.target == retry:
-            if predecessors[retry] != {pc, cursor}:
+        elif polled and row.opcode == 'BRA' and op.predicate == '!' + pred and op.target in (retry, retry_poll):
+            if op.target == retry:
+                if retry_poll is not None or predecessors[retry] != {pc, cursor}:
+                    return None
+            elif predecessors[retry] != {pc} or predecessors[op.target] != {retry, cursor}:
                 return None
             exit_pc = cursor + 16
             if exit_pc == success:

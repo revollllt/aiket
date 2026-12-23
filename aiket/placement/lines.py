@@ -270,17 +270,35 @@ def resolve_single_anchor(
         else:
             # Bidirectional snap (for stripped point/sync macros): prefer next line, then previous.
             candidates = list(range(requested_line + 1, hi + 1)) + list(range(requested_line - 1, lo - 1, -1))
+        fallback: tuple[list[int], str | None, int] | None = None
         for cand_line in candidates:
             cand_indices, cand_file = matching_indices(rows, file_hint, cand_line)
-            if cand_indices:
-                indices = cand_indices
-                resolved_file = cand_file
-                matched_line = cand_line
-                if origin != 'source_macro':
-                    warnings.append(
-                        f'requested line {requested_line} has no SASS instructions; snapped to line {matched_line}'
-                    )
-                break
+            if not cand_indices:
+                continue
+            if start_pc is not None and not explicit_occ:
+                cand_runs = group_runs(cand_indices, rows)
+                has_after = any(
+                    rows[last if (rows[last].opcode.partition('.')[0] == 'EXIT' or last + 1 == len(rows)) else last + 1].pc > start_pc
+                    for _, last in cand_runs
+                )
+                if not has_after:
+                    if fallback is None:
+                        fallback = (cand_indices, cand_file, cand_line)
+                    continue
+            indices = cand_indices
+            resolved_file = cand_file
+            matched_line = cand_line
+            if origin != 'source_macro':
+                warnings.append(
+                    f'requested line {requested_line} has no SASS instructions; snapped to line {matched_line}'
+                )
+            break
+        if not indices and fallback is not None:
+            indices, resolved_file, matched_line = fallback
+            if origin != 'source_macro':
+                warnings.append(
+                    f'requested line {requested_line} has no SASS instructions; snapped to line {matched_line}'
+                )
     if not indices:
         nearby = nearby_line_hints(rows, file_hint, requested_line)
         hint_str = f'{file_hint}:' if file_hint is not None else ''
@@ -427,6 +445,8 @@ def resolve_line_sites_from_listing(
         overrides_by_name[override.name] = override
     sites: list[dict[str, object]] = []
     for rspec in ranges:
+        start_explicit = rspec.start_explicit_occ or rspec.start_occ != 1
+        end_explicit = rspec.end_explicit_occ or rspec.end_occ != 1
         start_site = resolve_single_anchor(
             rows,
             loops,
@@ -435,27 +455,59 @@ def resolve_line_sites_from_listing(
             file_hint=rspec.file_hint,
             requested_line=rspec.start_line,
             occ=rspec.start_occ,
-            explicit_occ=rspec.start_explicit_occ or rspec.start_occ != 1,
+            explicit_occ=start_explicit,
             snap_bounds=(rspec.start_line, rspec.end_line),
             snap_direction=1,
             targets=targets,
             origin=rspec.origin,
         )
-        end_site = resolve_single_anchor(
-            rows,
-            loops,
-            name=rspec.name,
-            phase='end',
-            file_hint=rspec.file_hint,
-            requested_line=rspec.end_line,
-            occ=rspec.end_occ,
-            explicit_occ=rspec.end_explicit_occ or rspec.end_occ != 1,
-            start_pc=cast(int, start_site['original_pc']),
-            snap_bounds=(rspec.start_line, rspec.end_line),
-            snap_direction=-1,
-            targets=targets,
-            origin=rspec.origin,
-        )
+        try:
+            end_site = resolve_single_anchor(
+                rows,
+                loops,
+                name=rspec.name,
+                phase='end',
+                file_hint=rspec.file_hint,
+                requested_line=rspec.end_line,
+                occ=rspec.end_occ,
+                explicit_occ=end_explicit,
+                start_pc=cast(int, start_site['original_pc']),
+                snap_bounds=(rspec.start_line, rspec.end_line),
+                snap_direction=-1,
+                targets=targets,
+                origin=rspec.origin,
+            )
+        except ValueError:
+            start_meta = cast(dict[str, object], start_site['source_resolution'])
+            total_starts = cast(int, start_meta['total_occurrences'])
+            if start_explicit or end_explicit or 'barrier_hoisted_from_pc' in start_meta or total_starts <= 1:
+                raise
+            paired: tuple[dict[str, object], dict[str, object]] | None = None
+            for alt_occ in range(cast(int, start_meta['occurrence']) + 1, total_starts + 1):
+                alt_start = resolve_single_anchor(
+                    rows, loops, name=rspec.name, phase='start', file_hint=rspec.file_hint,
+                    requested_line=rspec.start_line, occ=alt_occ, explicit_occ=False,
+                    snap_bounds=(rspec.start_line, rspec.end_line), snap_direction=1,
+                    targets=targets, origin=rspec.origin,
+                )
+                try:
+                    alt_end = resolve_single_anchor(
+                        rows, loops, name=rspec.name, phase='end', file_hint=rspec.file_hint,
+                        requested_line=rspec.end_line, occ=rspec.end_occ, explicit_occ=False,
+                        start_pc=cast(int, alt_start['original_pc']),
+                        snap_bounds=(rspec.start_line, rspec.end_line), snap_direction=-1,
+                        targets=targets, origin=rspec.origin,
+                    )
+                except ValueError:
+                    continue
+                paired = (alt_start, alt_end)
+                alt_start_res = cast(dict[str, object], alt_start['source_resolution'])
+                alt_end_res = cast(dict[str, object], alt_end['source_resolution'])
+                if alt_start_res['enclosing_loops'] == alt_end_res['enclosing_loops']:
+                    break
+            if paired is None:
+                raise
+            start_site, end_site = paired
         apply_payload_binding(
             start_site, rows, text_bytes,
             payload_expr=rspec.start_payload_expr,
