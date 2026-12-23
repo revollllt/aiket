@@ -37,14 +37,17 @@ def validate_sources(config: SpliceConfig, *, marked: Path | None = None, source
         raise ValueError(f'--payload cannot be combined with {option}. Set payloads in sites.json instead.')
 
 
-def load_pc_stall_weights(pcsamp_path: str | None) -> dict[int, int] | None:
-    """Load per-PC stalled sample counts from a CUPTI pcsamp.json file."""
+def load_pc_stall_weights(pcsamp_path: str | None, *, expected_kernel: str | None = None) -> dict[int, int] | None:
+    """Load per-PC stalled sample counts from a CUPTI pcsamp.json file if kernel identity matches."""
     if not pcsamp_path:
         return None
     path = Path(pcsamp_path)
     if not path.is_file():
         return None
     data = json.loads(path.read_text())
+    recorded_kernel = data.get('kernel')
+    if expected_kernel and recorded_kernel and recorded_kernel != expected_kernel:
+        return None
     weights: dict[int, int] = {}
     for entry in data.get('pcs', ()):
         if not isinstance(entry, dict):
@@ -82,7 +85,7 @@ def resolve_sites(
         plan = discover_auto_sites_from_listing(
             '' if mode == 'cta' else image.listing, image.symbol, image.cubin.text,
             mode=mode, max_ranges=config.get('max_auto_ranges', 8), arch=image.cubin.arch,
-            pc_stall_weights=load_pc_stall_weights(config.get('pcsamp_path')),
+            pc_stall_weights=load_pc_stall_weights(config.get('pcsamp_path'), expected_kernel=image.symbol),
         )
         return image, plan
 

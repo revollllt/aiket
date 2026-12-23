@@ -93,6 +93,8 @@ def pipeline_window(lanes: Mapping[int, Sequence[CycleInterval]], width: int) ->
 def build_pipeline_view(scan: PipelineScan, cta: Dimensions | Literal['tail'] | None = None,
                         warps: Sequence[int] | None = None, window: tuple[int, int] | None = None,
                         width: int = 72) -> PipelineView:
+    if getattr(scan, 'record_mode', 'timeline') == 'reg-sum':
+        raise ValueError('--pipeline is unsupported for reg-sum captures (use show --agent or show)')
     if width <= 0:
         raise ValueError('Pipeline width must be positive')
     if window is not None and not 0 <= window[0] < window[1]:

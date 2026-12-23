@@ -150,10 +150,23 @@ class PmAlignmentAndAgentSummaryTests(unittest.TestCase):
             # Verify SASS fallback when file_lines has no mapping for gemm_compute (PC 0x10).
             self.assertIn('HGMMA', '\n'.join(by_name['gemm_compute']['context']['sass']))
 
-            # Verify pcsamp.json surfaces compact pc_stalls in build_agent_summary.
+            # Verify pcsamp.json surfaces compact pc_stalls in build_agent_summary when kernel matches,
+            # and is omitted when pcsamp.json belongs to a different kernel (P1-07).
             (root / 'pcsamp.json').write_text(json.dumps({
                 'version': 1,
-                'kernel': 'demo_kernel',
+                'kernel': 'other_kernel',
+                'launches_sampled': 1,
+                'sampling_period_cycles': 32,
+                'total_samples': 1000,
+                'stalled_samples': 800,
+                'dropped_samples': 0,
+                'pcs': [{'pc': 0x10, 'stalled_samples': 500, 'dominant_reason': 'long_scoreboard'}],
+            }))
+            self.assertNotIn('pc_stalls', build_agent_summary(root))
+
+            (root / 'pcsamp.json').write_text(json.dumps({
+                'version': 1,
+                'kernel': 'demo',
                 'launches_sampled': 1,
                 'sampling_period_cycles': 32,
                 'total_samples': 1000,

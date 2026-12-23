@@ -248,6 +248,7 @@ def discover_auto_sites_from_listing(
     # spans so skeleton mode measures true stall cycles instead of one trywait poll.
     mbar_spans: list[Span] = []
     covered_polls: set[int] = set()
+    covered_retry_pcs: set[int] = set()
     mbar_starts: set[int] = set()
     if arch == 90 and 'tma' not in cast(Mapping[str, object], plan['async_bindings']):
         for instruction in instructions:
@@ -265,6 +266,8 @@ def discover_auto_sites_from_listing(
             mbar_spans.append(Span(wait_start, wait_end, 'mbar', 1, retry_pcs))
             mbar_starts.add(wait_start)
             covered_polls.add(pc)
+            covered_polls.update(retry_pcs)
+            covered_retry_pcs.update(retry_pcs)
 
     # Admit an edge only when execution of either endpoint implies the
     # other, including at the end probe. A predicated EXIT may fall through
@@ -299,9 +302,13 @@ def discover_auto_sites_from_listing(
     if mbar_spans:
         spans = sorted((*spans, *mbar_spans), key=lambda span: (span.start, span.end))
 
-    # Give each span to its innermost loop. An outer wrapper cannot
-    # claim both roles just because it contains their backedges.
-    owners = sorted(bodies, key=lambda head: (len(bodies[head]), head))
+    # Give each span to its innermost application loop (excluding internal
+    # mbarrier retry-only spin loops). An outer wrapper cannot claim both roles
+    # just because it contains their backedges.
+    owners = sorted(
+        (head for head in bodies if head not in covered_retry_pcs),
+        key=lambda head: (len(bodies[head]), head),
+    )
     loops: defaultdict[int, list[Span]] = defaultdict(list)
     for span in spans:
         for head in owners:
@@ -311,16 +318,24 @@ def discover_auto_sites_from_listing(
     sync = {'bar', 'mbar', 'wait'}
     blocking_sync = {'mbar', 'wait'}
 
+    def _span_pcs(span: Span) -> set[int]:
+        pcs = set(range(span.start, span.end, 16))
+        if span.extra_pcs:
+            pcs.update(span.extra_pcs)
+        return pcs
+
     def _span_stalls(span: Span) -> int:
         if not pc_stall_weights:
             return 0
-        total = sum(pc_stall_weights.get(pc, 0) for pc in range(span.start, span.end, 16))
-        if span.extra_pcs:
-            total += sum(pc_stall_weights.get(pc, 0) for pc in span.extra_pcs if not (span.start <= pc < span.end))
-        return total
+        return sum(pc_stall_weights.get(pc, 0) for pc in _span_pcs(span))
 
     stall_by_start = {span.start: _span_stalls(span) for span in spans}
-    total_matched_stalls = sum(stall_by_start.values())
+    # Compute matched stall total over the union of span PCs so no PC is double-counted.
+    matched_pcs: set[int] = set()
+    if pc_stall_weights:
+        for span in spans:
+            matched_pcs.update(_span_pcs(span))
+    total_matched_stalls = sum(pc_stall_weights.get(pc, 0) for pc in matched_pcs) if pc_stall_weights else 0
     use_pcsamp = bool(pc_stall_weights) and total_matched_stalls >= 50
     if pc_stall_weights and not use_pcsamp:
         warnings.append(
@@ -329,19 +344,23 @@ def discover_auto_sites_from_listing(
         )
 
     work = {head: sum(s.count for s in group if s.family not in sync) for head, group in loops.items()}
+    # Assign deterministic loop IDs purely from static CFG order so `L0`/`L1`
+    # phase names never swap across captures when PC sampling weights fluctuate.
+    static_order = sorted(loops, key=lambda h: (-work[h], -len(loops[h]), h))
+    static_loop_id = {head: idx for idx, head in enumerate(static_order)}
     if use_pcsamp:
         loop_stalls = {head: sum(stall_by_start[s.start] for s in group) for head, group in loops.items()}
-        dominant = sorted(loops, key=lambda h: (-loop_stalls[h], -work[h], -len(loops[h]), h))[:3]
+        dominant = sorted(loops, key=lambda h: (-loop_stalls[h], static_loop_id[h]))[:3]
     else:
-        dominant = sorted(loops, key=lambda h: (-work[h], -len(loops[h]), h))[:3]
+        dominant = static_order[:3]
     selected: dict[int | None, list[Span]] = {head: loops[head] for head in dominant} if dominant else {None: spans}
 
     # Number every family in PC order before ranking. Budget changes must
     # never make compare match two different ranges under the same name.
     ranked: list[tuple[int, int, int, int, int, Span]] = []
     groups: dict[int, tuple[str, list[int]]] = {}
-    for index, (loop_head, candidates) in enumerate(selected.items()):
-        prefix, bounds = ('body', []) if loop_head is None else (f'L{index}', [loop_head, tails[loop_head]])
+    for loop_head, candidates in selected.items():
+        prefix, bounds = ('body', []) if loop_head is None else (f'L{static_loop_id[loop_head]}', [loop_head, tails[loop_head]])
         counts: Counter[str] = Counter()
         for span in candidates:
             name = f'{prefix}_{span.family}_{counts[span.family]}'

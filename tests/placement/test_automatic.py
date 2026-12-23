@@ -326,13 +326,35 @@ class RangeSelectionTests(unittest.TestCase):
         self.assertEqual([s['original_pc'] for s in sites], [0x30, 0x50])
         self.assertEqual(sites[0]['auto_resolution']['pc_stall_samples'], 500)
 
-        # Sparse samples (< 50 total) must fall back cleanly to static skeleton ranking with a warning.
+        # Sparse samples (< 50 total) must fall back cleanly to static skeleton ranking with a warning,
+        # and retry PCs must not be double-counted as a separate bar span (P2-04).
         sparse = discover_auto_sites_from_listing(
             listing, 'test', text, mode='pcsamp', max_ranges=1, arch=90,
-            pc_stall_weights={0xd0: 12},
+            pc_stall_weights={0xd0: 26},
         )
         self.assertTrue(any('fell back to static' in str(w) for w in sparse['warnings']))
         self.assertEqual([s['name'] for s in sparse['sites']], ['L0_sfu_0', 'L0_sfu_0'])
+
+        # P1-08: Changing PC stall weights between two loops must NOT swap L0/L1 phase identities.
+        two_loops = [
+            'NOP',
+            'MUFU.EX2 R0, R1', 'MUFU.EX2 R2, R3', '@P0 BRA 1',
+            'MUFU.EX2 R4, R5', '@P1 BRA 4',
+            'EXIT',
+        ]
+        l2_listing, l2_text = assemble(two_loops)
+        p_a = discover_auto_sites_from_listing(
+            l2_listing, 'test', l2_text, mode='pcsamp', max_ranges=2, arch=90,
+            pc_stall_weights={0x10: 500, 0x40: 100},
+        )
+        p_b = discover_auto_sites_from_listing(
+            l2_listing, 'test', l2_text, mode='pcsamp', max_ranges=2, arch=90,
+            pc_stall_weights={0x10: 100, 0x40: 500},
+        )
+        self.assertEqual(
+            [(s['name'], s['original_pc']) for s in p_a['sites']],
+            [(s['name'], s['original_pc']) for s in p_b['sites']],
+        )
 
     def test_side_entry_predicated_exit_and_convergence(self) -> None:
         plan = discover(['@P0 BRA 2', 'LDG', 'HMMA', '@P0 EXIT', 'HMMA', 'EXIT', 'LDSM', 'EXIT'])

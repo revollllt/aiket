@@ -136,8 +136,15 @@ def select_target_capture(captures: Sequence[Capture], rank: int | None = None,
     return slowest_idx, captures[slowest_idx]
 
 
-def _summarize_pc_stalls(trace_path: Path, report: Mapping[str, object], *, top: int = 5) -> dict[str, object] | None:
+def _summarize_pc_stalls(
+    trace_path: Path, report: Mapping[str, object], *, top: int = 5,
+    expected_kernel: str | None = None, expected_rank: int | None = None, is_multi_rank: bool = False,
+) -> dict[str, object] | None:
     pcsamp_path = trace_path / 'pcsamp.json'
+    if is_multi_rank and expected_rank is not None:
+        rank_matches = sorted((trace_path / 'ranks').glob(f'pcsamp_r{expected_rank}_*.json'))
+        if rank_matches:
+            pcsamp_path = rank_matches[0]
     if not pcsamp_path.is_file():
         return None
     try:
@@ -146,6 +153,13 @@ def _summarize_pc_stalls(trace_path: Path, report: Mapping[str, object], *, top:
         return None
     if not isinstance(raw, Mapping):
         return None
+    recorded_kernel = raw.get('kernel')
+    if expected_kernel and isinstance(recorded_kernel, str) and recorded_kernel and recorded_kernel != expected_kernel:
+        return None
+    if is_multi_rank and expected_rank is not None:
+        recorded_rank = raw.get('rank')
+        if not isinstance(recorded_rank, int) or recorded_rank != expected_rank:
+            return None
     pcs = raw.get('pcs')
     if not isinstance(pcs, Sequence) or isinstance(pcs, (str, bytes)):
         return None
@@ -306,7 +320,13 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
             dips=compact_dips,
         )
 
-    pc_stalls = _summarize_pc_stalls(trace_path, focus_capture.report, top=top)
+    focus_rank = focus_capture.launch.get('rank')
+    pc_stalls = _summarize_pc_stalls(
+        trace_path, focus_capture.report, top=top,
+        expected_kernel=cast(str | None, focus_summary.get('kernel')),
+        expected_rank=focus_rank if isinstance(focus_rank, int) else None,
+        is_multi_rank=len(captures) > 1,
+    )
     if pc_stalls is not None:
         out['pc_stalls'] = pc_stalls
 

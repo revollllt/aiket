@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -80,13 +81,19 @@ inline bool is_issued_non_stall_reason(const std::string& reason) {
 class PcSampler {
     static constexpr size_t kCollectBatchPcs = 4096;
 
+    mutable std::mutex mu_;
+    bool enabled_ = false;
     bool initialized_ = false;
     bool running_ = false;
     bool failed_ = false;
     CUcontext ctx_ = nullptr;
     int device_ordinal_ = -1;
+    int rank_val_ = -1;
+    bool has_rank_ = false;
     PcSampConfig cfg_{};
     std::string target_kernel_;
+    bool has_cubin_crc_ = false;
+    uint64_t cubin_crc_ = 0;
 
     size_t num_reasons_ = 0;
     std::vector<uint32_t> reason_indices_;
@@ -95,6 +102,8 @@ class PcSampler {
 
     CUpti_PCSamplingData config_buf_{};
     CUpti_PCSamplingData drain_buf_{};
+    // CUPTI may share functionName pointers across batches/launches; free only on shutdown after Disable.
+    std::unordered_set<char*> owned_fn_ptrs_;
 
     uint32_t launches_sampled_ = 0;
     uint64_t total_samples_ = 0;
@@ -135,17 +144,47 @@ class PcSampler {
         std::memset(&buf, 0, sizeof(buf));
     }
 
+    void shutdown_locked() {
+        bool disabled_ok = true;
+        if (enabled_ && ctx_) {
+            if (running_) {
+                CUpti_PCSamplingStopParams stop_p{};
+                stop_p.size = CUpti_PCSamplingStopParamsSize;
+                stop_p.ctx = ctx_;
+                (void)log_cupti(cuptiPCSamplingStop(&stop_p), "cuptiPCSamplingStop(shutdown)");
+                running_ = false;
+            }
+            CUpti_PCSamplingDisableParams dis_p{};
+            dis_p.size = CUpti_PCSamplingDisableParamsSize;
+            dis_p.ctx = ctx_;
+            disabled_ok = log_cupti(cuptiPCSamplingDisable(&dis_p), "cuptiPCSamplingDisable");
+            enabled_ = false;
+        }
+        // Only release externally registered buffers and shared CUPTI strings if CUPTI is no longer active.
+        if (disabled_ok) {
+            for (char* ptr : owned_fn_ptrs_) std::free(ptr);
+            owned_fn_ptrs_.clear();
+            free_pc_buffer(config_buf_);
+            free_pc_buffer(drain_buf_);
+        }
+        initialized_ = false;
+        ctx_ = nullptr;
+    }
+
 public:
     PcSampler() = default;
     ~PcSampler() { shutdown(); }
     PcSampler(const PcSampler&) = delete;
     PcSampler& operator=(const PcSampler&) = delete;
 
-    bool init(CUcontext ctx, int device_ordinal, const PcSampConfig& cfg) {
+    bool init(CUcontext ctx, int device_ordinal, const PcSampConfig& cfg, bool has_rank = false, int rank_val = -1) {
+        std::lock_guard<std::mutex> lock(mu_);
         if (initialized_) return true;
         if (failed_ || !cfg.enabled || !ctx || device_ordinal < 0) return false;
         ctx_ = ctx;
         device_ordinal_ = device_ordinal;
+        has_rank_ = has_rank;
+        rank_val_ = rank_val;
         cfg_ = cfg;
 
         uint32_t api_ver = 0;
@@ -184,6 +223,7 @@ public:
             failed_ = true;
             return false;
         }
+        enabled_ = true;
 
         CUpti_PCSamplingGetNumStallReasonsParams num_p{};
         num_p.size = CUpti_PCSamplingGetNumStallReasonsParamsSize;
@@ -191,7 +231,7 @@ public:
         num_p.numStallReasons = &num_reasons_;
         if (!log_cupti(cuptiPCSamplingGetNumStallReasons(&num_p), "cuptiPCSamplingGetNumStallReasons") ||
             num_reasons_ == 0) {
-            shutdown();
+            shutdown_locked();
             failed_ = true;
             return false;
         }
@@ -228,7 +268,7 @@ public:
             selected_indices.push_back(reason_indices_[i]);
         }
         if (!got_sr || selected_indices.empty()) {
-            shutdown();
+            shutdown_locked();
             failed_ = true;
             return false;
         }
@@ -237,7 +277,7 @@ public:
 
         if (!alloc_pc_buffer(config_buf_, kCollectBatchPcs, num_reasons_) ||
             !alloc_pc_buffer(drain_buf_, kCollectBatchPcs, num_reasons_)) {
-            shutdown();
+            shutdown_locked();
             failed_ = true;
             return false;
         }
@@ -296,7 +336,7 @@ public:
         cfg_p.pPCSamplingConfigurationInfo = attrs.data();
         if (!log_cupti(cuptiPCSamplingSetConfigurationAttribute(&cfg_p),
                        "cuptiPCSamplingSetConfigurationAttribute")) {
-            shutdown();
+            shutdown_locked();
             failed_ = true;
             return false;
         }
@@ -306,8 +346,10 @@ public:
     }
 
     bool begin_launch(const std::string& kernel_name) {
+        std::lock_guard<std::mutex> lock(mu_);
         if (!initialized_ || running_ || launches_sampled_ >= cfg_.max_launches) return false;
         if (target_kernel_.empty()) target_kernel_ = kernel_name;
+        else if (target_kernel_ != kernel_name) return false;
         CUpti_PCSamplingStartParams start_p{};
         start_p.size = CUpti_PCSamplingStartParamsSize;
         start_p.ctx = ctx_;
@@ -318,7 +360,8 @@ public:
         return true;
     }
 
-    bool end_launch_and_drain(bool launch_ok, const std::string& expected_kernel) {
+    bool end_launch_and_drain(bool launch_ok, const std::string& expected_kernel, std::string& json_out) {
+        std::lock_guard<std::mutex> lock(mu_);
         if (!initialized_ || !running_) return false;
         running_ = false;
         CUpti_PCSamplingStopParams stop_p{};
@@ -351,13 +394,20 @@ public:
                 dropped_samples_ += drain_buf_.droppedSamples;
                 first_batch = false;
             }
-            std::unordered_set<char*> fn_ptrs;
             for (size_t i = 0; i < drain_buf_.totalNumPcs; ++i) {
                 const auto& rec = drain_buf_.pPcData[i];
-                if (rec.functionName) fn_ptrs.insert(rec.functionName);
-                const bool name_matches = !rec.functionName || expected_kernel.empty() ||
-                                          expected_kernel == rec.functionName;
-                if (!name_matches) continue;
+                if (rec.functionName) owned_fn_ptrs_.insert(rec.functionName);
+                // Require an explicit functionName match (never accept unresolved/null symbols).
+                if (!rec.functionName || expected_kernel.empty() || expected_kernel != rec.functionName) {
+                    continue;
+                }
+                // Bind to one cubin CRC so identical symbol names from distinct JIT cubins never mix PC offsets.
+                if (!has_cubin_crc_) {
+                    cubin_crc_ = rec.cubinCrc;
+                    has_cubin_crc_ = true;
+                } else if (rec.cubinCrc != cubin_crc_) {
+                    continue;
+                }
                 auto& counts = pc_hist_[rec.pcOffset];
                 if (counts.empty()) counts.assign(num_reasons_, 0);
                 for (size_t j = 0; j < rec.stallReasonCount; ++j) {
@@ -367,16 +417,20 @@ public:
                     }
                 }
             }
-            for (char* ptr : fn_ptrs) std::free(ptr);
             if (drain_buf_.remainingNumPcs == 0 || drain_buf_.totalNumPcs == 0) break;
         }
         ++launches_sampled_;
+        json_out = serialize_json_locked();
         return true;
     }
 
-    bool has_data() const { return launches_sampled_ > 0; }
+    void shutdown() {
+        std::lock_guard<std::mutex> lock(mu_);
+        shutdown_locked();
+    }
 
-    std::string serialize_json() const {
+private:
+    std::string serialize_json_locked() const {
         struct PcRow {
             uint64_t pc;
             uint64_t total;
@@ -425,7 +479,12 @@ public:
         ss << "{\n"
            << "  \"version\": 1,\n"
            << "  \"kernel\": \"" << pcsamp_json_escape(target_kernel_) << "\",\n"
+           << "  \"cubin_crc\": " << cubin_crc_ << ",\n"
            << "  \"device\": " << device_ordinal_ << ",\n"
+           << "  \"rank\": ";
+        if (has_rank_) ss << rank_val_;
+        else ss << "null";
+        ss << ",\n"
            << "  \"sampling_period_log2\": " << cfg_.period_log2 << ",\n"
            << "  \"sampling_period_cycles\": " << (1ULL << cfg_.period_log2) << ",\n"
            << "  \"collection_mode\": \"" << (cfg_.continuous_mode ? "continuous" : "kernel_serialized") << "\",\n"
@@ -461,42 +520,20 @@ public:
         ss << "  ]\n}\n";
         return ss.str();
     }
-
-    void shutdown() {
-        if (initialized_ && ctx_) {
-            if (running_) {
-                CUpti_PCSamplingStopParams stop_p{};
-                stop_p.size = CUpti_PCSamplingStopParamsSize;
-                stop_p.ctx = ctx_;
-                (void)cuptiPCSamplingStop(&stop_p);
-                running_ = false;
-            }
-            CUpti_PCSamplingDisableParams dis_p{};
-            dis_p.size = CUpti_PCSamplingDisableParamsSize;
-            dis_p.ctx = ctx_;
-            (void)cuptiPCSamplingDisable(&dis_p);
-        }
-        free_pc_buffer(config_buf_);
-        free_pc_buffer(drain_buf_);
-        initialized_ = false;
-        ctx_ = nullptr;
-    }
 };
 
 #else
 
 class PcSampler {
 public:
-    bool init(CUcontext, int, const PcSampConfig& cfg) {
+    bool init(CUcontext, int, const PcSampConfig& cfg, bool = false, int = -1) {
         if (cfg.enabled) {
             std::fprintf(stderr, "[aiket_pcsamp] CUPTI PC Sampling headers were unavailable at build time\n");
         }
         return false;
     }
     bool begin_launch(const std::string&) { return false; }
-    bool end_launch_and_drain(bool, const std::string&) { return false; }
-    bool has_data() const { return false; }
-    std::string serialize_json() const { return {}; }
+    bool end_launch_and_drain(bool, const std::string&, std::string&) { return false; }
     void shutdown() {}
 };
 

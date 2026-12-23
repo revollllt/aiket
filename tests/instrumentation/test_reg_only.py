@@ -127,16 +127,17 @@ class RegisterOnlyAndOccupancyTests(SpliceTestCase):
                     slab = cast(int, report['warp_slab_bytes'])
                     buf = bytearray(slab * 2)
                     # Warp 0: entry=1000ns, clk=100, sm=0, exit=11000ns, exit_clk=10100 (1 GHz -> 1 ns/cyc)
+                    # Warp 1 (sm=1): wraps 32-bit SM clock cleanly across 0xFFFFFFFF (0xFFFFFE00 -> 0x00002510 = 10000 cyc)
                     HEADER.pack_into(buf, 0, 1000, 100, 0, 11000, 10100, 0)
-                    HEADER.pack_into(buf, slab, 1000, 100, 0, 11000, 10100, 0)
+                    HEADER.pack_into(buf, slab, 1000, 0xFFFFFE00, 1, 11000, 0x00002510, 0)
                     if mode == 'reg-sum':
                         RECORD.pack_into(buf, 32, 6000, 10)        # warp 0: mean=600 cyc
                         RECORD.pack_into(buf, slab + 32, 8000, 10)  # warp 1: mean=800 cyc
                     else:
                         # Ordinary and 32-bit wrapped clocks in reg-last; check exact calibrated timestamps (H1)!
                         RECORD.pack_into(buf, 32, 200, 900)  # warp 0: entry clk=100 -> start=1100ns, end=1800ns
-                        RECORD.pack_into(buf, slab + 32, 0xFFFFFF00, 0x00000100)  # wrapped delta=512 cyc
-                    scan = StandaloneScan(bytes(buf), report, (1, 1, 1), (64, 1, 1))
+                        RECORD.pack_into(buf, slab + 32, 0xFFFFFF00, 0x00000100)  # wrapped delta=512 cyc inside lifetime
+                    scan = StandaloneScan(bytes(buf), report, (2, 1, 1), (32, 1, 1))
                     summary = collect_trace(scan, detailed=True)
                     self.assertEqual(summary['record_mode'], mode)
                     self.assertEqual(summary['unmatched_events'], 0)
@@ -157,8 +158,8 @@ class RegisterOnlyAndOccupancyTests(SpliceTestCase):
                         ps = cast(dict[str, dict[str, int]], summary['phase_stats'])['wait_k']
                         self.assertEqual(ps['count'], 2)
                         self.assertEqual(ps['p50_cycles'], 700)
-                        # H1: Verify warp 0 timestamps are strictly inside [1000, 11000] at [1100, 1800].
-                        r0 = [r for r in cast(list[dict[str, object]], summary['ranges']) if r['warp_in_cta'] == 0][0]
+                        # H1: Verify CTA 0 (sm=0) timestamps are strictly inside [1000, 11000] at [1100, 1800].
+                        r0 = [r for r in cast(list[dict[str, object]], summary['ranges']) if r['sm_id'] == 0][0]
                         self.assertEqual((r0['start_ns'], r0['end_ns']), (1100, 1800))
 
     def test_reg_only_init_slab_bytes_recognized_on_sm90_and_sm120(self) -> None:
@@ -392,7 +393,7 @@ class RegisterOnlyAndOccupancyTests(SpliceTestCase):
         # the shared EXIT and min_cap drops to 24 -> must refuse allocating R22..R45!
         ctrl = Control(stall=1)
         body: list[tuple[str, int]] = [
-            ('@!P0 BRA 0x80', encode_bra(0, True, 0x00, 0x80, ctrl)),
+            ('@!UP0 BRA 0x80', encode_bra(0, True, 0x00, 0x80, ctrl)),
             ('USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0x30', ctrl.apply(1)),
             ('PLOP3.LUT P1, PT, PT, PT, UP0, 0x80, 0x0', ctrl.apply(2)),
             ('@!P1 BRA 0x10', encode_bra(1, True, 0x30, 0x10, ctrl)),
@@ -412,3 +413,48 @@ class RegisterOnlyAndOccupancyTests(SpliceTestCase):
             self.splice_kernel(
                 90, body, sites, register_count=32, extra_registers='auto', record_mode='reg-sum',
             )
+
+    def test_reg_only_refuses_divergent_bypass_and_flags_reg_last_clock_ambiguity(self) -> None:
+        from aiket.views.pipeline import build_pipeline_view
+
+        ctrl = Control(stall=1)
+        # P1-06: lane-predicated @P0 BRA 0x30 skips [0x10, 0x20] and reconverges at EXIT 0x30.
+        body_div = [
+            ('@P0 BRA 0x30', encode_bra(0, False, 0x00, 0x30, ctrl)),
+            ('FADD R0, R1, R2', ctrl.apply(1)),
+            ('FADD R0, R0, R1', ctrl.apply(2)),
+            ('EXIT', encode_exit(7, False, ctrl)),
+        ]
+        for mode in ('reg-sum', 'reg-last'):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'non-uniform branch'):
+                self.splice_kernel(
+                    90, body_div,
+                    [StandaloneSite(0x10, 'r start', name='r', phase='start'),
+                     StandaloneSite(0x20, 'r end', name='r', phase='end')],
+                    register_count=20, record_mode=mode,
+                )
+
+        # P1-09 & P2-02: out-of-lifetime reg-last timestamps must flag ambiguous_clock_warps (fidelity != ok),
+        # while valid reg-last renders in build_pipeline_view without IndexError.
+        body_ok = [('FADD R0, R1, R2', ctrl.apply(0)), ('FADD R0, R0, R1', ctrl.apply(1)), ('EXIT', encode_exit(7, False, ctrl))]
+        _, report = self.splice_kernel(
+            90, body_ok,
+            [StandaloneSite(0x00, 'r start', name='r', phase='start'),
+             StandaloneSite(0x10, 'r end', name='r', phase='end')],
+            register_count=20, record_mode='reg-last',
+        )
+        slab = cast(int, report['warp_slab_bytes'])
+        bad_buf = bytearray(slab)
+        HEADER.pack_into(bad_buf, 0, 1000, 100, 0, 11000, 10100, 0)
+        RECORD.pack_into(bad_buf, 32, 0xFFFFFF00, 0x00000100)  # outside [100, 10100]
+        bad_scan = StandaloneScan(bytes(bad_buf), report, (1, 1, 1), (32, 1, 1))
+        self.assertIn(0, bad_scan.ambiguous_clock_warps)
+        self.assertNotEqual(collect_trace(bad_scan)['fidelity']['status'], 'ok')
+
+        good_buf = bytearray(slab)
+        HEADER.pack_into(good_buf, 0, 1000, 100, 0, 11000, 10100, 0)
+        RECORD.pack_into(good_buf, 32, 200, 900)
+        good_scan = StandaloneScan(bytes(good_buf), report, (1, 1, 1), (32, 1, 1))
+        self.assertEqual(good_scan.ambiguous_clock_warps, set())
+        view = build_pipeline_view(good_scan, (0, 0, 0))
+        self.assertEqual(len(view.lanes), 1)

@@ -174,8 +174,9 @@ def _verify_reg_range_pairing(
     exit_pcs: Sequence[int],
     successors: Mapping[int, set[int]],
     record_mode: str,
+    rows_by_pc: Mapping[int, Instruction] | None = None,
 ) -> None:
-    """Prove dynamic start/end pairing on the CFG before splicing register-only counters."""
+    """Prove dynamic start/end pairing and non-divergent participation before splicing register-only counters."""
     # 1. Every path from entry to end_pc must first pass through start_pc (start strictly dominates end).
     if _can_reach([entry_pc], end_pc, successors, blocked=start_pc):
         raise ValueError(
@@ -202,6 +203,34 @@ def _verify_reg_range_pairing(
                     f'reg-last mode refuses range {name!r}: start PC {start_pc:#x} can reach EXIT {epc:#x} '
                     f'without passing end PC {end_pc:#x}'
                 )
+    # 5. Refuse reconvergent lane-predicated bypasses around the measured range into a shared EXIT:
+    # if some lanes skip [start, end] and reconverge at EXIT, ELECT can pick a skipping lane (count==0)
+    # and silently lose the warp's measurement.
+    if rows_by_pc is not None:
+        for epc in exit_pcs:
+            if not _can_reach([end_pc], epc, successors, blocked=-1):
+                continue
+            if not _can_reach([entry_pc], epc, successors, blocked=end_pc):
+                continue
+            for pc, succs in successors.items():
+                if len(succs) < 2:
+                    continue
+                row = rows_by_pc.get(pc)
+                if row is None:
+                    continue
+                pred = row.predicate
+                is_uniform_branch = (
+                    (pred is not None and pred.lstrip('!').startswith('UP'))
+                    or row.opcode == 'BRA.U'
+                )
+                if is_uniform_branch:
+                    continue
+                if (any(_can_reach([s], end_pc, successors, blocked=-1) for s in succs)
+                        and any(_can_reach([s], epc, successors, blocked=end_pc) for s in succs)):
+                    raise ValueError(
+                        f'{record_mode} mode refuses range {name!r}: non-uniform branch at {pc:#x} '
+                        f'can bypass range and reconverge at EXIT {epc:#x} (ELECT may drop warp counts)'
+                    )
 
 
 def _validate_original_payload_registers(
@@ -427,14 +456,15 @@ def _splice_register_only(
     exit_rows = [row for row in rows if row.flow == 'exit' and row.predicate not in DISABLED_GUARDS]
     exit_pcs = [row.pc for row in exit_rows]
     exit_pred_by_pc = {row.pc: row.predicate for row in exit_rows}
+    rows_by_pc = {row.pc: row for row in rows}
     for name, s_site, e_site in paired:
         _verify_reg_range_pairing(
             name, s_site.original_pc, e_site.original_pc, entry_pc, exit_pcs, successors, record_mode,
+            rows_by_pc=rows_by_pc,
         )
     brx_plans = plan_brx_jump_tables(original, rows, successors)
     call_return_movs = plan_call_rel_returns(rows, successors)
     is_dynamic_regs = any(row.family == 'USETMAXREG' for row in rows)
-    rows_by_pc = {row.pc: row for row in rows}
     endpoints = [pc for _, s_site, e_site in paired for pc in (s_site.original_pc, e_site.original_pc)]
 
     # Needs only 1 untouched even UR pair (2 UR + 0 UP) + 1 init_ur.
@@ -872,7 +902,7 @@ def splice_standalone_sm_clock(
     while True:
         if unavailable_pcs:
             if (site_policy == 'explicit' or site_plan is None
-                    or site_plan.get('resolution_mode') not in ('auto_skeleton', 'auto_async')):
+                    or site_plan.get('resolution_mode') not in ('auto_skeleton', 'auto_async', 'auto_pcsamp')):
                 raise ValueError(f'Site at {min(unavailable_pcs):#x} is unreachable under register-budget analysis')
             failed = {site.name for site in sites if site.original_pc in unavailable_pcs}
             reason = 'unreachable under register-budget analysis at ' + ', '.join(map(hex, sorted(unavailable_pcs)))
@@ -1254,7 +1284,7 @@ def splice_plan(
             extra_registers=config.get('extra_registers', 0), occupancy=occupancy,
             native_effects=native_mode,
             # The CFG proof applies to the selected endpoints only.
-            window_shift=0 if plan.get('resolution_mode') in ('auto_skeleton', 'auto_async') else DEFAULT_WINDOW_SHIFT,
+            window_shift=0 if plan.get('resolution_mode') in ('auto_skeleton', 'auto_async', 'auto_pcsamp') else DEFAULT_WINDOW_SHIFT,
             overflow_mode=config.get('overflow_mode', 'stop'),
             pack_entry_warpid=config.get('pack_entry_warpid', False),
             probe_schedule=config.get('probe_schedule', 'immediate'),
