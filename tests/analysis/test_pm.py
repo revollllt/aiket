@@ -350,4 +350,132 @@ class PmAlignmentAndAgentSummaryTests(unittest.TestCase):
             self.assertEqual(len(brief['top_bottlenecks'][0]['context']['sass']), 3)
             rendered = format_agent_summary(brief)
             self.assertEqual(json.loads(rendered), brief)
-            self.assertLess(len(rendered), 1500)
+            self.assertLess(len(rendered), 1800)
+
+    def test_hw_sol_four_pipe_primary_selection_timeline_and_compare_delta(self) -> None:
+        from aiket.views.compare import compare_traces, format_comparison
+
+        # Build a 100 us DRAM-bound trace:
+        #   0..10 us: prologue ramp (dram 10%, l2 15%, tensor 5%)
+        #  10..40 us: steady active (dram 80%, l2 55%, tensor 20%)
+        #  40..50 us: mid dip (dram 15%, l2 10%, tensor 5%)
+        #  50..90 us: steady active (dram 80%, l2 55%, tensor 20%)
+        #  90..100 us: epilogue drain (dram 10%, l2 10%, tensor 5%)
+        samples = []
+        for i in range(100):
+            g0, g1 = 100_000 + i * 1000, 101_000 + i * 1000
+            if i < 10:
+                t, l2, dr = 5.0, 15.0, 10.0
+            elif 40 <= i < 50:
+                t, l2, dr = 5.0, 10.0, 15.0
+            elif i >= 90:
+                t, l2, dr = 5.0, 10.0, 10.0
+            else:
+                t, l2, dr = 20.0, 55.0, 80.0
+            samples.append({
+                'start_ns': g0, 'end_ns': g1,
+                'values': {
+                    'sm__cycles_active.avg.pct_of_peak_sustained_elapsed': 99.0,
+                    'sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed': t,
+                    'lts__throughput.avg.pct_of_peak_sustained_elapsed': l2,
+                    'dram__throughput.avg.pct_of_peak_sustained_elapsed': dr,
+                },
+            })
+        pm_dram = {
+            'version': 1, 'chip': 'GH100', 'requested_interval_ns': 1000, 'truncated': False,
+            'metrics': {
+                'sm__cycles_active.avg.pct_of_peak_sustained_elapsed': {'hw_unit': 'sm'},
+                'sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed': {'hw_unit': 'sm'},
+                'lts__throughput.avg.pct_of_peak_sustained_elapsed': {'hw_unit': 'lts'},
+                'dram__throughput.avg.pct_of_peak_sustained_elapsed': {'hw_unit': 'dram'},
+            },
+            'clock_anchors': [
+                {'globaltimer_ns': 90_000, 'cupti_before_ns': 89_995, 'cupti_after_ns': 90_005},
+                {'globaltimer_ns': 210_000, 'cupti_before_ns': 209_995, 'cupti_after_ns': 210_005},
+            ],
+            'samples': samples,
+        }
+        acc = PmPhaseAccumulator(pm_dram, 100_000, 200_000)
+        acc.observe_range('mbar_wait', 140_000, 150_000)
+        hw = acc.summarize()
+        self.assertEqual(hw['primary_metric'], 'dram_throughput_pct')
+        self.assertIn('l2_throughput_pct', hw['metrics'])
+        sol = hw['hw_sol']
+        self.assertEqual(sol['primary_pipe'], 'dram_throughput_pct')
+        self.assertEqual(sol['timeline_us'], {
+            'prologue_ramp': 10.0, 'steady_active': 70.0, 'mid_dips': 10.0, 'epilogue_drain': 10.0,
+        })
+        lb = sol['loss_breakdown_us']
+        # Ramp: 10*(1-0.15)=8.5, steady: 70*(1-0.80)=14.0, mid_dip: 10*(1-0.15)=8.5, drain: 10*(1-0.10)=9.0 -> 40.0 us
+        self.assertAlmostEqual(lb['ramp'], 8.5, places=2)
+        self.assertAlmostEqual(lb['steady_underutil'], 14.0, places=2)
+        self.assertAlmostEqual(lb['mid_dips'], 8.5, places=2)
+        self.assertAlmostEqual(lb['drain'], 9.0, places=2)
+        self.assertAlmostEqual(sum(lb.values()), sol['hw_headroom_us'], places=2)
+        self.assertEqual(len(hw['dips']), 1)
+        self.assertEqual(hw['dips'][0]['offset_us'], [40.0, 50.0])
+
+        # Verify L2-bound kernel picks l2_throughput_pct.
+        pm_l2 = json.loads(json.dumps(pm_dram))
+        for s in pm_l2['samples']:
+            s['values']['lts__throughput.avg.pct_of_peak_sustained_elapsed'] = 88.0
+            s['values']['dram__throughput.avg.pct_of_peak_sustained_elapsed'] = 15.0
+        hw_l2 = PmPhaseAccumulator(pm_l2, 100_000, 200_000).summarize()
+        self.assertEqual(hw_l2['primary_metric'], 'l2_throughput_pct')
+        self.assertEqual(hw_l2['hw_sol']['primary_pipe'], 'l2_throughput_pct')
+
+        # Verify compare_traces computes hw_sol_delta cleanly.
+        base = {'phase_stats': {'w': {'count': 10, 'p50_cycles': 100, 'p50_ns': 100}}, 'hardware_utilization': hw}
+        cand = {'phase_stats': {'w': {'count': 10, 'p50_cycles': 80, 'p50_ns': 80}}, 'hardware_utilization': hw_l2}
+        diff = compare_traces(base, cand)
+        self.assertIn('hw_sol_delta', diff)
+        self.assertIn('l2_throughput_pct', diff['hw_sol_delta'])
+        self.assertIn('hw_headroom_us', diff['hw_sol_delta'])
+        self.assertIn('Hardware SOL & Timeline', format_comparison(diff))
+
+    def test_warp_roles_and_device_metadata_in_agent_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            slab = 128
+            # 1 CTA with 4 warps: W0-W1 hit tma_wait; W2-W3 hit wgmma_wait.
+            raw = bytearray(slab * 4)
+            for w in range(4):
+                off = w * slab
+                struct.pack_into('<QIIQII', raw, off, 100_000, 100_000, 0, 200_000, 200_000, 0)
+                if w < 2:
+                    recs = [((110_000 << SITE_ID_BITS) | 1, 0), ((140_000 << SITE_ID_BITS) | 2, 0)]
+                else:
+                    recs = [((120_000 << SITE_ID_BITS) | 3, 0), ((180_000 << SITE_ID_BITS) | 4, 0)]
+                for i, (word, pay) in enumerate(recs):
+                    struct.pack_into('<II', raw, off + WARP_HEADER_BYTES + i * 8, word, pay)
+            report = {
+                'backend': 'standalone_sm_clock',
+                'kernel': 'role_demo',
+                'original_register_count': 64,
+                'candidate_register_count': 64,
+                'warp_header_bytes': 32,
+                'warp_record_bytes': 8,
+                'warp_slab_bytes': slab,
+                'capacity_per_warp': 10,
+                'overflow_mode': 'stop',
+                'sites': [
+                    {'site_id': 1, 'name': 'tma_wait', 'phase': 'start', 'original_pc': 0x10},
+                    {'site_id': 2, 'name': 'tma_wait', 'phase': 'end', 'original_pc': 0x20},
+                    {'site_id': 3, 'name': 'wgmma_wait', 'phase': 'start', 'original_pc': 0x30},
+                    {'site_id': 4, 'name': 'wgmma_wait', 'phase': 'end', 'original_pc': 0x40},
+                ],
+                'sass': {'instructions': {0x10: 'NOP', 0x20: 'NOP', 0x30: 'NOP', 0x40: 'EXIT'}},
+            }
+            (root / 'trace.bin').write_bytes(raw)
+            (root / 'patched.json').write_text(json.dumps(report))
+            (root / 'launch.json').write_text(json.dumps({
+                'grid': [1, 1, 1], 'block': [128, 1, 1],
+                'device_name': 'NVIDIA H20', 'sm_count': 78, 'hw_peak_bw_gbs': 4000.0,
+            }))
+            brief = build_agent_summary(root)
+            self.assertEqual(brief['device'], {'name': 'NVIDIA H20', 'sm_count': 78, 'hw_peak_bw_gbs': 4000.0})
+            self.assertEqual(len(brief['warp_roles']), 2)
+            self.assertEqual(brief['warp_roles'][0]['warps'], '0-1')
+            self.assertEqual(brief['warp_roles'][0]['top_phases'][0], {'phase': 'tma_wait', 'pct': 30.0})
+            self.assertEqual(brief['warp_roles'][1]['warps'], '2-3')
+            self.assertEqual(brief['warp_roles'][1]['top_phases'][0], {'phase': 'wgmma_wait', 'pct': 60.0})

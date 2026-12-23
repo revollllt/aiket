@@ -226,8 +226,11 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
             with focus_capture.scan() as scan:
                 focus_summary = collect_trace(scan, launch_meta=focus_capture.launch, pm_data=focus_capture.load_pm())
 
-    # If the saved summary predates bubble_stats or PM was added after, recompute cleanly from raw trace.
-    if 'bubble_stats' not in focus_summary or (focus_capture.pm_path is not None and 'hardware_utilization' not in focus_summary):
+    # If the saved summary predates bubble_stats/warp_roles or PM was added after, recompute cleanly from raw trace.
+    hw_saved = focus_summary.get('hardware_utilization')
+    pm_needs_sol = isinstance(hw_saved, Mapping) and hw_saved.get('alignment') == 'anchored' and 'hw_sol' not in hw_saved
+    if ('bubble_stats' not in focus_summary or 'warp_roles' not in focus_summary
+            or (focus_capture.pm_path is not None and ('hardware_utilization' not in focus_summary or pm_needs_sol))):
         with focus_capture.scan() as scan:
             focus_summary = collect_trace(scan, launch_meta=focus_capture.launch, pm_data=focus_capture.load_pm())
 
@@ -283,6 +286,17 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
         issues=fidelity.get('issues', []),
     )
 
+    launch_meta = focus_capture.launch
+    dev_info: dict[str, object] = {}
+    if isinstance(launch_meta.get('device_name'), str) and launch_meta['device_name']:
+        dev_info['name'] = launch_meta['device_name']
+    if isinstance(launch_meta.get('sm_count'), int) and launch_meta['sm_count'] > 0:
+        dev_info['sm_count'] = launch_meta['sm_count']
+    if isinstance(launch_meta.get('hw_peak_bw_gbs'), (int, float)) and launch_meta['hw_peak_bw_gbs'] > 0:
+        dev_info['hw_peak_bw_gbs'] = round(float(launch_meta['hw_peak_bw_gbs']), 1)
+    if dev_info:
+        out['device'] = dev_info
+
     rec_mode = focus_summary.get('record_mode')
     if isinstance(rec_mode, str) and rec_mode != 'timeline':
         out['record_mode'] = rec_mode
@@ -310,15 +324,18 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
             if isinstance(item.get('top_active_phases'), Sequence) and not isinstance(item['top_active_phases'], (str, bytes)):
                 item['top_active_phases'] = list(cast(Sequence[object], item['top_active_phases']))[:3]
             compact_dips.append(item)
-        out['hardware_utilization'] = dict(
+        hw_brief: dict[str, object] = dict(
             interval_ns=hw.get('requested_interval_ns'),
             samples=hw.get('samples_in_window'),
             alignment=hw.get('alignment'),
             anchor_uncertainty_ns=hw.get('anchor_uncertainty_ns'),
             metrics={alias: dict(mean=m['mean'], p10=m['p10'], p95=m['p95']) for alias, m in metrics.items()},
             primary_metric=hw.get('primary_metric'),
-            dips=compact_dips,
         )
+        if isinstance(hw.get('hw_sol'), Mapping):
+            hw_brief['hw_sol'] = hw['hw_sol']
+        hw_brief['dips'] = compact_dips
+        out['hardware_utilization'] = hw_brief
 
     focus_rank = focus_capture.launch.get('rank')
     pc_stalls = _summarize_pc_stalls(
@@ -329,6 +346,10 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
     )
     if pc_stalls is not None:
         out['pc_stalls'] = pc_stalls
+
+    warp_roles = focus_summary.get('warp_roles')
+    if isinstance(warp_roles, Sequence) and not isinstance(warp_roles, (str, bytes)) and warp_roles:
+        out['warp_roles'] = list(warp_roles)
 
     out['top_bottlenecks'] = top_bottlenecks
 

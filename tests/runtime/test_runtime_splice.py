@@ -239,7 +239,10 @@ class RuntimeLaunchTests(unittest.TestCase):
         def fake_run(cmd: list[str], *, env: dict[str, str], check: bool) -> None:
             seen_envs.append(dict(env))
             if env.get('AIKET_PCSAMP_ONLY') == '1':
-                Path(env['AIKET_PCSAMP_OUT']).write_text(json.dumps({'version': 1, 'kernel': 'foo', 'pcs': []}))
+                Path(env['AIKET_PCSAMP_OUT']).write_text(json.dumps({'version': 1, 'kernel': 'foo', 'rank': 0, 'pcs': []}))
+                (Path(env['AIKET_TRACE_DIR']) / 'pcsamp_r2_d2_p1.json').write_text(
+                    json.dumps({'version': 1, 'kernel': 'foo', 'rank': 2, 'pcs': []})
+                )
             else:
                 Path(env['AIKET_PATCHED_META_OUT']).write_text('{}')
                 Path(env['AIKET_LAUNCH_META_OUT']).write_text('{}')
@@ -247,6 +250,9 @@ class RuntimeLaunchTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            stale_rank = root / 'out' / 'ranks' / 'launch_r9_d0_p0.json'
+            stale_rank.parent.mkdir(parents=True, exist_ok=True)
+            stale_rank.write_text('{}')
             with (mock.patch('aiket.runtime.profile.build_injector_library', return_value=root / 'inject.so'),
                   mock.patch('aiket.runtime.profile.subprocess.run', side_effect=fake_run)):
                 run_runtime_trace('foo', ['echo', 'ok'], splice_config={}, out_dir=root / 'out',
@@ -255,12 +261,15 @@ class RuntimeLaunchTests(unittest.TestCase):
             self.assertEqual(seen_envs[0]['AIKET_SKIP_LAUNCHES'], '2')
             self.assertEqual(seen_envs[0]['AIKET_TRACE_DIR'], str((root / 'out' / 'ranks').resolve()))
             self.assertEqual(seen_envs[1]['AIKET_SKIP_LAUNCHES'], '2')
+            self.assertTrue((root / 'out' / 'ranks' / 'pcsamp_r2_d2_p1.json').is_file())
+            self.assertFalse(stale_rank.exists())
 
             seen_envs.clear()
             with (mock.patch.dict('os.environ', {'AIKET_SKIP_LAUNCHES': '9'}),
                   mock.patch('aiket.runtime.profile.build_injector_library', return_value=root / 'inject.so'),
                   mock.patch('aiket.runtime.profile.subprocess.run', side_effect=fake_run)):
-                run_runtime_trace('foo', ['echo', 'ok'], splice_config={}, out_dir=root / 'out2',
+                run_runtime_trace('foo', ['echo', 'ok'], splice_config={}, out_dir=root / 'out',
                                   cache_dir=root / 'cache', pcsamp_enabled=False, skip_launches=0)
             self.assertEqual(len(seen_envs), 1)
             self.assertNotIn('AIKET_SKIP_LAUNCHES', seen_envs[0])
+            self.assertFalse((root / 'out' / 'ranks' / 'pcsamp_r2_d2_p1.json').exists())
