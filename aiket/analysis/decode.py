@@ -20,6 +20,58 @@ from ..timeline.capture import Capture, rank_captures as rank_captures, captures
 from ..timeline.scan import Buffer, HEADER as HEADER, MASK26 as MASK26, RECORD as RECORD, StandaloneScan, dimensions, resolve_cluster
 
 
+def _format_warp_ranges(warps: Sequence[int]) -> str:
+    """Compress sorted warp indices into compact ranges like '0-1,4-7'."""
+    if not warps:
+        return ''
+    parts: list[str] = []
+    start = prev = warps[0]
+    for w in warps[1:]:
+        if w == prev + 1:
+            prev = w
+        else:
+            parts.append(f'{start}-{prev}' if prev > start else str(start))
+            start = prev = w
+    parts.append(f'{start}-{prev}' if prev > start else str(start))
+    return ','.join(parts)
+
+
+def _summarize_warp_roles(
+    role_lifetimes: Mapping[int, list[int]],
+    role_recorded_ns: Mapping[int, int],
+    role_phase_ns: Mapping[int, Mapping[str, int]],
+) -> list[dict[str, object]]:
+    """Group local warps by observed phase signature and summarize time shares."""
+    if not any(role_phase_ns.values()):
+        return []
+    groups: dict[frozenset[str], list[int]] = defaultdict(list)
+    for w in sorted(role_lifetimes):
+        sig = frozenset(name for name, ns in role_phase_ns.get(w, {}).items() if ns > 0)
+        groups[sig].append(w)
+    ordered = sorted(groups.items(), key=lambda item: item[1][0])
+    out: list[dict[str, object]] = []
+    for _sig, w_list in ordered:
+        spans = sorted(ns for w in w_list for ns in role_lifetimes[w])
+        total_life = sum(spans)
+        if not spans or total_life <= 0:
+            continue
+        med_ns = spans[len(spans) // 2]
+        total_rec = sum(role_recorded_ns.get(w, 0) for w in w_list)
+        phase_totals: dict[str, int] = defaultdict(int)
+        for w in w_list:
+            for pname, ns in role_phase_ns.get(w, {}).items():
+                phase_totals[pname] += ns
+        top_phases = sorted(phase_totals.items(), key=lambda item: (-item[1], item[0]))[:2]
+        out.append(dict(
+            warps=_format_warp_ranges(w_list),
+            warp_count=len(w_list),
+            median_span_us=round(med_ns / 1000.0, 2),
+            recorded_pct=round(100.0 * total_rec / total_life, 1),
+            top_phases=[dict(phase=pname, pct=round(100.0 * p_ns / total_life, 1)) for pname, p_ns in top_phases],
+        ))
+    return out
+
+
 def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_events: bool = False,
                   cta_filter: Dimensions | None = None, sm_filter: set[int] | None = None,
                   warp_filter: set[int] | None = None, top_k: int = 10,
@@ -57,6 +109,9 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
     bubble_active_ns = 0
     bubble_lifetime_ns = 0
     top_gaps: list[tuple[int, int, str, str, int, Dimensions, int]] = []
+    role_lifetimes: dict[int, list[int]] = defaultdict(list)
+    role_recorded_ns: dict[int, int] = defaultdict(int)
+    role_phase_ns: dict[int, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     for warp in scan.warps(cta_filter, sm_filter, warp_filter, include_events=include_events, visit_order=True):
         lifetime = WarpLifetime.from_warp(warp)
         warp_lifetimes.append(lifetime)
@@ -71,7 +126,9 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
             earliest = warp.first_ns if earliest is None else min(earliest, warp.first_ns)
             latest = warp.last_ns if latest is None else max(latest, warp.last_ns)
         if warp.exit >= warp.entry:
-            lifetimes.append(warp.exit - warp.entry)
+            w_life = warp.exit - warp.entry
+            lifetimes.append(w_life)
+            role_lifetimes[warp.local].append(w_life)
             if warp.ranges:
                 w_spans = sorted((r.start, r.end, r.name) for r in warp.ranges)
                 merged_active = 0
@@ -90,9 +147,11 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
                     elif e_ns > cur_e:
                         cur_e, cur_name = e_ns, r_name
                 merged_active += cur_e - cur_s
+                clamped_active = min(merged_active, w_life)
                 bubble_warps += 1
-                bubble_active_ns += min(merged_active, warp.exit - warp.entry)
-                bubble_lifetime_ns += warp.exit - warp.entry
+                bubble_active_ns += clamped_active
+                bubble_lifetime_ns += w_life
+                role_recorded_ns[warp.local] += clamped_active
         if detailed:
             location: dict[str, object] = dict(
                 warp_index=warp.index, cta_id=list(warp.cta), warp_in_cta=warp.local, sm_id=warp.sm
@@ -113,6 +172,7 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
             durations[interval.name].append(duration)
             cycles[interval.name].append(interval.cycles)
             payloads.add(interval.payload)
+            role_phase_ns[warp.local][interval.name] += duration
             if pm_acc is not None:
                 pm_acc.observe_range(interval.name, interval.start, interval.end)
             if top_k > 0 and (len(slowest) < top_k or duration > slowest[0][0]):
@@ -254,6 +314,10 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
         )
     if pm_acc is not None:
         result['hardware_utilization'] = pm_acc.summarize()
+    if role_lifetimes:
+        warp_roles = _summarize_warp_roles(role_lifetimes, role_recorded_ns, role_phase_ns)
+        if warp_roles:
+            result['warp_roles'] = warp_roles
     if 'async_bindings' in scan.report and not filtered:
         async_summary = summarize_async_tracks(scan)
         if async_summary is not None:

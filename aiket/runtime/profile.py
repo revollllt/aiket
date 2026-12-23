@@ -112,6 +112,7 @@ def build_injector_library(cache_dir: Path | None = None) -> Path:
 DEFAULT_PM_METRICS = (
     'sm__cycles_active.avg.pct_of_peak_sustained_elapsed',
     'sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed',
+    'lts__t_sectors.avg.pct_of_peak_sustained_elapsed',
     'dram__throughput.avg.pct_of_peak_sustained_elapsed',
 )
 
@@ -131,12 +132,30 @@ def _apply_pm_env(env: dict[str, str], out_dir: Path, *, pm_enabled: bool,
     env['AIKET_PM_OUT'] = str(out_dir.resolve() / 'pm.json')
 
 
-def run_injected(command: Sequence[str], env: dict[str, str], library: Path, kernel: str, out_dir: Path) -> bool:
+def run_injected(
+    command: Sequence[str],
+    env: dict[str, str],
+    library: Path,
+    kernel: str,
+    out_dir: Path,
+    *,
+    keep_pcsamp: bool = False,
+) -> bool:
     """Run a fresh capture and report whether the injector published a root or rank launch."""
     ranks = out_dir / 'ranks'
-    if ranks.is_dir():
-        shutil.rmtree(ranks)
-    ranks.mkdir(parents=True)
+    if keep_pcsamp and ranks.is_dir():
+        for child in ranks.iterdir():
+            if child.name.startswith('pcsamp_') and child.suffix == '.json':
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink(missing_ok=True)
+    else:
+        if ranks.is_dir():
+            shutil.rmtree(ranks)
+        ranks.mkdir(parents=True)
+    ranks.mkdir(parents=True, exist_ok=True)
     trace = out_dir / 'trace.bin'
     launch = out_dir / 'launch.json'
     pm_file = out_dir / 'pm.json'
@@ -402,7 +421,7 @@ def run_runtime_trace(
         patched_meta.unlink(missing_ok=True)
         patched_cubin.unlink(missing_ok=True)
         env['AIKET_CACHE_DIR'] = str(Path(directory).resolve())
-        captured = run_injected(command, env, lib_path, kernel, out_dir)
+        captured = run_injected(command, env, lib_path, kernel, out_dir, keep_pcsamp=pcsamp_enabled)
     if not captured or not patched_meta.is_file():
         raise RuntimeError(
             f'Target kernel was not captured or runtime-spliced (missing trace/meta under {out_dir}). '

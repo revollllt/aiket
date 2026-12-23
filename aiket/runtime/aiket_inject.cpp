@@ -189,6 +189,9 @@ struct ContextState {
     uint64_t target_launches_seen = 0;  // Target launches seen before --skip-launches gating.
     int device_ordinal = -1;
     std::string device_uuid;
+    std::string device_name;
+    int sm_count = 0;
+    double hw_peak_bw_gbs = 0.0;
     bool dirty = false;
     std::unique_ptr<aiket::PmSampler> pm_sampler;
     std::shared_ptr<aiket::PcSampler> pc_sampler;
@@ -851,6 +854,22 @@ bool prepare_launch(ContextState& state, Launch& launch, TraceBuffer& buffer, CU
         }
         state.device_ordinal = static_cast<int>(dev);
         state.device_uuid = format_device_uuid(dev);
+        char name_buf[256] = {};
+        if (cuDeviceGetName(name_buf, sizeof(name_buf), dev) == CUDA_SUCCESS) {
+            state.device_name = name_buf;
+        }
+        int sms = 0;
+        if (cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev) == CUDA_SUCCESS && sms > 0) {
+            state.sm_count = sms;
+        }
+        int mem_khz = 0;
+        int bus_bits = 0;
+        if (cuDeviceGetAttribute(&mem_khz, CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE, dev) == CUDA_SUCCESS &&
+            cuDeviceGetAttribute(&bus_bits, CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, dev) == CUDA_SUCCESS &&
+            mem_khz > 0 && bus_bits > 0) {
+            // DDR effective bytes/sec = mem_clock_hz * (bus_bits / 8) * 2 -> GB/s = khz * bus_bits * 2 / (8 * 1e6).
+            state.hw_peak_bw_gbs = static_cast<double>(mem_khz) * static_cast<double>(bus_bits) * 2.0 / 8.0e6;
+        }
     }
     const auto& image = g_patched_images.at(source_digest);
     auto& loaded = state.functions[source_digest];
@@ -1044,8 +1063,19 @@ void flush_context_locked(ContextState& state) {
             << "  \"launch_count\": " << state.launch_generation << ",\n"
             << "  \"pid\": " << pid_val << ",\n"
             << "  \"device\": " << state.device_ordinal << ",\n"
-            << "  \"device_uuid\": \"" << json_escape(state.device_uuid) << "\",\n"
-            << "  \"rank\": ";
+            << "  \"device_uuid\": \"" << json_escape(state.device_uuid) << "\",\n";
+    if (!state.device_name.empty()) {
+        meta_ss << "  \"device_name\": \"" << json_escape(state.device_name) << "\",\n";
+    }
+    if (state.sm_count > 0) {
+        meta_ss << "  \"sm_count\": " << state.sm_count << ",\n";
+    }
+    if (state.hw_peak_bw_gbs > 0.0) {
+        char bw_buf[32];
+        std::snprintf(bw_buf, sizeof(bw_buf), "%.1f", state.hw_peak_bw_gbs);
+        meta_ss << "  \"hw_peak_bw_gbs\": " << bw_buf << ",\n";
+    }
+    meta_ss << "  \"rank\": ";
     if (has_rank) {
         meta_ss << rank_val;
     } else {
@@ -2206,6 +2236,7 @@ extern "C" int InitializeInjection(void) {
                 ? pm_metrics
                 : "sm__cycles_active.avg.pct_of_peak_sustained_elapsed,"
                   "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed,"
+                  "lts__t_sectors.avg.pct_of_peak_sustained_elapsed,"
                   "dram__throughput.avg.pct_of_peak_sustained_elapsed");
     }
 

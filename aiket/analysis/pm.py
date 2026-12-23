@@ -14,6 +14,7 @@ METRIC_ALIASES: dict[str, str] = {
     'dram__bytes_read.sum.pct_of_peak_sustained_elapsed': 'dram_read_pct',
     'dram__bytes_write.sum.pct_of_peak_sustained_elapsed': 'dram_write_pct',
     'lts__throughput.avg.pct_of_peak_sustained_elapsed': 'l2_throughput_pct',
+    'lts__t_sectors.avg.pct_of_peak_sustained_elapsed': 'l2_throughput_pct',
     'lts__t_sector_hit_rate.pct': 'l2_hit_rate_pct',
     'sm__warps_active.avg.pct_of_peak_sustained_active': 'warps_active_pct',
 }
@@ -210,21 +211,116 @@ class PmPhaseAccumulator:
                 phase_hw[phase] = entry
         result['phase_hardware'] = phase_hw
 
-        # Pick primary compute utilization curve for dip detection.
+        # Pick the highest-p95 hardware pipe among Tensor, L2, and DRAM for dip detection.
+        pipe_keys = ('tensor_active_pct', 'l2_throughput_pct', 'dram_throughput_pct')
+        present_pipes = [k for k in pipe_keys if k in metric_summary]
         primary: str | None = None
-        if 'tensor_active_pct' in metric_summary and float(cast(float, metric_summary['tensor_active_pct']['max'])) >= 10.0:
-            primary = 'tensor_active_pct'
-        elif 'sm_active_pct' in metric_summary:
-            primary = 'sm_active_pct'
-        elif metric_summary:
-            primary = next(iter(metric_summary))
+        if present_pipes:
+            best_pipe = max(present_pipes, key=lambda k: (float(cast(float, metric_summary[k]['p95'])),
+                                                          float(cast(float, metric_summary[k]['mean']))))
+            if float(cast(float, metric_summary[best_pipe]['p95'])) >= 40.0:
+                primary = best_pipe
+        if primary is None:
+            if 'tensor_active_pct' in metric_summary and float(cast(float, metric_summary['tensor_active_pct']['max'])) >= 10.0:
+                primary = 'tensor_active_pct'
+            elif 'sm_active_pct' in metric_summary:
+                primary = 'sm_active_pct'
+            elif metric_summary:
+                primary = next(iter(metric_summary))
         result['primary_metric'] = primary
         result['dip_threshold_pct'] = dip_threshold_pct
         if primary is None:
             result['dips'] = []
             return result
 
-        # Ignore the first/last 5% launch ramp/drain when flagging interior dips.
+        # Hardware SOL 4-segment timeline breakdown using per-sample u_i = max(tensor, l2, dram).
+        raw_interval = self.pm_data.get('requested_interval_ns')
+        req_interval = int(raw_interval) if isinstance(raw_interval, (int, float)) and raw_interval > 0 else 1000
+        max_gap_ns = max(req_interval * 3, 5000)
+
+        max_pipe_p95 = max((float(cast(float, metric_summary[k]['p95'])) for k in present_pipes), default=0.0)
+        if max_pipe_p95 <= 0.0 and primary in metric_summary:
+            max_pipe_p95 = float(cast(float, metric_summary[primary]['p95']))
+        active_thresh = round(max(20.0, min(50.0, 0.7 * max_pipe_p95)), 2)
+
+        sample_u: list[float] = []
+        sample_dt_ns: list[int] = []
+        for s in self.samples:
+            lo_ns = max(self.min_ts_ns, s.start_ns)
+            hi_ns = min(self.max_ts_ns, s.end_ns)
+            sample_dt_ns.append(max(0, hi_ns - lo_ns))
+            vals = [s.values[k] for k in present_pipes if k in s.values]
+            if vals:
+                u = max(vals)
+            else:
+                u = s.values.get(primary, 0.0)
+            sample_u.append(min(100.0, max(0.0, u)))
+
+        first_act = next((i for i, u in enumerate(sample_u) if u >= active_thresh), None)
+        last_act = next((i for i in range(len(sample_u) - 1, -1, -1) if sample_u[i] >= active_thresh), None)
+
+        ramp_ns = steady_ns = dip_sol_ns = drain_ns = 0
+        ramp_loss_ns = steady_loss_ns = dip_loss_ns = drain_loss_ns = 0.0
+        if first_act is None or last_act is None:
+            for dt, u in zip(sample_dt_ns, sample_u):
+                dip_sol_ns += dt
+                dip_loss_ns += dt * max(0.0, 1.0 - u / 100.0)
+        else:
+            # Identify interior low-utilization runs (u < active_thresh) lasting >= min_dip_ns.
+            dip_indices: set[int] = set()
+            r_start: int | None = None
+            for i in range(first_act, last_act + 1):
+                if sample_u[i] < active_thresh:
+                    if r_start is not None:
+                        if self.samples[i].start_ns - self.samples[i - 1].end_ns > max_gap_ns:
+                            if sum(sample_dt_ns[r_start:i]) >= min_dip_ns:
+                                dip_indices.update(range(r_start, i))
+                            r_start = i
+                    else:
+                        r_start = i
+                elif r_start is not None:
+                    if sum(sample_dt_ns[r_start:i]) >= min_dip_ns:
+                        dip_indices.update(range(r_start, i))
+                    r_start = None
+            if r_start is not None and sum(sample_dt_ns[r_start:last_act + 1]) >= min_dip_ns:
+                dip_indices.update(range(r_start, last_act + 1))
+
+            for i, (dt, u) in enumerate(zip(sample_dt_ns, sample_u)):
+                loss = dt * max(0.0, 1.0 - u / 100.0)
+                if i < first_act:
+                    ramp_ns += dt
+                    ramp_loss_ns += loss
+                elif i > last_act:
+                    drain_ns += dt
+                    drain_loss_ns += loss
+                elif i in dip_indices:
+                    dip_sol_ns += dt
+                    dip_loss_ns += loss
+                else:
+                    steady_ns += dt
+                    steady_loss_ns += loss
+
+        total_loss_us = round((ramp_loss_ns + steady_loss_ns + dip_loss_ns + drain_loss_ns) / 1000.0, 2)
+        result['hw_sol'] = dict(
+            primary_pipe=primary,
+            active_threshold_pct=active_thresh,
+            hw_headroom_us=total_loss_us,
+            timeline_us=dict(
+                prologue_ramp=round(ramp_ns / 1000.0, 2),
+                steady_active=round(steady_ns / 1000.0, 2),
+                mid_dips=round(dip_sol_ns / 1000.0, 2),
+                epilogue_drain=round(drain_ns / 1000.0, 2),
+            ),
+            loss_breakdown_us=dict(
+                ramp=round(ramp_loss_ns / 1000.0, 2),
+                steady_underutil=round(steady_loss_ns / 1000.0, 2),
+                mid_dips=round(dip_loss_ns / 1000.0, 2),
+                drain=round(drain_loss_ns / 1000.0, 2),
+            ),
+        )
+
+        # Restrict interior dips strictly to the active window [first_act, last_act]
+        # (falling back to the 5% launch margin if the kernel never crossed active_thresh).
         span = max(1, self.max_ts_ns - self.min_ts_ns)
         margin = int(0.05 * span)
         interior_lo = self.min_ts_ns + margin
@@ -232,12 +328,12 @@ class PmPhaseAccumulator:
 
         runs: list[tuple[int, int]] = []
         run_start: int | None = None
-        raw_interval = self.pm_data.get('requested_interval_ns')
-        req_interval = int(raw_interval) if isinstance(raw_interval, (int, float)) and raw_interval > 0 else 1000
-        max_gap_ns = max(req_interval * 3, 5000)
         for idx, sample in enumerate(self.samples):
             val = sample.values.get(primary)
-            in_interior = sample.end_ns > interior_lo and sample.start_ns < interior_hi
+            if first_act is not None and last_act is not None:
+                in_interior = first_act <= idx <= last_act
+            else:
+                in_interior = sample.end_ns > interior_lo and sample.start_ns < interior_hi
             is_dip = in_interior and val is not None and val < dip_threshold_pct
             if is_dip:
                 if run_start is not None:

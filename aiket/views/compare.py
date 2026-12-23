@@ -16,7 +16,7 @@ class Metric(TypedDict):
     delta_pct: float | None
 
 
-class Comparison(TypedDict):
+class Comparison(TypedDict, total=False):
     label_a: str
     label_b: str
     fidelity_warnings: list[str]
@@ -25,6 +25,7 @@ class Comparison(TypedDict):
     only_in_a: list[str]
     only_in_b: list[str]
     tail_comparison: dict[str, Metric]
+    hw_sol_delta: dict[str, Metric]
 
 
 def metric(a: Number | None, b: Number | None) -> Metric:
@@ -115,10 +116,40 @@ def compare_traces(summary_a: Mapping[str, object], summary_b: Mapping[str, obje
                            p50_ns_a=a.get('p50_ns', a.get('median_ns')), p50_ns_b=b.get('p50_ns', b.get('median_ns')),
                            p95_ns_a=a.get('p95_ns'), p95_ns_b=b.get('p95_ns')))
     phases.sort(key=lambda row: -abs(cast(Number, row['delta_cycles'] or 0)))
-    return dict(label_a=label_a, label_b=label_b, fidelity_warnings=warnings, overview=overview, phases=phases,
-                only_in_a=sorted(first.keys() - second.keys()), only_in_b=sorted(second.keys() - first.keys()),
-                tail_comparison={key: metric(tails[0].get(key), tails[1].get(key))
-                                 for key in ('duration_ns', 'duration_vs_peer_p50_ns')})
+    comp: Comparison = dict(
+        label_a=label_a, label_b=label_b, fidelity_warnings=warnings, overview=overview, phases=phases,
+        only_in_a=sorted(first.keys() - second.keys()), only_in_b=sorted(second.keys() - first.keys()),
+        tail_comparison={key: metric(tails[0].get(key), tails[1].get(key))
+                         for key in ('duration_ns', 'duration_vs_peer_p50_ns')},
+    )
+    hw_a = summary_a.get('hardware_utilization')
+    hw_b = summary_b.get('hardware_utilization')
+    if isinstance(hw_a, Mapping) and isinstance(hw_b, Mapping):
+        ma = cast(Mapping[str, Mapping[str, Number]], hw_a.get('metrics', {}))
+        mb = cast(Mapping[str, Mapping[str, Number]], hw_b.get('metrics', {}))
+        hw_delta: dict[str, Metric] = {}
+        for pipe in ('tensor_active_pct', 'l2_throughput_pct', 'dram_throughput_pct', 'sm_active_pct'):
+            va = ma[pipe].get('mean') if pipe in ma and isinstance(ma[pipe], Mapping) else None
+            vb = mb[pipe].get('mean') if pipe in mb and isinstance(mb[pipe], Mapping) else None
+            if va is not None or vb is not None:
+                hw_delta[pipe] = metric(va, vb)
+        sa = cast(Mapping[str, object], hw_a.get('hw_sol', {}))
+        sb = cast(Mapping[str, object], hw_b.get('hw_sol', {}))
+        if sa or sb:
+            ha = cast(Number | None, sa.get('hw_headroom_us'))
+            hb = cast(Number | None, sb.get('hw_headroom_us'))
+            if ha is not None or hb is not None:
+                hw_delta['hw_headroom_us'] = metric(ha, hb)
+            ta = cast(Mapping[str, Number], sa.get('timeline_us', {}))
+            tb = cast(Mapping[str, Number], sb.get('timeline_us', {}))
+            for seg in ('prologue_ramp', 'steady_active', 'mid_dips', 'epilogue_drain'):
+                va = ta.get(seg) if isinstance(ta, Mapping) else None
+                vb = tb.get(seg) if isinstance(tb, Mapping) else None
+                if va is not None or vb is not None:
+                    hw_delta[f'{seg}_us'] = metric(va, vb)
+        if hw_delta:
+            comp['hw_sol_delta'] = hw_delta
+    return comp
 
 
 def format_comparison(diff: Comparison) -> str:
@@ -135,7 +166,13 @@ def format_comparison(diff: Comparison) -> str:
 
     lines = [f"AIKET compare   A = {diff['label_a']}   B = {diff['label_b']}   Δ = B − A"]
     lines.extend('WARNING  ' + message for message in diff['fidelity_warnings'])
-    for heading, rows in (('Overview', diff['overview']), ('Latest active CTA', diff['tail_comparison'])):
+    sections: list[tuple[str, dict[str, Metric]]] = [
+        ('Overview', diff['overview']),
+        ('Latest active CTA', diff['tail_comparison']),
+    ]
+    if 'hw_sol_delta' in diff and diff['hw_sol_delta']:
+        sections.append(('Hardware SOL & Timeline', diff['hw_sol_delta']))
+    for heading, rows in sections:
         lines.extend(['', f'{heading:<30} {"A":>12} {"B":>12} {"Δ":>12} {"Δ %":>10}'])
         for key, values in rows.items():
             lines.append(f"{key:<30} {number(values['a']):>12} {number(values['b']):>12} "

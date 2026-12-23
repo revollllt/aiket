@@ -16,7 +16,7 @@ Keep the uninstrumented production binary (`U.cubin`). Check correctness and ben
 
 ## 2. Start with one automatic capture
 
-If a matching capture exists, start with `aiket show OUT --agent` (or `--brief`). For a new capture, use the target symbol and the existing workload command, preserving its arguments, launch geometry, routing and working directory. Pass `--pm` when you also want single-pass 1 MHz CUPTI PM Sampling (`Tensor Active %`, `SM Active %`, `DRAM Throughput %`) aligned to the warp timeline with utilization dip attribution. Choose a fresh output directory. Do not ask the user to select PCs, site IDs, warps, roles, capacity or register counts. Respect explicit markers or a requested plan. A capture needs an authorized GPU environment. A JIT launch cannot be previewed without a cubin.
+If a matching capture exists, start with `aiket show OUT --agent` (or `--brief`). For a new capture, use the target symbol and the existing workload command, preserving its arguments, launch geometry, routing and working directory. Pass `--pm` when you also want single-pass 1 MHz CUPTI PM Sampling (`SM Active %`, `Tensor Active %`, `L2 Throughput %`, `DRAM Throughput %`) aligned to the warp timeline with 4-segment hardware SOL breakdown (`prologue_ramp` / `steady_active` / `mid_dips` / `epilogue_drain`) and dominant-pipe dip attribution. Choose a fresh output directory. Do not ask the user to select PCs, site IDs, warps, roles, capacity or register counts. Respect explicit markers or a requested plan. A capture needs an authorized GPU environment. A JIT launch cannot be previewed without a cubin.
 
 ```bash
 out=$(mktemp -d "${TMPDIR:-/tmp}/aiket.XXXXXXXX") &&
