@@ -1161,6 +1161,15 @@ constexpr CUpti_CallbackId load_callbacks[] = {
     CUPTI_DRIVER_TRACE_CBID_cuModuleLoad, CUPTI_DRIVER_TRACE_CBID_cuModuleLoadData,
     CUPTI_DRIVER_TRACE_CBID_cuModuleLoadDataEx, CUPTI_DRIVER_TRACE_CBID_cuModuleLoadFatBinary,
     CUPTI_DRIVER_TRACE_CBID_cuModuleGetFunction,
+    CUPTI_DRIVER_TRACE_CBID_cuFuncGetAttribute, CUPTI_DRIVER_TRACE_CBID_cuFuncSetAttribute,
+    CUPTI_DRIVER_TRACE_CBID_cuFuncSetCacheConfig, CUPTI_DRIVER_TRACE_CBID_cuFuncSetSharedMemConfig,
+    CUPTI_DRIVER_TRACE_CBID_cuOccupancyMaxActiveBlocksPerMultiprocessor,
+    CUPTI_DRIVER_TRACE_CBID_cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags,
+    CUPTI_DRIVER_TRACE_CBID_cuOccupancyAvailableDynamicSMemPerBlock,
+#if CUDA_VERSION >= 11080
+    CUPTI_DRIVER_TRACE_CBID_cuOccupancyMaxPotentialClusterSize,
+    CUPTI_DRIVER_TRACE_CBID_cuOccupancyMaxActiveClusters,
+#endif
 #if CUDA_VERSION >= 12040
     CUPTI_DRIVER_TRACE_CBID_cuModuleGetFunctionCount, CUPTI_DRIVER_TRACE_CBID_cuModuleEnumerateFunctions,
     CUPTI_DRIVER_TRACE_CBID_cuLibraryGetKernelCount, CUPTI_DRIVER_TRACE_CBID_cuLibraryEnumerateKernels,
@@ -1168,7 +1177,11 @@ constexpr CUpti_CallbackId load_callbacks[] = {
 #if CUDA_VERSION >= 12000
     CUPTI_DRIVER_TRACE_CBID_cuLibraryLoadData, CUPTI_DRIVER_TRACE_CBID_cuLibraryLoadFromFile,
     CUPTI_DRIVER_TRACE_CBID_cuLibraryGetModule, CUPTI_DRIVER_TRACE_CBID_cuLibraryGetKernel,
+    CUPTI_DRIVER_TRACE_CBID_cuLibraryGetGlobal, CUPTI_DRIVER_TRACE_CBID_cuLibraryGetManaged,
+    CUPTI_DRIVER_TRACE_CBID_cuLibraryGetUnifiedFunction,
     CUPTI_DRIVER_TRACE_CBID_cuKernelGetFunction,
+    CUPTI_DRIVER_TRACE_CBID_cuKernelGetAttribute, CUPTI_DRIVER_TRACE_CBID_cuKernelSetAttribute,
+    CUPTI_DRIVER_TRACE_CBID_cuKernelSetCacheConfig,
 #endif
 };
 
@@ -1193,7 +1206,30 @@ void record_load(CUpti_CallbackId cbid, const CUpti_CallbackData& cb) {
     CUlibrary library = nullptr;
     CUkernel const* kernels = nullptr;
     unsigned kernel_count = 0;
+    auto bind_kernel_owner = [&](CUkernel kernel) -> bool {
+        auto owner = g_kernel_libraries.find(kernel);
+        if (owner == g_kernel_libraries.end()) return false;
+        library = owner->second;
+        return true;
+    };
 #endif
+    auto bind_func_owner = [&](CUfunction fn) {
+        if (!fn) return;
+#if CUDA_VERSION >= 12000
+        if (bind_kernel_owner(reinterpret_cast<CUkernel>(fn))) return;
+#endif
+        auto ctx_it = g_identities.find(cb.context);
+        if (ctx_it == g_identities.end()) return;
+        if (auto mod_it = ctx_it->second.function_modules.find(fn); mod_it != ctx_it->second.function_modules.end()) {
+            module = mod_it->second;
+        }
+#if CUDA_VERSION >= 12000
+        else if (auto lib_it = ctx_it->second.function_libraries.find(fn);
+                 lib_it != ctx_it->second.function_libraries.end()) {
+            library = lib_it->second;
+        }
+#endif
+    };
     switch (cbid) {
         case CUPTI_DRIVER_TRACE_CBID_cuModuleLoad: module = *static_cast<const cuModuleLoad_params*>(params)->module; break;
         case CUPTI_DRIVER_TRACE_CBID_cuModuleLoadData: module = *static_cast<const cuModuleLoadData_params*>(params)->module; break;
@@ -1206,6 +1242,44 @@ void record_load(CUpti_CallbackId cbid, const CUpti_CallbackData& cb) {
             function_count = 1;
             break;
         }
+        case CUPTI_DRIVER_TRACE_CBID_cuFuncGetAttribute:
+            if (events.empty()) return;
+            bind_func_owner(static_cast<const cuFuncGetAttribute_params*>(params)->hfunc);
+            break;
+        case CUPTI_DRIVER_TRACE_CBID_cuFuncSetAttribute:
+            if (events.empty()) return;
+            bind_func_owner(static_cast<const cuFuncSetAttribute_params*>(params)->hfunc);
+            break;
+        case CUPTI_DRIVER_TRACE_CBID_cuFuncSetCacheConfig:
+            if (events.empty()) return;
+            bind_func_owner(static_cast<const cuFuncSetCacheConfig_params*>(params)->hfunc);
+            break;
+        case CUPTI_DRIVER_TRACE_CBID_cuFuncSetSharedMemConfig:
+            if (events.empty()) return;
+            bind_func_owner(static_cast<const cuFuncSetSharedMemConfig_params*>(params)->hfunc);
+            break;
+        case CUPTI_DRIVER_TRACE_CBID_cuOccupancyMaxActiveBlocksPerMultiprocessor:
+            if (events.empty()) return;
+            bind_func_owner(static_cast<const cuOccupancyMaxActiveBlocksPerMultiprocessor_params*>(params)->func);
+            break;
+        case CUPTI_DRIVER_TRACE_CBID_cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags:
+            if (events.empty()) return;
+            bind_func_owner(static_cast<const cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags_params*>(params)->func);
+            break;
+        case CUPTI_DRIVER_TRACE_CBID_cuOccupancyAvailableDynamicSMemPerBlock:
+            if (events.empty()) return;
+            bind_func_owner(static_cast<const cuOccupancyAvailableDynamicSMemPerBlock_params*>(params)->func);
+            break;
+#if CUDA_VERSION >= 11080
+        case CUPTI_DRIVER_TRACE_CBID_cuOccupancyMaxPotentialClusterSize:
+            if (events.empty()) return;
+            bind_func_owner(static_cast<const cuOccupancyMaxPotentialClusterSize_params*>(params)->func);
+            break;
+        case CUPTI_DRIVER_TRACE_CBID_cuOccupancyMaxActiveClusters:
+            if (events.empty()) return;
+            bind_func_owner(static_cast<const cuOccupancyMaxActiveClusters_params*>(params)->func);
+            break;
+#endif
 #if CUDA_VERSION >= 12040
         case CUPTI_DRIVER_TRACE_CBID_cuModuleGetFunctionCount: module = static_cast<const cuModuleGetFunctionCount_params*>(params)->mod; break;
         case CUPTI_DRIVER_TRACE_CBID_cuModuleEnumerateFunctions: {
@@ -1243,15 +1317,34 @@ void record_load(CUpti_CallbackId cbid, const CUpti_CallbackData& cb) {
             kernel_count = 1;
             break;
         }
+        case CUPTI_DRIVER_TRACE_CBID_cuLibraryGetGlobal:
+            if (events.empty()) return;
+            library = static_cast<const cuLibraryGetGlobal_params*>(params)->library;
+            break;
+        case CUPTI_DRIVER_TRACE_CBID_cuLibraryGetManaged:
+            if (events.empty()) return;
+            library = static_cast<const cuLibraryGetManaged_params*>(params)->library;
+            break;
+        case CUPTI_DRIVER_TRACE_CBID_cuLibraryGetUnifiedFunction:
+            if (events.empty()) return;
+            library = static_cast<const cuLibraryGetUnifiedFunction_params*>(params)->library;
+            break;
         case CUPTI_DRIVER_TRACE_CBID_cuKernelGetFunction: {
             const auto& p = *static_cast<const cuKernelGetFunction_params*>(params);
-            auto owner = g_kernel_libraries.find(p.kernel);
-            if (owner == g_kernel_libraries.end()) return;
-            library = owner->second;
+            if (!bind_kernel_owner(p.kernel)) return;
             functions = p.pFunc;
             function_count = 1;
             break;
         }
+        case CUPTI_DRIVER_TRACE_CBID_cuKernelGetAttribute:
+            if (events.empty() || !bind_kernel_owner(static_cast<const cuKernelGetAttribute_params*>(params)->kernel)) return;
+            break;
+        case CUPTI_DRIVER_TRACE_CBID_cuKernelSetAttribute:
+            if (events.empty() || !bind_kernel_owner(static_cast<const cuKernelSetAttribute_params*>(params)->kernel)) return;
+            break;
+        case CUPTI_DRIVER_TRACE_CBID_cuKernelSetCacheConfig:
+            if (events.empty() || !bind_kernel_owner(static_cast<const cuKernelSetCacheConfig_params*>(params)->kernel)) return;
+            break;
 #endif
         default: return;
     }
