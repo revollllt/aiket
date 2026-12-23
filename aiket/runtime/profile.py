@@ -160,10 +160,13 @@ def run_standalone_profile(
     pm_enabled: bool = False,
     pm_interval_ns: int = 1000,
     pm_metrics: Sequence[str] | None = None,
+    skip_launches: int = 0,
 ) -> None:
     """Run the target under libaiket_inject.so and capture raw warp slabs."""
     if not command:
         raise ValueError('A target command is required after --')
+    if skip_launches < 0:
+        raise ValueError(f'skip_launches must be non-negative; got {skip_launches}')
     meta_obj = json.loads(meta.read_text())
     env = dict(os.environ)
     kernel_digest = meta_obj.get('original_kernel_sha256')
@@ -219,6 +222,10 @@ def run_standalone_profile(
     if 'appended_param_offset' in meta_obj:
         env['AIKET_APPENDED_PARAM_OFFSET'] = str(int(meta_obj['appended_param_offset']))
     _apply_pm_env(env, out_dir, pm_enabled=pm_enabled, pm_interval_ns=pm_interval_ns, pm_metrics=pm_metrics)
+    if skip_launches > 0:
+        env['AIKET_SKIP_LAUNCHES'] = str(skip_launches)
+    else:
+        env.pop('AIKET_SKIP_LAUNCHES', None)
     if not run_injected(command, env, lib_path, kernel, out_dir):
         raise RuntimeError(
             f'Target kernel was not captured (missing {out_dir / "trace.bin"} or {out_dir / "launch.json"}). '
@@ -256,12 +263,15 @@ def run_pcsamp_prepass(
     period_log2: int = 7,
     max_launches: int = 4,
     continuous: bool = False,
+    skip_launches: int = 0,
 ) -> Path | None:
     """Run an uninstrumented CUPTI PC Sampling pre-pass to collect per-PC stall weights."""
     if not kernel:
         raise ValueError('A target --kernel name is required for PC sampling')
     if not command:
         raise ValueError('A target command is required after --')
+    if skip_launches < 0:
+        raise ValueError(f'skip_launches must be non-negative; got {skip_launches}')
     lib_path = build_injector_library(cache_dir=cache_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_dir_resolved = out_dir.resolve()
@@ -292,6 +302,10 @@ def run_pcsamp_prepass(
         AIKET_PCSAMP_MAX_LAUNCHES=str(max_launches),
         AIKET_PCSAMP_CONTINUOUS='1' if continuous else '0',
     )
+    if skip_launches > 0:
+        env['AIKET_SKIP_LAUNCHES'] = str(skip_launches)
+    else:
+        env.pop('AIKET_SKIP_LAUNCHES', None)
     subprocess.run(list(command), env=env, check=True)
     if pcsamp_path.is_file():
         return pcsamp_path
@@ -313,18 +327,21 @@ def run_runtime_trace(
     pcsamp_enabled: bool = False,
     pcsamp_period_log2: int = 7,
     pcsamp_continuous: bool = False,
+    skip_launches: int = 0,
 ) -> None:
     """Run command with runtime CUPTI module interception + content-hashed auto-splice cache."""
     if not kernel:
         raise ValueError('A target --kernel name (exact or substring) is required when --cubin is omitted')
     if not command:
         raise ValueError('A target command is required after --')
+    if skip_launches < 0:
+        raise ValueError(f'skip_launches must be non-negative; got {skip_launches}')
     validate_sources(splice_config)
     effective_config: SpliceConfig = dict(splice_config)
     if pcsamp_enabled:
         pcsamp_file = run_pcsamp_prepass(
             kernel, command, out_dir=out_dir, cache_dir=cache_dir, match_substr=match_substr,
-            period_log2=pcsamp_period_log2, continuous=pcsamp_continuous,
+            period_log2=pcsamp_period_log2, continuous=pcsamp_continuous, skip_launches=skip_launches,
         )
         if pcsamp_file is not None:
             effective_config['pcsamp_path'] = str(pcsamp_file)
@@ -376,6 +393,10 @@ def run_runtime_trace(
     env['AIKET_PATCHED_META_OUT'] = str(patched_meta.resolve())
     env['AIKET_PATCHED_CUBIN_OUT'] = str(patched_cubin.resolve())
     _apply_pm_env(env, out_dir, pm_enabled=pm_enabled, pm_interval_ns=pm_interval_ns, pm_metrics=pm_metrics)
+    if skip_launches > 0:
+        env['AIKET_SKIP_LAUNCHES'] = str(skip_launches)
+    else:
+        env.pop('AIKET_SKIP_LAUNCHES', None)
     with cache as directory:
         config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
         patched_meta.unlink(missing_ok=True)

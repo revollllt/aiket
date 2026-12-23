@@ -43,8 +43,8 @@ struct PcSampConfig {
     bool enabled = false;
     uint32_t period_log2 = 7;  // 2^7 = 128 cycles (avoids HW buffer drops on 132-SM H100)
     uint32_t max_launches = 4;
-    size_t scratch_buffer_bytes = 64ULL << 20;
-    size_t hardware_buffer_bytes = 128ULL << 20;
+    size_t scratch_buffer_bytes = 32ULL << 20;
+    size_t hardware_buffer_bytes = 64ULL << 20;
     bool continuous_mode = false;
 };
 
@@ -386,7 +386,13 @@ public:
             get_p.size = CUpti_PCSamplingGetDataParamsSize;
             get_p.ctx = ctx_;
             get_p.pcSamplingData = static_cast<void*>(&drain_buf_);
-            if (!log_cupti(cuptiPCSamplingGetData(&get_p), "cuptiPCSamplingGetData")) {
+            const CUptiResult get_st = cuptiPCSamplingGetData(&get_p);
+            if (!log_cupti(get_st, "cuptiPCSamplingGetData")) {
+                if (get_st == CUPTI_ERROR_OUT_OF_MEMORY) {
+                    std::fprintf(stderr,
+                                 "[aiket_pcsamp] hint: increase --pcsamp-period (e.g. 9-11), pass --skip-launches 1, "
+                                 "or set AIKET_PCSAMP_HW_MB / AIKET_PCSAMP_SCRATCH_MB\n");
+                }
                 return false;
             }
             if (first_batch) {

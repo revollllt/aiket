@@ -278,6 +278,8 @@ def instrument(options: argparse.Namespace) -> None:
                     pcsamp_period_log2=options.pcsamp_period,
                     pcsamp_continuous=options.pcsamp_continuous,
                 )
+            if options.skip_launches:
+                pm_kwargs['skip_launches'] = options.skip_launches
             run_runtime_trace(options.kernel, options.target_cmd, splice_config=config, out_dir=options.out_dir,
                               cache_dir=options.cache_dir, **pm_kwargs)  # type: ignore[arg-type]
             out_kwargs: dict[str, bool] = {'emit_pftrace': options.pftrace}
@@ -337,6 +339,8 @@ def instrument(options: argparse.Namespace) -> None:
     if options.pm:
         pm_metrics = [m.strip() for m in options.pm_metrics.split(',') if m.strip()] if options.pm_metrics else None
         pm_kwargs_p = dict(pm_enabled=True, pm_interval_ns=options.pm_interval_ns, pm_metrics=pm_metrics)
+    if options.skip_launches:
+        pm_kwargs_p['skip_launches'] = options.skip_launches
     run_standalone_profile(output, metadata_path, options.target_cmd, out_dir=options.out_dir,
                            cache_dir=options.cache_dir, **pm_kwargs_p)  # type: ignore[arg-type]
     out_kwargs_p: dict[str, bool] = {'emit_pftrace': options.pftrace}
@@ -525,6 +529,8 @@ def main(argv: list[str] | None = None) -> None:
                              help='CUPTI PM Sampling interval in nanoseconds (default 1000 = 1 MHz)')
         command.add_argument('--pm-metrics', type=str, default=None, metavar='M1,M2,...',
                              help='Override comma-separated single-pass CUPTI PM metric names')
+        command.add_argument('--skip-launches', type=int, default=0, metavar='N',
+                             help='Skip capturing/sampling the first N launches of the target kernel (lets one-time splice/CUPTI init finish on warmup)')
     p_trace.add_argument('target_cmd', nargs=argparse.REMAINDER, help='Command to run after --')
 
     p_rt = sub.add_parser('_runtime_splice')
@@ -549,6 +555,8 @@ def main(argv: list[str] | None = None) -> None:
             parser.error('--work-sites selects a launch, not an async visit')
     if options.command in ('trace', 'profile') and options.target_cmd[:1] == ['--']:
         options.target_cmd = options.target_cmd[1:]
+    if options.command in ('trace', 'profile') and options.skip_launches < 0:
+        parser.error('--skip-launches cannot be negative')
     if options.command == 'compare':
         try:
             diff = compare_traces(load_decoded_or_raw(options.baseline), load_decoded_or_raw(options.candidate),
@@ -737,12 +745,14 @@ def main(argv: list[str] | None = None) -> None:
                 captures.extend(captures_from_dir(path))
         merge_outputs(captures, options.align, options.pftrace, options.summary)
     elif options.command == 'profile':
+        prof_kwargs: dict[str, object] = {}
         if options.pm:
             pm_metrics = [m.strip() for m in options.pm_metrics.split(',') if m.strip()] if options.pm_metrics else None
-            run_standalone_profile(options.cubin, options.meta, options.target_cmd, out_dir=options.out_dir,
-                                   pm_enabled=True, pm_interval_ns=options.pm_interval_ns, pm_metrics=pm_metrics)
-        else:
-            run_standalone_profile(options.cubin, options.meta, options.target_cmd, out_dir=options.out_dir)
+            prof_kwargs.update(pm_enabled=True, pm_interval_ns=options.pm_interval_ns, pm_metrics=pm_metrics)
+        if options.skip_launches:
+            prof_kwargs['skip_launches'] = options.skip_launches
+        run_standalone_profile(options.cubin, options.meta, options.target_cmd, out_dir=options.out_dir,
+                               **prof_kwargs)  # type: ignore[arg-type]
         prof_out_kwargs: dict[str, bool] = {'emit_pftrace': options.pftrace}
         if options.agent:
             prof_out_kwargs['agent_output'] = True

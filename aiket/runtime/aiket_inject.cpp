@@ -185,7 +185,8 @@ struct ContextState {
     std::unordered_map<CUgraphExec, GraphCapture> graphs;
     std::unordered_set<CUdeviceptr> submitting;
     Launch last;
-    uint64_t launch_generation = 0;  // Successful launches, in publication order.
+    uint64_t launch_generation = 0;     // Successful captured launches, in publication order.
+    uint64_t target_launches_seen = 0;  // Target launches seen before --skip-launches gating.
     int device_ordinal = -1;
     std::string device_uuid;
     bool dirty = false;
@@ -198,6 +199,7 @@ struct PendingLaunch {
     uint32_t correlation;
     Launch launch;
     CUgraphExec exec;
+    bool skipped = false;
 };
 struct PendingPcSamp {
     CUcontext context;
@@ -230,6 +232,7 @@ std::string g_pm_out;
 aiket::PmConfig g_pm_config;
 std::string g_pcsamp_out;
 aiket::PcSampConfig g_pcsamp_config;
+uint64_t g_skip_launches = 0;
 std::unordered_map<CUcontext, ContextState> g_contexts;
 CUpti_SubscriberHandle g_subscriber = nullptr;
 bool g_debug = false;
@@ -1470,10 +1473,16 @@ bool can_record_stream(CUstream stream) {
     return true;
 }
 
-bool begin_capture(const CUpti_CallbackData& cb, ContextState& state, Launch launch, CUgraphExec exec = nullptr) {
+bool begin_capture(const CUpti_CallbackData& cb, ContextState& state, Launch launch,
+                   CUgraphExec exec = nullptr, bool record_capture = true) {
     if (pending_launch || state.submitting.count(launch.trace_buf)) {
         std::fprintf(stderr, "[aiket_inject] overlapping launch submission; skipping capture\n");
         return false;
+    }
+    if (!record_capture) {
+        state.submitting.insert(launch.trace_buf);
+        pending_launch = PendingLaunch{cb.context, cb.correlationId, launch, exec, true};
+        return true;
     }
     if (state.last.trace_buf == launch.trace_buf) state.dirty = false;
     if (state.pm_sampler) (void)state.pm_sampler->start();
@@ -1485,7 +1494,7 @@ bool begin_capture(const CUpti_CallbackData& cb, ContextState& state, Launch lau
     launch.host_launch_mono_ns = monotonic_now_ns();
     launch.host_launch_real_ns = realtime_now_ns();
     state.submitting.insert(launch.trace_buf);
-    pending_launch = PendingLaunch{cb.context, cb.correlationId, launch, exec};
+    pending_launch = PendingLaunch{cb.context, cb.correlationId, launch, exec, false};
     return true;
 }
 
@@ -1509,7 +1518,7 @@ void finish_capture(bool success) {
         }
         if (!graph->second.enabled) return;
     }
-    if (!success) return;
+    if (!success || pending.skipped) return;
     state.last = pending.launch;
     ++state.launch_generation;
     state.dirty = true;
@@ -1612,6 +1621,8 @@ void intercept_launch_entry(const CUpti_CallbackData& cb, CUfunction& function,
             state.pc_sampler = std::make_shared<aiket::PcSampler>();
             state.pc_sampler->init(cb.context, state.device_ordinal, g_pcsamp_config, has_rank, rank_val);
         }
+        const uint64_t launch_idx = state.target_launches_seen++;
+        if (launch_idx < g_skip_launches) return;
         auto sampler = state.pc_sampler;
         lock.unlock();
         if (sampler->begin_launch(kernel)) {
@@ -1640,6 +1651,9 @@ void intercept_launch_entry(const CUpti_CallbackData& cb, CUfunction& function,
     void** packed = extra;
     if (!prepare_launch(state, launch, *available, function, known_kernel, kernel, digest, rewritten, packed, config))
         return;
+    // Let skipped warmup launches finish one-time splicing, module load, buffer alloc, and PM init
+    // before running the original uninstrumented kernel.
+    if (state.target_launches_seen++ < g_skip_launches) return;
     if (launch.cluster == std::array<unsigned, 3>{}) launch.cluster = {1, 1, 1};
     if (!begin_capture(cb, state, launch)) return;
     function = launch.patched_func;
@@ -1773,7 +1787,8 @@ void launch_graph(const CUpti_CallbackData& cb, CUgraphExec& exec, StreamKey str
         (!launch.stream.first || launch.stream == stream ||
          cuStreamWaitEvent(stream.first, capture.completion, 0) == CUDA_SUCCESS)) {
         launch.stream = stream;
-        if (begin_capture(cb, state, launch, exec)) return;
+        const bool record = (state.target_launches_seen++ >= g_skip_launches);
+        if (begin_capture(cb, state, launch, exec, record)) return;
     }
 
     auto original = capture.original;
@@ -2194,11 +2209,22 @@ extern "C" int InitializeInjection(void) {
                   "dram__throughput.avg.pct_of_peak_sustained_elapsed");
     }
 
+    const char* skip_env = std::getenv("AIKET_SKIP_LAUNCHES");
+    g_skip_launches = 0;
+    if (skip_env != nullptr && std::strlen(skip_env) > 0) {
+        size_t parsed_skip = 0;
+        if (parse_strict_size_t(skip_env, parsed_skip)) {
+            g_skip_launches = static_cast<uint64_t>(parsed_skip);
+        }
+    }
+
     const char* pcsamp_only = std::getenv("AIKET_PCSAMP_ONLY");
     const char* pcsamp_out = std::getenv("AIKET_PCSAMP_OUT");
     const char* pcsamp_period = std::getenv("AIKET_PCSAMP_PERIOD");
     const char* pcsamp_max_launches = std::getenv("AIKET_PCSAMP_MAX_LAUNCHES");
     const char* pcsamp_continuous = std::getenv("AIKET_PCSAMP_CONTINUOUS");
+    const char* pcsamp_scratch_mb = std::getenv("AIKET_PCSAMP_SCRATCH_MB");
+    const char* pcsamp_hw_mb = std::getenv("AIKET_PCSAMP_HW_MB");
     g_pcsamp_only = (pcsamp_only != nullptr && std::strcmp(pcsamp_only, "1") == 0);
     g_pcsamp_out = pcsamp_out != nullptr ? pcsamp_out : "";
     g_pcsamp_config = {};
@@ -2210,6 +2236,14 @@ extern "C" int InitializeInjection(void) {
         }
         if (pcsamp_max_launches != nullptr && parse_strict_size_t(pcsamp_max_launches, parsed) && parsed > 0) {
             g_pcsamp_config.max_launches = static_cast<uint32_t>(parsed);
+        }
+        if (pcsamp_scratch_mb != nullptr && parse_strict_size_t(pcsamp_scratch_mb, parsed) &&
+            parsed >= 1 && parsed <= 1024) {
+            g_pcsamp_config.scratch_buffer_bytes = parsed << 20;
+        }
+        if (pcsamp_hw_mb != nullptr && parse_strict_size_t(pcsamp_hw_mb, parsed) &&
+            parsed >= 1 && parsed <= 1024) {
+            g_pcsamp_config.hardware_buffer_bytes = parsed << 20;
         }
         g_pcsamp_config.continuous_mode = (pcsamp_continuous != nullptr && std::strcmp(pcsamp_continuous, "1") == 0);
         g_auto_splice = false;
