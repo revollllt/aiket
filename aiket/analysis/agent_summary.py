@@ -136,13 +136,21 @@ def select_target_capture(captures: Sequence[Capture], rank: int | None = None,
     return slowest_idx, captures[slowest_idx]
 
 
-def _summarize_pc_stalls(
+def summarize_pc_stalls(
     trace_path: Path, report: Mapping[str, object], *, top: int = 5,
-    expected_kernel: str | None = None, expected_rank: int | None = None, is_multi_rank: bool = False,
+    expected_kernel: str | None = None, expected_rank: int | None = None,
+    expected_device: int | None = None, is_multi_rank: bool = False,
 ) -> dict[str, object] | None:
     pcsamp_path = trace_path / 'pcsamp.json'
-    if is_multi_rank and expected_rank is not None:
-        rank_matches = sorted((trace_path / 'ranks').glob(f'pcsamp_r{expected_rank}_*.json'))
+    if is_multi_rank:
+        ranks_dir = trace_path / 'ranks'
+        rank_matches: list[Path] = []
+        if expected_rank is not None:
+            rank_matches = sorted(ranks_dir.glob(f'pcsamp_r{expected_rank}_*.json'))
+        elif expected_device is not None:
+            rank_matches = sorted(ranks_dir.glob(f'pcsamp_ru_d{expected_device}_*.json'))
+            if not rank_matches:
+                rank_matches = sorted(ranks_dir.glob(f'pcsamp_*_d{expected_device}_*.json'))
         if rank_matches:
             pcsamp_path = rank_matches[0]
     if not pcsamp_path.is_file():
@@ -156,9 +164,16 @@ def _summarize_pc_stalls(
     recorded_kernel = raw.get('kernel')
     if expected_kernel and isinstance(recorded_kernel, str) and recorded_kernel and recorded_kernel != expected_kernel:
         return None
-    if is_multi_rank and expected_rank is not None:
-        recorded_rank = raw.get('rank')
-        if not isinstance(recorded_rank, int) or recorded_rank != expected_rank:
+    if is_multi_rank:
+        if expected_rank is not None:
+            recorded_rank = raw.get('rank')
+            if not isinstance(recorded_rank, int) or recorded_rank != expected_rank:
+                return None
+        elif expected_device is not None:
+            recorded_device = raw.get('device')
+            if not isinstance(recorded_device, int) or recorded_device != expected_device:
+                return None
+        else:
             return None
     pcs = raw.get('pcs')
     if not isinstance(pcs, Sequence) or isinstance(pcs, (str, bytes)):
@@ -338,10 +353,12 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
         out['hardware_utilization'] = hw_brief
 
     focus_rank = focus_capture.launch.get('rank')
-    pc_stalls = _summarize_pc_stalls(
+    focus_device = focus_capture.launch.get('device')
+    pc_stalls = summarize_pc_stalls(
         trace_path, focus_capture.report, top=top,
         expected_kernel=cast(str | None, focus_summary.get('kernel')),
         expected_rank=focus_rank if isinstance(focus_rank, int) else None,
+        expected_device=focus_device if isinstance(focus_device, int) else None,
         is_multi_rank=len(captures) > 1,
     )
     if pc_stalls is not None:
@@ -349,7 +366,14 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
 
     warp_roles = focus_summary.get('warp_roles')
     if isinstance(warp_roles, Sequence) and not isinstance(warp_roles, (str, bytes)) and warp_roles:
-        out['warp_roles'] = list(warp_roles)
+        role_rows = [r for r in warp_roles if isinstance(r, Mapping)]
+        if len(role_rows) > 6:
+            role_rows = sorted(
+                role_rows,
+                key=lambda r: (int(cast(int, r.get('warp_count', 0))), float(cast(float, r.get('median_span_us', 0.0)))),
+                reverse=True,
+            )[:6]
+        out['warp_roles'] = [dict(r) for r in role_rows]
 
     out['top_bottlenecks'] = top_bottlenecks
 

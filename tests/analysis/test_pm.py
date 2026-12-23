@@ -479,3 +479,57 @@ class PmAlignmentAndAgentSummaryTests(unittest.TestCase):
             self.assertEqual(brief['warp_roles'][0]['top_phases'][0], {'phase': 'tma_wait', 'pct': 30.0})
             self.assertEqual(brief['warp_roles'][1]['warps'], '2-3')
             self.assertEqual(brief['warp_roles'][1]['top_phases'][0], {'phase': 'wgmma_wait', 'pct': 60.0})
+
+    def test_below_threshold_pm_produces_no_fabricated_dips_and_caps_agent_warp_roles(self) -> None:
+        from aiket.analysis.agent_summary import build_agent_summary, format_agent_summary
+        from aiket.views.show import format_trace_summary
+
+        pm_data = {
+            'version': 1, 'chip': 'GH100', 'requested_interval_ns': 10_000, 'truncated': False,
+            'metrics': {'sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed': {'hw_unit': 'sm'}},
+            'clock_anchors': [
+                {'globaltimer_ns': 90_000, 'cupti_before_ns': 89_995, 'cupti_after_ns': 90_005},
+                {'globaltimer_ns': 210_000, 'cupti_before_ns': 209_995, 'cupti_after_ns': 210_005},
+            ],
+            'samples': [
+                {
+                    'start_ns': 100_000 + i * 10_000, 'end_ns': 100_000 + (i + 1) * 10_000,
+                    'values': {'sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed': 5.0},
+                }
+                for i in range(10)
+            ],
+        }
+        acc = PmPhaseAccumulator(pm_data, 100_000, 200_000)
+        res = acc.summarize()
+        self.assertEqual(res['dips'], [])
+        self.assertEqual(res['hw_sol']['timeline_us']['mid_dips'], 0.0)
+        self.assertAlmostEqual(res['hw_sol']['timeline_us']['steady_active'], 100.0, places=1)
+        rendered = format_trace_summary(dict(
+            fidelity=dict(status='ok', backend='standalone_sm_clock', register_delta=0, window_shifted_sites=0, issues=[]),
+            kernel='k', active_warps=1, anchored_sms=1, effective_sm_clock_mhz=1000.0,
+            total_events=0, total_ranges=0, unmatched_events=0, overflow_warps=0,
+            phase_stats={}, hardware_utilization=res,
+        ))
+        self.assertIn('Hardware SOL', rendered)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            many_roles = [
+                dict(warps=str(w), warp_count=1, median_span_us=100.0 + w, recorded_pct=10.0,
+                     top_phases=[dict(phase=f'p{w}', pct=10.0)])
+                for w in range(32)
+            ]
+            (root / 'patched.json').write_text(json.dumps(dict(kernel='k', sites=[], warp_slab_bytes=32)))
+            (root / 'launch.json').write_text(json.dumps(dict(kernel='k', grid=[1, 1, 1], block=[1024, 1, 1])))
+            (root / 'trace.bin').write_bytes(b'\0' * (32 * 32))
+            (root / 'summary.json').write_text(json.dumps(dict(
+                kernel='k', grid=[1, 1, 1], block=[1024, 1, 1],
+                fidelity=dict(status='ok', backend='standalone_sm_clock', issues=[]),
+                launch_tail=dict(kernel_span_ns=100_000, drain_tail_ns=0),
+                clock_summary=dict(effective_sm_clock_mhz=1500.0, anchored_sms=1),
+                phase_stats={}, bubble_stats=dict(warps_with_ranges=0, bubble_ratio_pct=0.0, top_gaps=[]),
+                warp_roles=many_roles,
+            )))
+            brief = build_agent_summary(root)
+            self.assertEqual(len(brief['warp_roles']), 6)
+            self.assertLess(len(format_agent_summary(brief)), 2048)

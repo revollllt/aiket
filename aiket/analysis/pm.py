@@ -259,31 +259,35 @@ class PmPhaseAccumulator:
         first_act = next((i for i, u in enumerate(sample_u) if u >= active_thresh), None)
         last_act = next((i for i in range(len(sample_u) - 1, -1, -1) if sample_u[i] >= active_thresh), None)
 
+        def _contiguous_runs(lo: int, hi: int, predicate: list[bool]) -> list[tuple[int, int]]:
+            out: list[tuple[int, int]] = []
+            start: int | None = None
+            for idx in range(lo, hi):
+                if predicate[idx]:
+                    if start is not None and self.samples[idx].start_ns - self.samples[idx - 1].end_ns > max_gap_ns:
+                        out.append((start, idx))
+                        start = idx
+                    elif start is None:
+                        start = idx
+                elif start is not None:
+                    out.append((start, idx))
+                    start = None
+            if start is not None:
+                out.append((start, hi))
+            return out
+
         ramp_ns = steady_ns = dip_sol_ns = drain_ns = 0
         ramp_loss_ns = steady_loss_ns = dip_loss_ns = drain_loss_ns = 0.0
         if first_act is None or last_act is None:
             for dt, u in zip(sample_dt_ns, sample_u):
-                dip_sol_ns += dt
-                dip_loss_ns += dt * max(0.0, 1.0 - u / 100.0)
+                steady_ns += dt
+                steady_loss_ns += dt * max(0.0, 1.0 - u / 100.0)
         else:
-            # Identify interior low-utilization runs (u < active_thresh) lasting >= min_dip_ns.
+            sol_low = [u < active_thresh for u in sample_u]
             dip_indices: set[int] = set()
-            r_start: int | None = None
-            for i in range(first_act, last_act + 1):
-                if sample_u[i] < active_thresh:
-                    if r_start is not None:
-                        if self.samples[i].start_ns - self.samples[i - 1].end_ns > max_gap_ns:
-                            if sum(sample_dt_ns[r_start:i]) >= min_dip_ns:
-                                dip_indices.update(range(r_start, i))
-                            r_start = i
-                    else:
-                        r_start = i
-                elif r_start is not None:
-                    if sum(sample_dt_ns[r_start:i]) >= min_dip_ns:
-                        dip_indices.update(range(r_start, i))
-                    r_start = None
-            if r_start is not None and sum(sample_dt_ns[r_start:last_act + 1]) >= min_dip_ns:
-                dip_indices.update(range(r_start, last_act + 1))
+            for r0, r1 in _contiguous_runs(first_act, last_act + 1, sol_low):
+                if sum(sample_dt_ns[r0:r1]) >= min_dip_ns:
+                    dip_indices.update(range(r0, r1))
 
             for i, (dt, u) in enumerate(zip(sample_dt_ns, sample_u)):
                 loss = dt * max(0.0, 1.0 - u / 100.0)
@@ -319,35 +323,16 @@ class PmPhaseAccumulator:
             ),
         )
 
-        # Restrict interior dips strictly to the active window [first_act, last_act]
-        # (falling back to the 5% launch margin if the kernel never crossed active_thresh).
-        span = max(1, self.max_ts_ns - self.min_ts_ns)
-        margin = int(0.05 * span)
-        interior_lo = self.min_ts_ns + margin
-        interior_hi = self.max_ts_ns - margin
-
-        runs: list[tuple[int, int]] = []
-        run_start: int | None = None
-        for idx, sample in enumerate(self.samples):
-            val = sample.values.get(primary)
-            if first_act is not None and last_act is not None:
-                in_interior = first_act <= idx <= last_act
-            else:
-                in_interior = sample.end_ns > interior_lo and sample.start_ns < interior_hi
-            is_dip = in_interior and val is not None and val < dip_threshold_pct
-            if is_dip:
-                if run_start is not None:
-                    gap_ns = sample.start_ns - self.samples[idx - 1].end_ns
-                    if gap_ns > max_gap_ns:
-                        runs.append((run_start, idx))
-                        run_start = idx
-                else:
-                    run_start = idx
-            elif run_start is not None:
-                runs.append((run_start, idx))
-                run_start = None
-        if run_start is not None:
-            runs.append((run_start, len(self.samples)))
+        # Restrict interior dips strictly to the active window [first_act, last_act].
+        # If utilization never crossed active_thresh, there is no active window and no interior dip.
+        if first_act is None or last_act is None:
+            runs: list[tuple[int, int]] = []
+        else:
+            dip_low = [
+                (sample.values.get(primary) is not None and sample.values[primary] < dip_threshold_pct)
+                for sample in self.samples
+            ]
+            runs = _contiguous_runs(first_act, last_act + 1, dip_low)
 
         dips: list[tuple[float, dict[str, object]]] = []
         for i0, i1 in runs:

@@ -300,6 +300,21 @@ def format_launch_diagnostics(decoded: Mapping[str, object], top_slowest: int) -
                 f"{hw.get('samples_in_window', 0)} samples · {hw.get('alignment', 'unknown')}{unc_str})",
                 '  ' + '  |  '.join(parts),
             ])
+            hw_sol = hw.get('hw_sol')
+            if isinstance(hw_sol, Mapping):
+                tl = cast(Mapping[str, object], hw_sol.get('timeline_us', {}))
+                ls = cast(Mapping[str, object], hw_sol.get('loss_breakdown_us', {}))
+                lines.append(
+                    f"  Hardware SOL ({hw_sol.get('primary_pipe')}, active >= {hw_sol.get('active_threshold_pct')}%, "
+                    f"headroom={hw_sol.get('hw_headroom_us')} us): "
+                    f"ramp={tl.get('prologue_ramp')} us, steady={tl.get('steady_active')} us, "
+                    f"mid_dips={tl.get('mid_dips')} us, drain={tl.get('epilogue_drain')} us"
+                )
+                if ls:
+                    lines.append(
+                        f"    Loss breakdown (us): ramp={ls.get('ramp')}, steady_underutil={ls.get('steady_underutil')}, "
+                        f"mid_dips={ls.get('mid_dips')}, drain={ls.get('drain')}"
+                    )
             dips = cast(Sequence[Mapping[str, object]], hw.get('dips', ()))
             if dips:
                 lines.append(f"  Utilization dips (< {hw.get('dip_threshold_pct', 50)}% on {hw.get('primary_metric')}):")
@@ -446,7 +461,16 @@ def load_decoded_or_raw(
             filtered = any(observation_filters(rank) for rank in ranks)
             raw = (primary / 'patched.json').is_file() and (
                 root_buffer(primary).is_file() or bool(rank_buffers(primary / 'ranks')))
-            ready = top_k <= 10 and all(
+            has_pm = (primary / 'pm.json').is_file() or bool(list((primary / 'ranks').glob('pm_*.json')))
+            pm_ready = not has_pm or all(
+                isinstance(rank.get('hardware_utilization'), Mapping)
+                and (
+                    cast(Mapping[str, object], rank['hardware_utilization']).get('alignment') != 'anchored'
+                    or 'hw_sol' in cast(Mapping[str, object], rank['hardware_utilization'])
+                )
+                for rank in ranks
+            )
+            ready = top_k <= 10 and pm_ready and all(
                 'work_groups' in rank and 'fidelity' in rank
                 and 'exit_ctas' in cast(Mapping[str, object], rank.get('launch_tail', {}))
                 for rank in ranks)

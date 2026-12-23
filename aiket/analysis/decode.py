@@ -206,7 +206,9 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
                 mean_cyc = sum_cyc / cnt
                 per_name_means_cyc[name].append(mean_cyc)
                 per_name_means_ns[name].append(round(mean_cyc * rate))
-                per_name_sum_ns[name].append(round(sum_cyc * rate))
+                sum_ns_val = round(sum_cyc * rate)
+                per_name_sum_ns[name].append(sum_ns_val)
+                role_phase_ns[_local][name] += sum_ns_val
                 ranges += cnt
                 events += 2 * cnt
         for name in sorted(per_name_sums):
