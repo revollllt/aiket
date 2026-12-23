@@ -43,8 +43,8 @@ struct PcSampConfig {
     bool enabled = false;
     uint32_t period_log2 = 7;  // 2^7 = 128 cycles (avoids HW buffer drops on 132-SM H100)
     uint32_t max_launches = 4;
-    size_t scratch_buffer_bytes = 16ULL << 20;
-    size_t hardware_buffer_bytes = 64ULL << 20;
+    size_t scratch_buffer_bytes = 64ULL << 20;
+    size_t hardware_buffer_bytes = 128ULL << 20;
     bool continuous_mode = false;
 };
 

@@ -784,6 +784,7 @@ def splice_standalone_sm_clock(
     auto_capacity: bool = False,
     force_compact: bool = False,
     record_mode: str = 'timeline',
+    line_listing: str | None = None,
 ) -> tuple[bytes, dict[str, object]]:
     """Splice the SM-clock recorder. Automatic growth requires an ordinary launch preflight.
 
@@ -830,7 +831,7 @@ def splice_standalone_sm_clock(
             sample = ', '.join(f'{op}@{pc:#x}' for pc, op in unsupported_cf[:4])
             raise ValueError(f'Standalone splicer refuses unmodeled indirect/call control flow ({sample})')
         return _splice_register_only(
-            original, original_listing, rows, control_flow(rows), sites,
+            original, line_listing or original_listing, rows, control_flow(rows), sites,
             record_mode=record_mode, site_plan=site_plan, site_policy=site_policy,
             extra_registers=extra_registers, occupancy=occupancy,
             pack_entry_warpid=pack_entry_warpid,
@@ -1152,7 +1153,7 @@ def splice_standalone_sm_clock(
                                    effective_mode=site_plan['resolution_mode'] if sites else 'auto_cta',
                                    omitted=site_plan.get('omitted', []))}
            if site_policy == 'implicit' and site_plan is not None else {}),
-        'sass': instruction_table(rows, successors, original_listing, original.kernel, arch, holds=scratch.holds,
+        'sass': instruction_table(rows, successors, line_listing or original_listing, original.kernel, arch, holds=scratch.holds,
                                   constraints=constraints) if sites else None,
         **({'probe_barriers': dict(version=1, boundaries=boundaries)} if boundaries else {}),
         'exits': exits.reports,
@@ -1164,7 +1165,7 @@ def splice_standalone_sm_clock(
         for entry, emitted_site in zip(planned, site_reports, strict=True):
             emitted_site.update({key: entry[key] for key in ('auto_resolution', 'source_resolution') if key in entry})
     if window_shifted_sites:
-        audit_site_ranges(report, parse_source_rows(original_listing, original.kernel))
+        audit_site_ranges(report, parse_source_rows(line_listing or original_listing, original.kernel))
     static_cluster = original.required_cluster_dims()
     if static_cluster is not None:
         report['static_cluster'] = list(static_cluster)
@@ -1291,6 +1292,7 @@ def splice_plan(
             auto_capacity=bool(config.get('auto_capacity', False)),
             force_compact=bool(config.get('force_compact', False)),
             record_mode=config.get('record_mode', 'timeline'),
+            line_listing=image.listing if (native_mode and standalone_sites) else None,
         )
 
     used_native = use_native_effects
