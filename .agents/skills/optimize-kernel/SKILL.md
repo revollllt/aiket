@@ -60,7 +60,7 @@ Stop if the required evidence cannot be obtained safely. Do not silently replay 
 aiket show OUT --agent                           # Compact ~1.5-2.5 KB Agent summary (PM dips, bubbles, Top-5 bottlenecks + source snippets)
 aiket show OUT                                   # Fidelity banner + phase latencies + PM utilization + CTA work + tail
 aiket show OUT --pipeline                        # Measured SM-cycle ASCII pipeline (--cta X,Y,Z|tail, --rank N)
-aiket compare BASELINE_OUT CANDIDATE_OUT         # Side-by-side diff (or --json for structured diff)
+aiket compare BASELINE_OUT CANDIDATE_OUT         # Side-by-side diff (multi-GPU slowest rank or --rank N, hw_sol_delta, Top PC Stalls, --json)
 aiket report OUT -o OUT/report.html              # GPU → SM → CTA → warp → original SASS
 aiket export OUT -o OUT/trace.pftrace            # Perfetto binary timeline
 ```

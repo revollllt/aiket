@@ -143,6 +143,8 @@ def run_injected(
 ) -> bool:
     """Run a fresh capture and report whether the injector published a root or rank launch."""
     ranks = out_dir / 'ranks'
+    if ranks.is_symlink():
+        raise ValueError(f'Refusing to clean symlinked ranks directory: {ranks}')
     if keep_pcsamp and ranks.is_dir():
         for child in ranks.iterdir():
             if child.name.startswith('pcsamp_') and child.suffix == '.json':
@@ -154,8 +156,7 @@ def run_injected(
     else:
         if ranks.is_dir():
             shutil.rmtree(ranks)
-        ranks.mkdir(parents=True)
-    ranks.mkdir(parents=True, exist_ok=True)
+        ranks.mkdir(parents=True, exist_ok=True)
     trace = out_dir / 'trace.bin'
     launch = out_dir / 'launch.json'
     pm_file = out_dir / 'pm.json'

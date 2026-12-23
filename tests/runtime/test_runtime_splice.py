@@ -273,3 +273,16 @@ class RuntimeLaunchTests(unittest.TestCase):
             self.assertEqual(len(seen_envs), 1)
             self.assertNotIn('AIKET_SKIP_LAUNCHES', seen_envs[0])
             self.assertFalse((root / 'out' / 'ranks' / 'pcsamp_r2_d2_p1.json').exists())
+
+            # Reject symlinked ranks directory to prevent external deletion
+            ext = root / 'external_dir'
+            ext.mkdir()
+            (ext / 'keep.txt').write_text('safe')
+            out_sym = root / 'out_sym'
+            out_sym.mkdir()
+            (out_sym / 'ranks').symlink_to(ext)
+            with (mock.patch('aiket.runtime.profile.build_injector_library', return_value=root / 'inject.so'),
+                  self.assertRaisesRegex(ValueError, 'symlinked ranks')):
+                run_runtime_trace('foo', ['echo', 'ok'], splice_config={}, out_dir=out_sym,
+                                  cache_dir=root / 'cache', pcsamp_enabled=False)
+            self.assertTrue((ext / 'keep.txt').is_file())

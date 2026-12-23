@@ -1,6 +1,6 @@
 """Compare recorded launch statistics and like-named phase distributions."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from math import isfinite, prod
 from typing import TypedDict, cast
 
@@ -19,6 +19,7 @@ class Metric(TypedDict):
 class Comparison(TypedDict, total=False):
     label_a: str
     label_b: str
+    selected_ranks: dict[str, int | None]
     fidelity_warnings: list[str]
     overview: dict[str, Metric]
     phases: list[dict[str, str | Number | None]]
@@ -26,6 +27,7 @@ class Comparison(TypedDict, total=False):
     only_in_b: list[str]
     tail_comparison: dict[str, Metric]
     hw_sol_delta: dict[str, Metric]
+    pc_stalls: dict[str, dict[str, object] | None]
 
 
 def metric(a: Number | None, b: Number | None) -> Metric:
@@ -33,18 +35,93 @@ def metric(a: Number | None, b: Number | None) -> Metric:
     return dict(a=a, b=b, delta=delta, delta_pct=100 * delta / a if a and delta is not None else None)
 
 
-def compare_traces(summary_a: Mapping[str, object], summary_b: Mapping[str, object],
-                   label_a: str = 'baseline', label_b: str = 'candidate') -> Comparison:
+def _extract_int_field(summary: Mapping[str, object], key: str) -> int | None:
+    val = summary.get(key)
+    if type(val) is int:
+        return val
+    launch = summary.get('launch_meta')
+    if isinstance(launch, Mapping) and type(launch.get(key)) is int:
+        return cast(int, launch[key])
+    return None
+
+
+def resolve_rank_summary(
+    summary: Mapping[str, object],
+    label: str,
+    rank: int | None = None,
+) -> tuple[Mapping[str, object], int | None, int | None, bool]:
+    """Resolve a single-rank summary from either a single capture or a merged multi-GPU summary."""
+    if not isinstance(summary, Mapping):
+        raise ValueError(f'{label} must be a JSON summary object')
+    if summary.get('kind') != 'merged_multi_gpu_trace':
+        rec_rank = _extract_int_field(summary, 'rank')
+        rec_device = _extract_int_field(summary, 'device')
+        if rank is not None:
+            if rec_rank is not None and rec_rank != rank:
+                raise ValueError(f'{label}: rank {rank} not found (capture has rank {rec_rank})')
+            if rec_rank is None and rank != 0:
+                raise ValueError(f'{label}: rank {rank} not found in single-rank summary')
+        return summary, rec_rank, rec_device, False
+
+    raw_ranks = summary.get('ranks')
+    if not isinstance(raw_ranks, Sequence) or isinstance(raw_ranks, (str, bytes)) or not raw_ranks:
+        raise ValueError('Compare single captures or merged multi-GPU summaries with non-empty ranks')
+    ranks = [entry for entry in raw_ranks if isinstance(entry, Mapping)]
+    if len(ranks) != len(raw_ranks):
+        raise ValueError(f'{label}: merged multi-GPU ranks must be JSON objects')
+
+    if rank is not None:
+        has_rank_meta = any(_extract_int_field(entry, 'rank') is not None for entry in ranks)
+        if has_rank_meta:
+            for entry in ranks:
+                if _extract_int_field(entry, 'rank') == rank:
+                    return entry, rank, _extract_int_field(entry, 'device'), True
+            known = [_extract_int_field(entry, 'rank') for entry in ranks]
+            raise ValueError(f'{label}: rank {rank} not found among recorded ranks {known}')
+        if 0 <= rank < len(ranks):
+            chosen = ranks[rank]
+            return chosen, None, _extract_int_field(chosen, 'device'), True
+        raise ValueError(f'{label}: rank {rank} not found among {len(ranks)} ranks')
+
+    slowest = max(
+        ranks,
+        key=lambda entry: int(cast(int, entry.get(
+            'kernel_span_ns',
+            cast(Mapping[str, object], entry.get('launch_tail', {})).get('kernel_span_ns', 0)
+            if isinstance(entry.get('launch_tail'), Mapping) else 0,
+        ))),
+    )
+    return slowest, _extract_int_field(slowest, 'rank'), _extract_int_field(slowest, 'device'), True
+
+
+def compare_traces(
+    summary_a: Mapping[str, object],
+    summary_b: Mapping[str, object],
+    label_a: str = 'baseline',
+    label_b: str = 'candidate',
+    *,
+    rank: int | None = None,
+    selected_ranks: Mapping[str, int | None] | None = None,
+    pc_stalls_a: Mapping[str, object] | None = None,
+    pc_stalls_b: Mapping[str, object] | None = None,
+) -> Comparison:
     warnings = []
     backends = []
     overviews: list[dict[str, Number | None]] = []
     tails: list[dict[str, Number | None]] = []
     tables: list[Mapping[str, Mapping[str, Number]]] = []
-    for label, summary in ((label_a, summary_a), (label_b, summary_b)):
-        if not isinstance(summary, Mapping):
-            raise ValueError(f'{label} must be a JSON summary object')
-        if summary.get('kind') == 'merged_multi_gpu_trace':
-            raise ValueError('Compare single captures or individual rank summaries')
+    if selected_ranks is None:
+        resolved_a, rank_a, _dev_a, multi_a = resolve_rank_summary(summary_a, label_a, rank=rank)
+        resolved_b, rank_b, _dev_b, multi_b = resolve_rank_summary(summary_b, label_b, rank=rank)
+    else:
+        if not isinstance(summary_a, Mapping):
+            raise ValueError(f'{label_a} must be a JSON summary object')
+        if not isinstance(summary_b, Mapping):
+            raise ValueError(f'{label_b} must be a JSON summary object')
+        resolved_a, resolved_b = summary_a, summary_b
+        rank_a, rank_b = selected_ranks.get('a'), selected_ranks.get('b')
+        multi_a = multi_b = True
+    for label, summary in ((label_a, resolved_a), (label_b, resolved_b)):
         table = summary.get('phase_stats')
         if not isinstance(table, Mapping):
             raise ValueError(f'{label} summary requires a phase_stats object')
@@ -95,8 +172,8 @@ def compare_traces(summary_a: Mapping[str, object], summary_b: Mapping[str, obje
         latest = cast(list[dict[str, Number | None]], activity.get('equal_work_tail', []))
         tails.append(latest[0] if latest else {})
 
-    if (summary_a.get('capacity_per_warp') == 0) != (summary_b.get('capacity_per_warp') == 0):
-        lifetime, interior = (label_a, label_b) if summary_a.get('capacity_per_warp') == 0 else (label_b, label_a)
+    if (resolved_a.get('capacity_per_warp') == 0) != (resolved_b.get('capacity_per_warp') == 0):
+        lifetime, interior = (label_a, label_b) if resolved_a.get('capacity_per_warp') == 0 else (label_b, label_a)
         warnings.append(f'{lifetime} is lifetime-only and {interior} has interior probes. '
                         'Interior activity deltas are unavailable.')
     if backends[0] != backends[1]:
@@ -122,8 +199,10 @@ def compare_traces(summary_a: Mapping[str, object], summary_b: Mapping[str, obje
         tail_comparison={key: metric(tails[0].get(key), tails[1].get(key))
                          for key in ('duration_ns', 'duration_vs_peer_p50_ns')},
     )
-    hw_a = summary_a.get('hardware_utilization')
-    hw_b = summary_b.get('hardware_utilization')
+    if multi_a or multi_b or rank is not None:
+        comp['selected_ranks'] = dict(a=rank_a, b=rank_b)
+    hw_a = resolved_a.get('hardware_utilization')
+    hw_b = resolved_b.get('hardware_utilization')
     if isinstance(hw_a, Mapping) and isinstance(hw_b, Mapping):
         ma = cast(Mapping[str, Mapping[str, Number]], hw_a.get('metrics', {}))
         mb = cast(Mapping[str, Mapping[str, Number]], hw_b.get('metrics', {}))
@@ -147,8 +226,20 @@ def compare_traces(summary_a: Mapping[str, object], summary_b: Mapping[str, obje
                 vb = tb.get(seg) if isinstance(tb, Mapping) else None
                 if va is not None or vb is not None:
                     hw_delta[f'{seg}_us'] = metric(va, vb)
+            la = cast(Mapping[str, Number], sa.get('loss_breakdown_us', {}))
+            lb = cast(Mapping[str, Number], sb.get('loss_breakdown_us', {}))
+            for seg in ('ramp', 'steady_underutil', 'mid_dips', 'drain'):
+                va = la.get(seg) if isinstance(la, Mapping) else None
+                vb = lb.get(seg) if isinstance(lb, Mapping) else None
+                if va is not None or vb is not None:
+                    hw_delta[f'loss_{seg}_us'] = metric(va, vb)
         if hw_delta:
             comp['hw_sol_delta'] = hw_delta
+    if pc_stalls_a is not None or pc_stalls_b is not None:
+        comp['pc_stalls'] = dict(
+            a=dict(pc_stalls_a) if isinstance(pc_stalls_a, Mapping) else None,
+            b=dict(pc_stalls_b) if isinstance(pc_stalls_b, Mapping) else None,
+        )
     return comp
 
 
@@ -164,7 +255,10 @@ def format_comparison(diff: Comparison) -> str:
     def percent(value: str | Number | None) -> str:
         return f'{value:+.2f}%' if isinstance(value, (float, int)) else '—'
 
-    lines = [f"AIKET compare   A = {diff['label_a']}   B = {diff['label_b']}   Δ = B − A"]
+    sel_ranks = diff.get('selected_ranks')
+    rank_a_tag = f" [rank {sel_ranks['a']}]" if isinstance(sel_ranks, Mapping) and sel_ranks.get('a') is not None else ''
+    rank_b_tag = f" [rank {sel_ranks['b']}]" if isinstance(sel_ranks, Mapping) and sel_ranks.get('b') is not None else ''
+    lines = [f"AIKET compare   A = {diff['label_a']}{rank_a_tag}   B = {diff['label_b']}{rank_b_tag}   Δ = B − A"]
     lines.extend('WARNING  ' + message for message in diff['fidelity_warnings'])
     sections: list[tuple[str, dict[str, Metric]]] = [
         ('Overview', diff['overview']),
@@ -190,4 +284,28 @@ def format_comparison(diff: Comparison) -> str:
                      f"{percent(phase['delta_cycles_pct']):>10} {pairs[2]:>13} {pairs[3]:>13}")
     lines.extend(['Only in A  ' + (', '.join(diff['only_in_a']) or '—'),
                   'Only in B  ' + (', '.join(diff['only_in_b']) or '—')])
+    pc_stalls = diff.get('pc_stalls')
+    if isinstance(pc_stalls, Mapping) and (pc_stalls.get('a') or pc_stalls.get('b')):
+        lines.append('')
+        lines.append('Top PC Stalls')
+        for side_key, side_label in (('a', diff['label_a']), ('b', diff['label_b'])):
+            info = pc_stalls.get(side_key)
+            if not isinstance(info, Mapping):
+                lines.append(f'  {side_label}: unavailable')
+                continue
+            top_pcs = info.get('top_pcs')
+            if not isinstance(top_pcs, Sequence) or isinstance(top_pcs, (str, bytes)) or not top_pcs:
+                lines.append(f'  {side_label}: 0 stalled samples')
+                continue
+            stalled_total = info.get('stalled_samples', 0)
+            lines.append(f'  {side_label} ({stalled_total} stalled samples):')
+            for entry in top_pcs[:5]:
+                if not isinstance(entry, Mapping):
+                    continue
+                loc = str(entry.get('line') or entry.get('pc', '?'))
+                reason = str(entry.get('reason', 'unknown'))
+                pct = entry.get('stall_pct', 0.0)
+                sass = str(entry.get('sass', ''))
+                suffix = f'  [{sass}]' if sass else ''
+                lines.append(f'    {pct:5.2f}%  {reason:<18} {loc}{suffix}')
     return '\n'.join(lines)
