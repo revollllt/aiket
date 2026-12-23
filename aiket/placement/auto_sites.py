@@ -8,11 +8,11 @@ from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import cast
 
-from .async_sites import discover_async_sites
+from .async_sites import discover_async_sites, successful_wait
 from ..isa.flow import control_flow as build_cfg
 from ..isa import PredicateInstruction, arch_spec, decode_predicate_instruction
 from ..isa.common import DISABLED_GUARDS, split_instruction_guard
-from ..isa.opcodes import ARITHMETIC, FALLTHROUGH_FAMILIES, MMA_FAMILIES, TMA_TRANSFER_FAMILIES
+from ..isa.opcodes import ARITHMETIC, FALLTHROUGH_FAMILIES, MMA_FAMILIES, PHASE_CHECK_OPCODES, TMA_TRANSFER_FAMILIES
 from ..isa.lineinfo import KernelImage, SourceRow, parse_source_rows
 from .lines import detect_natural_loops
 from .ranges import audit_site_ranges, sync_family
@@ -23,6 +23,7 @@ WORK_FAMILIES = {
     **dict.fromkeys(TMA_TRANSFER_FAMILIES, 'tma'),
     'LDGSTS': 'copy', 'LDSM': 'ldsm', 'MUFU': 'sfu', 'LDG': 'mem', 'STG': 'mem', 'LDS': 'mem', 'STS': 'mem',
 }
+NONBLOCKING_SYNC_PREFIXES = ('BAR.ARV', 'SYNCS.ARRIVE', 'SYNCS.EXCH', 'SYNCS.CCTL')
 LIFETIME_HINT = 'CTA lifetimes only. Try explicit markers for phase timing or NCU for throughput.'
 
 
@@ -239,6 +240,30 @@ def discover_auto_sites_from_listing(
         for ins in instructions if ins.pc in predecessors and ins.predicate not in DISABLED_GUARDS
     )
 
+    # When async TMA discovery did not emit full TMA wait bindings (e.g. probe
+    # budget exceeded on a large warp-specialized kernel), admit closed
+    # CFG-verified mbarrier spin-wait loops (SYNCS.PHASECHK + retry) as full-wait
+    # spans so skeleton mode measures true stall cycles instead of one trywait poll.
+    mbar_spans: list[Span] = []
+    covered_polls: set[int] = set()
+    mbar_starts: set[int] = set()
+    if arch == 90 and 'tma' not in cast(Mapping[str, object], plan['async_bindings']):
+        for instruction in instructions:
+            pc = instruction.pc
+            if (pc not in predecessors or pc not in full_predecessors
+                    or instruction.predicate in DISABLED_GUARDS
+                    or instruction.opcode not in PHASE_CHECK_OPCODES):
+                continue
+            proven = successful_wait(rows[pc // 16], rows, instructions, full_predecessors, convergence)
+            if proven is None:
+                continue
+            wait_start, wait_end, _, _ = proven
+            if wait_end <= wait_start or wait_start in mbar_starts:
+                continue
+            mbar_spans.append(Span(wait_start, wait_end, 'mbar', 1))
+            mbar_starts.add(wait_start)
+            covered_polls.add(pc)
+
     # Admit an edge only when execution of either endpoint implies the
     # other, including at the end probe. A predicated EXIT may fall through
     # but can also leave the kernel, so testing successor count alone fails.
@@ -252,6 +277,8 @@ def discover_auto_sites_from_listing(
                 or instruction.predicate in DISABLED_GUARDS):
             block_start = end
             continue
+        if pc in covered_polls or pc in mbar_starts or instruction.opcode.startswith(NONBLOCKING_SYNC_PREFIXES):
+            continue
         opcode = instruction.opcode.partition('.')[0]
         work_family: str | None
         if not pipeline and opcode in ARITHMETIC and not instruction.opcode.startswith('IMAD.MOV'):
@@ -262,11 +289,13 @@ def discover_auto_sites_from_listing(
             continue
         # Include interleaved address arithmetic within one work family.
         if (spans and spans[-1].start >= block_start and spans[-1].family == work_family
-                and work_family not in ('bar', 'wait') and (work_family != 'arith' or spans[-1].end == pc)):
+                and work_family not in ('bar', 'mbar', 'wait') and (work_family != 'arith' or spans[-1].end == pc)):
             previous = spans.pop()
             spans.append(Span(previous.start, end, work_family, previous.count + 1))
         else:
             spans.append(Span(pc, end, work_family, 1))
+    if mbar_spans:
+        spans = sorted((*spans, *mbar_spans), key=lambda span: (span.start, span.end))
 
     # Give each span to its innermost loop. An outer wrapper cannot
     # claim both roles just because it contains their backedges.
@@ -277,7 +306,8 @@ def discover_auto_sites_from_listing(
             if span.start in bodies[head] and span.end in bodies[head]:
                 loops[head].append(span)
                 break
-    sync = {'bar', 'wait'}
+    sync = {'bar', 'mbar', 'wait'}
+    blocking_sync = {'mbar', 'wait'}
     work = {head: sum(s.count for s in group if s.family not in sync) for head, group in loops.items()}
     dominant = sorted(loops, key=lambda h: (-work[h], -len(loops[h]), h))[:3]
     selected: dict[int | None, list[Span]] = {head: loops[head] for head in dominant} if dominant else {None: spans}
@@ -295,12 +325,13 @@ def discover_auto_sites_from_listing(
             groups[span.start] = name, bounds
 
         # Reserve a work span per role before polling loops. Then favor
-        # diverse families, synchronization cuts and long issue runs.
+        # blocking waits (mbarrier/WGMMA), barriers, and long issue runs.
         seen: Counter[str] = Counter()
         for order, span in enumerate(sorted(candidates, key=lambda s: (s.family in sync, -s.count, s.start))):
             reserve = order == 0 and span.family not in sync
             priority = 0 if reserve else 1 + seen[span.family]
-            ranked.append((priority, int(span.family not in sync), -span.count, span.start, span))
+            sync_tier = 0 if span.family in blocking_sync else 1 if span.family in sync else 2
+            ranked.append((priority, sync_tier, -span.count, span.start, span))
             seen[span.family] += 1
     located = [row for row in rows if row.frames]
     reserved = {site['original_pc'] for site in sites}

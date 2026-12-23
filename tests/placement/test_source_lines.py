@@ -198,6 +198,19 @@ class RangeBoundaryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r'L109: LDSM.16.M88.2 \(4 insns, 3 regions\)'):
             resolve_line_sites_from_listing(listing, 'k', b'', points=[parse_point_spec('probe=kernel.cu:107', 'mark')])
 
+    def test_end_snap_skips_lines_with_only_earlier_pcs(self) -> None:
+        # Requesting 20-25 where line 25 has no SASS and line 24 was scheduled before line 20
+        # should keep snapping downward to line 23 (after start PC) instead of failing on line 24.
+        listing = source_listing('k.cu', [
+            (24, 'MOV R1, R2'),
+            (20, 'LDG.E R3, [R4.64]'),
+            (23, 'FFMA R3, R3, R3, R3'),
+            (30, 'EXIT'),
+        ])
+        plan = resolve_line_sites_from_listing(listing, 'k', b'', ranges=[parse_range_spec('work=20-25')])
+        self.assertEqual([s['original_pc'] for s in plan['sites']], [0x10, 0x30])
+        self.assertEqual(plan['sites'][1]['source_resolution']['matched_line'], 23)
+
     def test_hoisting_never_crosses_files_or_loops(self) -> None:
         listing = """.text.k:
         //## File "kernel.cu", line 20

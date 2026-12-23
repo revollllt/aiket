@@ -16,6 +16,8 @@ from .common import (
 from .opcodes import (
     ASYNC_TENSOR_FAMILIES,
     CARRY_FAMILIES,
+    CCTL_EXTENDED_OPCODES,
+    CCTL_PLAIN_OPCODES,
     COPY_OPCODES,
     FALLTHROUGH_FAMILIES,
     GLOBAL_ADD_ATOMICS,
@@ -46,10 +48,11 @@ TMA_WIDTHS = {
     'UTMALDG.4D': {0: 6, 1: 2}, 'UTMASTG.4D': {0: 5, 1: 2},
     'UTMAPF.L2.4D': {0: 4, 1: 2}, 'UTMASTG.5D': {0: 6, 1: 2},
     'UBLKCP.G.S': {0: 2}, 'UTMACCTL.PF': {0: 2},
+    'UBLKPF.L2': {0: 2}, 'UBLKPF.L2.CACHE_HINT': {0: 2, 2: 2},
 }
 
 # Predicate effects are already known. All remaining explicit registers are inputs.
-INPUT_ONLY_OPCODES = COPY_OPCODES | GLOBAL_ADD_REDUCTIONS | {
+INPUT_ONLY_OPCODES = COPY_OPCODES | GLOBAL_ADD_REDUCTIONS | CCTL_PLAIN_OPCODES | {
     'ACQBULK', 'USETMAXREG.TRY_ALLOC.CTAPOOL', 'USETMAXREG.DEALLOC.CTAPOOL',
     'UCGABAR_ARV', 'UCGABAR_WAIT', 'CCTL.IVALL',
 }
@@ -137,6 +140,8 @@ def register_layout(row: PredicateInstruction, operands: list[str]) -> tuple[int
             operation = 'prefetch' if family == 'UTMAPF' else 'store'
             raise ValueError(f'Unqualified tensor-{operation} operands at {row.pc:#x}: {row.text}')
         return None, TMA_WIDTHS[mnemonic]
+    if mnemonic in CCTL_EXTENDED_OPCODES:
+        return None, {0: 2}
     if family in INPUT_ONLY_FAMILIES or mnemonic in INPUT_ONLY_OPCODES:
         return None, {}
     raise UnsupportedStaticDecodeError(f'Unqualified register-effects instruction at {row.pc:#x}: {mnemonic}')
