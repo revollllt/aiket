@@ -136,6 +136,58 @@ def select_target_capture(captures: Sequence[Capture], rank: int | None = None,
     return slowest_idx, captures[slowest_idx]
 
 
+def _summarize_pc_stalls(trace_path: Path, report: Mapping[str, object], *, top: int = 5) -> dict[str, object] | None:
+    pcsamp_path = trace_path / 'pcsamp.json'
+    if not pcsamp_path.is_file():
+        return None
+    try:
+        raw = json.loads(pcsamp_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, Mapping):
+        return None
+    pcs = raw.get('pcs')
+    if not isinstance(pcs, Sequence) or isinstance(pcs, (str, bytes)):
+        return None
+    stalled_total = int(cast(int, raw.get('stalled_samples', 0)))
+    sass = report.get('sass') if isinstance(report.get('sass'), Mapping) else None
+    insns = sass.get('instructions') if isinstance(sass, Mapping) and isinstance(sass.get('instructions'), Mapping) else {}
+    lines_map = sass.get('lines') if isinstance(sass, Mapping) and isinstance(sass.get('lines'), Mapping) else {}
+    top_pcs: list[dict[str, object]] = []
+    for entry in pcs:
+        if not isinstance(entry, Mapping):
+            continue
+        stalled = int(cast(int, entry.get('stalled_samples', 0)))
+        if stalled <= 0:
+            continue
+        pc = int(cast(int, entry.get('pc', 0)))
+        raw_reason = str(entry.get('dominant_reason', 'unknown'))
+        short_reason = raw_reason.removeprefix('smsp__pcsamp_warps_issue_stalled_')
+        item: dict[str, object] = dict(
+            pc=hex(pc),
+            stalled_samples=stalled,
+            stall_pct=round(100.0 * stalled / stalled_total, 2) if stalled_total > 0 else 0.0,
+            reason=short_reason,
+        )
+        sass_text = insns.get(pc) or insns.get(str(pc))
+        if isinstance(sass_text, str) and sass_text:
+            item['sass'] = sass_text
+        line_text = lines_map.get(pc) or lines_map.get(str(pc))
+        if isinstance(line_text, str) and line_text:
+            item['line'] = line_text
+        top_pcs.append(item)
+        if len(top_pcs) >= top:
+            break
+    return dict(
+        launches_sampled=int(cast(int, raw.get('launches_sampled', 0))),
+        period_cycles=int(cast(int, raw.get('sampling_period_cycles', 0))),
+        total_samples=int(cast(int, raw.get('total_samples', 0))),
+        stalled_samples=stalled_total,
+        dropped_samples=int(cast(int, raw.get('dropped_samples', 0))),
+        top_pcs=top_pcs,
+    )
+
+
 def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int = 5) -> dict[str, object]:
     """Build a compact ~1.5-2.5 KB optimization brief for a Coding Agent."""
     if not trace_path.is_dir():
@@ -253,6 +305,10 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
             primary_metric=hw.get('primary_metric'),
             dips=compact_dips,
         )
+
+    pc_stalls = _summarize_pc_stalls(trace_path, focus_capture.report, top=top)
+    if pc_stalls is not None:
+        out['pc_stalls'] = pc_stalls
 
     out['top_bottlenecks'] = top_bottlenecks
 

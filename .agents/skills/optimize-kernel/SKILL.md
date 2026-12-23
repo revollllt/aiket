@@ -20,10 +20,10 @@ If a matching capture exists, start with `aiket show OUT --agent` (or `--brief`)
 
 ```bash
 out=$(mktemp -d "${TMPDIR:-/tmp}/aiket.XXXXXXXX") &&
-  python3 -m aiket trace --agent --kernel "$kernel" --pm -o "$out" -- "${workload[@]}"
+  python3 -m aiket trace --agent --kernel "$kernel" --pcsamp --pm -o "$out" -- "${workload[@]}"
 ```
 
-Here `kernel` is the target symbol and `workload` is the original Bash argument array, including the executable. Use the workload's Python environment with the intended AIKET checkout importable. The examples below abbreviate `python3 -m aiket` as `aiket`. Pass `--agent` on `aiket trace` (or `aiket show OUT --agent`) to emit a compact `< 3.5 KB` single-JSON diagnostic brief directly without verbose ASCII tables. Return the capture path. Check the actual symbol, rank, grid and coverage. If the caller wants a plan only, use the offline preview when a cubin is available. Do not launch a workload for that request.
+Here `kernel` is the target symbol and `workload` is the original Bash argument array, including the executable. Use the workload's Python environment with the intended AIKET checkout importable. The examples below abbreviate `python3 -m aiket` as `aiket`. Pass `--agent` on `aiket trace` (or `aiket show OUT --agent`) to emit a compact `< 4 KB` single-JSON diagnostic brief directly without verbose ASCII tables. Pass `--pcsamp` (or `--auto pcsamp`) to run a single uninstrumented CUPTI PC Sampling pre-pass (`pcsamp.json`) that weights automatic site selection by real hardware stall counts (including out-of-line mbarrier retry loops) and surfaces Top-5 PC stall reasons (`long_scoreboard`, `wait`, `barrier`, `mio_throttle`, etc.) in `--agent`; omit `--pcsamp` (or add `--pcsamp-continuous`) for concurrent multi-stream/multi-GPU launches where kernel serialization is undesirable. Return the capture path. Check the actual symbol, rank, grid and coverage. If the caller wants a plan only, use the offline preview when a cubin is available. Do not launch a workload for that request.
 
 ### When to add detail
 
@@ -38,7 +38,8 @@ Stop if the required evidence cannot be obtained safely. Do not silently replay 
 
 - **Level 0 — Automatic discovery** (supported SM90 and SM120 binaries)
   ```bash
-  aiket trace --kernel NAME -o OUT -- ./workload             # runtime splice
+  aiket trace --kernel NAME -o OUT -- ./workload             # runtime splice (skeleton)
+  aiket trace --kernel NAME --pcsamp --pm -o OUT -- ./workload  # PC-stall guided sites + PM + timeline
   aiket trace --cubin U.cubin -o OUT -- ./workload           # offline splice
   aiket trace --kernel NAME --auto cta -o OUT -- ./workload  # CTA lifetimes only (0 interior probes)
   ```

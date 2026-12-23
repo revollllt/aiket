@@ -150,6 +150,26 @@ class PmAlignmentAndAgentSummaryTests(unittest.TestCase):
             # Verify SASS fallback when file_lines has no mapping for gemm_compute (PC 0x10).
             self.assertIn('HGMMA', '\n'.join(by_name['gemm_compute']['context']['sass']))
 
+            # Verify pcsamp.json surfaces compact pc_stalls in build_agent_summary.
+            (root / 'pcsamp.json').write_text(json.dumps({
+                'version': 1,
+                'kernel': 'demo_kernel',
+                'launches_sampled': 1,
+                'sampling_period_cycles': 32,
+                'total_samples': 1000,
+                'stalled_samples': 800,
+                'dropped_samples': 0,
+                'pcs': [
+                    {'pc': 0x10, 'stalled_samples': 500, 'dominant_reason': 'long_scoreboard'},
+                    {'pc': 0x40, 'stalled_samples': 300, 'dominant_reason': 'barrier'},
+                ],
+            }))
+            brief_pc = build_agent_summary(root)
+            self.assertEqual(brief_pc['pc_stalls']['stalled_samples'], 800)
+            self.assertEqual(brief_pc['pc_stalls']['top_pcs'][0]['pc'], '0x10')
+            self.assertEqual(brief_pc['pc_stalls']['top_pcs'][0]['reason'], 'long_scoreboard')
+            self.assertIn('HGMMA', brief_pc['pc_stalls']['top_pcs'][0]['sass'])
+
     def test_pm_missing_sample_gap_does_not_fabricate_continuous_dip(self) -> None:
         # Two isolated 1 us low-utilization samples separated by a 69 us gap must NOT merge into a 71 us dip.
         pm = {

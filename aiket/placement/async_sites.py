@@ -13,9 +13,11 @@ from ..isa.lineinfo import SourceRow
 from ..isa.operands import decode_register_instruction
 
 
-def successful_wait(check: SourceRow, rows: list[SourceRow], instructions: list[PredicateInstruction],
-                    predecessors: dict[int, set[int]], convergence: set[int]) -> tuple[int, int, int, int] | None:
-    """Prove the success edge and the closed retry path for a uniform barrier address."""
+def successful_wait_with_retry_pcs(
+    check: SourceRow, rows: list[SourceRow], instructions: list[PredicateInstruction],
+    predecessors: dict[int, set[int]], convergence: set[int],
+) -> tuple[int, int, int, int, frozenset[int]] | None:
+    """Prove the success edge, closed retry path, and all retry PCs for a uniform barrier wait."""
     match = re.fullmatch(r'(P[0-6]),\s*\[UR(\d+)([+-]0x[\da-fA-F]+)?\],\s*(R\d+|RZ)', check.operands)
     if not match or check.predicate or check.pc in convergence or int(match[2]) > SM90.max_encodable_ur:
         return None
@@ -54,10 +56,11 @@ def successful_wait(check: SourceRow, rows: list[SourceRow], instructions: list[
                 or start in convergence or instructions[start // 16].flow != 'fallthrough'
                 or rows[start // 16].opcode not in ('NOP', 'MOV', 'IMAD', 'IADD3', 'SHF.L.U32')):
             return None
-        return start, success, int(base), offset
+        return start, success, int(base), offset, frozenset({latch})
 
     # Hot success jumps over an optional second check to the same return.
     entering = {pc}
+    retry_pcs: set[int] = set()
     if (retry not in convergence and rows[retry // 16].opcode in PHASE_CHECK_OPCODES
             and rows[retry // 16].operands == check.operands):
         branch = instructions[retry // 16 + 1] if retry + 16 in predecessors else None
@@ -66,12 +69,14 @@ def successful_wait(check: SourceRow, rows: list[SourceRow], instructions: list[
                 predecessors[branch.pc] == {retry} and not rows[retry // 16].predicate and
                 branch.target is not None and branch.target != retry):
             entering.add(branch.pc)
+            retry_pcs.update((retry, branch.pc))
             pc, retry = branch.pc, branch.target
     cursor = retry
     alias = ''
     retry_poll: int | None = None
     polled = False
     while cursor in predecessors and cursor not in convergence:
+        retry_pcs.add(cursor)
         row = rows[cursor // 16]
         op = instructions[cursor // 16]
         if cursor != retry and predecessors[cursor] != {cursor - 16}:
@@ -107,15 +112,23 @@ def successful_wait(check: SourceRow, rows: list[SourceRow], instructions: list[
                   and instructions[exit_pc // 16].opcode == 'BRA' and not instructions[exit_pc // 16].predicate
                   and instructions[exit_pc // 16].target == success):
                 entering.add(exit_pc)
+                retry_pcs.add(exit_pc)
             else:
                 return None
             if predecessors[success] != entering:
                 return None
-            return check.pc, success, int(base), offset
+            return check.pc, success, int(base), offset, frozenset(retry_pcs)
         else:
             return None
         cursor += 16
     return None
+
+
+def successful_wait(check: SourceRow, rows: list[SourceRow], instructions: list[PredicateInstruction],
+                    predecessors: dict[int, set[int]], convergence: set[int]) -> tuple[int, int, int, int] | None:
+    """Prove the success edge and the closed retry path for a uniform barrier address."""
+    proven = successful_wait_with_retry_pcs(check, rows, instructions, predecessors, convergence)
+    return None if proven is None else proven[:4]
 
 
 def discover_async_sites(rows: list[SourceRow], instructions: list[PredicateInstruction],

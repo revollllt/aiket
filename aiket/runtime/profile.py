@@ -243,6 +243,49 @@ def execute_runtime_splice(
     return splice_plan(image, plan, config, out_cubin, out_meta)
 
 
+def run_pcsamp_prepass(
+    kernel: str,
+    command: Sequence[str],
+    *,
+    out_dir: Path,
+    cache_dir: Path | None = None,
+    match_substr: bool = True,
+    period_log2: int = 7,
+    max_launches: int = 4,
+    continuous: bool = False,
+) -> Path | None:
+    """Run an uninstrumented CUPTI PC Sampling pre-pass to collect per-PC stall weights."""
+    if not kernel:
+        raise ValueError('A target --kernel name is required for PC sampling')
+    if not command:
+        raise ValueError('A target command is required after --')
+    lib_path = build_injector_library(cache_dir=cache_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pcsamp_path = (out_dir / 'pcsamp.json').resolve()
+    pcsamp_path.unlink(missing_ok=True)
+    env = dict(os.environ)
+    for key in (
+        'AIKET_PM_ENABLE', 'AIKET_PM_INTERVAL_NS', 'AIKET_PM_METRICS', 'AIKET_PM_OUT',
+        'AIKET_AUTO_SPLICE', 'AIKET_PATCHED_CUBIN', 'AIKET_TRACE_OUT', 'AIKET_LAUNCH_META_OUT',
+        'AIKET_TRACE_DIR', 'AIKET_SOURCE_RECORDER',
+    ):
+        env.pop(key, None)
+    env.update(
+        CUDA_INJECTION64_PATH=str(lib_path.resolve()),
+        AIKET_TARGET_KERNEL=kernel,
+        AIKET_KERNEL_MATCH_SUBSTR='1' if match_substr else '0',
+        AIKET_PCSAMP_ONLY='1',
+        AIKET_PCSAMP_OUT=str(pcsamp_path),
+        AIKET_PCSAMP_PERIOD=str(period_log2),
+        AIKET_PCSAMP_MAX_LAUNCHES=str(max_launches),
+        AIKET_PCSAMP_CONTINUOUS='1' if continuous else '0',
+    )
+    subprocess.run(list(command), env=env, check=True)
+    if pcsamp_path.is_file():
+        return pcsamp_path
+    return None
+
+
 def run_runtime_trace(
     kernel: str,
     command: Sequence[str],
@@ -255,6 +298,9 @@ def run_runtime_trace(
     pm_enabled: bool = False,
     pm_interval_ns: int = 1000,
     pm_metrics: Sequence[str] | None = None,
+    pcsamp_enabled: bool = False,
+    pcsamp_period_log2: int = 7,
+    pcsamp_continuous: bool = False,
 ) -> None:
     """Run command with runtime CUPTI module interception + content-hashed auto-splice cache."""
     if not kernel:
@@ -262,13 +308,26 @@ def run_runtime_trace(
     if not command:
         raise ValueError('A target command is required after --')
     validate_sources(splice_config)
-    input_paths = list(splice_config.get('sources', []))
-    sites = splice_config.get('sites')
+    effective_config: SpliceConfig = dict(splice_config)
+    if pcsamp_enabled:
+        pcsamp_file = run_pcsamp_prepass(
+            kernel, command, out_dir=out_dir, cache_dir=cache_dir, match_substr=match_substr,
+            period_log2=pcsamp_period_log2, continuous=pcsamp_continuous,
+        )
+        if pcsamp_file is not None:
+            effective_config['pcsamp_path'] = str(pcsamp_file)
+        else:
+            print('WARNING: CUPTI PC sampling produced no data; falling back to static site selection.', file=sys.stderr)
+    input_paths = list(effective_config.get('sources', []))
+    sites = effective_config.get('sites')
     if sites is not None:
         check_plan_output(sites, out_dir / 'splice_config.json', out_dir / 'patched.json', out_dir / 'patched.cubin',
                           out_dir / 'ranks', out_dir / 'trace.bin', out_dir / 'launch.json', out_dir / 'summary.json',
                           out_dir / 'pm.json')
         input_paths.append(sites)
+    pcsamp_path = effective_config.get('pcsamp_path')
+    if pcsamp_path is not None and Path(pcsamp_path).is_file():
+        input_paths.append(pcsamp_path)
     input_digests = {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in input_paths}
     lib_path = build_injector_library(cache_dir=cache_dir)
     base_cache = cache_dir if cache_dir is not None else Path.home() / '.cache' / 'aiket'
@@ -278,18 +337,20 @@ def run_runtime_trace(
     out_dir.mkdir(parents=True, exist_ok=True)
     config_path = out_dir / 'splice_config.json'
     # Invalidate cached plans after changes to control flow, placement or range audits.
-    config = {**splice_config, 'input_digests': input_digests, 'site_resolution_version': 7}
+    config = {**effective_config, 'input_digests': input_digests, 'site_resolution_version': 8}
     cache: AbstractContextManager[str]
-    if implicit_sites(splice_config):
+    if implicit_sites(effective_config):
         # Macro discovery depends on source files only known after loading
         # the cubin. Share the splice between ranks within this run only.
         cache = tempfile.TemporaryDirectory(dir=splice_cache_dir)
     else:
         cache = nullcontext(str(splice_cache_dir))
-        config.setdefault('capacity', default_trace_capacity(splice_config.get('auto_mode')))
+        config.setdefault('capacity', default_trace_capacity(effective_config.get('auto_mode')))
     patched_meta = out_dir / 'patched.json'
     patched_cubin = out_dir / 'patched.cubin'
     env = dict(os.environ)
+    env.pop('AIKET_PCSAMP_ONLY', None)
+    env.pop('AIKET_PCSAMP_OUT', None)
     env['AIKET_AUTO_SPLICE'] = '1'
     if target_cubin_sha256 is not None:
         env['AIKET_TARGET_CUBIN_SHA256'] = target_cubin_sha256.lower()

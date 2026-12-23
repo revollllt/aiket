@@ -37,6 +37,25 @@ def validate_sources(config: SpliceConfig, *, marked: Path | None = None, source
         raise ValueError(f'--payload cannot be combined with {option}. Set payloads in sites.json instead.')
 
 
+def load_pc_stall_weights(pcsamp_path: str | None) -> dict[int, int] | None:
+    """Load per-PC stalled sample counts from a CUPTI pcsamp.json file."""
+    if not pcsamp_path:
+        return None
+    path = Path(pcsamp_path)
+    if not path.is_file():
+        return None
+    data = json.loads(path.read_text())
+    weights: dict[int, int] = {}
+    for entry in data.get('pcs', ()):
+        if not isinstance(entry, dict):
+            continue
+        pc = entry.get('pc')
+        stalled = entry.get('stalled_samples', 0)
+        if isinstance(pc, int) and isinstance(stalled, int) and stalled > 0:
+            weights[pc] = weights.get(pc, 0) + stalled
+    return weights or None
+
+
 def resolve_sites(
     cubin: Path, kernel: str | None, config: SpliceConfig, *, marked: Path | None = None, audit: bool = False,
 ) -> tuple[KernelImage, dict[str, object]]:
@@ -63,6 +82,7 @@ def resolve_sites(
         plan = discover_auto_sites_from_listing(
             '' if mode == 'cta' else image.listing, image.symbol, image.cubin.text,
             mode=mode, max_ranges=config.get('max_auto_ranges', 8), arch=image.cubin.arch,
+            pc_stall_weights=load_pc_stall_weights(config.get('pcsamp_path')),
         )
         return image, plan
 

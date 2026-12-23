@@ -291,6 +291,49 @@ class RangeSelectionTests(unittest.TestCase):
                 self.assertEqual(mbar_pcs, [0x30, 0x50])
                 self.assertNotIn('L0_bar_0', names)
 
+    def test_pcsamp_weights_prioritize_hot_mbarrier_retry_loop_and_fallback_when_sparse(self) -> None:
+        # Two mbarrier waits in the same loop: mbar_0 (cold, 0x10..0x30, retry at 0x80..0xb0)
+        # and mbar_1 (hot, 0x30..0x50, retry at 0xc0..0xf0). PC stall samples inside mbar_1's
+        # out-of-line retry block must promote mbar_1 ahead of mbar_0 under max_ranges=1.
+        body = [
+            'NOP',
+            'SYNCS.PHASECHK.TRANS64.TRYWAIT P0, [UR32+0x100], R11',
+            '@!P0 BRA 8',
+            'SYNCS.PHASECHK.TRANS64.TRYWAIT P1, [UR32+0x200], R11',
+            '@!P1 BRA 12',
+            'MUFU.EX2 R10, R11',
+            '@P2 BRA 1',
+            'EXIT',
+            # cold retry for mbar_0 (pcs 0x80..0xb0)
+            'MOV R14, UR32',
+            'SYNCS.PHASECHK.TRANS64.TRYWAIT P0, [R14+URZ+0x100], R11',
+            '@!P0 BRA 9',
+            'BRA 3',
+            # hot retry for mbar_1 (pcs 0xc0..0xf0)
+            'MOV R14, UR32',
+            'SYNCS.PHASECHK.TRANS64.TRYWAIT P1, [R14+URZ+0x200], R11',
+            '@!P1 BRA 13',
+            'BRA 5',
+        ]
+        listing, text = assemble(body)
+        # Credit 400 stall samples inside mbar_1's cold retry block (0xd0) and 100 on its hot BRA (0x40).
+        plan = discover_auto_sites_from_listing(
+            listing, 'test', text, mode='pcsamp', max_ranges=1, arch=90,
+            pc_stall_weights={0x10: 5, 0x40: 100, 0xd0: 400, 0x50: 20},
+        )
+        sites = cast(list[dict[str, object]], plan['sites'])
+        self.assertEqual([s['name'] for s in sites], ['L0_mbar_1', 'L0_mbar_1'])
+        self.assertEqual([s['original_pc'] for s in sites], [0x30, 0x50])
+        self.assertEqual(sites[0]['auto_resolution']['pc_stall_samples'], 500)
+
+        # Sparse samples (< 50 total) must fall back cleanly to static skeleton ranking with a warning.
+        sparse = discover_auto_sites_from_listing(
+            listing, 'test', text, mode='pcsamp', max_ranges=1, arch=90,
+            pc_stall_weights={0xd0: 12},
+        )
+        self.assertTrue(any('fell back to static' in str(w) for w in sparse['warnings']))
+        self.assertEqual([s['name'] for s in sparse['sites']], ['L0_sfu_0', 'L0_sfu_0'])
+
     def test_side_entry_predicated_exit_and_convergence(self) -> None:
         plan = discover(['@P0 BRA 2', 'LDG', 'HMMA', '@P0 EXIT', 'HMMA', 'EXIT', 'LDSM', 'EXIT'])
         self.assertEqual([s['original_pc'] for s in plan['sites']], [32, 48, 64, 80])

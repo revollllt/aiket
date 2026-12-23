@@ -15,6 +15,7 @@
 #include "sha256.h"
 #include <cuda.h>
 #include "kernel_identity.h"
+#include "pc_sampler.h"
 #include "pm_sampler.h"
 #include <cupti.h>
 #include <sys/wait.h>
@@ -189,6 +190,7 @@ struct ContextState {
     std::string device_uuid;
     bool dirty = false;
     std::unique_ptr<aiket::PmSampler> pm_sampler;
+    std::unique_ptr<aiket::PcSampler> pc_sampler;
 };
 
 struct PendingLaunch {
@@ -197,13 +199,21 @@ struct PendingLaunch {
     Launch launch;
     CUgraphExec exec;
 };
+struct PendingPcSamp {
+    CUcontext context;
+    uint32_t correlation;
+    CUstream stream;
+    std::string kernel;
+};
 thread_local std::optional<PendingLaunch> pending_launch;
+thread_local std::optional<PendingPcSamp> pending_pcsamp;
 std::unordered_map<CUdevice, CUcontext> primary_contexts;
 
 std::mutex g_mutex;
 std::string g_target_kernel;
 bool g_match_substr = false;
 bool g_auto_splice = false;
+bool g_pcsamp_only = false;
 bool g_source_recorder = false;
 std::string g_locked_kernel;
 std::string g_splice_python;
@@ -218,6 +228,8 @@ std::string g_meta_out;
 std::string g_trace_dir;
 std::string g_pm_out;
 aiket::PmConfig g_pm_config;
+std::string g_pcsamp_out;
+aiket::PcSampConfig g_pcsamp_config;
 std::unordered_map<CUcontext, ContextState> g_contexts;
 CUpti_SubscriberHandle g_subscriber = nullptr;
 bool g_debug = false;
@@ -1401,6 +1413,10 @@ void record_resource(CUpti_CallbackId cbid, const CUpti_ResourceData& res) {
                 InternalCall internal;
                 ctx_it->second.pm_sampler->shutdown();
             }
+            if (ctx_it->second.pc_sampler) {
+                InternalCall internal;
+                ctx_it->second.pc_sampler->shutdown();
+            }
             g_contexts.erase(ctx_it);
         }
         return;
@@ -1496,6 +1512,28 @@ void finish_capture(bool success) {
     state.dirty = true;
 }
 
+void finish_pcsamp_launch(bool success) {
+    const auto pending = *pending_pcsamp;
+    pending_pcsamp.reset();
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto ctx = g_contexts.find(pending.context);
+    if (ctx == g_contexts.end() || !ctx->second.pc_sampler) return;
+    InternalCall internal;
+    if (success) {
+        (void)cuStreamSynchronize(pending.stream);
+    }
+    if (ctx->second.pc_sampler->end_launch_and_drain(success, pending.kernel) &&
+        !g_pcsamp_out.empty() && ctx->second.pc_sampler->has_data()) {
+        const std::string json = ctx->second.pc_sampler->serialize_json();
+        const std::string temp = g_pcsamp_out + ".tmp." + std::to_string(static_cast<long>(getpid()));
+        if (!write_file_bytes(temp, reinterpret_cast<const uint8_t*>(json.data()), json.size()) ||
+            std::rename(temp.c_str(), g_pcsamp_out.c_str()) != 0) {
+            std::remove(temp.c_str());
+            std::fprintf(stderr, "[aiket_pcsamp] cannot publish %s\n", g_pcsamp_out.c_str());
+        }
+    }
+}
+
 void intercept_launch_entry(const CUpti_CallbackData& cb, CUfunction& function,
                             std::array<unsigned, 3> grid, std::array<unsigned, 3> block,
                             void**& params, void**& extra, StreamKey stream, const CUlaunchConfig* config = nullptr) {
@@ -1513,6 +1551,23 @@ void intercept_launch_entry(const CUpti_CallbackData& cb, CUfunction& function,
     if (!is_target_function_locked(lock, cb.context, function, cb.symbolName, kernel, digest)) return;
     InternalCall internal;
     if (!can_record_stream(stream.first)) return;
+    if (g_pcsamp_only) {
+        auto& state = g_contexts[cb.context];
+        if (state.device_ordinal < 0) {
+            CUdevice dev = 0;
+            if (cuCtxGetDevice(&dev) == CUDA_SUCCESS) {
+                state.device_ordinal = static_cast<int>(dev);
+            }
+        }
+        if (!state.pc_sampler) {
+            state.pc_sampler = std::make_unique<aiket::PcSampler>();
+            state.pc_sampler->init(cb.context, state.device_ordinal, g_pcsamp_config);
+        }
+        if (state.pc_sampler->begin_launch(kernel)) {
+            pending_pcsamp = PendingPcSamp{cb.context, cb.correlationId, stream.first, kernel};
+        }
+        return;
+    }
     if (g_source_recorder && (block[0] * block[1] * block[2]) % 32) {
         std::fprintf(stderr, "[aiket_inject] source recording requires whole warps\n");
         return;
@@ -1800,6 +1855,10 @@ void CUPTIAPI cupti_callback(void* /*userdata*/, CUpti_CallbackDomain domain,
         finish_capture(success);
         return;
     }
+    if (exiting && pending_pcsamp && pending_pcsamp->correlation == cb->correlationId) {
+        finish_pcsamp_launch(success);
+        return;
+    }
     const void* args = cb->functionParams;
     if (success) {
         switch (cbid) {
@@ -2015,10 +2074,12 @@ extern "C" int InitializeInjection(void) {
     if (initialized) return 1;
     const char* auto_splice = std::getenv("AIKET_AUTO_SPLICE");
     const bool auto_splice_enabled = auto_splice != nullptr && std::strcmp(auto_splice, "1") == 0;
+    const char* pcsamp_only_env = std::getenv("AIKET_PCSAMP_ONLY");
+    const bool pcsamp_only_enabled = pcsamp_only_env != nullptr && std::strcmp(pcsamp_only_env, "1") == 0;
     const char* source_recorder = std::getenv("AIKET_SOURCE_RECORDER");
-    g_source_recorder = !auto_splice_enabled && source_recorder && std::strcmp(source_recorder, "1") == 0;
+    g_source_recorder = !auto_splice_enabled && !pcsamp_only_enabled && source_recorder && std::strcmp(source_recorder, "1") == 0;
     size_t slab_bytes = 0;
-    if (!auto_splice_enabled &&
+    if (!auto_splice_enabled && !pcsamp_only_enabled &&
         (!parse_strict_size_t(std::getenv("AIKET_SLAB_BYTES"), slab_bytes) || !aiket::valid_slab_bytes(slab_bytes))) {
         std::fprintf(stderr, "[aiket_inject] direct mode requires AIKET_SLAB_BYTES as a decimal multiple of 8 "
                              "from 32 to 2147483640\n");
@@ -2082,7 +2143,35 @@ extern "C" int InitializeInjection(void) {
                   "dram__throughput.avg.pct_of_peak_sustained_elapsed");
     }
 
-    if (g_auto_splice) {
+    const char* pcsamp_only = std::getenv("AIKET_PCSAMP_ONLY");
+    const char* pcsamp_out = std::getenv("AIKET_PCSAMP_OUT");
+    const char* pcsamp_period = std::getenv("AIKET_PCSAMP_PERIOD");
+    const char* pcsamp_max_launches = std::getenv("AIKET_PCSAMP_MAX_LAUNCHES");
+    const char* pcsamp_continuous = std::getenv("AIKET_PCSAMP_CONTINUOUS");
+    g_pcsamp_only = (pcsamp_only != nullptr && std::strcmp(pcsamp_only, "1") == 0);
+    g_pcsamp_out = pcsamp_out != nullptr ? pcsamp_out : "";
+    g_pcsamp_config = {};
+    if (g_pcsamp_only) {
+        g_pcsamp_config.enabled = true;
+        size_t parsed = 0;
+        if (pcsamp_period != nullptr && parse_strict_size_t(pcsamp_period, parsed) && parsed >= 5 && parsed <= 31) {
+            g_pcsamp_config.period_log2 = static_cast<uint32_t>(parsed);
+        }
+        if (pcsamp_max_launches != nullptr && parse_strict_size_t(pcsamp_max_launches, parsed) && parsed > 0) {
+            g_pcsamp_config.max_launches = static_cast<uint32_t>(parsed);
+        }
+        g_pcsamp_config.continuous_mode = (pcsamp_continuous != nullptr && std::strcmp(pcsamp_continuous, "1") == 0);
+        g_auto_splice = false;
+        g_pm_config.enabled = false;
+    }
+
+    if (g_pcsamp_only) {
+        g_match_substr = match_substr && std::strcmp(match_substr, "1") == 0;
+        if (g_pcsamp_out.empty()) {
+            std::fprintf(stderr, "[aiket_pcsamp] AIKET_PCSAMP_OUT is required when AIKET_PCSAMP_ONLY=1\n");
+            return 0;
+        }
+    } else if (g_auto_splice) {
         if (splice_py == nullptr || splice_cfg == nullptr || cache_dir == nullptr) {
             std::fprintf(stderr,
                          "[aiket_inject] AIKET_SPLICE_PYTHON, AIKET_SPLICE_CONFIG, and AIKET_CACHE_DIR are required for auto-splice\n");
