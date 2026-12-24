@@ -13,7 +13,10 @@ from aiket.placement.inspect import (
     classify_instruction_kind, format_inspect_table, inspect_rows, inspect_target,
 )
 from aiket.placement.lines import parse_range_spec, resolve_line_sites_from_listing
-from aiket.placement.plan import extract_site_plan, merge_site_plans, resolve_sites_path, validate_sources
+from aiket.placement.plan import (
+    extract_site_plan, infer_sites_default_capacity, merge_site_plans, resolve_sites_path, validate_sources,
+)
+from aiket.placement.ranges import format_loop_nest
 from aiket.placement.sites import SpliceConfig
 
 
@@ -251,6 +254,58 @@ class InspectAndIncrementalTests(unittest.TestCase):
             self.assertNotIn('payload_addend', ex_sites[0])
             (root / 'sites.json').write_text(json.dumps(extracted))
             self.assertEqual(resolve_sites_path(root), root / 'sites.json')
+
+    def test_no_lineinfo_sass_block_fallback_capacity_inheritance_and_loop_nest(self) -> None:
+        # 1. Stripped cubin (0 lineinfo frames) falls back to contiguous SASS semantic blocks.
+        self.assertEqual(classify_instruction_kind('LDG.E.STRONG.SYS'), 'sys_mem')
+        self.assertEqual(classify_instruction_kind('ATOMG.SYS.ADD'), 'sys_mem')
+        rows = [
+            SourceRow(0x100, 'WARPGROUP.DEPBAR.LE', None, 'gsb0, 0x0', ()),
+            SourceRow(0x110, 'NOP', None, '', ()),
+            SourceRow(0x200, 'LDG.E.STRONG.SYS', None, 'R2, [R4.64]', ()),
+            SourceRow(0x210, 'IADD3', None, 'R3, R2, 0x1, RZ', ()),
+            SourceRow(0x220, 'LDG.E.STRONG.SYS', None, 'R5, [R4.64+0x4]', ()),
+            SourceRow(0x230, 'EXIT', None, '', ()),
+        ]
+        report = {
+            'kernel': 'stripped_moe',
+            'sites': [
+                {'site_id': 1, 'name': 'w0', 'phase': 'start', 'original_pc': 0x100},
+                {'site_id': 2, 'name': 'w0', 'phase': 'end', 'original_pc': 0x110},
+            ],
+        }
+        insp = inspect_rows(rows, 'stripped_moe', report=report, uncovered_only=True)
+        self.assertEqual(insp['grouping'], 'sass_blocks')
+        self.assertEqual(insp['mapped_instructions'], 0)
+        blocks = cast(list[dict[str, object]], insp['blocks'])
+        self.assertEqual(len(blocks), 1)
+        blk = blocks[0]
+        self.assertEqual(blk['dominant_kind'], 'sys_mem')
+        self.assertEqual(blk['pc_span'], ['0x200', '0x220'])
+        self.assertEqual(blk['suggested_flag'], '--range sys_mem_200=0x200-0x230')
+        self.assertIn('LDG.E.STRONG.SYS', cast(list[str], blk['sample_opcodes']))
+        table = format_inspect_table(insp)
+        self.assertIn('SASS semantic blocks', table)
+        self.assertIn('0x200-0x220', table)
+        self.assertIn('--range sys_mem_200=0x200-0x230', table)
+
+        # 2. Incremental --sites capacity inheritance preserves >=1024 for auto_* plans.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            auto_p = root / 'auto_sites.json'
+            auto_p.write_text(json.dumps({'kernel': 'k', 'resolution_mode': 'auto_pcsamp', 'sites': []}))
+            self.assertEqual(infer_sites_default_capacity(auto_p), 1024)
+            custom_p = root / 'custom_sites.json'
+            custom_p.write_text(json.dumps({'kernel': 'k', 'resolution_mode': 'line_ranges', 'sites': []}))
+            self.assertEqual(infer_sites_default_capacity(custom_p), 128)
+            big_p = root / 'patched.json'
+            big_p.write_text(json.dumps({'kernel': 'k', 'capacity_per_warp': 4096, 'sites': []}))
+            self.assertEqual(infer_sites_default_capacity(big_p), 4096)
+
+        # 3. Deeply nested loops format concisely in hex.
+        deep = [[0x100 * i, 0x100 * i + 0x80] for i in range(1, 8)]
+        self.assertEqual(format_loop_nest(deep), '0x600..0x680, 0x700..0x780 (+5 outer)')
+        self.assertEqual(format_loop_nest([]), 'outside loop')
 
 
 if __name__ == '__main__':

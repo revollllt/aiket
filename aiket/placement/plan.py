@@ -64,6 +64,23 @@ def resolve_sites_path(path: str | Path) -> Path:
     return candidate
 
 
+def infer_sites_default_capacity(path: Path) -> int:
+    """Preserve automatic-mode slab capacity (>=1024) when layering incremental probes on --sites."""
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return 128
+    if not isinstance(raw, Mapping):
+        return 128
+    cap = raw.get('capacity_per_warp')
+    mode = str(raw.get('resolution_mode', ''))
+    if mode.startswith('auto_'):
+        return max(1024, int(cap)) if type(cap) is int and cap > 0 else 1024
+    if type(cap) is int and cap >= 512:
+        return cap
+    return 128
+
+
 def extract_site_plan(raw: Mapping[str, object]) -> dict[str, object]:
     """Normalize a sites.json or patched.json report into a clean reusable site plan."""
     if 'kernel' not in raw or not isinstance(raw.get('sites'), list):

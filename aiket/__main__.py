@@ -24,7 +24,10 @@ from .timeline.trace_format import Dimensions
 from .views.pipeline import build_pipeline_view
 from .isa.lineinfo import parse_source_rows
 from .placement.inspect import INSPECT_KINDS, format_inspect_table, inspect_target
-from .placement.plan import extract_site_plan, implicit_sites, resolve_sites, resolve_sites_path, validate_sources
+from .placement.plan import (
+    extract_site_plan, implicit_sites, infer_sites_default_capacity, resolve_sites, resolve_sites_path,
+    validate_sources,
+)
 from .placement.ranges import RangeAudit, audit_site_ranges, format_line_site_preview
 from .placement.match import match_cubin_files
 from .views.pftrace import TrackWriter, packet_stream, write_aligned_captures
@@ -189,7 +192,13 @@ def instrument(options: argparse.Namespace) -> None:
     pcsamp_enabled = bool(getattr(options, 'pcsamp', False) or getattr(options, 'auto', None) == 'pcsamp')
     auto_mode = ('pcsamp' if (pcsamp_enabled and getattr(options, 'auto', None) in (None, 'skeleton', 'pcsamp'))
                  else getattr(options, 'auto', None))
-    capacity = options.capacity if options.capacity is not None else default_trace_capacity(auto_mode)
+    resolved_sites_opt = resolve_sites_path(options.sites).resolve() if options.sites is not None else None
+    if options.capacity is not None:
+        capacity = options.capacity
+    elif resolved_sites_opt is not None:
+        capacity = infer_sites_default_capacity(resolved_sites_opt)
+    else:
+        capacity = default_trace_capacity(auto_mode)
     if capacity < 1:
         raise SystemExit('--capacity must be a positive integer')
     extra_regs = options.extra_registers
@@ -197,7 +206,6 @@ def instrument(options: argparse.Namespace) -> None:
         extra_regs = 'auto' if (options.record_mode != 'timeline'
                                 or options.probe_schedule in ('immediate', 'sink')) else 0
     quiet = bool(getattr(options, 'quiet', False) or getattr(options, 'agent', False))
-    resolved_sites_opt = resolve_sites_path(options.sites).resolve() if options.sites is not None else None
     config: SpliceConfig = dict(
         capacity=capacity, auto_capacity=options.capacity is None,
         overflow_mode=options.overflow_mode, extra_registers=extra_regs,
@@ -580,6 +588,7 @@ def main(argv: list[str] | None = None) -> None:
     p_inspect.add_argument('--uncovered', action='store_true', help='Only show blocks not covered by existing sites')
     p_inspect.add_argument('--gap-lines', type=int, default=3, help='Max source line gap merged into one block (default 3)')
     p_inspect.add_argument('--top', type=int, default=20, help='Maximum number of source blocks to show (0 = all)')
+    p_inspect.add_argument('--by-sass', action='store_true', help='Group by contiguous SASS semantic blocks instead of source lines (automatic when no -lineinfo is present)')
     p_inspect.add_argument('--json', action='store_true', help='Print structured JSON output')
 
     p_rt = sub.add_parser('_runtime_splice')
@@ -856,6 +865,7 @@ def main(argv: list[str] | None = None) -> None:
                 uncovered_only=options.uncovered,
                 gap_lines=options.gap_lines,
                 top=options.top,
+                by_sass=options.by_sass,
             )
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             parser.error(str(error))

@@ -19,7 +19,7 @@ from .markers import cuda_text, named_markers
 from .payload import PayloadOverride, apply_payload_binding, parse_payload_override
 from .ranges import (
     DISABLED_PREDICATES, RangeAudit as RangeAudit, audit_site_ranges,
-    format_line_site_preview as format_line_site_preview, sync_family,
+    format_line_site_preview as format_line_site_preview, format_loop_nest, sync_family,
 )
 
 RANGE_SPEC_RE = re.compile(
@@ -511,8 +511,8 @@ def resolve_line_sites_from_listing(
             end_res_pc = cast(dict[str, object], pc_pair[1]['source_resolution'])
             if start_res_pc['enclosing_loops'] != end_res_pc['enclosing_loops']:
                 cast(list[str], end_res_pc['warnings']).append(
-                    f'loop_mismatch: start loops={start_res_pc["enclosing_loops"]} != '
-                    f'end loops={end_res_pc["enclosing_loops"]}'
+                    f'loop_mismatch: start={format_loop_nest(cast(list[list[int]], start_res_pc["enclosing_loops"]))} '
+                    f'!= end={format_loop_nest(cast(list[list[int]], end_res_pc["enclosing_loops"]))}'
                 )
             sites.extend(pc_pair)
             continue
@@ -606,8 +606,8 @@ def resolve_line_sites_from_listing(
             )
         if start_res['enclosing_loops'] != end_res['enclosing_loops']:
             end_warnings.append(
-                f'loop_mismatch: start loops={start_res["enclosing_loops"]} != '
-                f'end loops={end_res["enclosing_loops"]}'
+                f'loop_mismatch: start={format_loop_nest(cast(list[list[int]], start_res["enclosing_loops"]))} '
+                f'!= end={format_loop_nest(cast(list[list[int]], end_res["enclosing_loops"]))}'
             )
         sites.append(start_site)
         sites.append(end_site)

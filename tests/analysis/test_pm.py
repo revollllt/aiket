@@ -835,3 +835,36 @@ class PmAlignmentAndAgentSummaryTests(unittest.TestCase):
             self.assertNotIn('alu_pipe_pct', phw)
             self.assertNotIn('nvlink_tx_bps', phw)
             self.assertLess(len(format_agent_summary(brief)), 3200)
+
+    def test_hw_sol_steady_means_excludes_idle_launch_skew_ramp(self) -> None:
+        # Simulate MegaMoE-like 20 us idle launch-skew prologue followed by 20 us active steady phase.
+        samples = []
+        for i in range(40):
+            g0, g1 = 100_000 + i * 1000, 101_000 + i * 1000
+            idle = i < 20
+            samples.append({
+                'start_ns': g0, 'end_ns': g1,
+                'values': {
+                    'TPC.TriageCompute.sm__cycles_active.avg.pct_of_peak_sustained_elapsed': 100.0,
+                    'TPC.TriageCompute.sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed': 0.0 if idle else 24.0,
+                    'FBSP.TriageCompute.dramc__throughput.avg.pct_of_peak_sustained_elapsed': 1.0 if idle else 54.0,
+                    'NVL.TriageCompute.nvltx__bytes_packet_request_data_user.sum.per_second': 0.0 if idle else 12e9,
+                },
+            })
+        pm = {
+            'version': 1, 'chip': 'GH100', 'requested_interval_ns': 1000, 'truncated': False,
+            'metrics': {k: {'hw_unit': 'sm'} for k in samples[0]['values']},
+            'clock_anchors': [
+                {'globaltimer_ns': 90_000, 'cupti_before_ns': 89_995, 'cupti_after_ns': 90_005},
+                {'globaltimer_ns': 150_000, 'cupti_before_ns': 149_995, 'cupti_after_ns': 150_005},
+            ],
+            'samples': samples,
+        }
+        acc = PmPhaseAccumulator(pm, 100_000, 140_000)
+        summary = acc.summarize()
+        # Whole-window DRAM mean is diluted (~27.5%), whereas steady_means recovers exact steady ~54.0%.
+        self.assertAlmostEqual(summary['metrics']['dram_throughput_pct']['mean'], 27.5, places=1)
+        steady = summary['hw_sol']['steady_means']
+        self.assertAlmostEqual(steady['dram_throughput_pct'], 54.0, places=1)
+        self.assertAlmostEqual(steady['tensor_active_pct'], 24.0, places=1)
+        self.assertAlmostEqual(steady['nvlink_tx_bps'], 12e9, places=0)

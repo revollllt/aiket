@@ -347,12 +347,42 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
         combined = cast(Mapping[str, Mapping[str, object]], merged.get('combined_phase_stats', {}))
         ratios = [float(cast(float, p['straggler_ratio'])) for p in combined.values()
                   if isinstance(p.get('straggler_ratio'), (int, float))]
+        per_rank_brief: list[dict[str, object]] = []
+        for i, r in enumerate(ranks):
+            r_fid = cast(Mapping[str, object], r.get('fidelity', {}))
+            r_tail = cast(Mapping[str, object], r.get('launch_tail', {}))
+            rb: dict[str, object] = dict(
+                rank=r.get('label', f'rank{i}'),
+                span_us=round(int(cast(int, r.get('kernel_span_ns', 0))) / 1000.0, 2),
+                drain_tail_us=round(int(cast(int, r_tail.get('drain_tail_ns', 0))) / 1000.0, 2) if r_tail.get('drain_tail_ns') is not None else None,
+                fidelity=r_fid.get('status'),
+                overflow_warps=r.get('overflow_warps', 0),
+            )
+            r_hw = r.get('hardware_utilization')
+            if isinstance(r_hw, Mapping):
+                r_sol = r_hw.get('hw_sol')
+                r_steady = r_sol.get('steady_means') if isinstance(r_sol, Mapping) else None
+                r_metrics = cast(Mapping[str, Mapping[str, object]], r_hw.get('metrics', {}))
+                if isinstance(r_steady, Mapping) and r_steady:
+                    if 'tensor_active_pct' in r_steady:
+                        rb['steady_tensor_pct'] = r_steady['tensor_active_pct']
+                    if 'dram_throughput_pct' in r_steady:
+                        rb['steady_dram_pct'] = r_steady['dram_throughput_pct']
+                    if 'nvlink_tx_bps' in r_steady:
+                        rb['steady_nvl_tx_gbs'] = round(float(cast(float, r_steady['nvlink_tx_bps'])) / 1e9, 2)
+                elif r_metrics:
+                    if 'tensor_active_pct' in r_metrics:
+                        rb['tensor_pct'] = r_metrics['tensor_active_pct'].get('mean')
+                    if 'dram_throughput_pct' in r_metrics:
+                        rb['dram_pct'] = r_metrics['dram_throughput_pct'].get('mean')
+            per_rank_brief.append(rb)
         out['multi_gpu'] = dict(
             rank_count=len(ranks),
             align_resolved=merged.get('align_resolved'),
             focus_rank=ranks[focus_idx].get('label', f'rank{focus_idx}'),
             rank_spans_us={str(r.get('label', f'rank{i}')): round(int(cast(int, r.get('kernel_span_ns', 0))) / 1000.0, 2)
                            for i, r in enumerate(ranks)},
+            ranks=per_rank_brief,
             max_straggler_ratio=round(max(ratios), 3) if ratios else None,
         )
 
@@ -451,15 +481,20 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
                 insp = inspect_target(trace_path, uncovered_only=True, top=3, pcsamp_path=rank_pcsamp)
                 blks = cast(Sequence[Mapping[str, object]], insp.get('blocks', ()))
                 if blks:
-                    bubble_out['uncovered_source_hints'] = [
-                        dict(
-                            loc=f"{b['short_file']}:{b['start_line']}-{b['end_line']}",
+                    hints: list[dict[str, object]] = []
+                    for b in blks:
+                        if b.get('short_file') == '<sass>' and int(cast(int, b.get('start_line', 0))) == 0:
+                            span = cast(Sequence[str], b.get('pc_span', ('0x0', '0x0')))
+                            loc_str = f'{span[0]}-{span[1]}'
+                        else:
+                            loc_str = f"{b['short_file']}:{b['start_line']}-{b['end_line']}"
+                        hints.append(dict(
+                            loc=loc_str,
                             kind=b['dominant_kind'],
                             insns=b['instruction_count'],
                             flag=b['suggested_flag'],
-                        )
-                        for b in blks
-                    ]
+                        ))
+                    bubble_out['uncovered_source_hints'] = hints
             except (OSError, ValueError):
                 pass
         out['bubbles'] = bubble_out
