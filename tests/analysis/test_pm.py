@@ -765,3 +765,73 @@ class PmAlignmentAndAgentSummaryTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             _apply_pm_env(env, out, pm_enabled=True, pm_interval_ns=1000, pm_metrics=None, pm_preset='bogus')
+
+    def test_agent_summary_trims_25_metric_phase_hw_and_surfaces_suggested_capacity(self) -> None:
+        from typing import cast
+        from aiket.analysis.agent_summary import build_agent_summary, format_agent_summary
+        from aiket.timeline.scan import HEADER, RECORD
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            # 1 warp with capacity=4 and head=5 (overflow!)
+            raw = bytearray(32 + 4 * 8)
+            HEADER.pack_into(raw, 0, 1000, 0, 0, 11000, 10000, 5)
+            RECORD.pack_into(raw, 32, (1000 << 6) | 1, 0)
+            RECORD.pack_into(raw, 40, (5000 << 6) | 2, 0)
+            RECORD.pack_into(raw, 48, (6000 << 6) | 1, 0)
+            RECORD.pack_into(raw, 56, (9000 << 6) | 2, 0)
+            report = {
+                'backend': 'standalone_sm_clock',
+                'kernel': 'demo_25pm',
+                'capacity_per_warp': 4,
+                'warp_header_bytes': 32,
+                'warp_record_bytes': 8,
+                'warp_slab_bytes': len(raw),
+                'original_register_count': 64,
+                'candidate_register_count': 64,
+                'sites': [
+                    {'site_id': 1, 'name': 'wait_0', 'phase': 'start', 'original_pc': 0x10},
+                    {'site_id': 2, 'name': 'wait_0', 'phase': 'end', 'original_pc': 0x20},
+                ],
+                'sass': {'instructions': {'16': 'WARPGROUP.DEPBAR.LE gsb0, 0x0', '32': 'EXIT'}},
+            }
+            all_metrics = {
+                'TPC.TriageCompute.sm__cycles_active.avg.pct_of_peak_sustained_elapsed': 99.0,
+                'TPC.TriageCompute.sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed': 92.0,
+                'SM_A.TriageCompute.sm__inst_executed_pipe_xu_realtime.avg.pct_of_peak_sustained_elapsed': 24.0,
+                'TPC.TriageCompute.sm__inst_executed_pipe_fma_realtime.avg.pct_of_peak_sustained_elapsed': 16.0,
+                'TPC.TriageCompute.sm__inst_executed_pipe_alu_realtime.avg.pct_of_peak_sustained_elapsed': 15.0,
+                'SM_A.TriageCompute.sm__inst_executed_pipe_uniform_realtime.avg.pct_of_peak_sustained_elapsed': 7.0,
+                'LTS.TriageCompute.lts__throughput.avg.pct_of_peak_sustained_elapsed': 64.0,
+                'FBSP.TriageCompute.dramc__throughput.avg.pct_of_peak_sustained_elapsed': 10.0,
+                'SM_A.TriageCompute.l1tex__throughput.avg.pct_of_peak_sustained_elapsed': 70.0,
+                'SM_A.TriageCompute.sm__warps_active.avg.pct_of_peak_sustained_elapsed': 14.0,
+                'SM_C.TriageCompute.smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct': 0.9,
+                'NVL.TriageCompute.nvlrx__bytes.sum.per_second': 0.0,
+                'NVL.TriageCompute.nvltx__bytes.sum.per_second': 0.0,
+            }
+            pm = {
+                'version': 1, 'chip': 'GH100', 'requested_interval_ns': 1000, 'truncated': False,
+                'metrics': {k: {'hw_unit': 'sm'} for k in all_metrics},
+                'clock_anchors': [
+                    {'globaltimer_ns': 1000, 'cupti_before_ns': 1000, 'cupti_after_ns': 1010},
+                    {'globaltimer_ns': 12000, 'cupti_before_ns': 12000, 'cupti_after_ns': 12010},
+                ],
+                'samples': [
+                    {'start_ns': 2000 + i * 1000, 'end_ns': 3000 + i * 1000, 'values': dict(all_metrics)}
+                    for i in range(8)
+                ],
+            }
+            (root / 'trace.bin').write_bytes(raw)
+            (root / 'patched.json').write_text(json.dumps(report))
+            (root / 'launch.json').write_text(json.dumps({'grid': [1, 1, 1], 'block': [32, 1, 1]}))
+            (root / 'pm.json').write_text(json.dumps(pm))
+
+            brief = build_agent_summary(root)
+            self.assertEqual(brief['suggested_capacity'], 256)
+            phw = cast(dict[str, float], cast(list[dict[str, object]], brief['top_bottlenecks'])[0]['hardware_mean'])
+            self.assertLessEqual(len(phw), 6)
+            self.assertIn('tensor_active_pct', phw)
+            self.assertNotIn('alu_pipe_pct', phw)
+            self.assertNotIn('nvlink_tx_bps', phw)
+            self.assertLess(len(format_agent_summary(brief)), 3200)

@@ -166,6 +166,29 @@ def _can_reach(
     return False
 
 
+def _can_reach_avoiding(
+    starts: Sequence[int],
+    target: int,
+    successors: Mapping[int, set[int]],
+    blocked: set[int],
+) -> bool:
+    """Return True if any CFG path from ``starts`` reaches ``target`` without entering any PC in ``blocked``."""
+    worklist = [pc for pc in starts if pc not in blocked]
+    seen = set(worklist)
+    while worklist:
+        cur = worklist.pop()
+        if cur == target:
+            return True
+        for nxt in successors.get(cur, ()):
+            if nxt not in blocked and nxt not in seen:
+                seen.add(nxt)
+                worklist.append(nxt)
+    return False
+
+
+_WARPGROUP_COLLECTIVE_OPCODES = frozenset({'WARPGROUP.ARRIVE', 'WARPGROUP.DEPBAR.LE'})
+
+
 def _verify_reg_range_pairing(
     name: str,
     start_pc: int,
@@ -206,7 +229,15 @@ def _verify_reg_range_pairing(
     # 5. Refuse reconvergent lane-predicated bypasses around the measured range into a shared EXIT:
     # if some lanes skip [start, end] and reconverge at EXIT, ELECT can pick a skipping lane (count==0)
     # and silently lose the warp's measurement.
+    # Exception (sound warpgroup-aligned uniformity): if every CFG path from branch `pc` to both
+    # `start_pc` and `end_pc` must pass through an unpredicated full-warpgroup `.sync.aligned`
+    # collective (USETMAXREG.*, WARPGROUP.ARRIVE, WARPGROUP.DEPBAR.LE), then by PTX ISA semantics
+    # all 32 lanes of any participating warp must take the collective-reaching side uniformly at `pc`.
     if rows_by_pc is not None:
+        collectives = {
+            pc for pc, r in rows_by_pc.items()
+            if r.predicate is None and (r.opcode in _WARPGROUP_COLLECTIVE_OPCODES or r.family == 'USETMAXREG')
+        }
         for epc in exit_pcs:
             if not _can_reach([end_pc], epc, successors, blocked=-1):
                 continue
@@ -227,6 +258,10 @@ def _verify_reg_range_pairing(
                     continue
                 if (any(_can_reach([s], end_pc, successors, blocked=-1) for s in succs)
                         and any(_can_reach([s], epc, successors, blocked=end_pc) for s in succs)):
+                    if (collectives
+                            and not _can_reach_avoiding(list(succs), start_pc, successors, collectives)
+                            and not _can_reach_avoiding(list(succs), end_pc, successors, collectives)):
+                        continue
                     raise ValueError(
                         f'{record_mode} mode refuses range {name!r}: non-uniform branch at {pc:#x} '
                         f'can bypass range and reconverge at EXIT {epc:#x} (ELECT may drop warp counts)'
@@ -1328,7 +1363,7 @@ def splice_plan(
             has_literal = True
         standalone_sites.append(StandaloneSite(
             original_pc=original_pc,
-            meaning=str(entry['meaning']),
+            meaning=str(entry.get('meaning') or f'{name} {phase}'),
             name=name,
             phase=phase,
             payload_register=payload_reg,

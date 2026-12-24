@@ -194,10 +194,21 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
         per_name_means_cyc: dict[str, list[float]] = defaultdict(list)
         per_name_means_ns: dict[str, list[int]] = defaultdict(list)
         per_name_sum_ns: dict[str, list[int]] = defaultdict(list)
+        per_name_warp_life_cyc: dict[str, float] = defaultdict(float)
+        per_name_local_warps: dict[str, set[int]] = defaultdict(set)
         wrap_warning = False
         for _widx, _cta, _local, _sm, entry, exit_ns, rate, pairs in scan.reg_counters(cta_filter, sm_filter, warp_filter):
-            if exit_ns >= entry and rate > 0 and ((exit_ns - entry) / rate) >= 0.9 * (1 << 32):
-                wrap_warning = True
+            _, entry_clk, _, _, exit_clk, _ = scan.headers[_widx]
+            warp_life_cyc = 0.0
+            if exit_ns > entry and rate > 0:
+                est_cyc = (exit_ns - entry) / rate
+                if est_cyc >= 0.9 * (1 << 32):
+                    wrap_warning = True
+                    warp_life_cyc = est_cyc
+                elif exit_clk != entry_clk:
+                    warp_life_cyc = float((exit_clk - entry_clk) & 0xFFFFFFFF)
+                else:
+                    warp_life_cyc = est_cyc
             for name, sum_cyc, cnt in pairs:
                 if cnt == 0:
                     continue
@@ -208,6 +219,8 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
                 per_name_means_ns[name].append(round(mean_cyc * rate))
                 sum_ns_val = round(sum_cyc * rate)
                 per_name_sum_ns[name].append(sum_ns_val)
+                per_name_warp_life_cyc[name] += warp_life_cyc
+                per_name_local_warps[name].add(_local)
                 role_phase_ns[_local][name] += sum_ns_val
                 ranges += cnt
                 events += 2 * cnt
@@ -223,11 +236,16 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
             total_ns = sum(s_ns)
             mean_cyc_all = total_cyc / total_cnt
             mean_ns_all = round(total_ns / total_cnt)
+            life_cyc = per_name_warp_life_cyc[name]
+            pct_life = round(100.0 * total_cyc / life_cyc, 2) if life_cyc > 0 else None
+            local_warps = sorted(per_name_local_warps[name])
             reg_summary[name] = dict(
                 active_warps=nw,
+                active_local_warps=local_warps,
                 total_count=total_cnt,
                 total_cycles=total_cyc,
                 total_ns=total_ns,
+                pct_of_active_warp_cycles=pct_life,
                 mean_cycles_per_visit=round(mean_cyc_all, 2),
                 mean_ns_per_visit=mean_ns_all,
                 p50_warp_sum_cycles=sums[nw // 2],

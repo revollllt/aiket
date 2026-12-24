@@ -24,7 +24,7 @@ from .timeline.trace_format import Dimensions
 from .views.pipeline import build_pipeline_view
 from .isa.lineinfo import parse_source_rows
 from .placement.inspect import INSPECT_KINDS, format_inspect_table, inspect_target
-from .placement.plan import implicit_sites, resolve_sites, validate_sources
+from .placement.plan import extract_site_plan, implicit_sites, resolve_sites, resolve_sites_path, validate_sources
 from .placement.ranges import RangeAudit, audit_site_ranges, format_line_site_preview
 from .placement.match import match_cubin_files
 from .views.pftrace import TrackWriter, packet_stream, write_aligned_captures
@@ -83,6 +83,12 @@ def collect_and_write_outputs(out_dir: Path, *, emit_pftrace: bool = False,
                 with packet_stream(out_dir / 'trace.pftrace') as stream:
                     TrackWriter(stream).scan(scan, None, None, None, 0, None)
     write_json(out_dir / 'summary.json', summary)
+    sites_file = out_dir / 'sites.json'
+    raw_sites = report.get('sites')
+    if (not sites_file.exists() and isinstance(raw_sites, list) and report.get('kernel')
+            and report.get('backend') != 'source_sm_clock'
+            and all(isinstance(s, Mapping) and 'original_pc' in s for s in raw_sites)):
+        write_json(sites_file, extract_site_plan(report), readable=True)
     if agent_output:
         print(format_agent_summary(build_agent_summary(out_dir)))
     elif not quiet:
@@ -191,13 +197,14 @@ def instrument(options: argparse.Namespace) -> None:
         extra_regs = 'auto' if (options.record_mode != 'timeline'
                                 or options.probe_schedule in ('immediate', 'sink')) else 0
     quiet = bool(getattr(options, 'quiet', False) or getattr(options, 'agent', False))
+    resolved_sites_opt = resolve_sites_path(options.sites).resolve() if options.sites is not None else None
     config: SpliceConfig = dict(
         capacity=capacity, auto_capacity=options.capacity is None,
         overflow_mode=options.overflow_mode, extra_registers=extra_regs,
         native_effects=True if options.native_effects else None, pack_entry_warpid=options.hw_warpid,
         probe_schedule=options.probe_schedule, force_compact=options.compact_slab,
         record_mode=options.record_mode,
-        sites=str(options.sites.resolve()) if options.sites is not None else None,
+        sites=str(resolved_sites_opt) if resolved_sites_opt is not None else None,
         **({'quiet': True} if quiet else {}),
     )
     if options.command == 'splice':
@@ -302,8 +309,8 @@ def instrument(options: argparse.Namespace) -> None:
             collect_and_write_outputs(options.out_dir, **out_kwargs)
             return
 
-        if options.sites is not None and not options.dry_run:
-            check_plan_output(str(options.sites), options.out_dir / 'ranks', options.out_dir / 'trace.bin',
+        if resolved_sites_opt is not None and not options.dry_run:
+            check_plan_output(str(resolved_sites_opt), options.out_dir / 'ranks', options.out_dir / 'trace.bin',
                               options.out_dir / 'launch.json', options.out_dir / 'summary.json',
                               options.out_dir / 'pm.json')
         image, plan = resolve_sites(options.cubin, options.kernel, config, marked=options.marked, audit=options.dry_run)
@@ -512,7 +519,7 @@ def main(argv: list[str] | None = None) -> None:
     p_trace.add_argument('--source', dest='sources', type=Path, action='append', default=[],
                          help='CUDA source file(s) containing stripped AIKET_* macros (auto-discovered from -lineinfo if omitted)')
     p_trace.add_argument('--range', dest='ranges', action='append', default=[],
-                         help='Source line range: NAME=[FILE:]START[@OCC]-END[@OCC] (repeatable)')
+                         help='Source or PC range: NAME=[FILE:]START[@OCC]-END[@OCC] or NAME=0xSTART-0xEND (repeatable)')
     p_trace.add_argument('--mark', dest='marks', action='append', default=[],
                          help='Point marker: NAME=[FILE:]LINE[@OCC][@addr|@reg=EXPR] or NAME=0xPC[@addr|@reg=EXPR] (repeatable)')
     p_trace.add_argument('--sync', dest='syncs', action='append', default=[],

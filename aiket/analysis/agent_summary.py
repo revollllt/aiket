@@ -8,6 +8,7 @@ from typing import cast
 
 from .async_trace import summarize_async_tracks
 from .decode import collect_trace, summarize_captures
+from .fidelity import suggested_capacity
 from ..placement.inspect import inspect_target
 from ..timeline.capture import Capture, captures_from_dir
 from ..timeline.trace_format import Dimensions
@@ -275,6 +276,10 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
         ),
         reverse=True,
     )
+    phase_hw_keys = (
+        'tensor_active_pct', 'sfu_pipe_pct', 'fma_pipe_pct',
+        'l2_throughput_pct', 'dram_throughput_pct', 'stall_long_scoreboard_pct',
+    )
     top_bottlenecks: list[dict[str, object]] = []
     for idx, (name, stats) in enumerate(ranked_phases[:top]):
         cnt = int(cast(int, stats.get('count', 0)))
@@ -290,7 +295,14 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
             p50_cycles=int(cast(int, stats.get('p50_cycles', stats.get('median_sm_cycles', 0)))),
         )
         if name in phase_hw:
-            entry['hardware_mean'] = phase_hw[name]
+            raw_phw = phase_hw[name]
+            compact_phw = {k: raw_phw[k] for k in phase_hw_keys if k in raw_phw}
+            for nvl_k in ('nvlink_tx_bps', 'nvlink_rx_bps'):
+                if nvl_k in raw_phw and raw_phw[nvl_k] > 0:
+                    compact_phw[nvl_k] = raw_phw[nvl_k]
+            if not compact_phw:
+                compact_phw = {k: raw_phw[k] for k in list(raw_phw)[:5]}
+            entry['hardware_mean'] = compact_phw
         if idx < top:
             ctx = _site_context(focus_capture.report, name)
             if ctx is not None:
@@ -311,6 +323,9 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
         fidelity_status=fidelity.get('status'),
         issues=fidelity.get('issues', []),
     )
+    cap_hint = suggested_capacity(focus_summary)
+    if cap_hint is not None:
+        out['suggested_capacity'] = cap_hint
 
     launch_meta = focus_capture.launch
     dev_info: dict[str, object] = {}

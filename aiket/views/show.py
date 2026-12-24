@@ -11,7 +11,7 @@ import warnings
 
 from ..analysis.decode import collect_trace, summarize_captures
 from ..timeline.capture import InvalidLaunch, captures_from_dir, rank_buffers, read_capture, root_buffer
-from ..analysis.fidelity import observation_filters
+from ..analysis.fidelity import observation_filters, suggested_capacity
 from .pipeline import PipelineView
 
 
@@ -128,14 +128,6 @@ def format_fidelity(decoded: Mapping[str, object]) -> list[str]:
             f"shifted sites {health['window_shifted_sites']}",
             *([health['probe_schedule']] if 'probe_schedule' in health else []),
             *(f'  ! {message}' for message in health['issues'])]
-
-
-def suggested_capacity(decoded: Mapping[str, object]) -> int | None:
-    """Offer the existing next power-of-two trial after overflow. The required size is unknown."""
-    if not (decoded.get('overflow_warps') or decoded.get('ring_wrapped_warps')):
-        return None
-    capacity = trace_int(decoded.get('capacity_per_warp', 64))
-    return 1 << (max(4 * capacity, 256) - 1).bit_length()
 
 
 def brief_summary(decoded: Mapping[str, object], top: int) -> dict[str, object]:

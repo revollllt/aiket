@@ -7,6 +7,15 @@ from statistics import median
 from typing import cast
 
 
+def suggested_capacity(decoded: Mapping[str, object]) -> int | None:
+    """Offer the next power-of-two trial capacity after overflow or ring wrap."""
+    if not (decoded.get('overflow_warps') or decoded.get('ring_wrapped_warps')):
+        return None
+    raw = decoded.get('capacity_per_warp', 64)
+    capacity = raw if type(raw) is int else int(str(raw))
+    return 1 << (max(4 * capacity, 256) - 1).bit_length()
+
+
 def observation_filters(summary: Mapping[str, object]) -> list[str]:
     tail = cast(Mapping[str, object], summary.get('launch_tail', {}))
     reasons = cast(Sequence[str], tail.get('partial_observation_reasons', ()))

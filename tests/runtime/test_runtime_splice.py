@@ -286,3 +286,21 @@ class RuntimeLaunchTests(unittest.TestCase):
                 run_runtime_trace('foo', ['echo', 'ok'], splice_config={}, out_dir=out_sym,
                                   cache_dir=root / 'cache', pcsamp_enabled=False)
             self.assertTrue((ext / 'keep.txt').is_file())
+
+            # run_pcsamp_prepass must prepend toolkit libcupti.so to LD_PRELOAD on Linux.
+            from aiket.runtime.profile import run_pcsamp_prepass
+            fake_cupti_dir = root / 'cupti' / 'lib64'
+            fake_cupti_dir.mkdir(parents=True)
+            fake_cupti_so = fake_cupti_dir / 'libcupti.so'
+            fake_cupti_so.write_bytes(b'\x7fELF')
+            pcsamp_envs: list[dict[str, str]] = []
+            def capture_env(_cmd: list[str], env: dict[str, str], check: bool = True) -> None:
+                pcsamp_envs.append(dict(env))
+            with (mock.patch('aiket.runtime.profile.sys.platform', 'linux'),
+                  mock.patch('aiket.runtime.profile._locate_cuda_home', return_value=root),
+                  mock.patch('aiket.runtime.profile._locate_cupti_paths', return_value=(root, fake_cupti_dir)),
+                  mock.patch('aiket.runtime.profile.build_injector_library', return_value=root / 'inject.so'),
+                  mock.patch('aiket.runtime.profile.subprocess.run', side_effect=capture_env)):
+                run_pcsamp_prepass('foo', ['echo', 'ok'], out_dir=root / 'pc_out', cache_dir=root / 'cache')
+            self.assertEqual(len(pcsamp_envs), 1)
+            self.assertIn(str(fake_cupti_so.resolve()), pcsamp_envs[0].get('LD_PRELOAD', ''))

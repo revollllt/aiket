@@ -15,7 +15,7 @@ import tempfile
 
 from ..isa.elf import Cubin
 from ..placement.markers import source_report
-from ..placement.plan import implicit_sites, resolve_sites, validate_sources
+from ..placement.plan import implicit_sites, resolve_sites, resolve_sites_path, validate_sources
 from ..placement.ranges import format_line_site_preview
 from ..placement.sites import SpliceConfig, check_plan_output, default_trace_capacity
 from ..instrumentation.standalone import init_slab_bytes, splice_plan
@@ -411,6 +411,7 @@ def run_pcsamp_prepass(
         env['AIKET_SKIP_LAUNCHES'] = str(skip_launches)
     else:
         env.pop('AIKET_SKIP_LAUNCHES', None)
+    _prepend_cupti_preload(env)
     subprocess.run(list(command), env=env, check=True)
     if pcsamp_path.is_file():
         return pcsamp_path
@@ -460,10 +461,12 @@ def run_runtime_trace(
     input_paths = list(effective_config.get('sources', []))
     sites = effective_config.get('sites')
     if sites is not None:
-        check_plan_output(sites, out_dir / 'splice_config.json', out_dir / 'patched.json', out_dir / 'patched.cubin',
+        resolved_sites = str(resolve_sites_path(sites).resolve())
+        effective_config['sites'] = resolved_sites
+        check_plan_output(resolved_sites, out_dir / 'splice_config.json', out_dir / 'patched.json', out_dir / 'patched.cubin',
                           out_dir / 'ranks', out_dir / 'trace.bin', out_dir / 'launch.json', out_dir / 'summary.json',
                           out_dir / 'pm.json')
-        input_paths.append(sites)
+        input_paths.append(resolved_sites)
     pcsamp_path = effective_config.get('pcsamp_path')
     if pcsamp_path is not None and Path(pcsamp_path).is_file():
         input_paths.append(pcsamp_path)

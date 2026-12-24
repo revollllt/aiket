@@ -1,8 +1,10 @@
 """Resolve offline and intercepted kernels to the same sites.json representation."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 from pathlib import Path
+from typing import cast
 
 from .auto_sites import discover_auto_sites_from_listing
 from ..isa.lineinfo import KernelImage
@@ -48,6 +50,77 @@ def _site_payload_signature(entry: dict[str, object]) -> tuple[object, ...]:
         entry.get('payload_width', 32),
         entry.get('preserve_predicate'),
     )
+
+
+def resolve_sites_path(path: str | Path) -> Path:
+    """Accept a sites.json file, patched.json file, or capture directory containing either."""
+    candidate = Path(path)
+    if candidate.is_dir():
+        for name in ('sites.json', 'patched.json'):
+            inner = candidate / name
+            if inner.is_file():
+                return inner
+        raise FileNotFoundError(f'No sites.json or patched.json found in directory: {candidate}')
+    return candidate
+
+
+def extract_site_plan(raw: Mapping[str, object]) -> dict[str, object]:
+    """Normalize a sites.json or patched.json report into a clean reusable site plan."""
+    if 'kernel' not in raw or not isinstance(raw.get('sites'), list):
+        raise ValueError('Site plan must contain "kernel" and a "sites" list')
+    normalized_sites: list[dict[str, object]] = []
+    for entry in cast(list[object], raw['sites']):
+        if not isinstance(entry, Mapping):
+            continue
+        if 'original_pc' not in entry:
+            raise ValueError('Site entry is missing required "original_pc"')
+        name, phase = infer_phase_and_name(entry)
+        meaning = str(entry.get('meaning') or f'{name} {phase}')
+        item: dict[str, object] = dict(
+            original_pc=entry['original_pc'],
+            name=name,
+            phase=phase,
+            meaning=meaning,
+        )
+        raw_sid = entry.get('site_id')
+        if isinstance(raw_sid, int) and raw_sid > 0:
+            item['site_id'] = raw_sid
+        has_payload = bool(
+            entry.get('has_payload')
+            or entry.get('payload_register') is not None
+            or entry.get('payload_ur') is not None
+            or entry.get('payload_expr') is not None
+        )
+        if entry.get('payload_register') is not None:
+            item['payload_register'] = entry['payload_register']
+        if entry.get('payload_ur') is not None:
+            item['payload_ur'] = entry['payload_ur']
+        if entry.get('payload_expr') is not None:
+            item['payload_expr'] = entry['payload_expr']
+        if has_payload:
+            item['has_payload'] = True
+            if entry.get('payload_addend') is not None:
+                item['payload_addend'] = entry['payload_addend']
+            if entry.get('payload_width') is not None:
+                item['payload_width'] = entry['payload_width']
+        if entry.get('preserve_predicate') is not None:
+            item['preserve_predicate'] = entry['preserve_predicate']
+        if isinstance(entry.get('source_resolution'), Mapping):
+            item['source_resolution'] = dict(cast(Mapping[str, object], entry['source_resolution']))
+        if isinstance(entry.get('auto_resolution'), Mapping):
+            item['auto_resolution'] = dict(cast(Mapping[str, object], entry['auto_resolution']))
+        normalized_sites.append(item)
+    is_patched_report = 'backend' in raw or 'sass' in raw or 'warp_slab_bytes' in raw
+    if not is_patched_report:
+        out = dict(raw)
+        out['kernel'] = str(raw['kernel'])
+        out['sites'] = normalized_sites
+        return out
+    out = dict(kernel=str(raw['kernel']), sites=normalized_sites)
+    for key in ('resolution_mode', 'async_bindings', 'warnings', 'range_audits', 'auto_selection', 'native_effects'):
+        if key in raw:
+            out[key] = raw[key]
+    return out
 
 
 def merge_site_plans(base_plan: dict[str, object], extra_plan: dict[str, object]) -> dict[str, object]:
@@ -166,8 +239,9 @@ def resolve_sites(
     """Use an exact offline symbol or the full launch symbol supplied by the injector."""
     supplied = config.get('sites')
     if supplied is not None:
-        plan = json.loads(Path(supplied).read_text())
-        symbol = plan['kernel']
+        sites_file = resolve_sites_path(supplied)
+        plan = extract_site_plan(json.loads(sites_file.read_text()))
+        symbol = str(plan['kernel'])
         if kernel is not None and symbol != kernel:
             raise ValueError(f'Sites plan kernel {symbol!r} differs from launch symbol {kernel!r}')
         image = KernelImage(cubin, symbol)

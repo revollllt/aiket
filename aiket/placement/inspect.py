@@ -264,6 +264,12 @@ def inspect_rows(
     for file_path, line_no in line_pcs:
         by_file[file_path].append(line_no)
 
+    all_kernel_pcs = sorted({row.pc for row in rows})
+    pc_next: dict[int, int] = {
+        all_kernel_pcs[i]: all_kernel_pcs[i + 1]
+        for i in range(len(all_kernel_pcs) - 1)
+    }
+
     blocks: list[dict[str, object]] = []
     for file_path, lines in sorted(by_file.items()):
         lines.sort()
@@ -293,20 +299,42 @@ def inspect_rows(
                 stalls += line_stalls[k]
                 reasons.update(line_stall_reasons[k])
             pcs.sort()
-            # Count distinct non-contiguous PC islands (gap > 64 B) to flag unrolled/inlined copies.
-            islands = 1
-            for prev_pc, cur_pc in zip(pcs, pcs[1:]):
-                if cur_pc - prev_pc > 64:
-                    islands += 1
+            # Group into contiguous PC islands (gap <= 64 B) so unrolled/inlined copies and their stall share are visible.
+            island_groups: list[list[int]] = [[pcs[0]]]
+            for cur_pc in pcs[1:]:
+                if cur_pc - island_groups[-1][-1] > 64:
+                    island_groups.append([cur_pc])
+                else:
+                    island_groups[-1].append(cur_pc)
+            islands = len(island_groups)
             dom = _dominant_kind(counts)
             if kind_filter and dom not in kind_filter and not (kind_filter & set(counts)):
                 continue
             cov_names = sorted(cov_set)
             slug = f'{dom}_L{lo_line}'
-            range_arg = (
-                f'--mark {slug}={short_file}:{lo_line}'
-                if lo_line == hi_line else f'--range {slug}={short_file}:{lo_line}-{hi_line}'
+            ranked_islands = sorted(
+                (
+                    (
+                        sum(stalls_map.get(pc, (0, ''))[0] for pc in grp),
+                        len(grp),
+                        grp[0],
+                        pc_next.get(grp[-1], grp[-1]),
+                    )
+                    for grp in island_groups
+                ),
+                key=lambda item: (item[0], item[1]),
+                reverse=True,
             )
+            hot_copies = [
+                dict(start_pc=hex(lo_p), end_pc=hex(hi_p), insns=cnt_p, stalls=st_p)
+                for st_p, cnt_p, lo_p, hi_p in ranked_islands[:3]
+            ]
+            if lo_line != hi_line:
+                range_arg = f'--range {slug}={short_file}:{lo_line}-{hi_line}'
+            elif islands > 1 and ranked_islands[0][3] > ranked_islands[0][2]:
+                range_arg = f'--range {slug}={ranked_islands[0][2]:#x}-{ranked_islands[0][3]:#x}'
+            else:
+                range_arg = f'--mark {slug}={short_file}:{lo_line}'
             block: dict[str, object] = dict(
                 file=file_path,
                 short_file=short_file,
@@ -323,6 +351,8 @@ def inspect_rows(
                 top_stall_reason=reasons.most_common(1)[0][0] if reasons else None,
                 suggested_flag=range_arg,
             )
+            if islands > 1:
+                block['hot_copies'] = hot_copies
             if sfu_ops:
                 block['sfu_opcodes'] = dict(sfu_ops.most_common())
             blocks.append(block)

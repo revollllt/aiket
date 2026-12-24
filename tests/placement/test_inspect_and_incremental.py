@@ -12,7 +12,8 @@ from aiket.isa.lineinfo import SourceRow
 from aiket.placement.inspect import (
     classify_instruction_kind, format_inspect_table, inspect_rows, inspect_target,
 )
-from aiket.placement.plan import merge_site_plans, validate_sources
+from aiket.placement.lines import parse_range_spec, resolve_line_sites_from_listing
+from aiket.placement.plan import extract_site_plan, merge_site_plans, resolve_sites_path, validate_sources
 from aiket.placement.sites import SpliceConfig
 
 
@@ -185,6 +186,71 @@ class InspectAndIncrementalTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             merge_site_plans(base, {'kernel': 'other_k', 'sites': []})
+
+    def test_hex_pc_range_spec_and_hot_copies_and_dir_sites_resolution(self) -> None:
+        # 1. --range NAME=0xSTART-0xEND parsing and resolution
+        spec = parse_range_spec('max_exp=0x0020-0x0040')
+        self.assertEqual((spec.name, spec.start_pc, spec.end_pc), ('max_exp', 0x20, 0x40))
+        with self.assertRaises(ValueError):
+            parse_range_spec('bad=0x40-0x20')
+        with self.assertRaises(ValueError):
+            parse_range_spec('bad=0x28-0x40')
+
+        listing = (
+            '\t.section\t.text.demo_k,"ax",@progbits\n'
+            '\t.global\tdemo_k\n'
+            'demo_k:\n'
+            '/*0000*/ NOP ;\n'
+            '/*0010*/ NOP ;\n'
+            '/*0020*/ MUFU.EX2 R4, R4 ;\n'
+            '/*0030*/ FMUL R5, R4, R6 ;\n'
+            '/*0040*/ EXIT ;\n'
+        )
+        plan = resolve_line_sites_from_listing(listing, 'demo_k', b'\x00' * 80, ranges=[spec])
+        sites = cast(list[dict[str, object]], plan['sites'])
+        self.assertEqual([(s['name'], s['phase'], s['original_pc']) for s in sites],
+                         [('max_exp', 'start', 0x20), ('max_exp', 'end', 0x40)])
+
+        # 2. Single-line multi-copy hotspot in inspect_rows surfaces hot_copies and half-open PC --range flag
+        rows = [
+            SourceRow(0x100, 'MUFU.EX2', None, 'R1, R1', (('/src/softmax.h', 85),)),
+            SourceRow(0x110, 'NOP', None, '', (('/src/softmax.h', 90),)),
+            SourceRow(0x200, 'MUFU.EX2', None, 'R4, R4', (('/src/softmax.h', 85),)),
+            SourceRow(0x210, 'MUFU.EX2', None, 'R5, R5', (('/src/softmax.h', 85),)),
+            SourceRow(0x220, 'FADD', None, 'R6, R5, R4', (('/src/softmax.h', 91),)),
+        ]
+        insp = inspect_rows(rows, 'demo_k', pcsamp_by_pc={0x200: (500, 'math_pipe_throttle'), 0x100: (10, 'wait')}, gap_lines=0)
+        sfu_blk = cast(list[dict[str, object]], insp['blocks'])[0]
+        self.assertEqual(sfu_blk['inlined_copies'], 2)
+        self.assertEqual(sfu_blk['suggested_flag'], '--range sfu_L85=0x200-0x220')
+        hot_copies = cast(list[dict[str, object]], sfu_blk['hot_copies'])
+        self.assertEqual(hot_copies[0], {'start_pc': '0x200', 'end_pc': '0x220', 'insns': 2, 'stalls': 500})
+
+        # 3. resolve_sites_path accepts a capture directory (preferring sites.json, falling back to patched.json)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            patched = {
+                'kernel': 'demo_k',
+                'backend': 'standalone_sm_clock',
+                'resolution_mode': 'auto_skeleton',
+                'async_bindings': {'version': 1},
+                'sites': [
+                    {'site_id': 1, 'name': 'w0', 'phase': 'start', 'original_pc': 0x20,
+                     'payload_register': None, 'payload_addend': 0, 'has_payload': False},
+                    {'site_id': 2, 'name': 'w0', 'phase': 'end', 'original_pc': 0x40},
+                ],
+                'sass': {'instructions': {}},
+            }
+            (root / 'patched.json').write_text(json.dumps(patched))
+            self.assertEqual(resolve_sites_path(root), root / 'patched.json')
+            extracted = extract_site_plan(patched)
+            self.assertEqual(extracted['async_bindings'], {'version': 1})
+            self.assertNotIn('sass', extracted)
+            ex_sites = cast(list[dict[str, object]], extracted['sites'])
+            self.assertEqual(ex_sites[1]['meaning'], 'w0 end')
+            self.assertNotIn('payload_addend', ex_sites[0])
+            (root / 'sites.json').write_text(json.dumps(extracted))
+            self.assertEqual(resolve_sites_path(root), root / 'sites.json')
 
 
 if __name__ == '__main__':
