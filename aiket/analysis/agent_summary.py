@@ -8,6 +8,7 @@ from typing import cast
 
 from .async_trace import summarize_async_tracks
 from .decode import collect_trace, summarize_captures
+from ..placement.inspect import inspect_target
 from ..timeline.capture import Capture, captures_from_dir
 from ..timeline.trace_format import Dimensions
 
@@ -136,11 +137,10 @@ def select_target_capture(captures: Sequence[Capture], rank: int | None = None,
     return slowest_idx, captures[slowest_idx]
 
 
-def summarize_pc_stalls(
-    trace_path: Path, report: Mapping[str, object], *, top: int = 5,
-    expected_kernel: str | None = None, expected_rank: int | None = None,
-    expected_device: int | None = None, is_multi_rank: bool = False,
-) -> dict[str, object] | None:
+def _resolve_pcsamp_path(
+    trace_path: Path, *, expected_rank: int | None = None, expected_device: int | None = None,
+    is_multi_rank: bool = False,
+) -> Path | None:
     pcsamp_path = trace_path / 'pcsamp.json'
     if is_multi_rank:
         ranks_dir = trace_path / 'ranks'
@@ -153,7 +153,18 @@ def summarize_pc_stalls(
                 rank_matches = sorted(ranks_dir.glob(f'pcsamp_*_d{expected_device}_*.json'))
         if rank_matches:
             pcsamp_path = rank_matches[0]
-    if not pcsamp_path.is_file():
+    return pcsamp_path if pcsamp_path.is_file() else None
+
+
+def summarize_pc_stalls(
+    trace_path: Path, report: Mapping[str, object], *, top: int = 5,
+    expected_kernel: str | None = None, expected_rank: int | None = None,
+    expected_device: int | None = None, is_multi_rank: bool = False,
+) -> dict[str, object] | None:
+    pcsamp_path = _resolve_pcsamp_path(
+        trace_path, expected_rank=expected_rank, expected_device=expected_device, is_multi_rank=is_multi_rank,
+    )
+    if pcsamp_path is None:
         return None
     try:
         raw = json.loads(pcsamp_path.read_text())
@@ -339,12 +350,30 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
             if isinstance(item.get('top_active_phases'), Sequence) and not isinstance(item['top_active_phases'], (str, bytes)):
                 item['top_active_phases'] = list(cast(Sequence[object], item['top_active_phases']))[:3]
             compact_dips.append(item)
+        headline_order = (
+            'sm_active_pct', 'tensor_active_pct', 'sfu_pipe_pct', 'fma_pipe_pct',
+            'inst_executed_pct', 'issue_active_pct', 'l1tex_throughput_pct',
+            'l2_throughput_pct', 'l2_hit_rate_pct', 'dram_throughput_pct',
+            'regs_allocated_pct', 'smem_allocated_pct', 'warps_active_pct',
+            'stall_long_scoreboard_pct', 'nvlink_tx_bps', 'nvlink_rx_bps',
+        )
+        if len(metrics) > 8:
+            selected = [k for k in headline_order if k in metrics]
+            compact_metrics = {
+                alias: dict(mean=metrics[alias]['mean'], p95=metrics[alias]['p95'])
+                for alias in selected
+            }
+        else:
+            compact_metrics = {
+                alias: dict(mean=m['mean'], p10=m['p10'], p95=m['p95'])
+                for alias, m in metrics.items()
+            }
         hw_brief: dict[str, object] = dict(
             interval_ns=hw.get('requested_interval_ns'),
             samples=hw.get('samples_in_window'),
             alignment=hw.get('alignment'),
             anchor_uncertainty_ns=hw.get('anchor_uncertainty_ns'),
-            metrics={alias: dict(mean=m['mean'], p10=m['p10'], p95=m['p95']) for alias, m in metrics.items()},
+            metrics=compact_metrics,
             primary_metric=hw.get('primary_metric'),
         )
         if isinstance(hw.get('hw_sol'), Mapping):
@@ -389,11 +418,36 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
 
     bubbles = focus_summary.get('bubble_stats')
     if isinstance(bubbles, Mapping):
-        out['bubbles'] = dict(
+        bubble_out: dict[str, object] = dict(
             warps_with_ranges=bubbles.get('warps_with_ranges'),
             bubble_ratio_pct=bubbles.get('bubble_ratio_pct'),
             top_gaps=cast(Sequence[object], bubbles.get('top_gaps', ()))[:2],
         )
+        raw_ratio = bubbles.get('bubble_ratio_pct')
+        if (isinstance(raw_ratio, (int, float)) and raw_ratio >= 20.0
+                and isinstance(focus_capture.report.get('sass'), Mapping)):
+            try:
+                rank_pcsamp = _resolve_pcsamp_path(
+                    trace_path,
+                    expected_rank=focus_rank if isinstance(focus_rank, int) else None,
+                    expected_device=focus_device if isinstance(focus_device, int) else None,
+                    is_multi_rank=len(captures) > 1,
+                )
+                insp = inspect_target(trace_path, uncovered_only=True, top=3, pcsamp_path=rank_pcsamp)
+                blks = cast(Sequence[Mapping[str, object]], insp.get('blocks', ()))
+                if blks:
+                    bubble_out['uncovered_source_hints'] = [
+                        dict(
+                            loc=f"{b['short_file']}:{b['start_line']}-{b['end_line']}",
+                            kind=b['dominant_kind'],
+                            insns=b['instruction_count'],
+                            flag=b['suggested_flag'],
+                        )
+                        for b in blks
+                    ]
+            except (OSError, ValueError):
+                pass
+        out['bubbles'] = bubble_out
 
     return out
 

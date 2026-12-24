@@ -290,8 +290,23 @@ def format_launch_diagnostics(decoded: Mapping[str, object], top_slowest: int) -
     if isinstance(hw, Mapping):
         metrics = cast(Mapping[str, Mapping[str, object]], hw.get('metrics', {}))
         if metrics:
-            parts = [f"{alias} mean={row['mean']}% (p10={row['p10']}%, p95={row['p95']}%)"
-                     for alias, row in metrics.items()]
+            def _fmt_pm_val(val: object, unit: str) -> str:
+                num = float(cast(float, val))
+                if unit == 'pct':
+                    return f'{num}%'
+                if unit == 'bytes_per_sec':
+                    return f'{num / 1e9:.2f} GB/s'
+                if unit == 'per_cycle':
+                    return f'{num:.3f}/cyc'
+                return f'{num}'
+
+            parts = []
+            for alias, row in metrics.items():
+                unit = str(row.get('unit', 'pct'))
+                parts.append(
+                    f"{alias} mean={_fmt_pm_val(row['mean'], unit)} "
+                    f"(p10={_fmt_pm_val(row['p10'], unit)}, p95={_fmt_pm_val(row['p95'], unit)})"
+                )
             unc = hw.get('anchor_uncertainty_ns')
             unc_str = f' · anchor ±{unc} ns' if isinstance(unc, int) else ''
             lines.extend([

@@ -103,6 +103,53 @@ class StandaloneScan:
         self.sync_ids = {i for i, site in self.sites.items() if site.phase == 'sync'}
         self.wide_ids = {i for i, site in self.sites.items() if site.payload_width == 64 and site.phase != 'sync'}
         self.site_table = [self.sites.get(i) for i in range(SITE_ID_MASK + 1)]
+        self.tag32_pairs = False
+        self.packed_pairs: dict[int, int] = {}
+        self.shared_boundaries: dict[int, tuple[int, ...]] = {}
+        raw_enc = report.get('record_encoding')
+        if raw_enc is not None:
+            if not isinstance(raw_enc, Mapping):
+                raise ValueError('record_encoding must be an object')
+            if raw_enc.get('version') != 1 or raw_enc.get('kind') != 'tag32_pairs':
+                raise ValueError(
+                    f"Unsupported record_encoding: version={raw_enc.get('version')!r}, kind={raw_enc.get('kind')!r}"
+                )
+            if self.mode != 'stop' or self.sync_ids or self.wide_ids:
+                raise ValueError('tag32_pairs requires stop mode without SYNC or 64-bit payload sites')
+            for sid, sinfo in self.sites.items():
+                if sinfo.has_payload or sinfo.addend != 0 or sinfo.payload_width != 32:
+                    raise ValueError(f'tag32_pairs rejects site {sid} with payload/addend/non-32-bit width')
+            raw_pairs = raw_enc.get('pairs', ())
+            if not isinstance(raw_pairs, Sequence) or isinstance(raw_pairs, (str, bytes)):
+                raise ValueError('record_encoding.pairs must be a list of [id_a, id_b] pairs')
+            for entry in raw_pairs:
+                if (not isinstance(entry, Sequence) or isinstance(entry, (str, bytes))
+                        or len(entry) != 2 or type(entry[0]) is not int or type(entry[1]) is not int):
+                    raise ValueError(f'Invalid tag32_pairs entry: {entry!r}')
+                sid_a, sid_b = entry[0], entry[1]
+                if sid_a not in self.sites or sid_b not in self.sites:
+                    raise ValueError(f'Unknown site_id in record_encoding.pairs: {entry!r}')
+                if sid_a in self.packed_pairs:
+                    raise ValueError(f'Duplicate pair leader site_id {sid_a} in record_encoding.pairs')
+                self.packed_pairs[sid_a] = sid_b
+            raw_shared = raw_enc.get('shared_boundaries', ())
+            if not isinstance(raw_shared, Sequence) or isinstance(raw_shared, (str, bytes)):
+                raise ValueError('record_encoding.shared_boundaries must be a list')
+            for entry in raw_shared:
+                if not isinstance(entry, Mapping) or type(entry.get('physical_site_id')) is not int:
+                    raise ValueError(f'Invalid shared_boundaries entry: {entry!r}')
+                pid = cast(int, entry['physical_site_id'])
+                lids = entry.get('logical_site_ids')
+                if (not isinstance(lids, Sequence) or isinstance(lids, (str, bytes)) or len(lids) < 2
+                        or any(type(x) is not int for x in lids)):
+                    raise ValueError(f'Invalid logical_site_ids in shared_boundaries: {entry!r}')
+                lid_tuple = tuple(cast(Sequence[int], lids))
+                if lid_tuple[0] != pid or any(x not in self.sites for x in lid_tuple):
+                    raise ValueError(f'Mismatched or unknown site_id in shared_boundaries: {entry!r}')
+                if pid in self.shared_boundaries:
+                    raise ValueError(f'Duplicate physical_site_id {pid} in shared_boundaries')
+                self.shared_boundaries[pid] = lid_tuple
+            self.tag32_pairs = True
         anchors: dict[int, list[ClockAnchor]] = defaultdict(list)
         raw_headers = [HEADER.unpack_from(raw, i * self.slab) for i in range(self.num_warps)]
         if self.header_smid_encoding == 'smid16_warpid16':
@@ -242,6 +289,35 @@ class StandaloneScan:
                     else:
                         yield word, payload, None, 0
 
+    def _iter_tag32_pairs(self, index: int, spans: tuple[range, ...]) -> Iterator[tuple[int, int]]:
+        """Yield `(tag32, physical_slot_inc)` for a `tag32_pairs` warp slab."""
+        base = index * self.slab + HEADER.size
+        with memoryview(self.raw) as view:
+            for span in spans:
+                for w0, w1 in RECORD.iter_unpack(
+                    view[base + span.start * RECORD.size:base + span.stop * RECORD.size]
+                ):
+                    if w0 == 0:
+                        return
+                    sid0 = w0 & SITE_ID_MASK
+                    expected_b = self.packed_pairs.get(sid0)
+                    if expected_b is not None:
+                        if w1 == 0:
+                            raise ValueError(f'Incomplete packed pair for site_id {sid0} at warp {index}')
+                        sid1 = w1 & SITE_ID_MASK
+                        if sid1 != expected_b:
+                            raise ValueError(
+                                f'Unexpected packed pair ({sid0}, {sid1}) at warp {index}; expected ({sid0}, {expected_b})'
+                            )
+                        yield w0, 1
+                        yield w1, 0
+                    else:
+                        if w1 != 0:
+                            raise ValueError(
+                                f'Unexpected non-zero second word {w1:#x} for single site_id {sid0} at warp {index}'
+                            )
+                        yield w0, 1
+
     def reg_counters(self, cta_filter: Dimensions | None = None, sm_filter: set[int] | None = None,
                      warp_filter: set[int] | None = None) -> Iterator[tuple[int, Dimensions, int, int, int, int, float, list[tuple[str, int, int]]]]:
         """Yield per-warp register-only counter records `(name, w0, w1)` for reg-sum/reg-last captures."""
@@ -372,69 +448,111 @@ class StandaloneScan:
                            False, False, first, last, slot, start_order, end_order, site_counts)
                 continue
             # Release the per-warp view before yielding to the caller.
-            with memoryview(self.raw) as raw_view:
-                for record in (
-                    self.records(index, spans) if has_two_slot else chain.from_iterable(
-                        RECORD.iter_unpack(raw_view[base + span.start * RECORD.size:base + span.stop * RECORD.size])
-                        for span in spans
-                    )
-                ):
-                    if len(record) == 4:
-                        word, raw_payload, sync_clock, sync_hi = record
-                    else:
-                        word, raw_payload = record
-                        sync_clock, sync_hi = None, 0
-                        if word:
-                            pass
-                        elif ring:
+            if self.tag32_pairs:
+                for word, slot_inc in self._iter_tag32_pairs(index, spans):
+                    used += slot_inc
+                    phys_sid = word & SITE_ID_MASK
+                    if site_table[phys_sid] is None:
+                        raise ValueError(f'Unknown site_id {phys_sid} at warp {index}')
+                    previous += ((word >> SITE_ID_BITS) - previous) & MASK26
+                    if seg_end is not None and previous >= seg_end:
+                        seg_idx, seg_start, seg_end, gt_start, gt_cap, rate = cal.monotonic_segment(previous, seg_idx)
+                    ns = gt_start + round((previous - seg_start) * rate)
+                    if gt_cap is not None and ns > gt_cap:
+                        ns = gt_cap
+                    for site_id in self.shared_boundaries.get(phys_sid, (phys_sid,)):
+                        site = site_table[site_id]
+                        if site is None:
+                            raise ValueError(f'Unknown site_id {site_id} at warp {index}')
+                        site_counts[site_id] = site_counts.get(site_id, 0) + 1
+                        count += 1
+                        first = ns if first is None or ns < first else first
+                        last = ns if last is None or ns > last else last
+                        if include_events or (marks_only and site.phase in ('mark', 'point')):
+                            events.append(Event(site_id, ns, previous, 0, 0))
+                        name = site.range_name
+                        if site.phase == 'start':
+                            named[name].append((ns, previous, 0, site_id, count))
                             continue
+                        elif site.phase == 'push':
+                            stack.append((name, ns, previous, 0, site_id, count))
+                            continue
+                        elif site.phase == 'end' and named[name]:
+                            start_ns, start_clock, start_payload, start_sid, ordinal = named[name].popleft()
+                        elif site.phase == 'pop' and stack:
+                            name, start_ns, start_clock, start_payload, start_sid, ordinal = stack.pop()
                         else:
-                            break
-                    site_id = word & SITE_ID_MASK
-                    site = site_table[site_id]
-                    if site is None:
-                        raise ValueError(f'Unknown site_id {site_id} at warp {index}')
-                    if sync_clock is None:
-                        previous += ((word >> SITE_ID_BITS) - previous) & MASK26
-                        if seg_end is not None and previous >= seg_end:
-                            seg_idx, seg_start, seg_end, gt_start, gt_cap, rate = cal.monotonic_segment(previous, seg_idx)
-                        ns = gt_start + round((previous - seg_start) * rate)
-                        if gt_cap is not None and ns > gt_cap:
-                            ns = gt_cap
-                    else:
-                        previous += (sync_clock - previous) & 0xffffffff
-                        ns = (sync_hi << 32) | raw_payload
-                    if sync_clock is not None:
-                        used += 2
-                        continue
-                    mask = 0xFFFFFFFFFFFFFFFF if site.payload_width == 64 else 0xFFFFFFFF
-                    payload = ((raw_payload if site.has_payload else 0) + site.addend) & mask
-                    site_counts[site_id] = site_counts.get(site_id, 0) + 1
-                    count += 1
-                    used += 2 if site.payload_width == 64 else 1
-                    first = ns if first is None or ns < first else first
-                    last = ns if last is None or ns > last else last
-                    if include_events or (marks_only and site.phase in ('mark', 'point')):
-                        events.append(Event(site_id, ns, previous, payload, raw_payload))
-                    name = site.range_name
-                    if site.phase == 'start':
-                        named[name].append((ns, previous, payload, site_id, count))
-                        continue
-                    elif site.phase == 'push':
-                        stack.append((name, ns, previous, payload, site_id, count))
-                        continue
-                    elif site.phase == 'end' and named[name]:
-                        start_ns, start_clock, start_payload, start_sid, ordinal = named[name].popleft()
-                    elif site.phase == 'pop' and stack:
-                        name, start_ns, start_clock, start_payload, start_sid, ordinal = stack.pop()
-                    else:
-                        unmatched += site.phase in ('end', 'pop')
-                        continue
-                    intervals.append(Interval(name, start_ns, ns, previous - start_clock, start_payload, start_sid, site_id))
-                    if not visit_order:
-                        continue
-                    start_order.append(ordinal)
-                    end_order.append(count)
+                            unmatched += site.phase in ('end', 'pop')
+                            continue
+                        intervals.append(Interval(name, start_ns, ns, previous - start_clock, start_payload, start_sid, site_id))
+                        if not visit_order:
+                            continue
+                        start_order.append(ordinal)
+                        end_order.append(count)
+            else:
+                with memoryview(self.raw) as raw_view:
+                    for record in (
+                        self.records(index, spans) if has_two_slot else chain.from_iterable(
+                            RECORD.iter_unpack(raw_view[base + span.start * RECORD.size:base + span.stop * RECORD.size])
+                            for span in spans
+                        )
+                    ):
+                        if len(record) == 4:
+                            word, raw_payload, sync_clock, sync_hi = record
+                        else:
+                            word, raw_payload = record
+                            sync_clock, sync_hi = None, 0
+                            if word:
+                                pass
+                            elif ring:
+                                continue
+                            else:
+                                break
+                        site_id = word & SITE_ID_MASK
+                        site = site_table[site_id]
+                        if site is None:
+                            raise ValueError(f'Unknown site_id {site_id} at warp {index}')
+                        if sync_clock is None:
+                            previous += ((word >> SITE_ID_BITS) - previous) & MASK26
+                            if seg_end is not None and previous >= seg_end:
+                                seg_idx, seg_start, seg_end, gt_start, gt_cap, rate = cal.monotonic_segment(previous, seg_idx)
+                            ns = gt_start + round((previous - seg_start) * rate)
+                            if gt_cap is not None and ns > gt_cap:
+                                ns = gt_cap
+                        else:
+                            previous += (sync_clock - previous) & 0xffffffff
+                            ns = (sync_hi << 32) | raw_payload
+                        if sync_clock is not None:
+                            used += 2
+                            continue
+                        mask = 0xFFFFFFFFFFFFFFFF if site.payload_width == 64 else 0xFFFFFFFF
+                        payload = ((raw_payload if site.has_payload else 0) + site.addend) & mask
+                        site_counts[site_id] = site_counts.get(site_id, 0) + 1
+                        count += 1
+                        used += 2 if site.payload_width == 64 else 1
+                        first = ns if first is None or ns < first else first
+                        last = ns if last is None or ns > last else last
+                        if include_events or (marks_only and site.phase in ('mark', 'point')):
+                            events.append(Event(site_id, ns, previous, payload, raw_payload))
+                        name = site.range_name
+                        if site.phase == 'start':
+                            named[name].append((ns, previous, payload, site_id, count))
+                            continue
+                        elif site.phase == 'push':
+                            stack.append((name, ns, previous, payload, site_id, count))
+                            continue
+                        elif site.phase == 'end' and named[name]:
+                            start_ns, start_clock, start_payload, start_sid, ordinal = named[name].popleft()
+                        elif site.phase == 'pop' and stack:
+                            name, start_ns, start_clock, start_payload, start_sid, ordinal = stack.pop()
+                        else:
+                            unmatched += site.phase in ('end', 'pop')
+                            continue
+                        intervals.append(Interval(name, start_ns, ns, previous - start_clock, start_payload, start_sid, site_id))
+                        if not visit_order:
+                            continue
+                        start_order.append(ordinal)
+                        end_order.append(count)
             unmatched += len(stack) + sum(map(len, named.values()))
             if self.mode == 'stop' and self.capacity:
                 limit_bytes = HEADER.size + self.capacity * RECORD.size

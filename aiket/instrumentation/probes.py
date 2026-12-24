@@ -551,3 +551,96 @@ def init_slab_bytes(cubin: Cubin) -> int | None:
                         and (tail_hi & operand_mask) == (0x0FFFE000 | urz)):
                     return slab
     return None
+
+
+def build_packed_pair_words(
+    site_id_a: int,
+    site_id_b: int,
+    ur_cursor_pair: int,
+    r_pair_lo: int,
+    p_guard: int,
+    sb_slot: int,
+    *,
+    stop_clamp: CursorBounds,
+    arch: int = 90,
+) -> tuple[list[int], list[int]]:
+    """Build a 2-event packed pair sharing one STG.E.64 and one stop-mode cursor advance.
+
+    Returns ``(words_at_a, words_at_b)``:
+      - Standard stop (5 UR + 1 UP): 1 + 8 = 9 instructions total.
+      - Compact stop (2 UR + 0 UP): 1 + 11 = 12 instructions total.
+    ELECT -> STG spacing is 15 cycles; last LEA -> STG spacing is 6 cycles in both modes.
+    """
+    r_pair_hi = r_pair_lo + 1
+    words_a = [encode_cs2r_clock32(r_pair_lo, Control(stall=6, yield_flag=False))]
+    words_b: list[int] = [
+        encode_elect(p_guard, Control(stall=2, yield_flag=False), arch=arch),
+        encode_cs2r_clock32(r_pair_hi, Control(stall=6, yield_flag=False)),
+        encode_lea_imm(r_pair_lo, r_pair_lo, site_id_a, SITE_ID_BITS, Control(stall=1, yield_flag=False)),
+    ]
+    if stop_clamp.offset_ur is not None:
+        words_b.extend([
+            encode_lea_imm(r_pair_hi, r_pair_hi, site_id_b, SITE_ID_BITS, Control(stall=1, yield_flag=False)),
+            encode_uiadd3_sub_ur(stop_clamp.offset_ur, ur_cursor_pair, stop_clamp.base_pair,
+                                 Control(stall=5, yield_flag=False), arch=arch),
+        ])
+    else:
+        words_b.append(
+            encode_lea_imm(r_pair_hi, r_pair_hi, site_id_b, SITE_ID_BITS, Control(stall=6, yield_flag=False)),
+        )
+    stg_wait_stall = arch_spec(arch).stg_wait_stall
+    words_b.append(encode_stg_ur(
+        r_pair_lo, ur_cursor_pair, 0, p_guard, 64,
+        Control(stall=stg_wait_stall, yield_flag=False, read_barrier=sb_slot),
+        arch=arch,
+    ))
+    words_b.extend(advance_cursor(
+        ur_cursor_pair, WARP_RECORD_BYTES, sb_slot, arch=arch,
+        stop_clamp=stop_clamp, ring_wrap=None, scratch_gpr=r_pair_lo, guard_pred=p_guard,
+    ))
+    return words_a, words_b
+
+
+def build_uniform64_single_words(
+    site_id_1based: int,
+    ur_cursor_pair: int,
+    r_pair_lo: int,
+    p_guard: int,
+    sb_slot: int,
+    *,
+    stop_clamp: CursorBounds,
+    r_save_pred: int | None = None,
+    reclaim_entry_wait: int = 0,
+    arch: int = 90,
+) -> list[int]:
+    """Build a uniform-width 64-bit fallback single record `(tag_A, 0)` for `tag32_pairs` mode.
+
+    Uses ``STG.E.64`` so fallback singles and packed pairs never mix store widths at the overflow sink.
+    """
+    r_pair_hi = r_pair_lo + 1
+    words: list[int] = []
+    if r_save_pred is not None:
+        words.append(encode_sel_save_pred(r_save_pred, p_guard,
+                                          Control(stall=2, yield_flag=False, wait_mask=reclaim_entry_wait)))
+        first_wait = 0
+    else:
+        first_wait = reclaim_entry_wait
+    words.extend([
+        encode_elect(p_guard, Control(stall=2, yield_flag=False, wait_mask=first_wait), arch=arch),
+        encode_cs2r_clock32(r_pair_lo, Control(stall=6, yield_flag=False)),
+        encode_lea_imm(r_pair_hi, 255, 0, 0, Control(stall=1, yield_flag=False)),
+    ])
+    words.extend(build_record_tag(site_id_1based, r_pair_lo, r_pair_lo, ur_cursor_pair, stop_clamp, arch=arch))
+    stg_wait_stall = arch_spec(arch).stg_wait_stall
+    words.append(encode_stg_ur(
+        r_pair_lo, ur_cursor_pair, 0, p_guard, 64,
+        Control(stall=stg_wait_stall, yield_flag=False, read_barrier=sb_slot),
+        arch=arch,
+    ))
+    words.extend(advance_cursor(
+        ur_cursor_pair, WARP_RECORD_BYTES, sb_slot, arch=arch,
+        stop_clamp=stop_clamp, ring_wrap=None, scratch_gpr=r_pair_lo, guard_pred=p_guard,
+    ))
+    if r_save_pred is not None:
+        words.append(encode_isetp_pred_from_gpr(p_guard, r_save_pred, Control(stall=13, yield_flag=True)))
+    return words

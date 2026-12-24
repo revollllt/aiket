@@ -10,10 +10,58 @@ from pathlib import Path
 
 from aiket import load_trace
 from aiket.views.report import export_report, read_selection
-from tests.fixtures.capture import cli, report_json, save_capture
+from tests.fixtures.capture import capture_bytes, cli, report_json, save_capture
 
 
 class ReportTests(unittest.TestCase):
+    def test_hardware_windows_keep_rank_time_and_counter_units(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ranks = root / 'ranks'
+            ranks.mkdir()
+            origin = 1 << 32
+            host = 1_797_941_995_406_368_311
+            tx = 'nvltx__bytes.avg.pct_of_peak_sustained_elapsed'
+            rate = 'nvltx__bytes.sum.per_second'
+            rx = 'nvlrx__bytes.avg.pct_of_peak_sustained_elapsed'
+            for rank in (0, 1):
+                raw, report, launch = capture_bytes('stop', rank=rank)
+                (ranks / f'trace_{rank}.bin').write_bytes(raw)
+                (ranks / f'launch_{rank}.json').write_text(json.dumps(launch))
+            (root / 'patched.json').write_text(json.dumps(report))
+            # Two TX counters share a base name. The second window has no RX reading.
+            pm = dict(version=1, requested_interval_ns=250, truncated=True, clock_anchors=[
+                dict(globaltimer_ns=origin + 10000, cupti_before_ns=host-9, cupti_after_ns=host+9)
+            ], samples=[
+                dict(start_ns=host-300, end_ns=host-50, values={tx: 99}),
+                dict(start_ns=host-5, end_ns=host+245, values={tx: 12.5, rate: 4e9, rx: 8}),
+                dict(start_ns=host+496, end_ns=host+746, values={tx: 27, rate: 7e9}),
+            ])
+            (ranks / 'pm_1.json').write_text(json.dumps(pm))
+            output = root / 'ranks.html'
+            cli('report', root, '--title', 'EP </script>', '-o', output)
+            first, second = json.loads(report_json(output.read_text(), 'capture-data'))
+            self.assertIsNone(first['pm'])
+            self.assertEqual(second['title'], 'EP </script>')
+            tracks = second['pm']
+            self.assertEqual(tracks['names'], [tx, rate, rx])
+            self.assertEqual(tracks['windows'], [[-5, 245, [12.5, 4e9, 8]], [496, 746, [27, 7e9, None]]])
+            self.assertEqual((tracks['uncertainty'], tracks['truncated']), (9, True))
+
+    def test_report_explains_unusable_device_samples(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_capture(root)
+            launch = json.loads((root / 'launch.json').read_text())
+            (root / 'launch.json').write_text(json.dumps(dict(launch, device_uuid='A')))
+            for device, reason in [('A', 'No PM clock anchors'), ('B', 'different devices')]:
+                (root / 'pm.json').write_text(json.dumps(dict(device_uuid=device, samples=[])))
+                output = root / 'report.html'
+                export_report(root, output)
+                capture = json.loads(report_json(output.read_text(), 'capture-data'))[0]
+                self.assertIn(reason, capture['pm']['reason'])
+                self.assertNotIn('windows', capture['pm'])
+
     def test_report_subsets_and_coincident_events(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -101,13 +149,18 @@ class ReportTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'), 'Node required to exercise the HTML canvas')
     def test_lifetime_report_draws_staggered_clipped_warp_bars(self) -> None:
         html = (Path(__file__).parents[2] / 'aiket' / 'views' / 'report.html').read_text()
-        draw = html[html.index('function draw()'):html.index('function drawAsync()')]
+        draw = (html[html.index('function plotSurface('):html.index('function keyItem(')] +
+                html[html.index('function timeTicks('):html.index('function metricTracks(')] +
+                html[html.index('function draw()'):html.index('function drawAsync()')])
         script = """
 const assert = require('node:assert/strict');
 const window = {}, view = [100, 300], bounds = [0, 400], left = 10, right = 10, topPad = 20, rowHeight = 25;
-const selection = null, capture = {sites: {}}, colors = ['teal'], bars = [];
+const selection = null, gap = null, capture = {sites: {}}, colors = ['teal'], bars = [], sampleTracks = [];
+function drawLens() {}
+const durationText = String;
 const ctx = {scale() {}, fillText() {}, fillRect(...args) { if (this.fillStyle === 'teal') bars.push(args); }};
-const ui = {plot: {clientWidth: 220, style: {}, getContext: () => ctx}, zoomIn: {}, zoomOut: {}};
+const ui = {plot: {clientWidth: 220, style: {}, getContext: () => ctx}, zoomIn: {}, zoomOut: {},
+            nsPanel: {}, timeScale: {}, pmZoom: {}, pmWarning: {}, gapSummary: {}, legend: {}};
 const activeRows = () => [[50,160], [150,350], [300,390]].map(([entry,exit],warp) =>
     ({entry, exit, warp, intervals: [], events: []}));
 draw();

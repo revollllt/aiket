@@ -23,12 +23,14 @@ from .timeline.scan import dimensions
 from .timeline.trace_format import Dimensions
 from .views.pipeline import build_pipeline_view
 from .isa.lineinfo import parse_source_rows
+from .placement.inspect import INSPECT_KINDS, format_inspect_table, inspect_target
 from .placement.plan import implicit_sites, resolve_sites, validate_sources
 from .placement.ranges import RangeAudit, audit_site_ranges, format_line_site_preview
 from .placement.match import match_cubin_files
 from .views.pftrace import TrackWriter, packet_stream, write_aligned_captures
-from .runtime.profile import execute_runtime_splice, run_runtime_trace, run_standalone_profile
+from .runtime.profile import PM_PRESETS, execute_runtime_splice, run_runtime_trace, run_standalone_profile
 from .views.report import export_report
+from .views.ui_export import export_ui_trace
 from .views.show import brief_summary, format_merged_summary, format_pipeline_ascii, format_trace_summary, load_decoded_or_raw
 from .placement.sites import MAX_STANDALONE_SITES, RECORD_MODES, SpliceConfig, check_plan_output, default_trace_capacity
 from .instrumentation.standalone import PROBE_SCHEDULES, recover_instruction_table, splice_plan
@@ -108,8 +110,15 @@ def merge_outputs(captures: list[Capture], align: str, pftrace: Path | None, sum
 def export_capture(options: argparse.Namespace) -> None:
     path: Path = options.trace
     sms = None if options.sm is None else {options.sm}
-    if options.command == 'export' and options.pftrace is None and options.json is None:
-        raise SystemExit('export requires -o FILE or --json FILE')
+    if options.command == 'export' and options.pftrace is None and options.json is None and options.ui_json is None:
+        raise SystemExit('export requires -o FILE, --json FILE, or --ui-json FILE')
+    if options.ui_json is not None:
+        if not path.is_dir():
+            raise SystemExit(f'Expected a binary capture directory for --ui-json: {path}')
+        export_ui_trace(path, options.ui_json, cta_filter=options.cta, sm_filter=sms)
+        print(f'Wrote hierarchical UI trace JSON to {options.ui_json}')
+        if options.pftrace is None and options.json is None and options.summary is None:
+            return
     cluster = tuple(options.cluster) if options.cluster is not None else None
     if path.is_dir():
         captures = captures_from_dir(path, cluster=cluster)
@@ -273,7 +282,8 @@ def instrument(options: argparse.Namespace) -> None:
             pm_kwargs: dict[str, object] = {}
             if options.pm:
                 pm_metrics = [m.strip() for m in options.pm_metrics.split(',') if m.strip()] if options.pm_metrics else None
-                pm_kwargs = dict(pm_enabled=True, pm_interval_ns=options.pm_interval_ns, pm_metrics=pm_metrics)
+                pm_kwargs = dict(pm_enabled=True, pm_interval_ns=options.pm_interval_ns,
+                                 pm_metrics=pm_metrics, pm_preset=options.pm_preset)
             if pcsamp_enabled:
                 pm_kwargs.update(
                     pcsamp_enabled=True,
@@ -299,7 +309,7 @@ def instrument(options: argparse.Namespace) -> None:
         image, plan = resolve_sites(options.cubin, options.kernel, config, marked=options.marked, audit=options.dry_run)
         options.out_dir.mkdir(parents=True, exist_ok=True)
         sites_path = options.out_dir / 'sites.json'
-        if options.sites is None:
+        if options.sites is None or bool(options.ranges or options.marks or options.syncs):
             write_json(sites_path, plan, readable=True)
         if options.marked is not None:
             print(f'AIKET Matched Sites: {json.dumps(plan["matching_summary"])}')
@@ -340,7 +350,8 @@ def instrument(options: argparse.Namespace) -> None:
     pm_kwargs_p: dict[str, object] = {}
     if options.pm:
         pm_metrics = [m.strip() for m in options.pm_metrics.split(',') if m.strip()] if options.pm_metrics else None
-        pm_kwargs_p = dict(pm_enabled=True, pm_interval_ns=options.pm_interval_ns, pm_metrics=pm_metrics)
+        pm_kwargs_p = dict(pm_enabled=True, pm_interval_ns=options.pm_interval_ns,
+                           pm_metrics=pm_metrics, pm_preset=options.pm_preset)
     if options.skip_launches:
         pm_kwargs_p['skip_launches'] = options.skip_launches
     run_standalone_profile(output, metadata_path, options.target_cmd, out_dir=options.out_dir,
@@ -364,7 +375,7 @@ def main(argv: list[str] | None = None) -> None:
         release = '0.0.1'
     parser.add_argument('-V', '--version', action='version', version=f'%(prog)s {release}')
     sub = parser.add_subparsers(dest='command', required=True,
-                                metavar='{trace,splice,match,profile,decode,show,compare,merge,export,report}')
+                                metavar='{trace,splice,match,profile,decode,show,compare,merge,export,report,inspect}')
 
     p_splice = sub.add_parser('splice', allow_abbrev=False, help='Splice standalone SM-clock tracer into U.cubin')
     p_splice.add_argument('original', type=Path, help='Unmarked original cubin U')
@@ -388,10 +399,13 @@ def main(argv: list[str] | None = None) -> None:
     p_decode.add_argument('--sm-clock-mhz', type=float, help='Fallback SM clock rate for a single capture')
     p_decode.add_argument('--pftrace', type=Path)
     p_decode.add_argument('--summary', type=Path, nargs='?', help='Print compact statistics or write them to FILE')
+    p_decode.set_defaults(ui_json=None)
 
-    p_export = sub.add_parser('export', help='Export a capture to Perfetto or decoded JSON')
+    p_export = sub.add_parser('export', help='Export a capture to Perfetto, decoded JSON, or hierarchical UI JSON')
     p_export.add_argument('trace', type=Path, help='Trace directory')
     p_export.add_argument('-o', '--output', dest='pftrace', type=Path, help='Binary .pftrace or .pftrace.gz')
+    p_export.add_argument('--ui-json', type=Path, metavar='FILE',
+                          help='Write hierarchical Rank->SM(lanes)->CTA->Warp + SASS boundary + PM JSON for visualization frontends')
     p_export.set_defaults(summary=None, sm_clock_mhz=None, cluster=None)
     for command in (p_decode, p_export):
         command.add_argument('--json', type=Path, help='Write selected ranges and lifetimes to FILE')
@@ -402,6 +416,18 @@ def main(argv: list[str] | None = None) -> None:
     p_report = sub.add_parser('report', help='Write a standalone interactive HTML report')
     p_report.add_argument('trace', type=Path, help='Capture directory')
     p_report.add_argument('-o', '--output', type=Path, required=True, help='Output .html file')
+    p_report.add_argument('--title', help='Display name for this report, retaining the original kernel symbol')
+    p_report.add_argument('--pass', dest='passes', action='append', default=[], type=Path, metavar='DIR',
+                          help='Compare another probe layout of the same kernel and input (repeatable)')
+    p_report.add_argument('--task', dest='tasks', action='append', default=[], metavar='NAME=0xPC-0xPC',
+                          help='Label adjacent measured boundaries by resolved original PCs (repeatable)')
+    p_report.add_argument('--task-key', dest='task_keys', action='append', default=[], metavar='MARK',
+                          help='Use a marker payload as a unique work ID per rank and local warp (repeat by role)')
+    p_report.add_argument('--task-end', dest='task_ends', action='append', default=[], metavar='PC',
+                          type=lambda pc: int(pc, 0),
+                          help='Stop keyed work before a recorded original PC, e.g. the CTA epilogue (repeatable)')
+    p_report.add_argument('--task-names', type=Path, metavar='FILE',
+                          help='JSON object mapping decimal work IDs to display names')
     p_report.add_argument('--timings', type=Path, metavar='PAIRS.csv',
                           help='Matched whole-kernel timings in uninstrumented_us and instrumented_us columns')
     p_report.add_argument('--cubin', type=Path, metavar='U.cubin',
@@ -528,14 +554,26 @@ def main(argv: list[str] | None = None) -> None:
         command.add_argument('--quiet', action='store_true',
                              help='Suppress placement preview and terminal trace summary output')
         command.add_argument('--pm', action='store_true',
-                             help='Enable single-pass in-process CUPTI PM Sampling aligned to warp timeline')
+                             help='Enable in-process CUPTI PM Sampling aligned to warp timeline')
+        command.add_argument('--pm-preset', choices=PM_PRESETS, default='default',
+                             help='CUPTI PM metric preset: default (single-pass hardware-maximized), minimal (4-pipe), or full (multi-launch pass rotation)')
         command.add_argument('--pm-interval-ns', type=int, default=1000, metavar='NS',
                              help='CUPTI PM Sampling interval in nanoseconds (default 1000 = 1 MHz)')
         command.add_argument('--pm-metrics', type=str, default=None, metavar='M1,M2,...',
-                             help='Override comma-separated single-pass CUPTI PM metric names')
+                             help='Override comma-separated single-pass CUPTI PM metric names (overrides --pm-preset)')
         command.add_argument('--skip-launches', type=int, default=0, metavar='N',
                              help='Skip capturing/sampling the first N launches of the target kernel (lets one-time splice/CUPTI init finish on warmup)')
     p_trace.add_argument('target_cmd', nargs=argparse.REMAINDER, help='Command to run after --')
+
+    p_inspect = sub.add_parser('inspect', help='Map source lines to SASS instruction categories (SFU/ALU/WGMMA/TMA) and PC stalls')
+    p_inspect.add_argument('target', type=Path, help='Compiled .cubin file or AIKET capture directory')
+    p_inspect.add_argument('--kernel', help='Target kernel symbol (auto-discovered for single-kernel cubins or captures)')
+    p_inspect.add_argument('--file', dest='file_filter', help='Filter source blocks whose path contains SUBSTR')
+    p_inspect.add_argument('--kind', help=f'Comma-separated instruction categories to keep ({",".join(INSPECT_KINDS)})')
+    p_inspect.add_argument('--uncovered', action='store_true', help='Only show blocks not covered by existing sites')
+    p_inspect.add_argument('--gap-lines', type=int, default=3, help='Max source line gap merged into one block (default 3)')
+    p_inspect.add_argument('--top', type=int, default=20, help='Maximum number of source blocks to show (0 = all)')
+    p_inspect.add_argument('--json', action='store_true', help='Print structured JSON output')
 
     p_rt = sub.add_parser('_runtime_splice')
     p_rt.add_argument('--cubin', type=Path, required=True)
@@ -661,7 +699,9 @@ def main(argv: list[str] | None = None) -> None:
             else:
                 sass = None
             export_report(options.trace, options.output, cta=options.cta, infer_async=options.infer_async,
-                          async_plan=options.async_plan, timings=timings, sass=sass)
+                          async_plan=options.async_plan, timings=timings, sass=sass, title=options.title,
+                          passes=options.passes, tasks=options.tasks, task_keys=options.task_keys,
+                          task_ends=options.task_ends, task_names=options.task_names)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             parser.error(str(error))
         print(json.dumps(dict(report=str(options.output), perturbation=timings)) if timings else f'Wrote {options.output}')
@@ -780,7 +820,8 @@ def main(argv: list[str] | None = None) -> None:
         prof_kwargs: dict[str, object] = {}
         if options.pm:
             pm_metrics = [m.strip() for m in options.pm_metrics.split(',') if m.strip()] if options.pm_metrics else None
-            prof_kwargs.update(pm_enabled=True, pm_interval_ns=options.pm_interval_ns, pm_metrics=pm_metrics)
+            prof_kwargs.update(pm_enabled=True, pm_interval_ns=options.pm_interval_ns,
+                               pm_metrics=pm_metrics, pm_preset=options.pm_preset)
         if options.skip_launches:
             prof_kwargs['skip_launches'] = options.skip_launches
         run_standalone_profile(options.cubin, options.meta, options.target_cmd, out_dir=options.out_dir,
@@ -791,6 +832,30 @@ def main(argv: list[str] | None = None) -> None:
         if options.quiet or options.agent:
             prof_out_kwargs['quiet'] = True
         collect_and_write_outputs(options.out_dir, **prof_out_kwargs)
+    elif options.command == 'inspect':
+        kind_filter: set[str] | None = None
+        if options.kind:
+            raw_kinds = {k.strip() for k in options.kind.split(',') if k.strip()}
+            unknown = raw_kinds - set(INSPECT_KINDS)
+            if unknown:
+                parser.error(f'Unknown --kind values {sorted(unknown)}; expected subset of {", ".join(INSPECT_KINDS)}')
+            kind_filter = raw_kinds
+        try:
+            inspected = inspect_target(
+                options.target,
+                kernel=options.kernel,
+                file_filter=options.file_filter,
+                kind_filter=kind_filter,
+                uncovered_only=options.uncovered,
+                gap_lines=options.gap_lines,
+                top=options.top,
+            )
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            parser.error(str(error))
+        if options.json:
+            print(json.dumps(inspected, indent=2))
+        else:
+            print(format_inspect_table(inspected))
     elif options.command == '_runtime_splice':
         execute_runtime_splice(
             options.cubin,

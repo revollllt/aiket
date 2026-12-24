@@ -109,27 +109,109 @@ def build_injector_library(cache_dir: Path | None = None) -> Path:
     return lib_path
 
 
-DEFAULT_PM_METRICS = (
-    'sm__cycles_active.avg.pct_of_peak_sustained_elapsed',
-    'sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed',
-    'lts__t_sectors.avg.pct_of_peak_sustained_elapsed',
-    'dram__throughput.avg.pct_of_peak_sustained_elapsed',
+PM_PRESETS = ('default', 'minimal', 'full')
+
+MINIMAL_PM_METRICS = (
+    'TPC.TriageCompute.sm__cycles_active.avg.pct_of_peak_sustained_elapsed|sm__cycles_active.avg.pct_of_peak_sustained_elapsed',
+    'TPC.TriageCompute.sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed|sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed',
+    'LTS.TriageCompute.lts__throughput.avg.pct_of_peak_sustained_elapsed|lts__t_sectors.avg.pct_of_peak_sustained_elapsed',
+    'FBSP.TriageCompute.dramc__throughput.avg.pct_of_peak_sustained_elapsed|dram__throughput.avg.pct_of_peak_sustained_elapsed',
 )
+
+DEFAULT_PM_METRICS = (
+    # Compute & Scheduler (TriageCompute TPC + SM_A, 1 pass on GH100 CUDA 12.8 & 13.3)
+    'TPC.TriageCompute.sm__cycles_active.avg.pct_of_peak_sustained_elapsed|sm__cycles_active.avg.pct_of_peak_sustained_elapsed',
+    'TPC.TriageCompute.sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed|sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed',
+    'TPC.TriageCompute.sm__inst_executed_realtime.avg.pct_of_peak_sustained_elapsed|smsp__issue_active.avg.pct_of_peak_sustained_elapsed',
+    'TPC.TriageCompute.sm__inst_executed_pipe_fma_realtime.avg.pct_of_peak_sustained_elapsed|sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_elapsed',
+    'TPC.TriageCompute.sm__inst_executed_pipe_alu_realtime.avg.pct_of_peak_sustained_elapsed|sm__pipe_alu_cycles_active.avg.pct_of_peak_sustained_elapsed',
+    'SM_A.TriageCompute.sm__inst_executed_pipe_xu_realtime.avg.pct_of_peak_sustained_elapsed',
+    'SM_A.TriageCompute.sm__inst_executed_pipe_uniform_realtime.avg.pct_of_peak_sustained_elapsed',
+    # Memory System & TMA
+    'SM_A.TriageCompute.l1tex__throughput.avg.pct_of_peak_sustained_elapsed',
+    'SM_A.TriageCompute.l1tex__data_pipe_lsu_wavefronts_mem_shared.avg.pct_of_peak_sustained_elapsed|l1tex__data_pipe_lsu_wavefronts_mem_shared.avg.pct_of_peak_sustained_elapsed',
+    'SM_A.TriageCompute.l1tex__m_l1tex2xbar_req_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed',
+    'LTS.TriageCompute.lts__throughput.avg.pct_of_peak_sustained_elapsed|lts__t_sectors.avg.pct_of_peak_sustained_elapsed',
+    'LTS.TriageCompute.lts__average_t_sector_hit_rate_realtime.pct',
+    'FBSP.TriageCompute.dramc__throughput.avg.pct_of_peak_sustained_elapsed|dram__throughput.avg.pct_of_peak_sustained_elapsed',
+    'FBSP.TriageCompute.dramc__read_throughput.avg.pct_of_peak_sustained_elapsed',
+    'FBSP.TriageCompute.dramc__write_throughput.avg.pct_of_peak_sustained_elapsed',
+    # Occupancy & Runtime Resources
+    'TPC.TriageCompute.tpc__warps_active_shader_cs_realtime.avg.pct_of_peak_sustained_elapsed',
+    'TPC.TriageCompute.tpc__sm_rf_registers_allocated_shader_cs_realtime.avg.pct_of_peak_sustained_elapsed',
+    'TPC.TriageCompute.tpc__l1tex_sram_bytes_mem_untagged_data_shared_allocated_compute_realtime.avg.pct_of_peak_sustained_elapsed',
+    # Interconnect (auto-skipped on PCIe/non-NVLink GPUs)
+    'NVLTX.TriageCompute.nvltx__bytes_packet_request_data_user.sum.per_second',
+    'NVLRX.TriageCompute.nvlrx__bytes_packet_request_data_user.sum.per_second',
+    # Bonus SM_B / SM_C metrics (packed into the SAME 1 pass on CUDA 13.3+; skipped in 1-pass default on CUDA 12.8)
+    'SM_B.TriageCompute.l1tex__t_sector_hit_rate.pct',
+    'SM_B.TriageCompute.sm__ctas_active.avg.pct_of_peak_sustained_elapsed',
+    'SM_B.TriageCompute.l1tex__m_l1tex2xbar_req_cycles_active_mem_dshared.avg.pct_of_peak_sustained_elapsed',
+    'SM_C.TriageCompute.smsp__warps_issue_stalled_long_scoreboard.avg.pct_of_peak_sustained_elapsed',
+    'SM_C.TriageCompute.smsp__warps_issue_stalled_short_scoreboard.avg.pct_of_peak_sustained_elapsed',
+)
+
+FULL_PM_METRICS = DEFAULT_PM_METRICS + (
+    'smsp__issue_active.avg.pct_of_peak_sustained_elapsed',
+    'l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum.per_cycle_elapsed',
+    'l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_gmma.sum.per_cycle_elapsed',
+    'TPC.TriageCompute.sm__pipe_fp64_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed|sm__pipe_fp64_cycles_active.avg.pct_of_peak_sustained_elapsed',
+    'SM_A.TriageCompute.l1tex__data_pipe_lsu_wavefronts_mem_lgds.avg.pct_of_peak_sustained_elapsed',
+)
+
+PM_PRESET_SPECS: dict[str, tuple[tuple[str, ...], int]] = {
+    'minimal': (MINIMAL_PM_METRICS, 1),
+    'default': (DEFAULT_PM_METRICS, 1),
+    'full': (FULL_PM_METRICS, 3),
+}
+
+
+def _prepend_cupti_preload(env: dict[str, str]) -> None:
+    """Ensure the toolkit libcupti.so matched at injector build time wins over bundled PyTorch CUPTI."""
+    if not sys.platform.startswith('linux'):
+        return
+    try:
+        _, cupti_lib = _locate_cupti_paths(_locate_cuda_home())
+    except FileNotFoundError:
+        return
+    lib_file = (cupti_lib / 'libcupti.so').resolve()
+    if not lib_file.is_file():
+        return
+    existing = env.get('LD_PRELOAD', '')
+    parts = [p for p in existing.replace(':', ' ').split() if p]
+    if str(lib_file) not in parts:
+        env['LD_PRELOAD'] = ':'.join([str(lib_file), *parts]) if parts else str(lib_file)
 
 
 def _apply_pm_env(env: dict[str, str], out_dir: Path, *, pm_enabled: bool,
-                  pm_interval_ns: int, pm_metrics: Sequence[str] | None) -> None:
+                  pm_interval_ns: int, pm_metrics: Sequence[str] | None,
+                  pm_preset: str = 'default') -> None:
     if not pm_enabled:
-        for key in ('AIKET_PM_ENABLE', 'AIKET_PM_INTERVAL_NS', 'AIKET_PM_METRICS', 'AIKET_PM_OUT'):
+        for key in ('AIKET_PM_ENABLE', 'AIKET_PM_INTERVAL_NS', 'AIKET_PM_METRICS', 'AIKET_PM_OUT',
+                    'AIKET_PM_PRESET', 'AIKET_PM_ADAPTIVE', 'AIKET_PM_MAX_PASSES'):
             env.pop(key, None)
         return
     if pm_interval_ns <= 0:
         raise ValueError('--pm-interval-ns must be a positive integer')
-    metrics = tuple(pm_metrics) if pm_metrics else DEFAULT_PM_METRICS
+    if pm_metrics:
+        metrics = tuple(pm_metrics)
+        preset_name = 'custom'
+        adaptive = '0'
+        max_passes = 1
+    else:
+        if pm_preset not in PM_PRESET_SPECS:
+            raise ValueError(f'Unknown --pm-preset {pm_preset!r}; expected one of {", ".join(PM_PRESETS)}')
+        metrics, max_passes = PM_PRESET_SPECS[pm_preset]
+        preset_name = pm_preset
+        adaptive = '1'
     env['AIKET_PM_ENABLE'] = '1'
     env['AIKET_PM_INTERVAL_NS'] = str(pm_interval_ns)
     env['AIKET_PM_METRICS'] = ','.join(metrics)
+    env['AIKET_PM_PRESET'] = preset_name
+    env['AIKET_PM_ADAPTIVE'] = adaptive
+    env['AIKET_PM_MAX_PASSES'] = str(max_passes)
     env['AIKET_PM_OUT'] = str(out_dir.resolve() / 'pm.json')
+    _prepend_cupti_preload(env)
 
 
 def run_injected(
@@ -180,6 +262,7 @@ def run_standalone_profile(
     pm_enabled: bool = False,
     pm_interval_ns: int = 1000,
     pm_metrics: Sequence[str] | None = None,
+    pm_preset: str = 'default',
     skip_launches: int = 0,
 ) -> None:
     """Run the target under libaiket_inject.so and capture raw warp slabs."""
@@ -241,7 +324,8 @@ def run_standalone_profile(
     env['AIKET_ORIG_PARAM_COUNT'] = str(orig_param_count)
     if 'appended_param_offset' in meta_obj:
         env['AIKET_APPENDED_PARAM_OFFSET'] = str(int(meta_obj['appended_param_offset']))
-    _apply_pm_env(env, out_dir, pm_enabled=pm_enabled, pm_interval_ns=pm_interval_ns, pm_metrics=pm_metrics)
+    _apply_pm_env(env, out_dir, pm_enabled=pm_enabled, pm_interval_ns=pm_interval_ns,
+                  pm_metrics=pm_metrics, pm_preset=pm_preset)
     if skip_launches > 0:
         env['AIKET_SKIP_LAUNCHES'] = str(skip_launches)
     else:
@@ -307,6 +391,7 @@ def run_pcsamp_prepass(
     env = dict(os.environ)
     for key in (
         'AIKET_PM_ENABLE', 'AIKET_PM_INTERVAL_NS', 'AIKET_PM_METRICS', 'AIKET_PM_OUT',
+        'AIKET_PM_PRESET', 'AIKET_PM_ADAPTIVE', 'AIKET_PM_MAX_PASSES',
         'AIKET_AUTO_SPLICE', 'AIKET_PATCHED_CUBIN', 'AIKET_TRACE_OUT', 'AIKET_LAUNCH_META_OUT',
         'AIKET_SOURCE_RECORDER',
     ):
@@ -344,6 +429,7 @@ def run_runtime_trace(
     pm_enabled: bool = False,
     pm_interval_ns: int = 1000,
     pm_metrics: Sequence[str] | None = None,
+    pm_preset: str = 'default',
     pcsamp_enabled: bool = False,
     pcsamp_period_log2: int = 7,
     pcsamp_continuous: bool = False,
@@ -390,7 +476,7 @@ def run_runtime_trace(
     out_dir.mkdir(parents=True, exist_ok=True)
     config_path = out_dir / 'splice_config.json'
     # Invalidate cached plans after changes to control flow, placement or range audits.
-    config = {**effective_config, 'input_digests': input_digests, 'site_resolution_version': 8}
+    config = {**effective_config, 'input_digests': input_digests, 'site_resolution_version': 9}
     cache: AbstractContextManager[str]
     if implicit_sites(effective_config):
         # Macro discovery depends on source files only known after loading
@@ -412,7 +498,8 @@ def run_runtime_trace(
     env['AIKET_SPLICE_CONFIG'] = str(config_path.resolve())
     env['AIKET_PATCHED_META_OUT'] = str(patched_meta.resolve())
     env['AIKET_PATCHED_CUBIN_OUT'] = str(patched_cubin.resolve())
-    _apply_pm_env(env, out_dir, pm_enabled=pm_enabled, pm_interval_ns=pm_interval_ns, pm_metrics=pm_metrics)
+    _apply_pm_env(env, out_dir, pm_enabled=pm_enabled, pm_interval_ns=pm_interval_ns,
+                  pm_metrics=pm_metrics, pm_preset=pm_preset)
     if skip_launches > 0:
         env['AIKET_SKIP_LAUNCHES'] = str(skip_launches)
     else:

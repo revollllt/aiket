@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 510 174" width="510pt" height="174pt" font-family="'TeX Gyre Heros', 'Helvetica Neue', Helvetica, Arimo, Arial, sans-serif" font-size="7" fill="#142d46" data-spec="aiket-overview" data-spec-version="1">
+  <title>AIKET profiling and external kernel optimization</title>
+  <desc>A compiled kernel is instrumented at the SASS level. Warp events and optional CUPTI PM measurements feed dependency analysis and clock alignment. Engineers and agents use the timeline and summary, then check the original and candidate kernels without instrumentation.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 6 6" markerWidth="5" markerHeight="5" refX="5.5" refY="3" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L6 3 0 6Z" fill="#344e67"/></marker>
+    <marker id="blue" viewBox="0 0 6 6" markerWidth="5" markerHeight="5" refX="5.5" refY="3" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L6 3 0 6Z" fill="#215fa9"/></marker>
+  </defs>
+  <g id="c:aiket" data-kind="container">
+    <rect x="1" y="6" width="508" height="117" rx="3" fill="#f6f9fd" stroke="#7590b1" stroke-width=".7"/>
+    <rect x="12" y="0" width="36" height="12" fill="white" rx="1"/>
+    <text x="30" y="9.6" font-size="8.3" font-weight="bold" text-anchor="middle" fill="#215fa9">AIKET</text>
+  </g>
+  <g id="legend" data-kind="legend">
+    <rect x="343" y="1" width="156" height="11" fill="white"/>
+    <path d="M349 6.5h14" stroke="#344e67" stroke-width=".8" marker-end="url(#arrow)"/>
+    <path d="M412 6.5h14" stroke="#344e67" stroke-width=".8" stroke-dasharray="2.5 1.6" marker-end="url(#arrow)"/>
+    <text x="367" y="8.8" font-size="7">Data flow</text><text x="430" y="8.8" font-size="7">Optional PM samples</text>
+  </g>
+  <g id="s:1" data-kind="step"><circle cx="21" cy="23" r="5" fill="#215fa9"/><text x="21" y="25.4" font-weight="bold" text-anchor="middle" fill="#fff">1</text></g>
+  <g id="s:2" data-kind="step"><circle cx="148" cy="23" r="5" fill="#215fa9"/><text x="148" y="25.4" font-weight="bold" text-anchor="middle" fill="#fff">2</text></g>
+  <g id="s:3" data-kind="step"><circle cx="275" cy="23" r="5" fill="#215fa9"/><text x="275" y="25.4" font-weight="bold" text-anchor="middle" fill="#fff">3</text></g>
+  <g id="s:4" data-kind="step"><circle cx="402" cy="23" r="5" fill="#215fa9"/><text x="402" y="25.4" font-weight="bold" text-anchor="middle" fill="#fff">4</text></g>
+  <g id="a:stages" data-kind="annotation" font-size="8.3" font-weight="bold">
+    <text x="30" y="26">Probe placement</text><text x="157" y="26">Launch capture</text>
+    <text x="284" y="26">Trace reconstruction</text><text x="411" y="26">Performance diagnosis</text>
+  </g>
+  <g text-anchor="middle">
+    <g id="n:binary" data-kind="node">
+      <rect x="16" y="35" width="104" height="34" rx="2" fill="#fff" stroke="#8394a3" stroke-width=".7"/>
+      <g data-symbol="file"><path d="M25 42h9l5 5v15H25zM34 42v5h5M28 51h8M28 54h6M28 57h8" fill="none" stroke="#435973" stroke-width=".8"/></g>
+      <text x="78" y="49.7" font-size="7.5" font-weight="bold">Compiled kernel</text>
+      <text x="78" y="59.9" fill="#405873" font-size="7">CUDA binary (.cubin)</text>
+    </g>
+    <g id="n:probe" data-kind="node">
+      <rect x="16" y="81" width="104" height="34" rx="2" fill="#e2eefc" stroke="#668ab5" stroke-width=".7"/>
+      <text x="68" y="91.4" font-size="7.5" font-weight="bold">SASS instrumentation</text>
+      <text x="68" y="101.1">Site selection · register reuse</text>
+      <text x="68" y="110">Probe scheduling</text>
+    </g>
+    <g id="n:trace" data-kind="node">
+      <rect x="143" y="35" width="104" height="34" rx="2" fill="#e2eefc" stroke="#668ab5" stroke-width=".7"/>
+      <text x="195" y="45.3" font-size="7.5" font-weight="bold">Warp events</text>
+      <text x="195" y="55.2">Per-warp SM cycles</text>
+      <text x="195" y="64">Global timer anchors</text>
+    </g>
+    <g id="n:pm" data-kind="node">
+      <rect x="143" y="81" width="104" height="34" rx="2" fill="#eef1f5" stroke="#8394a3" stroke-width=".7"/>
+      <text x="195" y="91.4" font-size="7.5" font-weight="bold">CUPTI PM sampling</text>
+      <text x="195" y="101.1">Device counters</text><text x="195" y="110">Tensor · DRAM · L2</text>
+    </g>
+    <g id="n:async" data-kind="node">
+      <rect x="270" y="35" width="104" height="34" rx="2" fill="#e2eefc" stroke="#668ab5" stroke-width=".7"/>
+      <text x="322" y="45.3" font-size="7.5" font-weight="bold">Async dependencies</text>
+      <text x="322" y="55.2">TMA and WGMMA waits</text><text x="322" y="64">Completion bounds</text>
+    </g>
+    <g id="n:align" data-kind="node">
+      <rect x="270" y="81" width="104" height="34" rx="2" fill="#e2eefc" stroke="#668ab5" stroke-width=".7"/>
+      <text x="322" y="91.4" font-size="7.5" font-weight="bold">Clock alignment</text>
+      <text x="322" y="101.1">SM cycles to device time</text><text x="322" y="110">Sample windows</text>
+    </g>
+    <g id="n:timeline" data-kind="node">
+      <rect x="397" y="35" width="104" height="34" rx="2" fill="#fff" stroke="#215fa9" stroke-width="1.1"/>
+      <text x="449" y="45.3" font-size="7.5" font-weight="bold" fill="#174f94">Interactive timeline</text>
+      <g data-symbol="timeline" data-scale="data">
+        <path d="M406 54h6v-3h12v1h10v2h8v-4h12v3h8v-2h22v3h8" fill="none" stroke="#215fa9" stroke-width=".95"/>
+        <path d="M406 58h17m3 0h12m7 0h15m2 0h15m6 0h9M411 63h20m4 0h11m4 0h22m4 0h16" stroke="#689ce2" stroke-width="2.4"/>
+        <path d="M406 63h4m21 0h4m25-5h2m15 0h6" stroke="#233b5b" stroke-width="2.4"/>
+        <path d="M442 48v18" stroke="#1f344d" stroke-width=".8"/>
+      </g>
+    </g>
+    <g id="n:diagnosis" data-kind="node">
+      <rect x="397" y="81" width="104" height="34" rx="2" fill="#fff" stroke="#668ab5" stroke-width=".7"/>
+      <text x="449" y="91.4" font-size="7.5" font-weight="bold">Agent summary</text>
+      <text x="449" y="101.1">Waits · coverage · fidelity</text><text x="449" y="110">Event queries</text>
+    </g>
+  </g>
+  <g id="c:iteration" data-kind="container">
+    <rect x="1" y="130" width="508" height="43" rx="3" fill="#f3f5f8" stroke="#9ba9b8" stroke-width=".7"/>
+    <text x="16" y="142" font-weight="bold" font-size="7.5">External optimization</text>
+  </g>
+  <g id="n:edit" data-kind="node" text-anchor="middle">
+    <rect x="384" y="138" width="117" height="27" rx="2" fill="#fff" stroke="#8394a3" stroke-width=".7"/>
+    <text x="442.5" y="149.2" font-size="7.5" font-weight="bold">Engineer or agent</text>
+    <text x="442.5" y="159.4">Inspect evidence · edit kernel</text>
+  </g>
+  <g id="n:native" data-kind="node" text-anchor="middle">
+    <rect x="164" y="138" width="127" height="27" rx="2" fill="#fff" stroke="#8394a3" stroke-width=".7"/>
+    <text x="227.5" y="149.2" font-size="7.5" font-weight="bold">Uninstrumented A/B</text>
+    <text x="227.5" y="159.4">Check correctness and latency</text>
+  </g>
+  <g stroke="#344e67" stroke-width=".8" fill="none">
+    <g id="e:select" data-kind="edge" data-from="binary" data-to="probe"><path d="M68 69V80" marker-end="url(#arrow)"/></g>
+    <g id="e:collect" data-kind="edge" data-from="probe" data-to="trace"><path d="M120 92H131.5V52H142" marker-end="url(#arrow)"/></g>
+    <g id="e:sample" data-kind="edge" data-from="probe" data-to="pm"><path d="M120 104H142" stroke-dasharray="2.5 1.6" marker-end="url(#arrow)"/></g>
+    <g id="e:reconstruct" data-kind="edge" data-from="trace" data-to="async"><path d="M247 46H269" marker-end="url(#arrow)"/></g>
+    <g id="e:clock" data-kind="edge" data-from="trace" data-to="align"><path d="M247 61H258.5V91H269" marker-end="url(#arrow)"/></g>
+    <g id="e:samples" data-kind="edge" data-from="pm" data-to="align"><path d="M247 105H269" stroke-dasharray="2.5 1.6" marker-end="url(#arrow)"/></g>
+    <g id="e:render" data-kind="edge" data-from="align" data-to="timeline"><path d="M374 91H385.5V61H396" marker-end="url(#arrow)"/></g>
+    <g id="e:links" data-kind="edge" data-from="async" data-to="timeline"><path d="M374 46H396" marker-end="url(#arrow)"/></g>
+    <g id="e:diagnose" data-kind="edge" data-from="async" data-to="diagnosis"><path d="M374 61H385.5V91H396" marker-end="url(#arrow)"/></g>
+    <g id="e:report" data-kind="edge" data-from="timeline" data-to="edit"><path d="M501 52H505V127H486V137" marker-end="url(#arrow)"/></g>
+    <g id="e:review" data-kind="edge" data-from="diagnosis" data-to="edit"><path d="M442.5 115V137" marker-end="url(#arrow)"/></g>
+    <g id="e:test" data-kind="edge" data-from="edit" data-to="native"><path d="M384 151.5H292" marker-end="url(#arrow)"/>
+      <text x="338" y="147" text-anchor="middle" fill="#344e67" stroke="none">Candidate</text>
+    </g>
+    <g id="e:repeat" data-kind="edge" data-from="native" data-to="binary"><path d="M164 151.5H8V52H15" stroke="#215fa9" stroke-width="1" marker-end="url(#blue)"/>
+      <text x="86" y="162" fill="#215fa9" stroke="none" text-anchor="middle" font-weight="bold">Accepted kernel</text>
+    </g>
+  </g>
+<g id="a:merge" data-kind="annotation"><circle cx="385.5" cy="61" r="1.4" fill="#344e67"/><circle cx="385.5" cy="91" r="1.4" fill="#344e67"/></g></svg>

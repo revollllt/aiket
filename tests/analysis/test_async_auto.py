@@ -18,6 +18,7 @@ from aiket.placement.auto_sites import discover_auto_sites_from_listing, omit_au
 from aiket.analysis.decode import Capture
 from aiket.views.report import export_report
 from aiket.site_format import SITE_ID_BITS
+from tests.fixtures.capture import report_json
 from tests.fixtures.sass import assemble
 
 mma = 'HGMMA.64x128x16.F32.BF16 R24, gdesc[UR4], R24, gsb0'
@@ -61,7 +62,7 @@ class AutomaticAsyncTests(unittest.TestCase):
     def report_cta(self) -> str:
         output = self.root / 'report.html'
         export_report(self.root, output)
-        return output.read_text().split('id="cta-0-0" type="application/json">')[1].split('</script>')[0]
+        return report_json(output.read_text(), 'cta-0-0')
 
     def test_wgmma_work_excludes_disabled_commit_and_rejects_unproven_paths(self) -> None:
         first = mma.removesuffix(', gsb0')
@@ -99,6 +100,11 @@ class AutomaticAsyncTests(unittest.TestCase):
         analysis = json.loads(self.report_cta())['async']
         self.assertEqual([g[:2] for g in analysis['tensor']['bounds']], [[0, 0], [0, 1], [1, 0], [1, 1]])
         self.assertEqual(analysis['visits'][1]['first_mma'][1], [[i, 8] for i in range(4)])
+        # Two overlapping groups per iteration give two disjoint windows, not four SM lanes.
+        page = (self.root / 'report.html').read_text()
+        launch = json.loads(report_json(page, 'capture-data'))[0]
+        self.assertEqual(launch['blocks'][0]['mma'], [[5, 92], [98, 186]])
+        self.assertEqual(launch['blocks'][0]['before_end'], [[5, 48], [98, 141]])
         # The commit and wait share a PC. A 22-cycle span cannot contain 64 cycles of work.
         self.replay([mma, wait, 'EXIT'], [[0, 1, 2]] * 4, {})
         short = json.loads(self.report_cta())['async']

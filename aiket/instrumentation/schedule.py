@@ -8,15 +8,18 @@ from dataclasses import dataclass, field, replace
 
 from ..isa import Control
 from ..isa.opcodes import ARITHMETIC, ASYNC_TENSOR_FAMILIES, OBSERVATION_CUT_FAMILIES
-from ..isa.sm90 import WGMMA_COMMIT, hgmma_f32_n
+from ..isa.sm90 import WGMMA_COMMIT, WGMMA_FAMILIES, commit_only, hgmma_f32_n, wgmma_keep
 from ..placement.sites import StandaloneSite
-from .probes import build_record_words, build_sync_anchor_words
+from .probes import (
+    build_packed_pair_words, build_record_words, build_sync_anchor_words, build_uniform64_single_words,
+)
 from .scratch import (
-    ProbeResources, Scratch, ScratchUnavailable, WarpSlab, observation_safe_window_pcs,
+    ProbeResources, Scratch, ScratchUnavailable, WarpSlab, even_gpr_pairs, observation_safe_window_pcs,
     pick_free_scoreboard, usable_gpr_cap,
 )
 
-PROBE_SCHEDULES = ('immediate', 'deferred', 'interleaved', 'sink')
+PROBE_SCHEDULES = ('immediate', 'deferred', 'interleaved', 'sink', 'packed')
+PARTICIPATION_BARRIER_FAMILIES = frozenset({'ELECT', 'BSSY', 'BSYNC', 'WARPSYNC', 'USETMAXREG'})
 GPR_SHORTAGE = 'insufficient scratch GPRs across interval'
 PREDICATE_SHORTAGE = 'insufficient scratch predicates across interval'
 PENDING_WAIT = 'automatic pairing would move a store past a pending scoreboard wait'
@@ -37,7 +40,8 @@ class RecordProbe:
     resources: ProbeResources
     words: list[int] = field(default_factory=list)
     offset: int = 0  # Byte offset within the insertions at this boundary.
-    store_offset: int = 0  # Byte offset of a deferred store at its writeback PC.
+    clock_offset: int = 0  # Byte offset of the CS2R instruction within insertions at this boundary.
+    store_offset: int = 0  # Byte offset of a deferred/packed store at its writeback PC.
 
     def to_report(self) -> dict[str, object]:
         """Serialize the resources and instruction count after writeback scheduling."""
@@ -116,12 +120,31 @@ class SunkWriteback:
 
 
 @dataclass(frozen=True)
+class SharedBoundary:
+    leader: RecordProbe
+    members: tuple[RecordProbe, ...]
+
+
+@dataclass(frozen=True)
+class PackedPair:
+    first: RecordProbe
+    second: RecordProbe
+    pc: int  # Writeback boundary (= second.pc).
+    pair_gpr: int
+    guard_predicate: int
+    scoreboard_slot: int
+
+
+@dataclass(frozen=True)
 class ProbeSchedule:
     records: list[RecordProbe]
     pairs: list[Writeback]
     fallback: dict[int, str]
     growth: int = 0  # Beyond the cap already used for immediate placement.
     sunk: list[SunkWriteback] = field(default_factory=list)
+    packed_pairs: list[PackedPair] = field(default_factory=list)
+    shared_boundaries: list[SharedBoundary] = field(default_factory=list)
+    uniform64_singles: dict[int, tuple[int, int | None]] = field(default_factory=dict)
 
 
 def sample_registers(
@@ -458,14 +481,230 @@ def schedule_single_sinks(
     return sunk, fallback
 
 
+def _has_wgmma_participation_witness(wait_pc: int, scratch: Scratch) -> bool:
+    """Bounded backward fallthrough scan proving a real committed WGMMA precedes wait_pc."""
+    cur = wait_pc
+    seen_commit = False
+    while cur not in scratch.branch_targets:
+        prev_pc = cur - 16
+        if prev_pc not in scratch.by_pc or scratch.successors.get(prev_pc) != {cur}:
+            return False
+        prev = scratch.by_pc[prev_pc]
+        if prev.flow != 'fallthrough' or prev.family in PARTICIPATION_BARRIER_FAMILIES:
+            return False
+        if prev.opcode == 'BAR' or prev.opcode.startswith('BAR.SYNC') or prev.opcode.startswith('SYNCS.PHASECHK'):
+            return False
+        if prev.family in WGMMA_FAMILIES:
+            has_commit = bool(WGMMA_COMMIT.search(prev.text))
+            if commit_only(prev.opcode, prev.operands):
+                seen_commit = seen_commit or has_commit
+            elif prev.predicate is None and (has_commit or seen_commit):
+                return True
+        cur = prev_pc
+    return False
+
+
+def _pick_uniform64_single_gprs(
+    record: RecordProbe,
+    scratch: Scratch,
+) -> tuple[int, int | None] | None:
+    """Return `(r_pair_lo, r_save_pred)` for a uniform-width 64-bit fallback single, or None."""
+    unavail, _ = scratch.unavailable_at(record.pc)
+    cap = usable_gpr_cap(scratch.caps[record.pc])
+    free = [g for g in range(cap) if f'R{g}' not in unavail]
+    pairs = even_gpr_pairs(free)
+    if not pairs:
+        return None
+    pair_lo = pairs[0]
+    if record.resources.predicate_save_gpr is None:
+        return pair_lo, None
+    extra = next((g for g in free if g not in (pair_lo, pair_lo + 1)), None)
+    if extra is None:
+        return None
+    return pair_lo, extra
+
+
+def schedule_packed(
+    records: Sequence[RecordProbe],
+    scratch: Scratch,
+    *,
+    arch: int,
+    overflow_mode: str,
+    barrier_origins: Mapping[int, list[int]],
+    compact: bool = False,
+) -> ProbeSchedule:
+    """Schedule Milestone A shared-boundary deduplication and Milestone B SM90 WGMMA packed pairs."""
+    fallback: dict[int, str] = {}
+    if overflow_mode != 'stop':
+        return ProbeSchedule(list(records), [], {r.site_id: 'requires stop overflow mode' for r in records})
+    for r in records:
+        s = r.site
+        if (s.phase == 'sync' or s.payload_width != 32 or s.payload_register is not None
+                or s.payload_ur is not None or s.payload_addend is not None):
+            return ProbeSchedule(
+                list(records), [],
+                {rec.site_id: 'requires payload-free 32-bit timeline sites without SYNC' for rec in records},
+            )
+
+    # Milestone A: Deduplicate consecutive sites sharing the exact same requested and resolved PC.
+    shared: list[SharedBoundary] = []
+    physical: list[RecordProbe] = []
+    idx = 0
+    while idx < len(records):
+        leader = records[idx]
+        group = [leader]
+        nxt = idx + 1
+        while nxt < len(records):
+            cand = records[nxt]
+            if (cand.site.original_pc == leader.site.original_pc
+                    and cand.pc == leader.pc
+                    and cand.resources.predicate_save_gpr == leader.resources.predicate_save_gpr):
+                group.append(cand)
+                nxt += 1
+            else:
+                break
+        physical.append(leader)
+        if len(group) > 1:
+            shared.append(SharedBoundary(leader, tuple(group)))
+        idx = nxt
+
+    # Milestone B: Pack isolated SM90 WARPGROUP.DEPBAR.LE wait pairs into fixed 8-byte STG.E.64 slots.
+    packed_pairs: list[PackedPair] = []
+    paired_ids: set[int] = set()
+    ordered = sorted(physical, key=lambda rec: rec.pc)
+    pos = 0
+    while pos < len(ordered):
+        first = ordered[pos]
+        if arch != 90:
+            fallback[first.site_id] = 'packed pairs require SM90'
+            pos += 1
+            continue
+        if pos + 1 >= len(ordered):
+            fallback[first.site_id] = 'no following site'
+            pos += 1
+            continue
+        second = ordered[pos + 1]
+        row_a = scratch.by_pc[first.pc]
+        row_b = scratch.by_pc[second.pc]
+        reason: str | None = None
+        if second.pc != first.pc + 16:
+            reason = 'not an isolated adjacent instruction'
+        elif row_a.predicate is not None or wgmma_keep(row_a.text) is None:
+            reason = 'not an unpredicated SM90 WARPGROUP.DEPBAR.LE'
+        elif scratch.successors.get(first.pc) != {second.pc} or second.pc in scratch.branch_targets:
+            reason = 'control flow or side entry'
+        elif first.pc in barrier_origins or second.pc in barrier_origins:
+            reason = 'pending CTA barrier exposure'
+        elif scratch.occupied_slots(first.pc).intersection(row_a.control.wait_slots):
+            reason = PENDING_WAIT
+        elif not _has_wgmma_participation_witness(first.pc, scratch):
+            reason = 'no backward WGMMA participation witness'
+        if reason is not None:
+            fallback[first.site_id] = reason
+            pos += 1
+            continue
+
+        unavail_a, _ = scratch.unavailable_at(first.pc)
+        unavail_b, _ = scratch.unavailable_at(second.pc)
+        busy = unavail_a | unavail_b | row_a.reads | row_a.writes
+        cap = min(usable_gpr_cap(scratch.caps[first.pc]), usable_gpr_cap(scratch.caps[second.pc]))
+        free_gprs = [g for g in range(cap) if f'R{g}' not in busy]
+        gpr_pairs = even_gpr_pairs(free_gprs)
+        free_preds = [p for p in range(7) if f'P{p}' not in unavail_b]
+        wb_occ = scratch.occupied_slots(second.pc)
+        wb_occ.update((row_b.control.read_barrier, row_b.control.write_barrier))
+        wb_occ.update(row_b.control.wait_slots)
+        sb_slot, reclaimed = pick_free_scoreboard(wb_occ)
+
+        if not gpr_pairs:
+            fallback[first.site_id] = GPR_SHORTAGE
+            pos += 1
+            continue
+        if not free_preds:
+            fallback[first.site_id] = PREDICATE_SHORTAGE
+            pos += 1
+            continue
+        if reclaimed:
+            fallback[first.site_id] = 'no free store barrier at writeback'
+            pos += 1
+            continue
+
+        pair_lo = gpr_pairs[0]
+        pred = free_preds[0]
+        first.resources = ProbeResources(pair_lo, pred, sb_slot)
+        second.resources = ProbeResources(pair_lo + 1, pred, sb_slot)
+        packed_pairs.append(PackedPair(first, second, second.pc, pair_lo, pred, sb_slot))
+        paired_ids.update((first.site_id, second.site_id))
+        pos += 2
+
+    # Uniform 64-bit store safety & net-instruction profitability check:
+    # each packed pair saves 5 insns (standard) / 8 insns (compact), while each fallback single
+    # converted to uniform 64-bit adds 1 LEA insn. If net instructions would increase or any
+    # fallback single lacks an even GPR pair, demote pairs and retain shared-boundary dedup only.
+    uniform64_singles: dict[int, tuple[int, int | None]] = {}
+    if packed_pairs:
+        unpaired = [rec for rec in physical if rec.site_id not in paired_ids]
+        saved_per_pair = 8 if compact else 5
+        demote_reason: str | None = None
+        if len(packed_pairs) * saved_per_pair < len(unpaired):
+            demote_reason = (
+                f'uniform 64-bit fallback overhead ({len(unpaired)} singles) exceeds '
+                f'{len(packed_pairs)} packed pair savings'
+            )
+        else:
+            for rec in unpaired:
+                alloc = _pick_uniform64_single_gprs(rec, scratch)
+                if alloc is None:
+                    demote_reason = f'uniform 64-bit fallback single #{rec.site_id} lacks even GPR pair'
+                    break
+                uniform64_singles[rec.site_id] = alloc
+        if demote_reason is not None:
+            uniform64_singles.clear()
+            for pair in packed_pairs:
+                # Restore original single-site scratch allocations on fail-closed demotion.
+                pair.first.resources = scratch.allocate_record(pair.first.pc, pair.first.site)
+                pair.second.resources = scratch.allocate_record(pair.second.pc, pair.second.site)
+                fallback[pair.first.site_id] = demote_reason
+                fallback[pair.second.site_id] = demote_reason
+            packed_pairs.clear()
+        else:
+            for rec in unpaired:
+                pair_lo, save_gpr = uniform64_singles[rec.site_id]
+                rec.resources = replace(rec.resources, clock_gpr=pair_lo, predicate_save_gpr=save_gpr)
+
+    return ProbeSchedule(
+        list(records), [], fallback,
+        packed_pairs=packed_pairs, shared_boundaries=shared, uniform64_singles=uniform64_singles,
+    )
+
+
 def encode_records(
     records: Sequence[RecordProbe], pairs: Sequence[Writeback], insertion: dict[int, list[int]], *,
     arch: int, slab: WarpSlab, interleaved: bool, sunk: Sequence[SunkWriteback] = (),
+    packed_pairs: Sequence[PackedPair] = (), shared_boundaries: Sequence[SharedBoundary] = (),
+    uniform64_singles: Mapping[int, tuple[int, int | None]] = (),
 ) -> None:
     """Encode each final allocation once. Keep insertion offsets relative to their original PCs."""
+    skipped_followers = {member.site_id for sb in shared_boundaries for member in sb.members[1:]}
+    packed_by_first = {pair.first.site_id: pair for pair in packed_pairs}
+    packed_by_second = {pair.second.site_id: pair for pair in packed_pairs}
+
     for record in records:
+        if record.site_id in skipped_followers:
+            record.words = []
+            continue
+        if record.site_id in packed_by_first or record.site_id in packed_by_second:
+            continue
         site, regs = record.site, record.resources
         wait = 1 << regs.scoreboard_slot if regs.reclaimed_scoreboard else 0
+        if record.site_id in uniform64_singles:
+            assert slab.stop_clamp is not None
+            pair_lo, save_gpr = uniform64_singles[record.site_id]
+            record.words = build_uniform64_single_words(
+                record.site_id, slab.cursor_pair, pair_lo, regs.guard_predicate, regs.scoreboard_slot,
+                stop_clamp=slab.stop_clamp, r_save_pred=save_gpr, reclaim_entry_wait=wait, arch=arch,
+            )
+            continue
         if regs.timer_and_tag is not None:
             timer_pair, tag = regs.timer_and_tag
             record.words = build_sync_anchor_words(
@@ -481,6 +720,15 @@ def encode_records(
                 elide_zero_payload=slab.elide_zero_payload, r_save_pred=regs.predicate_save_gpr,
                 reclaim_entry_wait=wait, ring_wrap=slab.ring_wrap, stop_clamp=slab.stop_clamp, arch=arch,
             )
+
+    for pair in packed_pairs:
+        assert slab.stop_clamp is not None
+        words_a, words_b = build_packed_pair_words(
+            pair.first.site_id, pair.second.site_id, slab.cursor_pair, pair.pair_gpr,
+            pair.guard_predicate, pair.scoreboard_slot, stop_clamp=slab.stop_clamp, arch=arch,
+        )
+        pair.first.words = words_a
+        pair.second.words = words_b
 
     for item in sunk:
         record = item.record
@@ -526,6 +774,28 @@ def encode_records(
         prefix.extend(writes)
 
     for record in records:
+        if not record.words:
+            continue
         prefix = insertion.setdefault(record.pc, [])
         record.offset = 16 * len(prefix)
+        if record.site_id in packed_by_first:
+            record.clock_offset = record.offset
+        elif record.site_id in packed_by_second:
+            pair = packed_by_second[record.site_id]
+            record.clock_offset = record.offset + 16
+            stg_idx = next(
+                i for i, w in enumerate(record.words)
+                if Control.from_word(w).read_barrier == pair.scoreboard_slot
+            )
+            shared_store_off = record.offset + 16 * stg_idx
+            pair.first.store_offset = shared_store_off
+            pair.second.store_offset = shared_store_off
+        else:
+            record.clock_offset = record.offset + (32 if record.resources.predicate_save_gpr is not None else 16)
         prefix.extend(record.words)
+
+    for sb in shared_boundaries:
+        for member in sb.members[1:]:
+            member.offset = sb.leader.offset
+            member.clock_offset = sb.leader.clock_offset
+            member.store_offset = sb.leader.store_offset
