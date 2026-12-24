@@ -1091,6 +1091,13 @@ def splice_standalone_sm_clock(
             break
 
     site_reports = [record.to_report() for record in records]
+    # Use scheduled and relocated offsets. Packed followers reuse the leader's
+    # sample, and a sunk writeback need not be in the sample's instruction span.
+    probe_spans = {record.site_id: (entry_map[record.pc] + record.offset, len(record.words))
+                   for record in records if record.words}
+    for shared in shared_boundaries:
+        for member in shared.members[1:]:
+            probe_spans[member.site_id] = probe_spans[shared.leader.site_id]
     window_shifted_sites = sum(record.pc != record.site.original_pc for record in records)
 
     # Only banks whose contents are in the canonical ELF stream can match across modules.
@@ -1170,6 +1177,9 @@ def splice_standalone_sm_clock(
         'cold_exit_stub_count': len(exits.stubs),
         'deduplicated_cold_exit_stubs': len(exits.redirects) - len(exits.stubs),
         'sites': site_reports,
+        **({'probe_layout': dict(version=1, spans=probe_spans,
+                                 insertions={pc: (entry_map[pc], len(words)) for pc, words in insertion.items()})}
+           if records else {}),
         **({'auto_selection': dict(version=1, requested_sites=requested_count, emitted_sites=len(sites),
                                    effective_mode=site_plan['resolution_mode'] if sites else 'auto_cta',
                                    omitted=site_plan.get('omitted', []))}
@@ -1339,8 +1349,8 @@ def splice_plan(
             capacity=capacity,
             extra_registers=config.get('extra_registers', 0), occupancy=occupancy,
             native_effects=native_mode,
-            # The CFG proof applies to the selected endpoints only.
-            window_shift=0 if plan.get('resolution_mode') in ('auto_skeleton', 'auto_async', 'auto_pcsamp') else DEFAULT_WINDOW_SHIFT,
+            # The CFG proof applies to the selected endpoints only (including auto_*_incremental).
+            window_shift=0 if str(plan.get('resolution_mode', '')).startswith(('auto_skeleton', 'auto_async', 'auto_pcsamp')) else DEFAULT_WINDOW_SHIFT,
             overflow_mode=config.get('overflow_mode', 'stop'),
             pack_entry_warpid=config.get('pack_entry_warpid', False),
             probe_schedule=config.get('probe_schedule', 'immediate'),
@@ -1362,8 +1372,14 @@ def splice_plan(
     with tempfile.TemporaryDirectory(prefix='aiket-standalone-') as directory:
         candidate_path = Path(directory) / 'candidate.cubin'
         candidate_path.write_bytes(candidate)
-        subprocess.run([disassembler, '--no-dataflow', str(candidate_path)],
-                       stdout=subprocess.DEVNULL, check=True)
+        # Reuse the validation disassembly for offline inspection on non-CUDA hosts.
+        layout = cast(dict[str, object] | None, report.get('probe_layout'))
+        command = [disassembler, '--no-dataflow', str(candidate_path)]
+        if layout:
+            listing = subprocess.run(command, stdout=subprocess.PIPE, text=True, check=True).stdout
+            layout['instructions'] = {row.pc: row.text for row in parse_source_rows(listing, image.symbol)}
+        else:
+            subprocess.run(command, stdout=subprocess.DEVNULL, check=True)
     output.write_bytes(candidate)
     metadata.write_text(json.dumps(report, indent=2) + '\n')
     return report
