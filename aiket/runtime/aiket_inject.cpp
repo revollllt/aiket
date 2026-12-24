@@ -1040,7 +1040,7 @@ void flush_context_locked(ContextState& state) {
     std::vector<uint8_t> host(launch.last_trace_bytes);
     InternalCall internal;
     std::string pm_json;
-    const bool has_pm = state.pm_sampler && state.pm_sampler->stop_and_serialize(pm_json);
+    const bool has_pm = state.pm_sampler && state.pm_sampler->stop_and_serialize(pm_json, state.launch_generation);
     CUresult st = cuMemcpyDtoH(host.data(), launch.trace_buf, launch.last_trace_bytes);
     if (st != CUDA_SUCCESS) {
         std::fprintf(stderr, "[aiket_inject] cuMemcpyDtoH failed (%d)\n", static_cast<int>(st));
@@ -1098,16 +1098,23 @@ void flush_context_locked(ContextState& state) {
 
     std::vector<std::pair<std::string, std::string>> outputs;
     std::vector<std::string> pm_outputs;
+    std::vector<std::string> stale_pm_outputs;
     if (!g_trace_dir.empty()) {
         std::ostringstream tag;
         tag << "r" << (has_rank ? std::to_string(rank_val) : "u")
             << "_d" << state.device_ordinal << "_p" << pid_val;
         outputs.emplace_back(g_trace_dir + "/trace_" + tag.str() + ".bin",
                              g_trace_dir + "/launch_" + tag.str() + ".json");
-        if (has_pm) pm_outputs.push_back(g_trace_dir + "/pm_" + tag.str() + ".json");
+        const std::string rank_pm = g_trace_dir + "/pm_" + tag.str() + ".json";
+        if (has_pm) pm_outputs.push_back(rank_pm);
+        else if (g_pm_config.enabled) stale_pm_outputs.push_back(rank_pm);
     }
     if (!g_trace_out.empty()) outputs.emplace_back(g_trace_out, g_meta_out);
     if (has_pm && !g_pm_out.empty()) pm_outputs.push_back(g_pm_out);
+    else if (g_pm_config.enabled && !g_pm_out.empty()) stale_pm_outputs.push_back(g_pm_out);
+    for (const auto& stale_pm : stale_pm_outputs) {
+        (void)unlink(stale_pm.c_str());
+    }
     if (outputs.empty()) {
         std::fprintf(stderr, "[aiket_inject] no trace destination configured\n");
         return;
@@ -2223,20 +2230,44 @@ extern "C" int InitializeInjection(void) {
     const char* pm_out = std::getenv("AIKET_PM_OUT");
     const char* pm_interval = std::getenv("AIKET_PM_INTERVAL_NS");
     const char* pm_metrics = std::getenv("AIKET_PM_METRICS");
+    const char* pm_preset = std::getenv("AIKET_PM_PRESET");
+    const char* pm_adaptive = std::getenv("AIKET_PM_ADAPTIVE");
+    const char* pm_max_passes = std::getenv("AIKET_PM_MAX_PASSES");
     g_pm_out = pm_out != nullptr ? pm_out : "";
     g_pm_config = {};
     if (pm_enable != nullptr && std::strcmp(pm_enable, "1") == 0) {
         g_pm_config.enabled = true;
+        if (pm_preset != nullptr && std::strlen(pm_preset) > 0) {
+            g_pm_config.preset = pm_preset;
+        }
+        const bool explicit_metrics = (pm_metrics != nullptr && std::strlen(pm_metrics) > 0);
+        g_pm_config.adaptive = explicit_metrics
+            ? (pm_adaptive != nullptr && std::strcmp(pm_adaptive, "1") == 0)
+            : true;
+        size_t parsed_max_passes = 1;
+        if (pm_max_passes != nullptr && parse_strict_size_t(pm_max_passes, parsed_max_passes) &&
+            parsed_max_passes > 0) {
+            g_pm_config.max_passes = std::min<size_t>(parsed_max_passes, 8);
+        }
         size_t parsed_interval = 1000;
         if (pm_interval != nullptr && parse_strict_size_t(pm_interval, parsed_interval) && parsed_interval > 0) {
             g_pm_config.interval_ns = static_cast<uint64_t>(parsed_interval);
         }
+        const char* pm_hw_mb = std::getenv("AIKET_PM_HW_MB");
+        size_t parsed_pm_hw_mb = 0;
+        if (pm_hw_mb != nullptr && parse_strict_size_t(pm_hw_mb, parsed_pm_hw_mb) && parsed_pm_hw_mb > 0) {
+            g_pm_config.hardware_buffer_bytes = parsed_pm_hw_mb << 20;
+        }
         g_pm_config.metrics = aiket::split_pm_metrics(
             (pm_metrics != nullptr && std::strlen(pm_metrics) > 0)
                 ? pm_metrics
-                : "sm__cycles_active.avg.pct_of_peak_sustained_elapsed,"
+                : "TPC.TriageCompute.sm__cycles_active.avg.pct_of_peak_sustained_elapsed|"
+                  "sm__cycles_active.avg.pct_of_peak_sustained_elapsed,"
+                  "TPC.TriageCompute.sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed|"
                   "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed,"
+                  "LTS.TriageCompute.lts__throughput.avg.pct_of_peak_sustained_elapsed|"
                   "lts__t_sectors.avg.pct_of_peak_sustained_elapsed,"
+                  "FBSP.TriageCompute.dramc__throughput.avg.pct_of_peak_sustained_elapsed|"
                   "dram__throughput.avg.pct_of_peak_sustained_elapsed");
     }
 

@@ -9,7 +9,10 @@ from pathlib import Path
 
 from aiket.analysis.agent_summary import build_agent_summary, format_agent_summary, select_target_capture
 from aiket.analysis.async_trace import Analysis, Wait, Visit, WarpEvent, summarize_async_waits
-from aiket.analysis.pm import PmPhaseAccumulator, fit_pm_clock
+from aiket.analysis.pm import (
+    PmPhaseAccumulator, fit_pm_clock, metric_alias, metric_group, metric_unit, sample_windows, strip_pm_prefix,
+)
+from aiket.runtime.profile import _apply_pm_env
 from aiket.views.show import format_trace_summary, load_decoded_or_raw
 from aiket.site_format import SITE_ID_BITS, WARP_HEADER_BYTES
 from aiket.timeline.capture import Capture
@@ -533,3 +536,232 @@ class PmAlignmentAndAgentSummaryTests(unittest.TestCase):
             brief = build_agent_summary(root)
             self.assertEqual(len(brief['warp_roles']), 6)
             self.assertLess(len(format_agent_summary(brief)), 2048)
+
+    def test_triage_prefix_aliases_groups_and_multi_launch_pass_merge(self) -> None:
+        self.assertEqual(
+            strip_pm_prefix('TPC.TriageCompute.sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed'),
+            'sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed',
+        )
+        self.assertEqual(
+            metric_alias('TPC.TriageCompute.sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed'),
+            'tensor_active_pct',
+        )
+        self.assertEqual(
+            metric_alias('SM_A.TriageCompute.sm__inst_executed_pipe_xu_realtime.avg.pct_of_peak_sustained_elapsed'),
+            'sfu_pipe_pct',
+        )
+        self.assertEqual(
+            metric_alias('LTS.TriageCompute.lts__throughput.avg.pct_of_peak_sustained_elapsed'),
+            'l2_throughput_pct',
+        )
+        self.assertEqual(
+            metric_alias('FBSP.TriageCompute.dramc__throughput.avg.pct_of_peak_sustained_elapsed'),
+            'dram_throughput_pct',
+        )
+        self.assertEqual(metric_group('sfu_pipe_pct'), 'compute')
+        self.assertEqual(metric_group('l2_hit_rate_pct'), 'memory')
+        self.assertEqual(metric_group('regs_allocated_pct'), 'resources')
+        self.assertEqual(metric_group('stall_long_scoreboard_pct'), 'stalls')
+        self.assertEqual(metric_group('nvlink_tx_bps'), 'interconnect')
+        self.assertEqual(metric_unit('NVLTX.TriageCompute.nvltx__bytes_packet_request_data_user.sum.per_second'), 'bytes_per_sec')
+        self.assertEqual(metric_unit('l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum.per_cycle_elapsed'), 'per_cycle')
+
+        # Simulate a 2-pass multi-launch capture:
+        # Pass 0 ran on launch 1 during GPU [10_000 .. 110_000] ns (100 us) with SM_B L1 hit rate + anchor warps.
+        # Pass 1 ran on launch 2 (the published trace) during GPU [500_000 .. 600_000] ns (100 us) with Tensor + DRAM + SFU.
+        pass0_samples = [
+            {
+                'start_ns': 10_000 + i * 10_000,
+                'end_ns': 10_000 + (i + 1) * 10_000,
+                'values': {
+                    'TPC.TriageCompute.tpc__warps_active_shader_cs_realtime.avg.pct_of_peak_sustained_elapsed': 85.0,
+                    'SM_B.TriageCompute.l1tex__t_sector_hit_rate.pct': 74.0 if i < 5 else 24.0,
+                },
+            }
+            for i in range(10)
+        ]
+        pass1_samples = [
+            {
+                'start_ns': 500_000 + i * 10_000,
+                'end_ns': 500_000 + (i + 1) * 10_000,
+                'values': {
+                    'TPC.TriageCompute.tpc__warps_active_shader_cs_realtime.avg.pct_of_peak_sustained_elapsed': 85.0,
+                    'TPC.TriageCompute.sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed': 88.0,
+                    'SM_A.TriageCompute.sm__inst_executed_pipe_xu_realtime.avg.pct_of_peak_sustained_elapsed': 31.0,
+                    'FBSP.TriageCompute.dramc__throughput.avg.pct_of_peak_sustained_elapsed': 22.0,
+                },
+            }
+            for i in range(10)
+        ]
+        pm_multi = {
+            'version': 1,
+            'preset': 'full',
+            'passes': 1,
+            'passes_requested': 2,
+            'passes_collected': 2,
+            'active_pass_index': 1,
+            'chip': 'GH100',
+            'requested_interval_ns': 10_000,
+            'truncated': False,
+            'skipped_metrics': ['NVLTX.TriageCompute.nvltx__bytes_packet_request_data_user.sum.per_second'],
+            'metrics': {
+                'TPC.TriageCompute.tpc__warps_active_shader_cs_realtime.avg.pct_of_peak_sustained_elapsed': {'hw_unit': 'tpc'},
+                'TPC.TriageCompute.sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed': {'hw_unit': 'tpc'},
+                'SM_A.TriageCompute.sm__inst_executed_pipe_xu_realtime.avg.pct_of_peak_sustained_elapsed': {'hw_unit': 'sm'},
+                'FBSP.TriageCompute.dramc__throughput.avg.pct_of_peak_sustained_elapsed': {'hw_unit': 'fbsp'},
+            },
+            'clock_anchors': [
+                {'globaltimer_ns': 490_000, 'cupti_before_ns': 489_990, 'cupti_after_ns': 490_010},
+                {'globaltimer_ns': 610_000, 'cupti_before_ns': 609_990, 'cupti_after_ns': 610_010},
+            ],
+            'samples': pass1_samples,
+            'pass_captures': [
+                {
+                    'pass_index': 0,
+                    'launch_generation': 1,
+                    'truncated': False,
+                    'metrics': {
+                        'TPC.TriageCompute.tpc__warps_active_shader_cs_realtime.avg.pct_of_peak_sustained_elapsed': {'hw_unit': 'tpc'},
+                        'SM_B.TriageCompute.l1tex__t_sector_hit_rate.pct': {'hw_unit': 'sm'},
+                    },
+                    'clock_anchors': [
+                        {'globaltimer_ns': 5_000, 'cupti_before_ns': 4_990, 'cupti_after_ns': 5_010},
+                        {'globaltimer_ns': 115_000, 'cupti_before_ns': 114_990, 'cupti_after_ns': 115_010},
+                    ],
+                    'samples': pass0_samples,
+                },
+                {
+                    'pass_index': 1,
+                    'launch_generation': 2,
+                    'truncated': False,
+                    'metrics': {
+                        'TPC.TriageCompute.tpc__warps_active_shader_cs_realtime.avg.pct_of_peak_sustained_elapsed': {'hw_unit': 'tpc'},
+                        'TPC.TriageCompute.sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed': {'hw_unit': 'tpc'},
+                        'SM_A.TriageCompute.sm__inst_executed_pipe_xu_realtime.avg.pct_of_peak_sustained_elapsed': {'hw_unit': 'sm'},
+                        'FBSP.TriageCompute.dramc__throughput.avg.pct_of_peak_sustained_elapsed': {'hw_unit': 'fbsp'},
+                    },
+                    'clock_anchors': [
+                        {'globaltimer_ns': 490_000, 'cupti_before_ns': 489_990, 'cupti_after_ns': 490_010},
+                        {'globaltimer_ns': 610_000, 'cupti_before_ns': 609_990, 'cupti_after_ns': 610_010},
+                    ],
+                    'samples': pass1_samples,
+                },
+            ],
+        }
+        clock = fit_pm_clock(pm_multi)
+        windows = sample_windows(pm_multi, clock, 500_000, 600_000)
+        self.assertEqual(len(windows), 10)
+        self.assertAlmostEqual(windows[0].values['SM_B.TriageCompute.l1tex__t_sector_hit_rate.pct'], 74.0, places=1)
+        self.assertAlmostEqual(windows[9].values['SM_B.TriageCompute.l1tex__t_sector_hit_rate.pct'], 24.0, places=1)
+
+        acc = PmPhaseAccumulator(pm_multi, 500_000, 600_000)
+        acc.observe_range('first_half', 500_000, 550_000)
+        acc.observe_range('second_half', 550_000, 600_000)
+        summary = acc.summarize()
+        self.assertEqual(summary['preset'], 'full')
+        self.assertEqual(summary['passes_requested'], 2)
+        self.assertEqual(summary['passes_collected'], 2)
+        self.assertEqual(summary['alignment'], 'anchored_multi_launch')
+        self.assertEqual(summary['primary_metric'], 'tensor_active_pct')
+        self.assertAlmostEqual(summary['metrics']['sfu_pipe_pct']['mean'], 31.0, places=1)
+        self.assertEqual(summary['metrics']['l1_hit_rate_pct']['group'], 'memory')
+        self.assertEqual(summary['metrics']['l1_hit_rate_pct']['source'], 'secondary_pass')
+        self.assertAlmostEqual(summary['phase_hardware']['first_half']['l1_hit_rate_pct'], 74.0, places=1)
+        self.assertAlmostEqual(summary['phase_hardware']['second_half']['l1_hit_rate_pct'], 24.0, places=1)
+
+    def test_secondary_pass_rejects_truncated_unanchored_and_mismatched_duration_and_formats_units(self) -> None:
+        from aiket.views.show import format_trace_summary
+
+        # Primary launch spans [100_000 .. 120_000] ns (20 us).
+        # Secondary passes:
+        #   pass 1: truncated -> rejected
+        #   pass 2: missing clock_anchors -> rejected
+        #   pass 3: 1 us duration (mismatched vs 20 us primary) with 96% Tensor -> rejected (no fabricated stretch!)
+        primary_samples = [
+            {
+                'start_ns': 100_000 + i * 2_000,
+                'end_ns': 100_000 + (i + 1) * 2_000,
+                'values': {
+                    'TPC.TriageCompute.sm__cycles_active.avg.pct_of_peak_sustained_elapsed': 90.0,
+                    'NVLTX.TriageCompute.nvltx__bytes_packet_request_data_user.sum.per_second': 58_200_000_000.0,
+                },
+            }
+            for i in range(10)
+        ]
+        pm_bad_sec = {
+            'version': 1, 'chip': 'GH100', 'requested_interval_ns': 2_000, 'truncated': False,
+            'active_pass_index': 0, 'passes_requested': 4, 'passes_collected': 4,
+            'metrics': {
+                'TPC.TriageCompute.sm__cycles_active.avg.pct_of_peak_sustained_elapsed': {'hw_unit': 'tpc'},
+                'NVLTX.TriageCompute.nvltx__bytes_packet_request_data_user.sum.per_second': {'hw_unit': 'nvltx'},
+            },
+            'clock_anchors': [
+                {'globaltimer_ns': 95_000, 'cupti_before_ns': 94_995, 'cupti_after_ns': 95_005},
+                {'globaltimer_ns': 125_000, 'cupti_before_ns': 124_995, 'cupti_after_ns': 125_005},
+            ],
+            'samples': primary_samples,
+            'pass_captures': [
+                {'pass_index': 0, 'truncated': False, 'metrics': {}, 'clock_anchors': [], 'samples': primary_samples},
+                {
+                    'pass_index': 1, 'truncated': True,
+                    'metrics': {'SM_B.TriageCompute.l1tex__t_sector_hit_rate.pct': {'hw_unit': 'sm'}},
+                    'clock_anchors': [{'globaltimer_ns': 10_000, 'cupti_before_ns': 9_995, 'cupti_after_ns': 10_005}],
+                    'samples': [{'start_ns': 10_000, 'end_ns': 30_000, 'values': {'SM_B.TriageCompute.l1tex__t_sector_hit_rate.pct': 99.0}}],
+                },
+                {
+                    'pass_index': 2, 'truncated': False,
+                    'metrics': {'SM_B.TriageCompute.sm__ctas_active.avg.pct_of_peak_sustained_elapsed': {'hw_unit': 'sm'}},
+                    'clock_anchors': [],
+                    'samples': [{'start_ns': 40_000, 'end_ns': 60_000, 'values': {'SM_B.TriageCompute.sm__ctas_active.avg.pct_of_peak_sustained_elapsed': 50.0}}],
+                },
+                {
+                    'pass_index': 3, 'truncated': False,
+                    'metrics': {'TPC.TriageCompute.sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed': {'hw_unit': 'tpc'}},
+                    'clock_anchors': [{'globaltimer_ns': 1_000, 'cupti_before_ns': 995, 'cupti_after_ns': 1_005}],
+                    'samples': [
+                        {'start_ns': 1_000, 'end_ns': 2_000, 'values': {
+                            'TPC.TriageCompute.sm__cycles_active.avg.pct_of_peak_sustained_elapsed': 90.0,
+                            'TPC.TriageCompute.sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed': 96.0,
+                        }},
+                    ],
+                },
+            ],
+        }
+        acc = PmPhaseAccumulator(pm_bad_sec, 100_000, 120_000)
+        acc.observe_range('tail', 110_000, 120_000)
+        summary = acc.summarize()
+        self.assertEqual(summary['alignment'], 'anchored')
+        self.assertNotIn('tensor_active_pct', summary['metrics'])
+        self.assertNotIn('l1_hit_rate_pct', summary['metrics'])
+        self.assertEqual(len(summary['secondary_pass_warnings']), 3)
+        self.assertNotIn('tensor_active_pct', summary['phase_hardware']['tail'])
+        # Non-percentage NVLink metric formats as GB/s (never %) in terminal summary.
+        rendered = format_trace_summary(dict(
+            fidelity=dict(status='ok', backend='standalone_sm_clock', register_delta=0, window_shifted_sites=0, issues=[]),
+            kernel='k', active_warps=1, anchored_sms=1, effective_sm_clock_mhz=1000.0,
+            total_events=0, total_ranges=0, unmatched_events=0, overflow_warps=0,
+            phase_stats={}, hardware_utilization=summary,
+        ))
+        self.assertIn('58.20 GB/s', rendered)
+        self.assertNotIn('58200000000.0%', rendered)
+
+    def test_apply_pm_env_presets_and_custom_override(self) -> None:
+        env: dict[str, str] = {}
+        out = Path('/tmp/aiket_pm_env_test')
+        _apply_pm_env(env, out, pm_enabled=True, pm_interval_ns=2000, pm_metrics=None, pm_preset='default')
+        self.assertEqual(env['AIKET_PM_PRESET'], 'default')
+        self.assertEqual(env['AIKET_PM_ADAPTIVE'], '1')
+        self.assertEqual(env['AIKET_PM_MAX_PASSES'], '1')
+        self.assertIn('SM_A.TriageCompute.sm__inst_executed_pipe_xu_realtime', env['AIKET_PM_METRICS'])
+
+        _apply_pm_env(env, out, pm_enabled=True, pm_interval_ns=1000, pm_metrics=None, pm_preset='full')
+        self.assertEqual(env['AIKET_PM_PRESET'], 'full')
+        self.assertEqual(env['AIKET_PM_MAX_PASSES'], '3')
+
+        _apply_pm_env(env, out, pm_enabled=True, pm_interval_ns=1000, pm_metrics=['dram__throughput.avg.pct_of_peak_sustained_elapsed'], pm_preset='full')
+        self.assertEqual(env['AIKET_PM_PRESET'], 'custom')
+        self.assertEqual(env['AIKET_PM_ADAPTIVE'], '0')
+        self.assertEqual(env['AIKET_PM_MAX_PASSES'], '1')
+
+        with self.assertRaises(ValueError):
+            _apply_pm_env(env, out, pm_enabled=True, pm_interval_ns=1000, pm_metrics=None, pm_preset='bogus')
