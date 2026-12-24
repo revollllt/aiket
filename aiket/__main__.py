@@ -24,7 +24,10 @@ from .timeline.trace_format import Dimensions
 from .views.pipeline import build_pipeline_view
 from .isa.lineinfo import parse_source_rows
 from .placement.inspect import INSPECT_KINDS, format_inspect_table, inspect_target
-from .placement.plan import implicit_sites, resolve_sites, validate_sources
+from .placement.plan import (
+    extract_site_plan, implicit_sites, infer_sites_default_capacity, resolve_sites, resolve_sites_path,
+    validate_sources,
+)
 from .placement.ranges import RangeAudit, audit_site_ranges, format_line_site_preview
 from .placement.match import match_cubin_files
 from .views.pftrace import TrackWriter, packet_stream, write_aligned_captures
@@ -83,6 +86,12 @@ def collect_and_write_outputs(out_dir: Path, *, emit_pftrace: bool = False,
                 with packet_stream(out_dir / 'trace.pftrace') as stream:
                     TrackWriter(stream).scan(scan, None, None, None, 0, None)
     write_json(out_dir / 'summary.json', summary)
+    sites_file = out_dir / 'sites.json'
+    raw_sites = report.get('sites')
+    if (not sites_file.exists() and isinstance(raw_sites, list) and report.get('kernel')
+            and report.get('backend') != 'source_sm_clock'
+            and all(isinstance(s, Mapping) and 'original_pc' in s for s in raw_sites)):
+        write_json(sites_file, extract_site_plan(report), readable=True)
     if agent_output:
         print(format_agent_summary(build_agent_summary(out_dir)))
     elif not quiet:
@@ -183,7 +192,13 @@ def instrument(options: argparse.Namespace) -> None:
     pcsamp_enabled = bool(getattr(options, 'pcsamp', False) or getattr(options, 'auto', None) == 'pcsamp')
     auto_mode = ('pcsamp' if (pcsamp_enabled and getattr(options, 'auto', None) in (None, 'skeleton', 'pcsamp'))
                  else getattr(options, 'auto', None))
-    capacity = options.capacity if options.capacity is not None else default_trace_capacity(auto_mode)
+    resolved_sites_opt = resolve_sites_path(options.sites).resolve() if options.sites is not None else None
+    if options.capacity is not None:
+        capacity = options.capacity
+    elif resolved_sites_opt is not None:
+        capacity = infer_sites_default_capacity(resolved_sites_opt)
+    else:
+        capacity = default_trace_capacity(auto_mode)
     if capacity < 1:
         raise SystemExit('--capacity must be a positive integer')
     extra_regs = options.extra_registers
@@ -197,7 +212,7 @@ def instrument(options: argparse.Namespace) -> None:
         native_effects=True if options.native_effects else None, pack_entry_warpid=options.hw_warpid,
         probe_schedule=options.probe_schedule, force_compact=options.compact_slab,
         record_mode=options.record_mode,
-        sites=str(options.sites.resolve()) if options.sites is not None else None,
+        sites=str(resolved_sites_opt) if resolved_sites_opt is not None else None,
         **({'quiet': True} if quiet else {}),
     )
     if options.command == 'splice':
@@ -292,6 +307,8 @@ def instrument(options: argparse.Namespace) -> None:
                 )
             if options.skip_launches:
                 pm_kwargs['skip_launches'] = options.skip_launches
+            if options.agent:
+                pm_kwargs['redirect_stdout_to_stderr'] = True
             run_runtime_trace(options.kernel, options.target_cmd, splice_config=config, out_dir=options.out_dir,
                               cache_dir=options.cache_dir, **pm_kwargs)  # type: ignore[arg-type]
             out_kwargs: dict[str, bool] = {'emit_pftrace': options.pftrace}
@@ -302,8 +319,8 @@ def instrument(options: argparse.Namespace) -> None:
             collect_and_write_outputs(options.out_dir, **out_kwargs)
             return
 
-        if options.sites is not None and not options.dry_run:
-            check_plan_output(str(options.sites), options.out_dir / 'ranks', options.out_dir / 'trace.bin',
+        if resolved_sites_opt is not None and not options.dry_run:
+            check_plan_output(str(resolved_sites_opt), options.out_dir / 'ranks', options.out_dir / 'trace.bin',
                               options.out_dir / 'launch.json', options.out_dir / 'summary.json',
                               options.out_dir / 'pm.json')
         image, plan = resolve_sites(options.cubin, options.kernel, config, marked=options.marked, audit=options.dry_run)
@@ -512,7 +529,7 @@ def main(argv: list[str] | None = None) -> None:
     p_trace.add_argument('--source', dest='sources', type=Path, action='append', default=[],
                          help='CUDA source file(s) containing stripped AIKET_* macros (auto-discovered from -lineinfo if omitted)')
     p_trace.add_argument('--range', dest='ranges', action='append', default=[],
-                         help='Source line range: NAME=[FILE:]START[@OCC]-END[@OCC] (repeatable)')
+                         help='Source or PC range: NAME=[FILE:]START[@OCC]-END[@OCC] or NAME=0xSTART-0xEND (repeatable)')
     p_trace.add_argument('--mark', dest='marks', action='append', default=[],
                          help='Point marker: NAME=[FILE:]LINE[@OCC][@addr|@reg=EXPR] or NAME=0xPC[@addr|@reg=EXPR] (repeatable)')
     p_trace.add_argument('--sync', dest='syncs', action='append', default=[],
@@ -573,6 +590,7 @@ def main(argv: list[str] | None = None) -> None:
     p_inspect.add_argument('--uncovered', action='store_true', help='Only show blocks not covered by existing sites')
     p_inspect.add_argument('--gap-lines', type=int, default=3, help='Max source line gap merged into one block (default 3)')
     p_inspect.add_argument('--top', type=int, default=20, help='Maximum number of source blocks to show (0 = all)')
+    p_inspect.add_argument('--by-sass', action='store_true', help='Group by contiguous SASS semantic blocks instead of source lines (automatic when no -lineinfo is present)')
     p_inspect.add_argument('--json', action='store_true', help='Print structured JSON output')
 
     p_rt = sub.add_parser('_runtime_splice')
@@ -824,6 +842,8 @@ def main(argv: list[str] | None = None) -> None:
                                pm_metrics=pm_metrics, pm_preset=options.pm_preset)
         if options.skip_launches:
             prof_kwargs['skip_launches'] = options.skip_launches
+        if options.agent:
+            prof_kwargs['redirect_stdout_to_stderr'] = True
         run_standalone_profile(options.cubin, options.meta, options.target_cmd, out_dir=options.out_dir,
                                **prof_kwargs)  # type: ignore[arg-type]
         prof_out_kwargs: dict[str, bool] = {'emit_pftrace': options.pftrace}
@@ -849,6 +869,7 @@ def main(argv: list[str] | None = None) -> None:
                 uncovered_only=options.uncovered,
                 gap_lines=options.gap_lines,
                 top=options.top,
+                by_sass=options.by_sass,
             )
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             parser.error(str(error))

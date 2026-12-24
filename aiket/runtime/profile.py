@@ -15,7 +15,7 @@ import tempfile
 
 from ..isa.elf import Cubin
 from ..placement.markers import source_report
-from ..placement.plan import implicit_sites, resolve_sites, validate_sources
+from ..placement.plan import implicit_sites, resolve_sites, resolve_sites_path, validate_sources
 from ..placement.ranges import format_line_site_preview
 from ..placement.sites import SpliceConfig, check_plan_output, default_trace_capacity
 from ..instrumentation.standalone import init_slab_bytes, splice_plan
@@ -222,6 +222,7 @@ def run_injected(
     out_dir: Path,
     *,
     keep_pcsamp: bool = False,
+    redirect_stdout_to_stderr: bool = False,
 ) -> bool:
     """Run a fresh capture and report whether the injector published a root or rank launch."""
     ranks = out_dir / 'ranks'
@@ -248,7 +249,10 @@ def run_injected(
     env.update(CUDA_INJECTION64_PATH=str(library.resolve()), AIKET_TARGET_KERNEL=kernel,
                AIKET_TRACE_OUT=str(trace.resolve()), AIKET_LAUNCH_META_OUT=str(launch.resolve()),
                AIKET_TRACE_DIR=str(ranks.resolve()))
-    subprocess.run(list(command), env=env, check=True)
+    run_kwargs: dict[str, object] = {'env': env, 'check': True}
+    if redirect_stdout_to_stderr:
+        run_kwargs['stdout'] = sys.stderr
+    subprocess.run(list(command), **run_kwargs)  # type: ignore[arg-type]
     return any(ranks.glob('launch_*.json')) or (trace.is_file() and launch.is_file())
 
 
@@ -264,6 +268,7 @@ def run_standalone_profile(
     pm_metrics: Sequence[str] | None = None,
     pm_preset: str = 'default',
     skip_launches: int = 0,
+    redirect_stdout_to_stderr: bool = False,
 ) -> None:
     """Run the target under libaiket_inject.so and capture raw warp slabs."""
     if not command:
@@ -330,7 +335,8 @@ def run_standalone_profile(
         env['AIKET_SKIP_LAUNCHES'] = str(skip_launches)
     else:
         env.pop('AIKET_SKIP_LAUNCHES', None)
-    if not run_injected(command, env, lib_path, kernel, out_dir):
+    if not run_injected(command, env, lib_path, kernel, out_dir,
+                        redirect_stdout_to_stderr=redirect_stdout_to_stderr):
         raise RuntimeError(
             f'Target kernel was not captured (missing {out_dir / "trace.bin"} or {out_dir / "launch.json"}). '
             f'Verify the command launches {kernel}.'
@@ -368,6 +374,7 @@ def run_pcsamp_prepass(
     max_launches: int = 4,
     continuous: bool = False,
     skip_launches: int = 0,
+    redirect_stdout_to_stderr: bool = False,
 ) -> Path | None:
     """Run an uninstrumented CUPTI PC Sampling pre-pass to collect per-PC stall weights."""
     if not kernel:
@@ -411,7 +418,11 @@ def run_pcsamp_prepass(
         env['AIKET_SKIP_LAUNCHES'] = str(skip_launches)
     else:
         env.pop('AIKET_SKIP_LAUNCHES', None)
-    subprocess.run(list(command), env=env, check=True)
+    _prepend_cupti_preload(env)
+    pc_kwargs: dict[str, object] = {'env': env, 'check': True}
+    if redirect_stdout_to_stderr:
+        pc_kwargs['stdout'] = sys.stderr
+    subprocess.run(list(command), **pc_kwargs)  # type: ignore[arg-type]
     if pcsamp_path.is_file():
         return pcsamp_path
     return None
@@ -434,6 +445,7 @@ def run_runtime_trace(
     pcsamp_period_log2: int = 7,
     pcsamp_continuous: bool = False,
     skip_launches: int = 0,
+    redirect_stdout_to_stderr: bool = False,
 ) -> None:
     """Run command with runtime CUPTI module interception + content-hashed auto-splice cache."""
     if not kernel:
@@ -448,6 +460,7 @@ def run_runtime_trace(
         pcsamp_file = run_pcsamp_prepass(
             kernel, command, out_dir=out_dir, cache_dir=cache_dir, match_substr=match_substr,
             period_log2=pcsamp_period_log2, continuous=pcsamp_continuous, skip_launches=skip_launches,
+            redirect_stdout_to_stderr=redirect_stdout_to_stderr,
         )
         if pcsamp_file is not None:
             effective_config['pcsamp_path'] = str(pcsamp_file)
@@ -460,10 +473,12 @@ def run_runtime_trace(
     input_paths = list(effective_config.get('sources', []))
     sites = effective_config.get('sites')
     if sites is not None:
-        check_plan_output(sites, out_dir / 'splice_config.json', out_dir / 'patched.json', out_dir / 'patched.cubin',
+        resolved_sites = str(resolve_sites_path(sites).resolve())
+        effective_config['sites'] = resolved_sites
+        check_plan_output(resolved_sites, out_dir / 'splice_config.json', out_dir / 'patched.json', out_dir / 'patched.cubin',
                           out_dir / 'ranks', out_dir / 'trace.bin', out_dir / 'launch.json', out_dir / 'summary.json',
                           out_dir / 'pm.json')
-        input_paths.append(sites)
+        input_paths.append(resolved_sites)
     pcsamp_path = effective_config.get('pcsamp_path')
     if pcsamp_path is not None and Path(pcsamp_path).is_file():
         input_paths.append(pcsamp_path)
@@ -509,9 +524,19 @@ def run_runtime_trace(
         patched_meta.unlink(missing_ok=True)
         patched_cubin.unlink(missing_ok=True)
         env['AIKET_CACHE_DIR'] = str(Path(directory).resolve())
-        captured = run_injected(command, env, lib_path, kernel, out_dir, keep_pcsamp=pcsamp_enabled)
+        captured = run_injected(command, env, lib_path, kernel, out_dir, keep_pcsamp=pcsamp_enabled,
+                                redirect_stdout_to_stderr=redirect_stdout_to_stderr)
     if not captured or not patched_meta.is_file():
+        pcsamp_note = ''
+        saved_pcsamp = out_dir / 'pcsamp.json'
+        if saved_pcsamp.is_file():
+            pcsamp_note = (
+                f' (CUPTI PC Sampling pre-pass succeeded and was preserved at {saved_pcsamp}; '
+                'binary timeline splicing was refused or did not complete — see stderr for the exact refusal, '
+                'e.g. unsupported LEPC/indirect call.)'
+            )
         raise RuntimeError(
             f'Target kernel was not captured or runtime-spliced (missing trace/meta under {out_dir}). '
             f'Check stderr for splicer or injector errors, and verify the command launches a kernel matching {kernel!r}.'
+            f'{pcsamp_note}'
         )

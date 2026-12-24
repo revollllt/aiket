@@ -19,11 +19,11 @@ from .markers import cuda_text, named_markers
 from .payload import PayloadOverride, apply_payload_binding, parse_payload_override
 from .ranges import (
     DISABLED_PREDICATES, RangeAudit as RangeAudit, audit_site_ranges,
-    format_line_site_preview as format_line_site_preview, sync_family,
+    format_line_site_preview as format_line_site_preview, format_loop_nest, sync_family,
 )
 
 RANGE_SPEC_RE = re.compile(
-    r'^([^=]+)=(?:([^:]+):)?(\d+)(?:@(\d+))?-(\d+)(?:@(\d+))?$'
+    r'^([^=]+)=(?:(0x[0-9a-fA-F]+)-(0x[0-9a-fA-F]+)|(?:([^:]+):)?(\d+)(?:@(\d+))?-(\d+)(?:@(\d+))?)$'
 )
 POINT_SPEC_RE = re.compile(
     r'^([^=]+)=(?:(0x[0-9a-fA-F]+)|(?:([^:]+):)?(\d+)(?:@(\d+))?)(?:@(addr|reg=[^@\s]+))?$'
@@ -44,6 +44,8 @@ class LineRangeSpec:
     end_payload_expr: str | None = None
     start_explicit_occ: bool = False
     end_explicit_occ: bool = False
+    start_pc: int | None = None
+    end_pc: int | None = None
 
 
 @dataclass(frozen=True)
@@ -60,23 +62,32 @@ class LinePointSpec:
 
 
 def parse_range_spec(spec: str) -> LineRangeSpec:
-    """Parse `name=[file.cu:]start[@occ]-end[@occ]` into a LineRangeSpec."""
+    """Parse `name=[file.cu:]start[@occ]-end[@occ]` or `name=0xSTART-0xEND` into a LineRangeSpec."""
     match = RANGE_SPEC_RE.fullmatch(spec.strip())
     if match is None:
         raise ValueError(
-            f'Invalid --range spec {spec!r}; expected NAME=[FILE:]START[-END] '
-            f'(e.g. softmax=kernel.cu:24-31 or softmax=24-31)'
+            f'Invalid --range spec {spec!r}; expected NAME=[FILE:]START[-END] or NAME=0xSTART-0xEND '
+            f'(e.g. softmax=kernel.cu:24-31, softmax=24-31, or softmax=0x6f80-0x7520)'
         )
     name = match.group(1).strip()
-    file_hint = match.group(2).strip() if match.group(2) is not None else None
-    start_line = int(match.group(3))
-    start_occ = int(match.group(4)) if match.group(4) is not None else 1
-    end_line = int(match.group(5))
-    end_occ = int(match.group(6)) if match.group(6) is not None else 1
+    start_hex, end_hex = match.group(2), match.group(3)
+    if start_hex is not None and end_hex is not None:
+        start_pc = int(start_hex, 16)
+        end_pc = int(end_hex, 16)
+        if not name or start_pc < 0 or end_pc <= start_pc or start_pc % 16 != 0 or end_pc % 16 != 0:
+            raise ValueError(
+                f'Invalid --range PC values in {spec!r}: require 16-byte aligned 0 <= start_pc < end_pc'
+            )
+        return LineRangeSpec(name, None, 0, 0, origin='cli_pc', start_pc=start_pc, end_pc=end_pc)
+    file_hint = match.group(4).strip() if match.group(4) is not None else None
+    start_line = int(match.group(5))
+    start_occ = int(match.group(6)) if match.group(6) is not None else 1
+    end_line = int(match.group(7))
+    end_occ = int(match.group(8)) if match.group(8) is not None else 1
     if not name or start_line < 1 or end_line < start_line or start_occ < 1 or end_occ < 1:
         raise ValueError(f'Invalid --range values in {spec!r}: require 1 <= start <= end and occ >= 1')
     return LineRangeSpec(name, file_hint, start_line, end_line, start_occ, end_occ,
-                         start_explicit_occ=match[4] is not None, end_explicit_occ=match[6] is not None)
+                         start_explicit_occ=match[6] is not None, end_explicit_occ=match[8] is not None)
 
 
 def parse_point_spec(spec: str, phase: str) -> LinePointSpec:
@@ -443,8 +454,68 @@ def resolve_line_sites_from_listing(
             override = value
             override.validate_register(arch)
         overrides_by_name[override.name] = override
+    by_pc = {row.pc: row for row in rows}
     sites: list[dict[str, object]] = []
     for rspec in ranges:
+        if rspec.start_pc is not None and rspec.end_pc is not None:
+            for bound_label, bound_pc in (('start', rspec.start_pc), ('end', rspec.end_pc)):
+                if bound_pc not in by_pc:
+                    raise ValueError(f'Requested --range {bound_label} PC {bound_pc:#x} does not exist in {kernel}')
+            pc_pair: list[dict[str, object]] = []
+            for phase_name, bound_pc, pexpr in (
+                ('start', rspec.start_pc, rspec.start_payload_expr),
+                ('end', rspec.end_pc, rspec.end_payload_expr),
+            ):
+                row = by_pc[bound_pc]
+                file_name = Path(row.frames[0][0]).name if row.frames else '<pc>'
+                line_no = row.frames[0][1] if row.frames else 0
+                site_obj: dict[str, object] = {
+                    'original_pc': bound_pc,
+                    'name': rspec.name,
+                    'phase': phase_name,
+                    'meaning': f'{rspec.name} {phase_name}; PC {bound_pc:#x}',
+                    'payload_register': None,
+                    'payload_ur': None,
+                    'payload_addend': 0,
+                    'has_payload': False,
+                    'source_resolution': {
+                        'origin': 'cli_pc',
+                        'requested_file': None,
+                        'resolved_file': row.frames[0][0] if row.frames else None,
+                        'file_name': file_name,
+                        'requested_line': line_no,
+                        'matched_line': line_no,
+                        'occurrence': 1,
+                        'explicit_occ': True,
+                        'notes': [],
+                        'skipped_barriers': [],
+                        'total_occurrences': 1,
+                        'candidate_regions': [{'occurrence': 1, 'start_pc': bound_pc, 'end_pc': bound_pc}],
+                        'target_sass': row.text,
+                        'target_call_stack': format_frames(row.frames),
+                        'prev_pc': None,
+                        'prev_sass': None,
+                        'prev_call_stack': [],
+                        'enclosing_loops': [[h, t] for h, t in enclosing_loops(bound_pc, loops)],
+                        'source_snippet': [],
+                        'warnings': [],
+                    },
+                }
+                apply_payload_binding(
+                    site_obj, rows, text_bytes,
+                    payload_expr=pexpr,
+                    override=overrides_by_name.get(rspec.name),
+                )
+                pc_pair.append(site_obj)
+            start_res_pc = cast(dict[str, object], pc_pair[0]['source_resolution'])
+            end_res_pc = cast(dict[str, object], pc_pair[1]['source_resolution'])
+            if start_res_pc['enclosing_loops'] != end_res_pc['enclosing_loops']:
+                cast(list[str], end_res_pc['warnings']).append(
+                    f'loop_mismatch: start={format_loop_nest(cast(list[list[int]], start_res_pc["enclosing_loops"]))} '
+                    f'!= end={format_loop_nest(cast(list[list[int]], end_res_pc["enclosing_loops"]))}'
+                )
+            sites.extend(pc_pair)
+            continue
         start_explicit = rspec.start_explicit_occ or rspec.start_occ != 1
         end_explicit = rspec.end_explicit_occ or rspec.end_occ != 1
         start_site = resolve_single_anchor(
@@ -535,12 +606,11 @@ def resolve_line_sites_from_listing(
             )
         if start_res['enclosing_loops'] != end_res['enclosing_loops']:
             end_warnings.append(
-                f'loop_mismatch: start loops={start_res["enclosing_loops"]} != '
-                f'end loops={end_res["enclosing_loops"]}'
+                f'loop_mismatch: start={format_loop_nest(cast(list[list[int]], start_res["enclosing_loops"]))} '
+                f'!= end={format_loop_nest(cast(list[list[int]], end_res["enclosing_loops"]))}'
             )
         sites.append(start_site)
         sites.append(end_site)
-    by_pc = {row.pc: row for row in rows}
     for pspec in points:
         if pspec.pc is not None:
             if pspec.pc not in by_pc:

@@ -458,3 +458,91 @@ class RegisterOnlyAndOccupancyTests(SpliceTestCase):
         self.assertEqual(good_scan.ambiguous_clock_warps, set())
         view = build_pipeline_view(good_scan, (0, 0, 0))
         self.assertEqual(len(view.lanes), 1)
+
+    def test_reg_sum_collective_guarded_uniformity_and_cycle_share(self) -> None:
+        from aiket.instrumentation.standalone import _verify_reg_range_pairing
+        from aiket.isa.operands import Instruction
+
+        def _inst(pc: int, opcode: str, predicate: str | None = None, flow: str = 'fallthrough') -> Instruction:
+            return Instruction(
+                pc=pc,
+                word=0,
+                text=opcode,
+                reads=frozenset(),
+                writes=frozenset(),
+                predicate=predicate,
+                target=None,
+                flow=flow,
+                opcode=opcode,
+            )
+
+        # Warp-specialized entry branch at 0x00 skips consumer [0x20, 0x30] to shared EXIT 0x40,
+        # but every path from 0x00 to [0x20, 0x30] passes unpredicated USETMAXREG / WARPGROUP collective at 0x10.
+        succs = {0x00: {0x10, 0x40}, 0x10: {0x20}, 0x20: {0x30}, 0x30: {0x40}, 0x40: set()}
+        for col_op in ('USETMAXREG.TRY_ALLOC.CTAPOOL', 'WARPGROUP.ARRIVE', 'WARPGROUP.DEPBAR.LE'):
+            rows = {
+                0x00: _inst(0x00, 'BRA', predicate='!P0', flow='branch'),
+                0x10: _inst(0x10, col_op),
+                0x20: _inst(0x20, 'FADD'),
+                0x30: _inst(0x30, 'FADD'),
+                0x40: _inst(0x40, 'EXIT', flow='exit'),
+            }
+            _verify_reg_range_pairing('r', 0x20, 0x30, 0x00, [0x40], succs, 'reg-sum', rows)
+
+        # Predicated collective MUST still be refused.
+        rows_pred = {
+            0x00: _inst(0x00, 'BRA', predicate='!P0', flow='branch'),
+            0x10: _inst(0x10, 'WARPGROUP.ARRIVE', predicate='P1'),
+            0x20: _inst(0x20, 'FADD'),
+            0x30: _inst(0x30, 'FADD'),
+            0x40: _inst(0x40, 'EXIT', flow='exit'),
+        }
+        with self.assertRaisesRegex(ValueError, 'non-uniform branch'):
+            _verify_reg_range_pairing('r', 0x20, 0x30, 0x00, [0x40], succs, 'reg-sum', rows_pred)
+
+        # Bypass edge avoiding the collective straight into 0x20 MUST still be refused.
+        succs_bypass = {0x00: {0x10, 0x20, 0x40}, 0x10: {0x20}, 0x20: {0x30}, 0x30: {0x40}, 0x40: set()}
+        rows_ok = {
+            0x00: _inst(0x00, 'BRA', predicate='!P0', flow='branch'),
+            0x10: _inst(0x10, 'WARPGROUP.ARRIVE'),
+            0x20: _inst(0x20, 'FADD'),
+            0x30: _inst(0x30, 'FADD'),
+            0x40: _inst(0x40, 'EXIT', flow='exit'),
+        }
+        with self.assertRaisesRegex(ValueError, 'non-uniform branch'):
+            _verify_reg_range_pairing('r', 0x20, 0x30, 0x00, [0x40], succs_bypass, 'reg-sum', rows_ok)
+
+        # Non-uniform branch AFTER the collective skipping [0x30, 0x40] to EXIT 0x50 MUST still be refused.
+        succs_post = {0x00: {0x10}, 0x10: {0x20}, 0x20: {0x30, 0x50}, 0x30: {0x40}, 0x40: {0x50}, 0x50: set()}
+        rows_post = {
+            0x00: _inst(0x00, 'NOP'),
+            0x10: _inst(0x10, 'USETMAXREG.TRY_ALLOC.CTAPOOL'),
+            0x20: _inst(0x20, 'BRA', predicate='P1', flow='branch'),
+            0x30: _inst(0x30, 'FADD'),
+            0x40: _inst(0x40, 'FADD'),
+            0x50: _inst(0x50, 'EXIT', flow='exit'),
+        }
+        with self.assertRaisesRegex(ValueError, 'non-uniform branch'):
+            _verify_reg_range_pairing('r', 0x30, 0x40, 0x00, [0x50], succs_post, 'reg-sum', rows_post)
+
+        # Verify reg-sum summary emits pct_of_active_warp_cycles and active_local_warps.
+        ctrl = Control(stall=1)
+        body = [('FADD R0, R1, R2', ctrl.apply(0)), ('FADD R0, R0, R1', ctrl.apply(1)), ('EXIT', encode_exit(7, False, ctrl))]
+        _, report = self.splice_kernel(
+            90, body,
+            [StandaloneSite(0x00, 'r start', name='r', phase='start'),
+             StandaloneSite(0x10, 'r end', name='r', phase='end')],
+            register_count=20, record_mode='reg-sum',
+        )
+        slab = cast(int, report['warp_slab_bytes'])
+        buf = bytearray(slab * 2)
+        # Warp 0 inactive (count=0), Warp 1 active with 2500 / 10000 SM cycles = 25.0%.
+        HEADER.pack_into(buf, 0, 1000, 100, 0, 11000, 10100, 0)
+        RECORD.pack_into(buf, 32, 0, 0)
+        HEADER.pack_into(buf, slab, 1000, 100, 0, 11000, 10100, 0)
+        RECORD.pack_into(buf, slab + 32, 2500, 10)
+        scan = StandaloneScan(bytes(buf), report, (1, 1, 1), (64, 1, 1), sm_clock_mhz=1000.0)
+        rs = cast(dict[str, dict[str, object]], collect_trace(scan)['reg_summary'])['r']
+        self.assertEqual(rs['active_warps'], 1)
+        self.assertEqual(rs['active_local_warps'], [1])
+        self.assertEqual(rs['pct_of_active_warp_cycles'], 25.0)

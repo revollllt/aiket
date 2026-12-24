@@ -140,6 +140,16 @@ def audit_site_ranges(plan: dict[str, object], rows: Sequence[SourceRow]) -> Non
     plan['warning_count'] = warning_count
 
 
+def format_loop_nest(loops: Sequence[Sequence[int]], *, limit: int = 2) -> str:
+    """Format innermost enclosing loops concisely in hex so deeply nested unrolled kernels stay readable."""
+    if not loops:
+        return 'outside loop'
+    tail = loops[-limit:] if len(loops) > limit else loops
+    rendered = ', '.join(f'{int(h):#x}..{int(t):#x}' for h, t in tail)
+    omitted = len(loops) - len(tail)
+    return f'{rendered} (+{omitted} outer)' if omitted > 0 else rendered
+
+
 def format_line_site_preview(plan: Mapping[str, object]) -> str:
     """Render a clear Source<->SASS placement preview for every resolved site."""
     kernel = str(plan.get('kernel', '<unknown>'))
@@ -193,10 +203,7 @@ def format_line_site_preview(plan: Mapping[str, object]) -> str:
                 line_note = f'{fname}:{req_line} -> {mat_line}'
             lines.append(f'[{sid}] {name} {phase}  ({line_note}{occ_note})')
             enc = res.get('enclosing_loops', [])
-            if isinstance(enc, list) and enc:
-                loop_str = ', '.join(f'{int(h):#x}..{int(t):#x}' for h, t in enc)
-            else:
-                loop_str = 'outside loop'
+            loop_str = format_loop_nest(enc) if isinstance(enc, list) and enc else 'outside loop'
             lines.append(f'    PC      : {pc:#06x}  (loop: {loop_str})')
             prev_pc = res.get('prev_pc')
             prev_sass = res.get('prev_sass')

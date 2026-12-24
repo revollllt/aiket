@@ -566,10 +566,13 @@ class PmPhaseAccumulator:
 
         ramp_ns = steady_ns = dip_sol_ns = drain_ns = 0
         ramp_loss_ns = steady_loss_ns = dip_loss_ns = drain_loss_ns = 0.0
+        steady_indices: list[int] = []
         if first_act is None or last_act is None:
-            for dt, u in zip(sample_dt_ns, sample_u):
+            for i, (dt, u) in enumerate(zip(sample_dt_ns, sample_u)):
                 steady_ns += dt
                 steady_loss_ns += dt * max(0.0, 1.0 - u / 100.0)
+                if dt > 0:
+                    steady_indices.append(i)
         else:
             sol_low = [u < active_thresh for u in sample_u]
             dip_indices: set[int] = set()
@@ -591,9 +594,33 @@ class PmPhaseAccumulator:
                 else:
                     steady_ns += dt
                     steady_loss_ns += loss
+                    if dt > 0:
+                        steady_indices.append(i)
+
+        steady_pipe_order = (
+            'sm_active_pct', 'tensor_active_pct', 'sfu_pipe_pct', 'fma_pipe_pct',
+            'inst_executed_pct', 'l2_throughput_pct', 'dram_throughput_pct',
+            'nvlink_tx_bps', 'nvlink_rx_bps',
+        )
+        steady_means: dict[str, float] = {}
+        if steady_indices:
+            for alias in steady_pipe_order:
+                num = 0.0
+                den = 0
+                for idx in steady_indices:
+                    val = self.samples[idx].values.get(alias)
+                    if val is not None:
+                        dt = sample_dt_ns[idx]
+                        num += val * dt
+                        den += dt
+                if den > 0:
+                    mean_v = num / den
+                    if alias.endswith('_bps') and mean_v <= 0.0:
+                        continue
+                    steady_means[alias] = round(mean_v, 1 if alias.endswith('_bps') else 2)
 
         total_loss_us = round((ramp_loss_ns + steady_loss_ns + dip_loss_ns + drain_loss_ns) / 1000.0, 2)
-        result['hw_sol'] = dict(
+        hw_sol_out: dict[str, object] = dict(
             primary_pipe=primary,
             active_threshold_pct=active_thresh,
             hw_headroom_us=total_loss_us,
@@ -610,6 +637,9 @@ class PmPhaseAccumulator:
                 drain=round(drain_loss_ns / 1000.0, 2),
             ),
         )
+        if steady_means:
+            hw_sol_out['steady_means'] = steady_means
+        result['hw_sol'] = hw_sol_out
 
         # Restrict interior dips strictly to the active window [first_act, last_act].
         # If utilization never crossed active_thresh, there is no active window and no interior dip.

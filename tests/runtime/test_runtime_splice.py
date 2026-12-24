@@ -286,3 +286,39 @@ class RuntimeLaunchTests(unittest.TestCase):
                 run_runtime_trace('foo', ['echo', 'ok'], splice_config={}, out_dir=out_sym,
                                   cache_dir=root / 'cache', pcsamp_enabled=False)
             self.assertTrue((ext / 'keep.txt').is_file())
+
+            # run_pcsamp_prepass must prepend toolkit libcupti.so to LD_PRELOAD on Linux.
+            from aiket.runtime.profile import run_pcsamp_prepass
+            fake_cupti_dir = root / 'cupti' / 'lib64'
+            fake_cupti_dir.mkdir(parents=True)
+            fake_cupti_so = fake_cupti_dir / 'libcupti.so'
+            fake_cupti_so.write_bytes(b'\x7fELF')
+            pcsamp_envs: list[dict[str, str]] = []
+            def capture_env(_cmd: list[str], env: dict[str, str], check: bool = True) -> None:
+                pcsamp_envs.append(dict(env))
+            with (mock.patch('aiket.runtime.profile.sys.platform', 'linux'),
+                  mock.patch('aiket.runtime.profile._locate_cuda_home', return_value=root),
+                  mock.patch('aiket.runtime.profile._locate_cupti_paths', return_value=(root, fake_cupti_dir)),
+                  mock.patch('aiket.runtime.profile.build_injector_library', return_value=root / 'inject.so'),
+                  mock.patch('aiket.runtime.profile.subprocess.run', side_effect=capture_env)):
+                run_pcsamp_prepass('foo', ['echo', 'ok'], out_dir=root / 'pc_out', cache_dir=root / 'cache')
+            self.assertEqual(len(pcsamp_envs), 1)
+            self.assertIn(str(fake_cupti_so.resolve()), pcsamp_envs[0].get('LD_PRELOAD', ''))
+
+            # redirect_stdout_to_stderr keeps --agent stdout pure JSON, and preserved pcsamp.json is surfaced on splice refusal.
+            captured_calls: list[dict[str, object]] = []
+            def fake_refused_run(_cmd: list[str], **kwargs: object) -> None:
+                captured_calls.append(dict(kwargs))
+                env_map = kwargs.get('env')
+                if isinstance(env_map, dict) and env_map.get('AIKET_PCSAMP_ONLY') == '1':
+                    Path(env_map['AIKET_PCSAMP_OUT']).write_text('{"version":1,"pcs":[]}')
+            out_ref = root / 'refused_out'
+            with (mock.patch('aiket.runtime.profile.build_injector_library', return_value=root / 'inject.so'),
+                  mock.patch('aiket.runtime.profile.subprocess.run', side_effect=fake_refused_run),
+                  self.assertRaisesRegex(RuntimeError, r'CUPTI PC Sampling pre-pass succeeded and was preserved at .*pcsamp\.json')):
+                run_runtime_trace('combine_k', ['echo', 'NOISE'], splice_config={}, out_dir=out_ref,
+                                  cache_dir=root / 'cache', pcsamp_enabled=True, redirect_stdout_to_stderr=True)
+            self.assertEqual(len(captured_calls), 2)
+            import sys as _sys
+            self.assertIs(captured_calls[0].get('stdout'), _sys.stderr)
+            self.assertIs(captured_calls[1].get('stdout'), _sys.stderr)

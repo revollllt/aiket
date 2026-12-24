@@ -8,6 +8,7 @@ from typing import cast
 
 from .async_trace import summarize_async_tracks
 from .decode import collect_trace, summarize_captures
+from .fidelity import suggested_capacity
 from ..placement.inspect import inspect_target
 from ..timeline.capture import Capture, captures_from_dir
 from ..timeline.trace_format import Dimensions
@@ -275,6 +276,10 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
         ),
         reverse=True,
     )
+    phase_hw_keys = (
+        'tensor_active_pct', 'sfu_pipe_pct', 'fma_pipe_pct',
+        'l2_throughput_pct', 'dram_throughput_pct', 'stall_long_scoreboard_pct',
+    )
     top_bottlenecks: list[dict[str, object]] = []
     for idx, (name, stats) in enumerate(ranked_phases[:top]):
         cnt = int(cast(int, stats.get('count', 0)))
@@ -290,7 +295,14 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
             p50_cycles=int(cast(int, stats.get('p50_cycles', stats.get('median_sm_cycles', 0)))),
         )
         if name in phase_hw:
-            entry['hardware_mean'] = phase_hw[name]
+            raw_phw = phase_hw[name]
+            compact_phw = {k: raw_phw[k] for k in phase_hw_keys if k in raw_phw}
+            for nvl_k in ('nvlink_tx_bps', 'nvlink_rx_bps'):
+                if nvl_k in raw_phw and raw_phw[nvl_k] > 0:
+                    compact_phw[nvl_k] = raw_phw[nvl_k]
+            if not compact_phw:
+                compact_phw = {k: raw_phw[k] for k in list(raw_phw)[:5]}
+            entry['hardware_mean'] = compact_phw
         if idx < top:
             ctx = _site_context(focus_capture.report, name)
             if ctx is not None:
@@ -311,6 +323,9 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
         fidelity_status=fidelity.get('status'),
         issues=fidelity.get('issues', []),
     )
+    cap_hint = suggested_capacity(focus_summary)
+    if cap_hint is not None:
+        out['suggested_capacity'] = cap_hint
 
     launch_meta = focus_capture.launch
     dev_info: dict[str, object] = {}
@@ -332,12 +347,42 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
         combined = cast(Mapping[str, Mapping[str, object]], merged.get('combined_phase_stats', {}))
         ratios = [float(cast(float, p['straggler_ratio'])) for p in combined.values()
                   if isinstance(p.get('straggler_ratio'), (int, float))]
+        per_rank_brief: list[dict[str, object]] = []
+        for i, r in enumerate(ranks):
+            r_fid = cast(Mapping[str, object], r.get('fidelity', {}))
+            r_tail = cast(Mapping[str, object], r.get('launch_tail', {}))
+            rb: dict[str, object] = dict(
+                rank=r.get('label', f'rank{i}'),
+                span_us=round(int(cast(int, r.get('kernel_span_ns', 0))) / 1000.0, 2),
+                drain_tail_us=round(int(cast(int, r_tail.get('drain_tail_ns', 0))) / 1000.0, 2) if r_tail.get('drain_tail_ns') is not None else None,
+                fidelity=r_fid.get('status'),
+                overflow_warps=r.get('overflow_warps', 0),
+            )
+            r_hw = r.get('hardware_utilization')
+            if isinstance(r_hw, Mapping):
+                r_sol = r_hw.get('hw_sol')
+                r_steady = r_sol.get('steady_means') if isinstance(r_sol, Mapping) else None
+                r_metrics = cast(Mapping[str, Mapping[str, object]], r_hw.get('metrics', {}))
+                if isinstance(r_steady, Mapping) and r_steady:
+                    if 'tensor_active_pct' in r_steady:
+                        rb['steady_tensor_pct'] = r_steady['tensor_active_pct']
+                    if 'dram_throughput_pct' in r_steady:
+                        rb['steady_dram_pct'] = r_steady['dram_throughput_pct']
+                    if 'nvlink_tx_bps' in r_steady:
+                        rb['steady_nvl_tx_gbs'] = round(float(cast(float, r_steady['nvlink_tx_bps'])) / 1e9, 2)
+                elif r_metrics:
+                    if 'tensor_active_pct' in r_metrics:
+                        rb['tensor_pct'] = r_metrics['tensor_active_pct'].get('mean')
+                    if 'dram_throughput_pct' in r_metrics:
+                        rb['dram_pct'] = r_metrics['dram_throughput_pct'].get('mean')
+            per_rank_brief.append(rb)
         out['multi_gpu'] = dict(
             rank_count=len(ranks),
             align_resolved=merged.get('align_resolved'),
             focus_rank=ranks[focus_idx].get('label', f'rank{focus_idx}'),
             rank_spans_us={str(r.get('label', f'rank{i}')): round(int(cast(int, r.get('kernel_span_ns', 0))) / 1000.0, 2)
                            for i, r in enumerate(ranks)},
+            ranks=per_rank_brief,
             max_straggler_ratio=round(max(ratios), 3) if ratios else None,
         )
 
@@ -436,15 +481,20 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
                 insp = inspect_target(trace_path, uncovered_only=True, top=3, pcsamp_path=rank_pcsamp)
                 blks = cast(Sequence[Mapping[str, object]], insp.get('blocks', ()))
                 if blks:
-                    bubble_out['uncovered_source_hints'] = [
-                        dict(
-                            loc=f"{b['short_file']}:{b['start_line']}-{b['end_line']}",
+                    hints: list[dict[str, object]] = []
+                    for b in blks:
+                        if b.get('short_file') == '<sass>' and int(cast(int, b.get('start_line', 0))) == 0:
+                            span = cast(Sequence[str], b.get('pc_span', ('0x0', '0x0')))
+                            loc_str = f'{span[0]}-{span[1]}'
+                        else:
+                            loc_str = f"{b['short_file']}:{b['start_line']}-{b['end_line']}"
+                        hints.append(dict(
+                            loc=loc_str,
                             kind=b['dominant_kind'],
                             insns=b['instruction_count'],
                             flag=b['suggested_flag'],
-                        )
-                        for b in blks
-                    ]
+                        ))
+                    bubble_out['uncovered_source_hints'] = hints
             except (OSError, ValueError):
                 pass
         out['bubbles'] = bubble_out
