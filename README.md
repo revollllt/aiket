@@ -100,9 +100,14 @@ aiket export trace_out -o trace.pftrace           # Stream binary Perfetto trace
 aiket merge rank0 rank1 -o merged.pftrace         # Multi-GPU / multi-rank binary merge
 ```
 
-Open the [offline report](GETTING_STARTED.md#interactive-report) and select
-an SM, CTA and warp interval to inspect original SASS and confirmed async
-dependencies. Add [paired kernel timings](GETTING_STARTED.md#measurement-perturbation)
+In the [offline report](GETTING_STARTED.md#interactive-report), expand
+**SM tree** to compare CTA lifetimes and warp tasks. Click an interval to
+inspect its SM clock reads, writebacks, original SASS and confirmed dependencies.
+Use [multiple passes](GETTING_STARTED.md#warp-tasks-across-profiling-passes)
+to resolve additional task boundaries or follow a work ID across CTAs.
+Captures made with `--pm` also show device counters on the launch timeline.
+Use **Present** for a compact view or **Save PNG** for a figure.
+Add [paired kernel timings](GETTING_STARTED.md#measurement-perturbation)
 to measure the impact of instrumentation on latency and candidate ranking.
 
 ```python

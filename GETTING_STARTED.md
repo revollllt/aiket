@@ -628,24 +628,52 @@ changes. Use uninstrumented benchmarks to measure performance.
 ### Interactive report
 
 Run `aiket report trace_out -o report.html` and open the file locally.
-The file contains the launch index, one block of events per recorded CTA
-and one shared instruction table. It needs no server.
+The file contains a launch index, one block of events per recorded CTA and
+a shared instruction table per profiling pass. It needs no server. Use `--title "Run A"` to
+label a capture for a talk. **Capture** retains the original kernel symbol,
+coverage warnings and any paired timings. **Present** or **P** toggles a
+compact layout. **Esc** returns to the explorer. In **Launch time**, **Save PNG**
+exports the full launch map and the selected window, with the visible tracks,
+units and capture status. The image excludes the instruction inspector.
 
-1. Choose a rank and GPU. Compare SM rows on a shared launch-relative ns
-   axis or jump directly to a late CTA. SM activity is relative to the
-   observed peak. Lifetime overlap cannot identify scheduler decisions.
-2. Open an SM. Sort its CTAs by entry, duration or exit to distinguish
-   starting late from running longer. An asterisk marks partial records.
-3. Open a CTA. Each local warp has its own lane. Gray shows the lifetime,
-   colored ranges show measured intervals and black ticks show point events.
+1. The **Timeline** tab shows one lane per observed SM. Choose **Warp tasks**
+   to follow the same local warp number across all SMs. Click a colored
+   interval to inspect that CTA and its clocks. Other choices include CTA
+   lifetimes, the union of recorded ranges, or WGMMA windows from the first MMA marker
+   to the latest confirming warp return. The curve counts overlapping CTAs,
+   averaged within each pixel column. Neither the curve nor the windows
+   measure physical Tensor Core utilization. Click a lane or drag a window
+   to inspect a CTA. Scroll to zoom and use Shift + scroll to pan.
+2. **Longest gap** selects the largest internal gap between merged WGMMA
+   windows in a single recorded CTA. The arrows step through gaps by length.
+   For the linked TMA transfer with the largest wait overlap, the report
+   shows the union and intersection of its recorded waits inside that gap.
+   **Trace wait** follows the dependency. Overlap alone cannot establish
+   the cause of a gap, other CTAs' activity or recoverable latency.
+3. In **SM tree**, expand an SM and then a CTA to see all its warps on a
+   shared axis. Multiple CTAs can stay open. When CTAs overlap on an SM,
+   click the stripe at the time of interest to choose the resident CTA.
+   Drag to zoom. **Focus CTA** returns to the active window.
+   In **SM distribution**, select an SM and sort its CTAs by entry, duration
+   or exit. An asterisk marks partial records. **All ranks** compares captures
+   relative to each rank's first recorded warp. **Exit detail** magnifies
+   the tail. The aligned starts cannot establish cross-device event order.
+4. In **Warp timeline**, gray shows the lifetime. **Tasks** partitions
+   successive probe reads. **Probes** restores explicit ranges and point
+   markers. Blue MMA-to-commit
+   intervals bracket submission when the corresponding markers are available.
    Missing records and lifetimes without interior events have distinct labels.
-   Use **SM cycles** for a common cycle axis within a single SM. The path at
-   the top returns to the SM or launch. `--cta X,Y,Z` exports a subset only.
-4. Click an interval or point. If visits overlap, use **At cursor** to choose
-   one. Follow a register link to its local definition or a confirmed async
+   Use **SM cycles** for a common cycle axis within a single SM. The SM button
+   opens that SM's CTAs. `--cta X,Y,Z` exports a subset only.
+5. Click an interval or drag within one warp to inspect the enclosing
+   samples. **Expand SASS** shows the patched clock reads and stores at
+   both boundaries. Use **Jump to A** and **Jump to B** to inspect the
+   intervening static SASS for a forward interval. An isolated point has
+   one reading. **At cursor** selects among overlapping visits. Follow
+   a register link to its local definition or a confirmed async
    link to another warp. **Inspect wait** also works for waits bound to two
    separate marks. The report uses automatic bindings when present.
-5. For SM90 dense BF16 WGMMA, select a hatched interval in **Tensor Core**
+6. For SM90 dense BF16 WGMMA, select a hatched interval in **Tensor Core**
    or use **Group** and **Focus group**. Follow the four first MMA markers,
    commits and confirming returns. Clicking a wait highlights only the groups
    it confirms. **At cursor** distinguishes overlapping occurrences.
@@ -664,6 +692,86 @@ markers or inconsistent times leave the estimate unknown. Confirmed
 dependencies remain available. A subset or an SM with several CTAs shows
 local evidence only. The report makes no claim about shared SM activity
 in those cases.
+
+#### Warp tasks across profiling passes
+
+Start with `--auto async` for supported asynchronous operations. Use the
+original SASS and source to identify the remaining work. Keep common
+boundaries in each layout, then add `--range`, `--mark` or explicit sites
+in separate captures. For example, bracket a reduction, an exponential
+sequence and the update of an accumulator. Reuse the same original binary,
+launch geometry, input and workload. Check output correctness in every pass.
+
+```sh
+aiket report fine --pass stages --pass sparse --task-key tile_idx \
+  --task 'Row max + shuffle=0x6700-0x6960' \
+  --task 'PV rescale + pack=0x6f00-0x72b0' -o tasks.html
+```
+
+The names and PCs above illustrate one binary. Use the **resolved original
+PCs** of adjacent events in your own capture. A repeated `--task` labels a
+pair wherever it occurs. It adds no probes. Explicit labels take precedence
+over the innermost recorded range and static classification. **Breakdown**
+counts each adjacent interval once from the first to last probe of the
+selected warp or task. Click the warp number to switch rows, or a task name
+to inspect its longest interval. Static SASS counts include predicated
+instructions. Mixed regions containing `MUFU.EX2` can include reductions,
+conversions, stalls and probe overhead. The elapsed time cannot isolate
+the latency of one opcode.
+
+* Each `--pass` adds another capture of the same work. The comparison uses
+  the saved original binary identity, rank, CTA, local warp and the sequence
+  of common original PC and phase pairs, including repeated visits. Without
+  a work ID, matching is structural. Check the input and scheduling policy
+  independently. A changed path can still support per-pass distributions.
+  Warp role labels from `--async-plan` apply across layouts. Its site
+  bindings apply only to the first capture. Each additional pass reads
+  its own saved asynchronous bindings.
+* For dynamic queues, place one payload-bearing mark at the start of each
+  task. Pass its name as `--task-key`. Repeat the flag if different warp roles
+  observe the ID at different sites. The payload must uniquely identify
+  the work per rank and local warp. The ID strip lists tasks in execution
+  order. Click an ID or use **Locate** to follow that work across CTAs
+  and SMs. The scope runs up to the next such mark or the end of that warp's
+  events. If the warp switches to a separate epilogue, specify its recorded
+  original PC with `--task-end 0xPC`. The boundary and subsequent events
+  stay on the warp timeline, outside the preceding task. Add `--task-names
+  names.json` for a display-only mapping such as `{"513":"Head 17 · Q31"}`.
+  Matching uses the raw ID. Other payloads, such as buffer addresses, can vary. Missing or
+  duplicate IDs, incomplete traces and differing shared paths prevent
+  alignment. A CTA subset can omit the peer that received the work.
+* **Across passes** starts each bar at its own left clock read and compares
+  actual elapsed cycles. Click a segment to open that run's SASS. **Aligned**
+  can refine a coarse interval when another run records more boundaries
+  between the same two anchors. It uses the most finely split matching
+  interval. Stripes show estimated positions from the other run's cycle
+  fractions. Clicking a stripe returns to its measured source. Totals,
+  device samples, selection tokens and dependency edges stay local to a run.
+
+The clock window distinguishes immediate and delayed writebacks, a shared
+clock read, packed stores and fallback schedules. Check the patched PC of
+each clock and where its store occurs. Original PCs alone cannot establish
+these positions. When the archived layout or disassembly is missing, the
+window reports the available evidence. Measure final performance separately
+with the original uninstrumented variants.
+
+#### Hardware tracks
+
+Add `--pm` to `aiket trace` or `aiket profile` when
+collecting the launch. The report automatically reads `pm.json` or the
+matching per-rank PM file. **Device counters** repeats these tracks in the
+zoomed launch window. Hover to inspect a full metric name, sample interval,
+value and clock anchor uncertainty. Empty sample windows remain blank.
+Device activity can include concurrent work from other contexts.
+
+The default set requests SM and Tensor active cycles, L2 sectors and DRAM
+throughput as percentages of sustained peak. For NVLink, check whether
+`nvltx__bytes.avg.pct_of_peak_sustained_elapsed` and
+`nvlrx__bytes.avg.pct_of_peak_sustained_elapsed` are available in the
+target device's single-pass metric set. Pass the **complete** comma-separated
+set to `--pm-metrics` to override the defaults. Only byte rates in bytes
+per second are converted to GB/s. A missing clock mapping or mismatched
+device UUID leaves the hardware overlay unavailable.
 
 New SASS captures with interior sites save original instruction text and
 local register definitions in `patched.json` under `sass.version = 1`.

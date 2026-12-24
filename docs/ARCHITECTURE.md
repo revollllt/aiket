@@ -11,6 +11,13 @@ an SM in a GPU launch, open a CTA and follow each warp in time. A warp can
 wait for a task, issue a transfer and compute a result during the same launch.
 AIKET records these observations without requiring a fixed role for that warp.
 
+![AIKET instruments the binary, aligns warp events and optional hardware samples, and reports dependencies to engineers and agents](images/aiket-overview.svg)
+
+Warp events and optional CUPTI PM samples describe the same instrumented
+launch. The timeline keeps the recorded intervals, possible completion times
+and device-wide samples distinct. An engineer or agent edits the kernel and
+checks correctness and latency on uninstrumented binaries outside AIKET.
+
 ## From GPU execution to observations
 
 ![GPU thread block placement, four SM subpartitions and twelve measured FA3 warp timelines](images/warp-execution.png)
@@ -123,7 +130,8 @@ explorations are preserved on Git tags and outside this repo):
 - No SASS-rewriting compiler or Lean formal-verification pipeline.
 - No heuristic hardware-unit FIFO pressure replay (`aiket/hw/` archived at tag `archive/hw-model-v1`).
 - No legacy official IKET compatibility track (`restore.py`/`pipeline.py`/`run-iket` archived at tag `archive/official-iket-compat`).
-- No bundled CUPTI PM counter extension duplicating NCU.
+- No multi-pass counter replay. The optional CUPTI PM sampler collects a
+  single compatible metric set alongside the timeline.
 
 ---
 
@@ -226,12 +234,17 @@ L2       ──► L1 binary and ISA core
   [Capture.machine_fields](../aiket/timeline/capture.py) resolves saved words through
   [lineinfo.py](../aiket/isa/lineinfo.py) and the [generated SASS tables](DENVDIS_PLAN.md).
   The HTML stores these operand layouts separately from the original SASS.
-- **Layer 5 (`__main__.py`, `views/` — `show.py`, `compare.py`, `pipeline.py`, `report.py`, `report.html`, `pftrace.py`)**
+- **Layer 5 (`__main__.py`, `views/` — `show.py`, `compare.py`, `pipeline.py`, `report.py`, `report.html`, `tasks.html`, `hierarchy.html`, `pftrace.py`)**
   Coordinates commands and renders terminal, HTML and Perfetto output from
   the shared decode and diagnostic results. The offline report indexes
   placement and launch statistics up front. Each CTA block stores its events
   once. Intervals and confirmed dependencies reference the same zero-based
-  warp event positions. Static register links use the original SASS table
+  warp event positions. The SM tree reads the visible CTA rows on demand.
+  The task view compares independent runs at shared original PC and phase
+  boundaries. A named payload can identify work assigned to different CTAs.
+  Estimated subdivisions never replace recorded timestamps. Optional
+  `probe_layout` v1 stores relocated spans, insertions and the patched SASS
+  from splice validation for the clock inspector. Static register links use the original SASS table
   produced at splice time. Its optional `sass.encoding` v1 stores each
   original PC as a key in `words`, with a pair of 32-digit hex word and
   index into `forms`. Each form lists inclusive field ends from low to
