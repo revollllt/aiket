@@ -22,6 +22,10 @@ def describe_probe_schedule(report: Mapping[str, object]) -> str | None:
     if schedule.get('requested') == 'sink' and isinstance(schedule.get('sunk'), list):
         return (f"Requested sink · sunk sites {len(schedule['sunk'])} · "
                 f"immediate sites {len(schedule['fallback'])}")
+    if schedule.get('requested') == 'packed':
+        shared = len(schedule.get('shared_boundaries', ()))
+        return (f"Requested packed · packed pairs {len(schedule['pairs'])} · "
+                f"shared boundaries {shared} · immediate sites {len(schedule['fallback'])}")
     return (f"Requested {schedule['requested']} · scheduled pairs {len(schedule['pairs'])} · "
             f"immediate sites {len(schedule['fallback'])}")
 

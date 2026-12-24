@@ -608,8 +608,10 @@
         const label = last ? (i ? 'End' : 'Start') : 'Point';
         const pair = schedule?.pairs.find(p => p.site_ids.includes(site.site_id));
         const member = pair?.site_ids.indexOf(site.site_id);
+        const shared = schedule?.shared_boundaries?.find(s => s.logical_site_ids.includes(site.site_id));
+        const sharedTag = shared && shared.physical_site_id !== site.site_id ? ' · shared with #' + shared.physical_site_id : '';
         const writeback = pair ? ' · patched clock ' + hex(pair.clock_pcs[member]) +
-          ' → store ' + hex(pair.store_pcs[member]) : schedule ? ' · immediate · ' + schedule.fallback[site.site_id] : '';
+          ' → store ' + hex(pair.store_pcs[member]) : schedule ? (sharedTag || (' · immediate · ' + schedule.fallback[site.site_id])) : '';
         return label + ' #' + site.site_id + ' · ' + site.name + ' · PC ' + hex(pc) +
           (requested !== pc ? ' (requested ' + hex(requested) + ')' : '') +
           (site.probe_instruction_count ? ' · ' + site.probe_instruction_count + ' probe instructions here' : '') +

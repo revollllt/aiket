@@ -34,7 +34,7 @@ from .probes import init_slab_bytes as init_slab_bytes
 from .relocation import place_exits, plan_brx_jump_tables, plan_call_rel_returns, relocate
 from .schedule import (
     PENDING_WAIT, PROBE_SCHEDULES, ProbeSchedule, RecordUnavailable, encode_records, place_records,
-    schedule_single_sinks, writeback_candidates,
+    schedule_packed, schedule_single_sinks, writeback_candidates,
 )
 from .scratch import (
     RecordBoundsUnavailable, Scratch, ScratchUnavailable, allocate_warp_slab, even_gpr_pairs, pick_free_gprs,
@@ -850,6 +850,8 @@ def splice_standalone_sm_clock(
         if extra_registers == 'auto':
             if probe_schedule in ('immediate', 'sink'):
                 neutral_headroom, _ = occupancy_neutral_gpr_headroom(original, is_dynamic_regs)
+            elif probe_schedule == 'packed':
+                pass
             elif arch != 90:
                 reason = 'requires SM90 paired writeback'
                 selection = dict(version=1, reason=reason)
@@ -1027,6 +1029,9 @@ def splice_standalone_sm_clock(
     elif probe_schedule == 'sink':
         sunk_items, sink_fallback = schedule_single_sinks(placed, scratch, arch=arch, overflow_mode=overflow_mode)
         plans = [ProbeSchedule(placed, [], sink_fallback, sunk=sunk_items)]
+    elif probe_schedule == 'packed':
+        plans = [schedule_packed(placed, scratch, arch=arch, overflow_mode=overflow_mode,
+                                 barrier_origins=barrier_origins)]
     else:
         plans = writeback_candidates(
             placed, scratch, arch=arch, max_growth=max_growth, elide_zero_payload=slab.elide_zero_payload,
@@ -1040,6 +1045,9 @@ def splice_standalone_sm_clock(
     # original +0 plan is always the final fallback during automatic selection.
     for plan in plans:
         records, pairs, sunk, fallback = plan.records, plan.pairs, plan.sunk, plan.fallback
+        packed_pairs = plan.packed_pairs
+        shared_boundaries = plan.shared_boundaries
+        uniform64_singles = plan.uniform64_singles
         container = Cubin.parse(original.original, original.kernel)
         param_ordinal, c0_param_offset = container.append_u64_parameter()
         init_words = build_init_words(
@@ -1050,7 +1058,9 @@ def splice_standalone_sm_clock(
 
         insertion = {entry_pc: init_words.copy()}
         encode_records(records, pairs, insertion, arch=arch, slab=slab,
-                       interleaved=probe_schedule == 'interleaved', sunk=sunk)
+                       interleaved=probe_schedule == 'interleaved', sunk=sunk,
+                       packed_pairs=packed_pairs, shared_boundaries=shared_boundaries,
+                       uniform64_singles=uniform64_singles)
         ring_head = ((slab.cursor_pair, slab.ring_wrap.offset_ur)
                      if slab.ring_wrap is not None and slab.ring_wrap.offset_ur is not None else None)
         exits = place_exits(
@@ -1096,11 +1106,19 @@ def splice_standalone_sm_clock(
     # the incoming barrier. Paired stores start with A, even if B has a
     # lower site ID. A clock alone cannot prove that a barrier has drained.
     if barrier_origins:
+        skipped_followers = {member.site_id for sb in shared_boundaries for member in sb.members[1:]}
+        packed_first_ids = {pair.first.site_id for pair in packed_pairs}
         first_samples: dict[int, int] = {}
         for record in records:
+            if record.site_id in skipped_followers:
+                continue
             first_samples.setdefault(record.pc, record.site_id)
-        first_stores = {pc: sid for pc, sid in first_samples.items() if probe_schedule == 'immediate' or sid in fallback}
+        first_stores = {
+            pc: sid for pc, sid in first_samples.items()
+            if (probe_schedule == 'immediate' or sid in fallback) and sid not in packed_first_ids
+        }
         first_stores.update({pair.pc: pair.first.site_id for pair in pairs})
+        first_stores.update({pair.pc: pair.first.site_id for pair in packed_pairs})
         first_stores.update({item.pc: item.record.site_id for item in sunk})
         origins, _ = issue_constraints(rows, successors, arch, blocking_before=first_stores.keys())
         boundaries = {
@@ -1145,7 +1163,10 @@ def splice_standalone_sm_clock(
         'init_1d_cta': init_1d_cta,
         'init_coalesced_header_store': entry_gprs[2] % 2 == 0 and entry_gprs[3] == entry_gprs[2] + 1,
         'coalesced_record_sites': sum(record.resources.coalesced for record in records),
-        'elided_zero_payload_sites': len(sites) if slab.elide_zero_payload else 0,
+        'elided_zero_payload_sites': (
+            0 if packed_pairs
+            else (len(sites) - sum(len(sb.members) - 1 for sb in shared_boundaries)) if slab.elide_zero_payload else 0
+        ),
         'cold_exit_stub_count': len(exits.stubs),
         'deduplicated_cold_exit_stubs': len(exits.redirects) - len(exits.stubs),
         'sites': site_reports,
@@ -1187,6 +1208,40 @@ def splice_standalone_sm_clock(
             for item in sunk
         ]
         report['probe_schedule'] = dict(version=1, requested=probe_schedule, pairs=[], sunk=sunk_rows, fallback=fallback)
+        return output_bytes, report
+    if probe_schedule == 'packed':
+        packed_rows = [
+            dict(
+                site_ids=[pair.first.site_id, pair.second.site_id],
+                clock_pcs=[entry_map[pair.first.pc] + pair.first.clock_offset,
+                           entry_map[pair.second.pc] + pair.second.clock_offset],
+                store_pcs=[entry_map[pair.pc] + pair.first.store_offset,
+                           entry_map[pair.pc] + pair.second.store_offset],
+            )
+            for pair in packed_pairs
+        ]
+        shared_rows = [
+            dict(
+                physical_site_id=sb.leader.site_id,
+                logical_site_ids=[m.site_id for m in sb.members],
+                original_pc=sb.leader.pc,
+            )
+            for sb in shared_boundaries
+        ]
+        if packed_pairs or shared_boundaries:
+            report['record_encoding'] = dict(
+                version=1,
+                kind='tag32_pairs',
+                pairs=[[pair.first.site_id, pair.second.site_id] for pair in packed_pairs],
+                shared_boundaries=[
+                    dict(physical_site_id=sb.leader.site_id, logical_site_ids=[m.site_id for m in sb.members])
+                    for sb in shared_boundaries
+                ],
+            )
+        report['probe_schedule'] = dict(
+            version=1, requested=probe_schedule, pairs=packed_rows,
+            shared_boundaries=shared_rows, uniform_64bit_stores=bool(packed_pairs), fallback=fallback,
+        )
         return output_bytes, report
     scheduled = []
     for pair in pairs:

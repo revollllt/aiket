@@ -390,7 +390,7 @@ def run_runtime_trace(
     out_dir.mkdir(parents=True, exist_ok=True)
     config_path = out_dir / 'splice_config.json'
     # Invalidate cached plans after changes to control flow, placement or range audits.
-    config = {**effective_config, 'input_digests': input_digests, 'site_resolution_version': 8}
+    config = {**effective_config, 'input_digests': input_digests, 'site_resolution_version': 9}
     cache: AbstractContextManager[str]
     if implicit_sites(effective_config):
         # Macro discovery depends on source files only known after loading
