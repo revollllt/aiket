@@ -1031,7 +1031,7 @@ def splice_standalone_sm_clock(
         plans = [ProbeSchedule(placed, [], sink_fallback, sunk=sunk_items)]
     elif probe_schedule == 'packed':
         plans = [schedule_packed(placed, scratch, arch=arch, overflow_mode=overflow_mode,
-                                 barrier_origins=barrier_origins)]
+                                 barrier_origins=barrier_origins, compact=slab.compact)]
     else:
         plans = writeback_candidates(
             placed, scratch, arch=arch, max_growth=max_growth, elide_zero_payload=slab.elide_zero_payload,

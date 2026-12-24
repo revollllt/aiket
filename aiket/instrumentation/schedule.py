@@ -531,6 +531,7 @@ def schedule_packed(
     arch: int,
     overflow_mode: str,
     barrier_origins: Mapping[int, list[int]],
+    compact: bool = False,
 ) -> ProbeSchedule:
     """Schedule Milestone A shared-boundary deduplication and Milestone B SM90 WGMMA packed pairs."""
     fallback: dict[int, str] = {}
@@ -636,26 +637,35 @@ def schedule_packed(
         paired_ids.update((first.site_id, second.site_id))
         pos += 2
 
-    # Uniform 64-bit store safety check: if any fallback single lacks an even GPR pair,
-    # disable pairing for the whole plan and retain shared-boundary deduplication only.
+    # Uniform 64-bit store safety & net-instruction profitability check:
+    # each packed pair saves 5 insns (standard) / 8 insns (compact), while each fallback single
+    # converted to uniform 64-bit adds 1 LEA insn. If net instructions would increase or any
+    # fallback single lacks an even GPR pair, demote pairs and retain shared-boundary dedup only.
     uniform64_singles: dict[int, tuple[int, int | None]] = {}
     if packed_pairs:
         unpaired = [rec for rec in physical if rec.site_id not in paired_ids]
-        failed_single: int | None = None
-        for rec in unpaired:
-            alloc = _pick_uniform64_single_gprs(rec, scratch)
-            if alloc is None:
-                failed_single = rec.site_id
-                break
-            uniform64_singles[rec.site_id] = alloc
-        if failed_single is not None:
+        saved_per_pair = 8 if compact else 5
+        demote_reason: str | None = None
+        if len(packed_pairs) * saved_per_pair < len(unpaired):
+            demote_reason = (
+                f'uniform 64-bit fallback overhead ({len(unpaired)} singles) exceeds '
+                f'{len(packed_pairs)} packed pair savings'
+            )
+        else:
+            for rec in unpaired:
+                alloc = _pick_uniform64_single_gprs(rec, scratch)
+                if alloc is None:
+                    demote_reason = f'uniform 64-bit fallback single #{rec.site_id} lacks even GPR pair'
+                    break
+                uniform64_singles[rec.site_id] = alloc
+        if demote_reason is not None:
             uniform64_singles.clear()
             for pair in packed_pairs:
                 # Restore original single-site scratch allocations on fail-closed demotion.
                 pair.first.resources = scratch.allocate_record(pair.first.pc, pair.first.site)
                 pair.second.resources = scratch.allocate_record(pair.second.pc, pair.second.site)
-                fallback[pair.first.site_id] = f'uniform 64-bit fallback single #{failed_single} lacks even GPR pair'
-                fallback[pair.second.site_id] = f'uniform 64-bit fallback single #{failed_single} lacks even GPR pair'
+                fallback[pair.first.site_id] = demote_reason
+                fallback[pair.second.site_id] = demote_reason
             packed_pairs.clear()
         else:
             for rec in unpaired:

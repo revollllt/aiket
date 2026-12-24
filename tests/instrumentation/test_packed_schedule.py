@@ -158,6 +158,36 @@ class PackedScheduleAndWitnessTests(SpliceTestCase):
         self.assertEqual(report['record_encoding']['shared_boundaries'],
                          [{'physical_site_id': 3, 'logical_site_ids': [3, 4]}])
 
+    def test_profitability_gate_demotes_when_fallback_singles_exceed_pair_savings(self) -> None:
+        # 1 packed pair + 6 isolated fallback singles (separated by NOPs so they cannot pair):
+        # - Standard stop: 1*5 = 5 < 6 -> demotes pairs cleanly (zero net instruction bloat)
+        # - Compact stop:  1*8 = 8 >= 6 -> keeps packed pair (net -2 insns + 1 fewer STG)
+        ctrl = Control(stall=1)
+        body = [
+            ('HGMMA.64x64x16.F32.BF16 R0, gdesc[UR4], gdesc[UR6], R0, gsb0', ctrl.apply(0)),
+            ('WARPGROUP.DEPBAR.LE gsb0, 0x0', ctrl.apply(1)),
+            ('NOP', ctrl.apply(2)),
+            *[('NOP', ctrl.apply(3 + i)) for i in range(12)],
+            ('EXIT', encode_exit(7, False, ctrl)),
+        ]
+        sites = [
+            StandaloneSite(0x10, 'w_s', 'start', 'w'),
+            StandaloneSite(0x20, 'w_e', 'end', 'w'),
+            *[StandaloneSite(0x40 + 0x20 * i, f'm{i}', 'mark', f'm{i}') for i in range(6)],
+        ]
+        imm_std, _ = self.splice_kernel(90, body, sites, register_count=48, probe_schedule='immediate')
+        pck_std, rep_std = self.splice_kernel(90, body, sites, register_count=48, probe_schedule='packed')
+        self.assertEqual(rep_std['probe_schedule']['pairs'], [])
+        self.assertFalse(rep_std['probe_schedule']['uniform_64bit_stores'])
+        self.assertIn('exceeds', rep_std['probe_schedule']['fallback'][1])
+        self.assertEqual(len(pck_std), len(imm_std))
+
+        imm_cmp, _ = self.splice_kernel(90, body, sites, register_count=48, probe_schedule='immediate', force_compact=True)
+        pck_cmp, rep_cmp = self.splice_kernel(90, body, sites, register_count=48, probe_schedule='packed', force_compact=True)
+        self.assertEqual(len(rep_cmp['probe_schedule']['pairs']), 1)
+        self.assertTrue(rep_cmp['probe_schedule']['uniform_64bit_stores'])
+        self.assertLess(len(pck_cmp), len(imm_cmp))
+
 
 class Tag32PairsDecoderTests(unittest.TestCase):
     def _base_report(self, capacity: int, *, pairs: list[list[int]] = (), shared: list[dict[str, object]] = ()) -> dict[str, object]:
