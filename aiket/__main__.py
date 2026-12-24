@@ -307,6 +307,8 @@ def instrument(options: argparse.Namespace) -> None:
                 )
             if options.skip_launches:
                 pm_kwargs['skip_launches'] = options.skip_launches
+            if options.agent:
+                pm_kwargs['redirect_stdout_to_stderr'] = True
             run_runtime_trace(options.kernel, options.target_cmd, splice_config=config, out_dir=options.out_dir,
                               cache_dir=options.cache_dir, **pm_kwargs)  # type: ignore[arg-type]
             out_kwargs: dict[str, bool] = {'emit_pftrace': options.pftrace}
@@ -840,6 +842,8 @@ def main(argv: list[str] | None = None) -> None:
                                pm_metrics=pm_metrics, pm_preset=options.pm_preset)
         if options.skip_launches:
             prof_kwargs['skip_launches'] = options.skip_launches
+        if options.agent:
+            prof_kwargs['redirect_stdout_to_stderr'] = True
         run_standalone_profile(options.cubin, options.meta, options.target_cmd, out_dir=options.out_dir,
                                **prof_kwargs)  # type: ignore[arg-type]
         prof_out_kwargs: dict[str, bool] = {'emit_pftrace': options.pftrace}
