@@ -2922,10 +2922,16 @@
     };
     // Explain a finding above the evidence for its event. Without an item, say why there are none.
     function showFinding(item) {
+      const block = item && (item.cta ? blocks.get(item.cta.join(',')) : sms.get(item.sm)?.blocks[0]);
       if (item?.event) {
         const [warp,start,end] = item.event;
-        openOccurrence(blocks.get(item.cta.join(',')),warp,start,end,item.range);
+        openOccurrence(block,warp,start,end,item.range);
       } else {
+        // Every details tab must describe the CTA behind this finding, not the one opened before it.
+        if (block) {
+          loadCTA(block);
+          focusRegion(item.range);
+        }
         clearSelection();
         revealClocks();
       }
@@ -2944,7 +2950,6 @@
           return part;
         }));
       // The selected event has its own button. Without one, lead to the place that the finding covers.
-      const block = item.cta ? blocks.get(item.cta.join(',')) : sms.get(item.sm)?.blocks[0];
       ui.findingReveal.hidden = !!item.event || !block;
       ui.findingReveal.onclick = () => revealInTree(block,item.warps[0],...item.range);
       if (item.event) return;

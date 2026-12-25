@@ -21,7 +21,7 @@ from ..timeline.calibration import GLOBALTIMER_TICK_NS
 from ..timeline.scan import StandaloneScan
 from ..timeline.trace_format import Dimensions, Warp
 
-TITLES = dict(late_cta='Late CTA', compute_gap='Compute gap', long_wait='Long wait', uneven_sm='Idle SM')
+TITLES = dict(late_cta='Late CTA', compute_gap='WGMMA gap', long_wait='Long wait', uneven_sm='Idle SM')
 MAX_ITEMS = 5
 MAX_PER_KIND = 2
 MIN_PEERS = 4  # Fewer values cannot fill four quarters
@@ -295,13 +295,12 @@ class LaunchFindings:
                     skipped=[dict(kind=kind, title=TITLES[kind], checked=check.checked, reason=check.note)
                              for kind, check in checks.items() if kind not in shown])
 
-    def edge_warps(self, cta: Dimensions, *, entry: bool) -> tuple[int, ...]:
-        """The warps that decide when a complete CTA enters or exits."""
+    def last_warps(self, cta: Dimensions) -> tuple[int, ...]:
+        """The warps that decide when a complete CTA exits."""
         x, y, z = cta
         base = ((z * self.scan.grid[1] + y) * self.scan.grid[0] + x) * self.scan.warps_per_cta
-        times = [header[0 if entry else 3] for header in self.scan.headers[base:base + self.scan.warps_per_cta]]
-        edge = min(times) if entry else max(times)
-        return tuple(warp for warp, time in enumerate(times) if time == edge)
+        times = [header[3] for header in self.scan.headers[base:base + self.scan.warps_per_cta]]
+        return tuple(warp for warp, time in enumerate(times) if time == max(times))
 
     def place(self, sites: tuple[int, int]) -> str:
         first, second = self.scan.sites[sites[0]], self.scan.sites[sites[1]]
@@ -319,7 +318,7 @@ class LaunchFindings:
         late = sum(end > fences(exits)[1] for end in exits)
         if not late or last - typical <= CLOCK_RESOLUTION_NS:
             return Check([], f'Checked {len(windows)} CTAs. The last exit is within their usual spread.')
-        warps = self.edge_warps(cta, entry=False)
+        warps = self.last_warps(cta)
         warp = next(self.scan.warps(cta, warp_filter={warps[0]}, include_events=True))
         overlap, order = max(((min(b.timestamp - self.origin, last) - max(a.timestamp - self.origin, typical), order)
                               for order, (a, b) in enumerate(pairwise(warp.events))), default=(0, 0))
@@ -382,7 +381,7 @@ class LaunchFindings:
                       f'median SM still has work.')
             check = (f'It holds CTAs for {duration(held[sm])}, against {duration(typical_held)} on the median SM, so check '
                      f'how work reaches it' + (f' and {counted(len(uneven) - 1, "more short SM")}' if len(uneven) > 1 else ''))
-            candidates.append(Candidate('uneven_sm', cta, sm, typical, Occurrence(ns, start, self.edge_warps(cta, entry=entry)),
+            candidates.append(Candidate('uneven_sm', cta, sm, typical, Occurrence(ns, start, ()),
                                         EndpointGrade('measured', None), detail, check, {}))
         return Check(candidates) if candidates else Check(
             [], f'Checked {len(by_sm)} SMs. None holds work for clearly less time than the median.')

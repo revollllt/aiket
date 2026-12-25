@@ -7,7 +7,9 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from aiket.analysis.work_kind import WorkKinds
 from aiket.views.report import export_report, task_windows
 from tests.fixtures.capture import cli, report_json, warp_slab
 
@@ -51,6 +53,15 @@ class TaskWindowTests(unittest.TestCase):
         unsupported = dict(version=1, instructions={16: 'UNKNOWN R2', 32: 'NOP', 48: 'NOP'})
         window = task_windows(report, unsupported, {(1, 3)}, {})['1:3']
         self.assertEqual((window['kind'], window['work_kind']), ('unknown', 'unknown'))
+
+    def test_a_branching_region_is_named_after_its_kind_of_work(self) -> None:
+        # Two bars with one name and two colors would contradict each other.
+        report = dict(sites=[dict(site_id=1, original_pc=16), dict(site_id=2, original_pc=48)])
+        table = dict(version=1, instructions={16: 'SYNCS.PHASECHK.TRYWAIT.ACQUIRE gsb0, R2, R3', 32: 'BRA 0x10', 48: 'NOP'})
+        for kind, name in (('compute', 'Compute'), ('wait', 'Wait'), ('unknown', 'Between probes')):
+            with patch.object(WorkKinds, 'adjacent', return_value=kind):
+                windows = task_windows(report, table, {(1, 2), (2, 1)}, {})
+            self.assertEqual([windows[key]['name'] for key in ('1:2', '2:1')], [name, name + ' across loop'])
 
     def test_kinds_and_grades_reach_both_sides_of_a_comparison(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

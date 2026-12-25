@@ -226,7 +226,7 @@
           return [{note:skipped.some(s => s.checked) ? 'Nothing unusual found' : 'Not checked',text:''},...reasons];
         }
         const tracks = items.map((item,i) => ({item,rank:i+1}));
-        if (reasons.length) tracks.push({note:skipped.every(s => s.checked) ? 'No finding' : 'No finding / not checked',text:reasons.map(r => r.note+' · '+r.text).join('  |  '),
+        if (reasons.length) tracks.push({note:skipped.every(s => s.checked) ? 'No finding' : skipped.some(s => s.checked) ? 'No finding / not checked' : 'Not checked',text:reasons.map(r => r.note+' · '+r.text).join('  |  '),
           full:reasons.map(r => r.note+': '+r.text).join('\n')});
         return tracks;
       }
@@ -505,14 +505,28 @@
       }
 
       // The excess stays readable next to a bar that is too short to hold it.
+      // A finding shares the color of the interval it points at. Without one single kind, it stays neutral.
+      const findingKinds = new Map();
+      function findingStyle(item) {
+        if (!findingKinds.has(item)) {
+          const [warp,first,last] = item.event ?? [], value = item.event && warpData(blocks.get(item.cta.join(',')),warp);
+          const kinds = new Set(value?.tasks.filter(t => t.startOrder >= first && t.endOrder <= last).map(t => workKind(t,launch)));
+          findingKinds.set(item,kinds.size === 1 ? [...kinds][0] : null);
+        }
+        const kind = findingKinds.get(item);
+        return kind ? barStyle(kind,item.grade) : neutral(item.grade);
+      }
+      const excessText = item => {
+        const share = 100*item.excess_ns/limit;
+        return '+'+durationText(item.excess_ns)+' ('+(share < .1 ? '<0.1' : share.toFixed(share < 10 ? 1 : 0))+'%)';
+      };
       function paintFinding(ctx, {item}, y) {
-        const th = T(), [from,to] = item.range, text = '+'+durationText(item.excess_ns);
-        const waits = item.kind === 'compute_gap' || item.kind === 'long_wait';
+        const th = T(), [from,to] = item.range, text = excessText(item);
         const outside = to < start || from > end, l = x(Math.min(end,Math.max(start,from)));
         const r = outside ? l : Math.max(l+3,x(Math.min(end,to)));
         ctx.font = '600 '+sans;
         const size = ctx.measureText(text).width, inside = r-l >= size+14;
-        if (!outside) drawSemanticBar(ctx,l,y+3,r-l,height-7,waits ? barStyle('wait',item.grade) : neutral(item.grade),inside ? text : '');
+        if (!outside) drawSemanticBar(ctx,l,y+3,r-l,height-7,findingStyle(item),inside ? text : '');
         // Text goes to the side with more room, and an arrow points at a finding outside the window.
         const after = gutter+width-right > l+r, away = inside ? 0 : outside ? 22 : 8;
         const edge = after ? r+away+(inside ? 0 : size) : l-away-(inside ? 0 : size);
@@ -535,7 +549,7 @@
         ctx.fillStyle = th.muted;
         if (track.note) return ctx.fillText(clipText(ctx,track.text,width-gutter-right-10),gutter+8,y+16);
         if (!folded) {
-          if (items.length) ctx.fillText('Longest time above the median of this launch first. Click a row to go there.',gutter+8,y+16);
+          if (items.length) ctx.fillText('Time above the median of this launch, and its share of the launch. A cost that every CTA pays is not listed.',gutter+8,y+16);
           return;
         }
         ctx.font = '600 '+sans;
@@ -568,7 +582,7 @@
         const th = T(), l = x(Math.max(block.entry,start)), w = Math.max(1,x(Math.min(stop,end))-l);
         ctx.fillStyle = hexAlpha(th.muted,.16);
         ctx.fillRect(l,y,w,h);
-        ctx.fillStyle = block.mma?.length ? hexAlpha(barStyle('compute').color,.55) : hexAlpha(th.muted,.24);
+        ctx.fillStyle = block.mma?.length ? hexAlpha(barStyle('compute').color,.55) : hexAlpha(th.muted,.1);
         paintWindows(ctx,windowsOf(block),y,h);
         if (h > 6 && w > 3) {
           ctx.strokeStyle = th.muted;
@@ -795,7 +809,9 @@
           ui.treeKey.append(item);
           drawSemanticBar(plotSurface(swatch,12),0,0,22,12,st);
         };
-        for (const [id,name] of WORK_KINDS) add(name,barStyle(id));
+        const present = new Set([...Object.values(launch.phase_kinds ?? {}),...Object.values(launch.tasks).map(t => t.work_kind ?? 'unknown')]);
+        for (const [id,name] of WORK_KINDS) if (present.has(id)) add(name,barStyle(id));
+        add('CTA lifetime',{...barStyle('other'),color:T().muted,fillOp:.2});
         if (grades.length) ui.treeKey.append(divider);
         for (const [id,name] of grades) add(name,neutral(id));
         ui.treeKey.append(help);
@@ -901,7 +917,7 @@
         }
         if (head) return;
         if (note) return text && showTip(event,note+'\n'+(full ?? text));
-        showTip(event,[item.title+' · +'+durationText(item.excess_ns),smName(item.sm)+' · '+ctaName(item)+
+        showTip(event,[item.title+' · '+excessText(item),smName(item.sm)+' · '+ctaName(item)+
           (item.warps.length ? ' · '+item.warps.map(w => 'W'+w).join(' ') : ''),item.detail,
           'Observed '+durationText(item.observed_ns)+' · typical '+durationText(item.typical_ns),
           gradeText(item)].join('\n'));

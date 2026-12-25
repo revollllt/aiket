@@ -34,7 +34,7 @@ from ..timeline.scan import StandaloneScan
 from ..analysis.diagnostics import TraceWork, WarpLifetime, summarize_launch_tail
 from ..analysis.tensor import TensorLayout, analyze_execution
 from ..analysis.trust import site_trust
-from ..analysis.work_kind import WorkKinds
+from ..analysis.work_kind import WorkKind, WorkKinds
 from ..isa.common import split_instruction_guard
 from ..isa.opcodes import (
     CALL_RET_CONTROL_FAMILIES, FALLTHROUGH_FAMILIES, MMA_FAMILIES, ORDINARY_CONTROL_FAMILIES,
@@ -151,6 +151,9 @@ def task_windows(report: Mapping[str, object], table: Mapping[str, object] | Non
                     for pc, text in cast(Mapping[int | str, str], table['instructions']).items()
                     } if table and table.get('version') == 1 else {}
     control = ORDINARY_CONTROL_FAMILIES | CALL_RET_CONTROL_FAMILIES | UNSUPPORTED_LINE_CONTROL_FAMILIES
+    # The PC range of a branching region does not say what ran, but the kind of work between its probes does.
+    work_names: dict[WorkKind, str] = dict(compute='Compute', move='Data movement', wait='Wait', control='Control flow',
+                                           other='Other instructions', unknown='Between probes')
     # A display category is only a hint. Retain the complete instruction mix for inspection.
     categories = (
         (MMA_FAMILIES, 'mma', 'MMA region'),
@@ -164,9 +167,9 @@ def task_windows(report: Mapping[str, object], table: Mapping[str, object] | Non
     windows: dict[str, dict[str, object]] = {}
     for start, stop in sorted(transitions):
         begin, end = sites[start].get('original_pc'), sites[stop].get('original_pc')
-        key = f'{start}:{stop}'
+        key, work = f'{start}:{stop}', kinds.adjacent(start, stop)
         if begin is None or end is None:
-            windows[key] = dict(kind='unknown', name='Between probes', work_kind=kinds.adjacent(start, stop))
+            windows[key] = dict(kind='unknown', name=work_names[work], work_kind=work)
             continue
         label = labels.get((begin, end))
         region = [instructions[pc] for pc in range(begin, end, 16) if pc in instructions] if (
@@ -182,15 +185,14 @@ def task_windows(report: Mapping[str, object], table: Mapping[str, object] | Non
             if kind == 'sfu' and 'MUFU.EX2' in counts:
                 name = 'EX2 + math' if len(counts) > 1 else 'EX2'
         elif end < begin:
-            kind, name = 'control', 'Across loop / return'
+            kind, name = 'control', f'{work_names[work]} across loop'
         elif end == begin:
             kind, name = 'unknown', 'Repeated boundary'
         elif complete and (families & control or 'WARPSYNC.COLLECTIVE' in opcodes):
-            kind, name = 'control', 'Branch + sync checks' if any(
-                op.startswith('SYNCS.PHASECHK') for op in opcodes) else 'Control flow'
+            kind, name = 'control', work_names[work]
         else:
-            kind, name = 'unknown', 'Between probes'
-        windows[key] = dict(kind=kind, name=label or name, annotated=bool(label), work_kind=kinds.adjacent(start, stop),
+            kind, name = 'unknown', work_names[work]
+        windows[key] = dict(kind=kind, name=label or name, annotated=bool(label), work_kind=work,
                             linear=linear, counts=dict(counts.most_common()) if linear else {},
                             guarded=sum(guard is not None for guard, body in region) if linear else 0)
     return windows

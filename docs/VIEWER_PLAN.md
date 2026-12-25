@@ -25,7 +25,7 @@ Timeline, SM tree, SM distribution and Phase timing pages.
 ├──────────────────┬──────────────────────────────────────────────────────────┤
 │ ▾ Findings       │ 0            100            200 µs                       │
 │   1 Late CTA     │                              ▐███                        │
-│   2 Compute gap  │        ▐█▌                                               │
+│   2 WGMMA gap    │        ▐█▌                                               │
 │ ▾ GPU 0          │ all SMs, one thin line each                              │
 │   ▸ SM 0         │ ████████████████████████████████                         │
 │   ▾ SM 124       │ ████████████████████████████████                         │
@@ -54,7 +54,7 @@ additive. A reader that does not find one says so and never guesses a value.
             "observed_ns": 7456, "typical_ns": 0, "excess_ns": 7456,
             "range": [216000, 223456], "sm": 128, "cta": [0, 0, 0], "warps": [4],
             "event": [4, 120, 121], "grade": "measured", "reason": null}],
- "skipped": [{"kind": "compute_gap", "title": "Compute gap", "checked": false,
+ "skipped": [{"kind": "compute_gap", "title": "WGMMA gap", "checked": false,
               "reason": "…"}]}
 ```
 

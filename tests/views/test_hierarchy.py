@@ -107,12 +107,12 @@ class HierarchyTest(unittest.TestCase):
 drawHierarchy();
 assert.deepEqual(labels(ui.treeViewport),['SM 3 CTA 0','SM 7 CTA 1']);
 assert.deepEqual(labels(ui.treeFindings),['Findings','Not in this file']);
-capture.findings = {version:1,items:[],skipped:[{kind:'compute_gap',title:'Compute gap',checked:false,reason:'Not checked: no async bindings.'}]};
+capture.findings = {version:1,items:[],skipped:[{kind:'compute_gap',title:'WGMMA gap',checked:false,reason:'Not checked: no async bindings.'}]};
 drawHierarchy(true);
-assert.deepEqual(labels(ui.treeFindings),['Findings','Not checked','Compute gap']);
+assert.deepEqual(labels(ui.treeFindings),['Findings','Not checked','WGMMA gap']);
 capture.findings.skipped.push({kind:'late_cta',title:'Late CTA',checked:true,reason:'Checked 2 CTAs.'});
 drawHierarchy(true);
-assert.deepEqual(labels(ui.treeFindings),['Findings','Nothing unusual found','Compute gap','Late CTA']);
+assert.deepEqual(labels(ui.treeFindings),['Findings','Nothing unusual found','WGMMA gap','Late CTA']);
 capture.findings.items = [finding];
 drawHierarchy(true);
 assert.deepEqual(labels(ui.treeFindings),['Findings 1 ‹ ›','1 Long wait SM 7 · W5','No finding / not checked']);
