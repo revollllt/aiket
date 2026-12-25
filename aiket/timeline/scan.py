@@ -470,6 +470,8 @@ class StandaloneScan:
                         last = ns if last is None or ns > last else last
                         if include_events or (marks_only and site.phase in ('mark', 'point')):
                             events.append(Event(site_id, ns, previous, 0, 0))
+                        if site.phase in ('mark', 'point'):
+                            continue
                         name = site.range_name
                         if site.phase == 'start':
                             named[name].append((ns, previous, 0, site_id, count))
@@ -534,6 +536,8 @@ class StandaloneScan:
                         last = ns if last is None or ns > last else last
                         if include_events or (marks_only and site.phase in ('mark', 'point')):
                             events.append(Event(site_id, ns, previous, payload, raw_payload))
+                        if site.phase in ('mark', 'point'):
+                            continue
                         name = site.range_name
                         if site.phase == 'start':
                             named[name].append((ns, previous, payload, site_id, count))

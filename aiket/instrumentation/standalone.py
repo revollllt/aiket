@@ -43,7 +43,7 @@ from .scratch import (
 from ..isa import Instruction, UnsupportedStaticDecodeError, arch_spec
 from ..isa.common import DISABLED_GUARDS
 from ..isa.opcodes import QUALIFIED_CALL_RET_OPCODES, UNSUPPORTED_CONTROL_OPCODES
-from ..isa.lineinfo import KernelImage, line_info_listing, parse_source_rows
+from ..isa.lineinfo import KernelImage, line_info_listing, parse_source_rows, pick_caller_frame
 from ..isa.operands import parse_life_listing, parse_listing
 from ..placement.payload import resolve_explicit_payload_expr
 from ..placement.plan import implicit_sites
@@ -101,6 +101,7 @@ def instruction_table(rows: Sequence[Instruction], successors: Mapping[int, set[
     files: list[str] = []
     file_index: dict[str, int] = {}
     file_lines: dict[int, list[int]] = {}
+    caller_lines: dict[int, list[int]] = {}
     if '//##' in listing:
         for row in parse_source_rows(listing, kernel):
             if not row.frames:
@@ -113,6 +114,15 @@ def instruction_table(rows: Sequence[Instruction], successors: Mapping[int, set[
                 file_index[path] = idx
                 files.append(path)
             file_lines[row.pc] = [idx, line]
+            caller = pick_caller_frame(row.frames)
+            if caller is not None:
+                c_path, c_line = caller
+                c_idx = file_index.get(c_path)
+                if c_idx is None:
+                    c_idx = len(files)
+                    file_index[c_path] = c_idx
+                    files.append(c_path)
+                caller_lines[row.pc] = [c_idx, c_line]
     pending, priorities = constraints or issue_constraints(rows, successors, arch)
     holds = scoreboard_holds(rows, successors=successors) if holds is None else holds
     waits = {}
@@ -142,6 +152,8 @@ def instruction_table(rows: Sequence[Instruction], successors: Mapping[int, set[
     if files:
         table['files'] = files
         table['file_lines'] = file_lines
+    if caller_lines:
+        table['caller_lines'] = caller_lines
     return table
 
 

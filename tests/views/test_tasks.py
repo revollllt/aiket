@@ -167,9 +167,10 @@ const peer = {...capture,passName:'fine',blocks:[{sm:3},{sm:9,id:'other',cta:[1,
 const captures = [capture,peer];
 const row = {warp:4,events:[[2,1,10,23],[12,3,30]],intervals:[]};
 row.tasks = taskSegments(row);
-function readBlock(id) {
-  assert.equal(id,'other');
-  return {rows:[{warp:4,events:[[10,9,301],[85,7,402,23],[87,8,410],[95,9,434]],intervals:[]}]};
+function readRow(block,warp) {
+  assert.equal(block.id,'other');
+  assert.equal(warp,4);
+  return {warp:4,events:[[10,9,301],[85,7,402,23],[87,8,410],[95,9,434]],intervals:[]};
 }
 const parts = refineTasks(row,new Map()).get(0);
 assert.deepEqual(parts.map(p=>[p.begin,p.end,p.task.cycles]),[[0,.25,8],[.25,1,24]]);

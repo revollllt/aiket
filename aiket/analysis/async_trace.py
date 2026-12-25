@@ -542,10 +542,8 @@ def analyze_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions, *, records: I
         w = record.local
         sms.add(record.sm)
         role = roles[w]
-        points = [WarpEvent(w, i, e.site_id, e.clock, e.timestamp - origin, e.payload)
-                  for i, e in enumerate(record.events)]
-        rows[w] = points
-        sites = {p.site for p in points}
+        events = record.events
+        sites = {e.site_id for e in events}
         observed.update(sites)
         entry, clock, sm, end, exit_clock = scan.headers[record.index][:5]
         role.lifetime_cycles = (exit_clock - clock) & 0xffffffff
@@ -553,12 +551,12 @@ def analyze_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions, *, records: I
         faults = [label for label, flag in (
             ('overflow', record.overflow), ('wrapped', record.wrapped), ('unmatched', record.unmatched),
             ('ambiguous clock', end < entry or record.index in scan.ambiguous_clock_warps or
-             (points and points[-1].cycle > start + role.lifetime_cycles))) if flag]
+             (events and events[-1].clock > start + role.lifetime_cycles))) if flag]
         if faults:
             invalid.add(w)
             result.health.append(f'W{w}: {", ".join(faults)}. Check boundaries, time anchors and capacity.')
             role.state = 'incomplete'
-        elif not points:
+        elif not events:
             role.state = 'declared idle' if role.declared == 'idle' else 'anchors only'
         else:
             role.state = 'no bound phase observed'
@@ -580,9 +578,12 @@ def analyze_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions, *, records: I
         spans = sorted((v.start, v.end) for v in record.ranges)
         if any(end > start for (_, end), (start, _) in itertools.pairwise(spans)):
             result.findings.append(f'W{w}: overlapping ranges. Use the union before attributing time to phases.')
-        elif not plan.automatic and not role.evidence and len(spans) == 1 and len(points) == 2:
+        elif not plan.automatic and not role.evidence and len(spans) == 1 and len(events) == 2:
             result.findings.append(f'W{w}: only outer range visible. Bind or capture one critical wait.')
         bound = {sid for ids in role.evidence.values() for sid in ids}
+        # Skip unbound sites while retaining their positions in the original event stream.
+        rows[w] = [WarpEvent(w, i, e.site_id, e.clock, e.timestamp - origin, e.payload)
+                   for i, e in enumerate(events) if e.site_id in bound]
         for sid in sorted(sites - bound):
             role.evidence.setdefault(f'site {scan.sites[sid].name}', []).append(sid)
         role.state = 'observed' if role.evidence and not faults else role.state

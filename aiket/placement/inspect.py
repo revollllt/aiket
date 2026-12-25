@@ -9,7 +9,7 @@ import re
 from typing import cast
 
 from ..isa.common import split_instruction_guard
-from ..isa.lineinfo import KernelImage, SourceRow, parse_source_rows
+from ..isa.lineinfo import KernelImage, SourceRow, parse_source_rows, pick_caller_frame
 from ..isa.opcodes import (
     ASYNC_TENSOR_FAMILIES, ORDINARY_ATOMIC_FAMILIES, ORDINARY_CONTROL_FAMILIES,
     ORDINARY_MEM_LOAD_FAMILIES, ORDINARY_RED_FAMILIES, ORDINARY_STORE_FAMILIES,
@@ -117,9 +117,11 @@ def _rows_from_patched_report(report: Mapping[str, object]) -> list[SourceRow]:
     if not isinstance(raw_insns, Mapping):
         return []
     lines_map: dict[int, tuple[str, int]] = {}
+    callers_map: dict[int, tuple[str, int]] = {}
     # Prefer full-path sass.files + sass.file_lines when available so identical basenames never collide.
     raw_files = sass_tbl.get('files')
     raw_file_lines = sass_tbl.get('file_lines')
+    raw_caller_lines = sass_tbl.get('caller_lines')
     if (isinstance(raw_files, Sequence) and not isinstance(raw_files, (str, bytes))
             and isinstance(raw_file_lines, Mapping)):
         files = [str(p) for p in raw_files]
@@ -133,6 +135,17 @@ def _rows_from_patched_report(report: Mapping[str, object]) -> list[SourceRow]:
                 continue
             if 0 <= f_idx < len(files):
                 lines_map[pc] = (files[f_idx], line_no)
+        if isinstance(raw_caller_lines, Mapping):
+            for k, v in raw_caller_lines.items():
+                if not (isinstance(v, Sequence) and not isinstance(v, (str, bytes)) and len(v) == 2):
+                    continue
+                try:
+                    pc = int(k, 0) if isinstance(k, str) else int(k)
+                    c_idx, c_line = int(v[0]), int(v[1])
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= c_idx < len(files):
+                    callers_map[pc] = (files[c_idx], c_line)
     if not lines_map:
         raw_lines = sass_tbl.get('lines')
         if isinstance(raw_lines, Mapping):
@@ -164,7 +177,14 @@ def _rows_from_patched_report(report: Mapping[str, object]) -> list[SourceRow]:
         opcode = parts[0] if parts else ''
         operands = parts[1] if len(parts) > 1 else ''
         frame = lines_map.get(pc)
-        rows.append(SourceRow(pc, opcode, guard, operands, (frame,) if frame is not None else ()))
+        caller = callers_map.get(pc)
+        if frame is not None and caller is not None:
+            frames_tuple: tuple[tuple[str, int], ...] = (frame, caller)
+        elif frame is not None:
+            frames_tuple = (frame,)
+        else:
+            frames_tuple = ()
+        rows.append(SourceRow(pc, opcode, guard, operands, frames_tuple))
     return rows
 
 
@@ -337,6 +357,7 @@ def inspect_rows(
     line_sfu_ops: dict[tuple[str, int], Counter[str]] = defaultdict(Counter)
     line_stalls: dict[tuple[str, int], int] = defaultdict(int)
     line_stall_reasons: dict[tuple[str, int], Counter[str]] = defaultdict(Counter)
+    line_callers: dict[tuple[str, int], Counter[str]] = defaultdict(Counter)
     total_kinds: Counter[str] = Counter()
     mapped_insns = 0
 
@@ -359,6 +380,10 @@ def inspect_rows(
             line_covered_pcs[key] += 1
             line_cov_names[key].update(cov)
         line_kinds[key][kind] += 1
+        if len(row.frames) > 1:
+            c_frame = pick_caller_frame(row.frames)
+            if c_frame is not None and Path(c_frame[0]).name != Path(file_path).name:
+                line_callers[key][f'{Path(c_frame[0]).name}:{c_frame[1]}'] += 1
         if kind == 'sfu':
             line_sfu_ops[key][row.opcode] += 1
         if row.pc in stalls_map:
@@ -397,6 +422,7 @@ def inspect_rows(
             cov_set: set[str] = set()
             stalls = 0
             reasons: Counter[str] = Counter()
+            callers: Counter[str] = Counter()
             for ln in cluster:
                 k = (file_path, ln)
                 counts.update(line_kinds[k])
@@ -406,6 +432,7 @@ def inspect_rows(
                 cov_set.update(line_cov_names[k])
                 stalls += line_stalls[k]
                 reasons.update(line_stall_reasons[k])
+                callers.update(line_callers[k])
             pcs.sort()
             # Group into contiguous PC islands (gap <= 64 B) so unrolled/inlined copies and their stall share are visible.
             island_groups: list[list[int]] = [[pcs[0]]]
@@ -461,6 +488,8 @@ def inspect_rows(
             )
             if islands > 1:
                 block['hot_copies'] = hot_copies
+            if callers:
+                block['top_callers'] = [loc for loc, _ in callers.most_common(2)]
             if sfu_ops:
                 block['sfu_opcodes'] = dict(sfu_ops.most_common())
             blocks.append(block)

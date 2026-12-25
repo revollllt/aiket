@@ -1,0 +1,602 @@
+  <style>
+    #compareView { padding: 14px 16px; }
+    #cmpControls { gap: 8px 12px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+    #cmpControls select { max-width: 190px; }
+    #cmpSummary { display: flex; flex-wrap: wrap; gap: 10px 18px; padding: 10px 0; font-size: 12.5px; color: var(--muted-foreground); align-items: center; }
+    #cmpSummary .cmpStat { display: inline-flex; align-items: baseline; gap: 6px; padding: 4px 10px; border-radius: 6px; background: var(--card); border: 1px solid var(--card-border); }
+    #cmpSummary .cmpStat b { font: 600 13px var(--mono); color: var(--foreground); }
+    #cmpSummary .cmpDelta { font: 600 12px var(--mono); }
+    #cmpSummary .cmpDelta.win { color: var(--success); }
+    #cmpSummary .cmpDelta.loss { color: var(--error); }
+    #cmpLegend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--muted-foreground); padding: 4px 0 8px; }
+    #cmpLegend span { display: inline-flex; align-items: center; gap: 6px; }
+    #cmpLegend i { display: inline-block; width: 13px; height: 10px; border-radius: 3px; border: 1.4px solid transparent; }
+    #cmpLegend i.dashed { border-style: dashed; }
+    #cmpLegend i.pill { border-radius: 99px; }
+    #cmpPlotWrap { position: relative; overflow-x: auto; border: 1px solid var(--card-border); border-radius: 8px; background: var(--panel); padding: 4px 0; }
+    #cmpCanvas { display: block; width: 100%; min-width: 680px; touch-action: none; cursor: crosshair; }
+    #cmpTableWrap { margin-top: 14px; max-height: 36vh; overflow: auto; }
+    #cmpPhaseRows tr { cursor: pointer; }
+    #cmpPhaseRows tr:hover { background: var(--row-hover); }
+    #cmpPhaseRows .win { color: var(--success); font-weight: 600; }
+    #cmpPhaseRows .loss { color: var(--error); font-weight: 600; }
+  </style>
+  <section id="compareView" hidden>
+    <div class="tools" id="cmpControls">
+      <h1>Aligned A/B compare</h1>
+      <label>Baseline A <select id="cmpSelectA" aria-label="Baseline capture"></select></label>
+      <label>Candidate B <select id="cmpSelectB" aria-label="Candidate capture"></select></label>
+      <button id="cmpSwap" title="Swap baseline and candidate">A ↔ B</button>
+      <label>Align on <select id="cmpAnchor" aria-label="Alignment anchor"></select></label>
+      <label id="cmpOccWrap" hidden>Iter <select id="cmpOcc" aria-label="Anchor occurrence"></select></label>
+      <div class="switch push">
+        <button id="cmpLaneWG" aria-pressed="true" title="One representative row per warpgroup">WG lanes</button>
+        <button id="cmpLaneAll" aria-pressed="false" title="Show every warp row">All warps</button>
+      </div>
+      <div class="switch">
+        <button id="cmpAxisCyc" aria-pressed="true">SM cycles</button>
+        <button id="cmpAxisNs" aria-pressed="false">Launch ns</button>
+      </div>
+      <div class="switch">
+        <button id="cmpOut" aria-label="Zoom out">−</button>
+        <button id="cmpIn" aria-label="Zoom in">+</button>
+        <button id="cmpReset">Reset</button>
+      </div>
+    </div>
+    <div id="cmpSummary"></div>
+    <div id="cmpLegend"></div>
+    <div id="cmpPlotWrap">
+      <canvas id="cmpCanvas" aria-label="Aligned baseline and candidate kernel timeline"></canvas>
+    </div>
+    <div id="cmpDetailBar" class="detailBar">
+      <span id="cmpDetailText" class="detailMain">Hover any bar to compare baseline vs candidate · Drag to pan · Scroll to zoom · Click a phase row below to align on it</span>
+      <span id="cmpDetailBadge" class="detailBadge"></span>
+    </div>
+    <div id="cmpTableWrap" class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Matched phase</th><th>A p50 cyc</th><th>B p50 cyc</th>
+            <th>Δ cyc</th><th>Δ %</th><th>A p95 cyc</th><th>B p95 cyc</th><th>Visits (A / B)</th>
+          </tr>
+        </thead>
+        <tbody id="cmpPhaseRows"></tbody>
+      </table>
+    </div>
+  </section>
+  <script>
+    'use strict';
+    let cmpState = null;
+
+    function embeddedCompareIndex() {
+      if (reader) {
+        try { return reader.block('compare-data'); } catch { return null; }
+      }
+      const el = document.getElementById('compare-data');
+      return el ? JSON.parse(el.textContent) : null;
+    }
+
+    function compareSources() {
+      const list = [];
+      if (typeof sessions !== 'undefined' && Array.isArray(sessions) && sessions.length) {
+        for (const s of sessions) {
+          const rdr = traceReader(s);
+          list.push({
+            id: 'session:' + s.name,
+            name: s.name,
+            launch: s.index[0],
+            readBlock: id => rdr.block(id),
+          });
+          if (s.compare?.length) {
+            list.push({
+              id: 'cmp:' + s.name,
+              name: (s.compare[0].passName || 'candidate') + ' (embedded)',
+              launch: s.compare[0],
+              readBlock: id => rdr.block(id),
+            });
+          }
+        }
+      } else if (captures?.length) {
+        list.push({
+          id: 'base',
+          name: captures[0].passName || captures[0].title || 'baseline',
+          launch: captures[0],
+          readBlock: id => readBlock(id),
+        });
+        const embedded = embeddedCompareIndex();
+        if (embedded?.length) {
+          list.push({
+            id: 'candidate',
+            name: embedded[0].passName || embedded[0].title || 'candidate',
+            launch: embedded[0],
+            readBlock: id => readBlock(id),
+          });
+        }
+      }
+      return list;
+    }
+
+    function refreshCompareAvailability() {
+      const sources = compareSources();
+      const canCompare = sources.length >= 2;
+      if (ui.compareTab) ui.compareTab.hidden = !canCompare;
+      if (ui.compareBtn) {
+        ui.compareBtn.disabled = !canCompare;
+        ui.compareBtn.title = canCompare ? 'Compare any two captures side-by-side' : 'Open two or more captures to compare';
+      }
+    }
+
+    function pickRepresentativeCTA(launch) {
+      return launch.blocks.find(b => b.events > 0 && !b.partial) ?? launch.blocks.find(b => b.events > 0) ?? launch.blocks[0];
+    }
+
+    function extractCompareRows(source, useCycles) {
+      const launch = source.launch;
+      const block = pickRepresentativeCTA(launch);
+      if (!block) return { launch, block: null, rows: [], origin: 0, span: 1, asyncVisits: [] };
+      const detail = source.readBlock(block.id);
+      const byWarp = new Map(detail.rows.map(r => [r.warp, r]));
+      let origin = Infinity, finish = -Infinity;
+      const out = [];
+      for (let w = 0; w < launch.warps_per_cta; w++) {
+        const raw = byWarp.get(w);
+        if (!raw) continue;
+        const events = raw.events || [];
+        const intervals = [];
+        for (const [si, ei] of (raw.intervals || [])) {
+          const a = events[si], b = events[ei];
+          if (!a || !b) continue;
+          const t0 = useCycles ? a[2] : a[0];
+          const t1 = useCycles ? b[2] : b[0];
+          const cyc = b[2] - a[2];
+          if (t1 < t0) continue;
+          origin = Math.min(origin, t0);
+          finish = Math.max(finish, t1);
+          const siteId = a[1];
+          const siteInfo = launch.sites[siteId];
+          intervals.push({
+            t0, t1, cycles: cyc, ns: b[0] - a[0],
+            siteId, rawName: siteInfo?.[2] ?? siteInfo?.[0] ?? ('site_' + siteId),
+            kind: launch.site_kinds?.[siteId] ?? null,
+          });
+        }
+        // If no explicit intervals exist, fall back to adjacent probe pairs
+        if (!intervals.length && events.length >= 2) {
+          for (let i = 0; i < events.length - 1; i++) {
+            const a = events[i], b = events[i + 1];
+            const t0 = useCycles ? a[2] : a[0], t1 = useCycles ? b[2] : b[0];
+            if (t1 <= t0) continue;
+            origin = Math.min(origin, t0);
+            finish = Math.max(finish, t1);
+            const info = launch.tasks?.[a[1] + ':' + b[1]];
+            intervals.push({
+              t0, t1, cycles: b[2] - a[2], ns: b[0] - a[0],
+              siteId: a[1], rawName: info?.name ?? launch.sites[a[1]]?.[0] ?? 'region',
+              kind: info?.kind ?? launch.site_kinds?.[a[1]] ?? null,
+            });
+          }
+        }
+        out.push({ warp: w, role: launch.roles?.[w] || '', intervals, events });
+      }
+      if (!Number.isFinite(origin)) { origin = block.entry ?? 0; finish = (block.exit ?? origin) + 1; }
+      return { launch, block, rows: out, origin, span: Math.max(1, finish - origin), asyncVisits: detail.async?.visits ?? [] };
+    }
+
+    function computePhaseDeltas(launchA, launchB) {
+      const map = new Map();
+      const rows = [];
+      const pA = launchA.phases || {}, pB = launchB.phases || {};
+      for (const name of Object.keys(pA)) {
+        if (!(name in pB)) continue;
+        const [cntA, p50A, p95A] = pA[name];
+        const [cntB, p50B, p95B] = pB[name];
+        const delta = p50B - p50A;
+        const pct = p50A > 0 ? (100 * delta / p50A) : null;
+        const entry = { name, cntA, cntB, p50A, p50B, p95A, p95B, delta, pct };
+        map.set(name, entry);
+        rows.push(entry);
+      }
+      rows.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+      return { map, rows };
+    }
+
+    function selectCompareLanes(data, wgMode) {
+      if (!wgMode || data.launch.warps_per_cta < 8) {
+        return data.rows.map(r => ({
+          label: (data.launch.warps_per_cta >= 8 ? 'WG' + Math.floor(r.warp / 4) + ' · ' : '') + 'W' + r.warp + (r.role ? ' ' + r.role : ''),
+          warp: r.warp,
+          intervals: r.intervals,
+        }));
+      }
+      const wgCount = Math.ceil(data.launch.warps_per_cta / 4);
+      const lanes = [];
+      for (let wg = 0; wg < wgCount; wg++) {
+        const members = data.rows.filter(r => r.warp >= wg * 4 && r.warp < (wg + 1) * 4);
+        const lead = members.find(r => r.intervals.length > 0) ?? members[0];
+        if (!lead) continue;
+        const w0 = wg * 4, w1 = Math.min(data.launch.warps_per_cta - 1, w0 + 3);
+        lanes.push({
+          label: 'WG' + wg + ' (W' + w0 + '–W' + w1 + ')' + (lead.role ? ' · ' + lead.role : ''),
+          warp: lead.warp,
+          intervals: lead.intervals,
+        });
+      }
+      return lanes;
+    }
+
+    function findAnchorTimes(data, anchorName) {
+      if (!anchorName) return [data.origin];
+      const hits = [];
+      for (const r of data.rows) {
+        for (const iv of r.intervals) {
+          if (iv.rawName === anchorName) hits.push(iv.t0);
+        }
+      }
+      hits.sort((a, b) => a - b);
+      // Deduplicate warps within the same iteration cluster
+      const clustered = [];
+      const tol = Math.max(20, data.span * 0.004);
+      for (const t of hits) {
+        if (!clustered.length || t - clustered.at(-1) > tol) clustered.push(t);
+      }
+      return clustered.length ? clustered : [data.origin];
+    }
+
+    function openCompareView(preferA = null, preferB = null) {
+      initCompareControls();
+      const sources = compareSources();
+      if (sources.length < 2) return;
+      const curA = preferA ?? cmpState?.idA ?? sources[0].id;
+      const curB = preferB ?? cmpState?.idB ?? (sources.find(s => s.id !== curA) ?? sources[1]).id;
+      ui.cmpSelectA.replaceChildren(...sources.map(s => option(s.name, s.id)));
+      ui.cmpSelectB.replaceChildren(...sources.map(s => option(s.name, s.id)));
+      ui.cmpSelectA.value = sources.some(s => s.id === curA) ? curA : sources[0].id;
+      ui.cmpSelectB.value = sources.some(s => s.id === curB) ? curB : sources[1].id;
+      rebuildCompare(true);
+    }
+
+    function rebuildCompare(resetWindow = false, keepAnchor = false) {
+      const sources = compareSources();
+      const srcA = sources.find(s => s.id === ui.cmpSelectA.value) ?? sources[0];
+      const srcB = sources.find(s => s.id === ui.cmpSelectB.value) ?? sources[1];
+      if (!srcA || !srcB) return;
+      const useCycles = ui.cmpAxisCyc.getAttribute('aria-pressed') === 'true';
+      const wgMode = ui.cmpLaneWG.getAttribute('aria-pressed') === 'true';
+      const dataA = extractCompareRows(srcA, useCycles);
+      const dataB = extractCompareRows(srcB, useCycles);
+      const deltas = computePhaseDeltas(srcA.launch, srcB.launch);
+
+      const prevAnchor = (resetWindow && !keepAnchor) ? '' : ui.cmpAnchor.value;
+      ui.cmpAnchor.replaceChildren(option('CTA start (t = 0)', ''));
+      for (const d of deltas.rows) {
+        const f = formatPhaseLabel(d.name);
+        ui.cmpAnchor.add(option((f.raw !== f.display ? f.display + ' [' + f.raw + ']' : f.display) +
+          ' (' + (d.delta > 0 ? '+' : '') + fmt(d.delta) + 'c)', d.name));
+      }
+      if (prevAnchor && deltas.map.has(prevAnchor)) ui.cmpAnchor.value = prevAnchor;
+
+      const anchor = ui.cmpAnchor.value;
+      const occA = findAnchorTimes(dataA, anchor);
+      const occB = findAnchorTimes(dataB, anchor);
+      const maxOcc = Math.min(occA.length, occB.length);
+      ui.cmpOccWrap.hidden = !anchor || maxOcc <= 1;
+      const prevOcc = Math.min(maxOcc - 1, Math.max(0, Number(ui.cmpOcc.value || Math.floor(maxOcc / 2))));
+      ui.cmpOcc.replaceChildren(...Array.from({ length: Math.max(1, maxOcc) }, (_, i) => option('#' + (i + 1), i)));
+      ui.cmpOcc.value = String(resetWindow && anchor ? Math.floor(maxOcc / 2) : prevOcc);
+      const occIdx = Number(ui.cmpOcc.value || 0);
+      const zeroA = occA[Math.min(occIdx, occA.length - 1)] ?? dataA.origin;
+      const zeroB = occB[Math.min(occIdx, occB.length - 1)] ?? dataB.origin;
+
+      const maxSpan = Math.max(dataA.span, dataB.span, 100);
+      let viewMin, viewMax;
+      if (anchor) {
+        const nextDiff = occA.length > 1
+          ? Math.abs((occA[Math.min(occIdx + 1, occA.length - 1)] - occA[Math.max(0, occIdx - 1)])) * 0.7
+          : 0;
+        const anchorDelta = deltas.map.get(anchor);
+        const phaseScale = anchorDelta ? Math.max(anchorDelta.p50A, anchorDelta.p50B) * 4.5 : maxSpan * 0.35;
+        const iterSpan = Math.max(200, Math.min(maxSpan, nextDiff || phaseScale || maxSpan * 0.35));
+        viewMin = -iterSpan * 0.35;
+        viewMax = iterSpan * 0.85;
+      } else if (!resetWindow && cmpState && cmpState.useCycles === useCycles) {
+        viewMin = cmpState.viewMin;
+        viewMax = cmpState.viewMax;
+      } else {
+        viewMin = 0;
+        viewMax = maxSpan;
+      }
+
+      cmpState = {
+        idA: srcA.id, idB: srcB.id, srcA, srcB, dataA, dataB,
+        lanesA: selectCompareLanes(dataA, wgMode),
+        lanesB: selectCompareLanes(dataB, wgMode),
+        deltas, useCycles, wgMode, anchor, zeroA, zeroB,
+        viewMin, viewMax, fullMin: -maxSpan, fullMax: maxSpan * 1.15,
+        hitBoxes: [],
+      };
+      renderCompareSummary();
+      renderCompareTable();
+      drawCompare();
+    }
+
+    function renderCompareSummary() {
+      const { srcA, srcB, deltas } = cmpState;
+      const spanA = srcA.launch.launch_tail?.kernel_span_ns ?? srcA.launch.blocks.reduce((m, b) => Math.max(m, b.exit ?? 0), 0);
+      const spanB = srcB.launch.launch_tail?.kernel_span_ns ?? srcB.launch.blocks.reduce((m, b) => Math.max(m, b.exit ?? 0), 0);
+      const spanDelta = spanB - spanA;
+      const spanPct = spanA > 0 ? 100 * spanDelta / spanA : null;
+      const stat = (label, val, deltaTxt = '', cls = '') => {
+        const s = document.createElement('span');
+        s.className = 'cmpStat';
+        s.innerHTML = `${escapeHtml(label)} <b>${escapeHtml(val)}</b>` +
+          (deltaTxt ? ` <span class="cmpDelta ${cls}">${escapeHtml(deltaTxt)}</span>` : '');
+        return s;
+      };
+      ui.cmpSummary.replaceChildren();
+      ui.cmpSummary.append(stat('Kernel span', durationText(spanA) + ' → ' + durationText(spanB),
+        spanPct != null ? `${spanDelta > 0 ? '+' : ''}${spanPct.toFixed(2)}%` : '', spanDelta < 0 ? 'win' : spanDelta > 0 ? 'loss' : ''));
+      const tailA = srcA.launch.launch_tail?.median_to_last_exit_ns;
+      const tailB = srcB.launch.launch_tail?.median_to_last_exit_ns;
+      if (tailA != null && tailB != null) {
+        const td = tailB - tailA, tp = tailA > 0 ? 100 * td / tailA : null;
+        ui.cmpSummary.append(stat('Tail (med→last)', durationText(tailA) + ' → ' + durationText(tailB),
+          tp != null ? `${td > 0 ? '+' : ''}${tp.toFixed(1)}%` : '', td < 0 ? 'win' : td > 0 ? 'loss' : ''));
+      }
+      const bestWin = deltas.rows.filter(r => r.delta < 0).sort((a, b) => a.delta - b.delta)[0];
+      if (bestWin) {
+        ui.cmpSummary.append(stat('Top win · ' + formatPhaseLabel(bestWin.name).short,
+          `${fmt(bestWin.p50A)} → ${fmt(bestWin.p50B)}c`,
+          `${fmt(bestWin.delta)}c (${bestWin.pct?.toFixed(1)}%)`, 'win'));
+      }
+      const worstReg = deltas.rows.filter(r => r.delta > 0).sort((a, b) => b.delta - a.delta)[0];
+      if (worstReg) {
+        ui.cmpSummary.append(stat('Tradeoff · ' + formatPhaseLabel(worstReg.name).short,
+          `${fmt(worstReg.p50A)} → ${fmt(worstReg.p50B)}c`,
+          `+${fmt(worstReg.delta)}c (+${worstReg.pct?.toFixed(1)}%)`, 'loss'));
+      }
+      const th = T();
+      ui.cmpLegend.replaceChildren();
+      for (const [label, col, styleType] of [
+        ['Compute / WGMMA', th.chart1, 'solid'],
+        ['TMA / Faster (Δ < 0)', th.success, 'solid'],
+        ['mbarrier / Slower (Δ > 0)', th.error, 'dashed'],
+        ['WG wait / Sync', th.warning, 'dashed'],
+      ]) keyItem(ui.cmpLegend, label, col, styleType);
+    }
+
+    function renderCompareTable() {
+      ui.cmpPhaseRows.replaceChildren();
+      for (const d of cmpState.deltas.rows) {
+        const f = formatPhaseLabel(d.name);
+        const tr = ui.cmpPhaseRows.insertRow();
+        const nameCell = tr.insertCell();
+        nameCell.textContent = f.display;
+        if (f.raw !== f.display) {
+          const raw = document.createElement('span');
+          raw.className = 'rawTag';
+          raw.textContent = '[' + f.raw + ']';
+          nameCell.append(raw);
+        }
+        tr.insertCell().textContent = fmt(d.p50A);
+        tr.insertCell().textContent = fmt(d.p50B);
+        const dc = tr.insertCell();
+        dc.textContent = (d.delta > 0 ? '+' : '') + fmt(d.delta);
+        dc.className = d.delta < 0 ? 'win' : d.delta > 0 ? 'loss' : '';
+        const pc = tr.insertCell();
+        pc.textContent = d.pct == null ? '—' : (d.pct > 0 ? '+' : '') + d.pct.toFixed(2) + '%';
+        pc.className = dc.className;
+        tr.insertCell().textContent = fmt(d.p95A);
+        tr.insertCell().textContent = fmt(d.p95B);
+        tr.insertCell().textContent = fmt(d.cntA) + ' / ' + fmt(d.cntB);
+        tr.onclick = () => {
+          ui.cmpAnchor.value = d.name;
+          rebuildCompare(true, true);
+        };
+      }
+    }
+
+    function drawCompare() {
+      if (!cmpState || ui.compareView.hidden) return;
+      const th = T();
+      const { srcA, srcB, dataA, dataB, lanesA, lanesB, deltas, useCycles, zeroA, zeroB, viewMin, viewMax, anchor } = cmpState;
+      const canvas = ui.cmpCanvas, width = Math.max(680, canvas.clientWidth);
+      const gutter = 156, rPad = 18, laneH = 26, titleH = 22, dividerH = 20, axisH = 26;
+      const topY = 8;
+      const panelAH = titleH + Math.max(1, lanesA.length) * laneH + 6;
+      const divY = topY + panelAH + 6;
+      const panelBY = divY + dividerH;
+      const panelBH = titleH + Math.max(1, lanesB.length) * laneH + 6;
+      const totalH = panelBY + panelBH + axisH;
+      const ctx = plotSurface(canvas, totalH);
+      const plotW = width - gutter - rPad;
+      const span = Math.max(1, viewMax - viewMin);
+      const x = rel => gutter + (rel - viewMin) / span * plotW;
+      cmpState.hitBoxes = [];
+
+      // Subtle vertical grid lines (wide spacing so µs / cycle labels never collide)
+      const ticks = Math.max(2, Math.min(6, Math.floor(plotW / 155)));
+      ctx.font = '12px Menlo, Consolas, monospace';
+      for (let i = 0; i <= ticks; i++) {
+        const rel = viewMin + span * i / ticks;
+        const px = x(rel);
+        ctx.fillStyle = th.grid;
+        ctx.fillRect(Math.floor(px), topY + titleH, 1, totalH - axisH - topY - titleH);
+        ctx.fillStyle = th.muted;
+        ctx.textAlign = i === 0 ? 'left' : i === ticks ? 'right' : 'center';
+        const lbl = useCycles ? Math.round(rel).toLocaleString('en-US') + 'c' : durationText(rel);
+        if (i > 0 && i < ticks && width - rPad - px < 72) continue;
+        ctx.fillText(lbl, px, totalH - 8);
+      }
+      ctx.textAlign = 'left';
+
+      const drawSide = (y0, title, isCand, data, lanes, zero) => {
+        ctx.fillStyle = isCand ? th.primary : th.fg;
+        ctx.font = '600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        ctx.fillText(title, 8, y0 + 15, width - 16);
+        lanes.forEach((lane, li) => {
+          const ly = y0 + titleH + li * laneH;
+          ctx.fillStyle = th.lane;
+          ctx.fillRect(gutter, ly, plotW, laneH - 4);
+          ctx.strokeStyle = th.cardBorder;
+          ctx.strokeRect(gutter + 0.5, ly + 0.5, plotW - 1, laneH - 5);
+          ctx.fillStyle = th.muted;
+          ctx.font = '500 12px Menlo, Consolas, monospace';
+          ctx.fillText(lane.label, 8, ly + 15, gutter - 14);
+          for (const iv of lane.intervals) {
+            const r0 = iv.t0 - zero, r1 = iv.t1 - zero;
+            if (r1 < viewMin || r0 > viewMax) continue;
+            const bx = Math.max(gutter, x(r0)), bx2 = Math.min(width - rPad, x(r1));
+            const bw = Math.max(1.5, bx2 - bx);
+            let st = semanticStyle(iv.kind, iv.rawName);
+            const delta = deltas.map.get(iv.rawName);
+            let label = formatBarText(iv.rawName, iv.cycles, bw);
+            if (isCand && delta && delta.pct != null) {
+              if (delta.pct <= -5) {
+                st = { ...st, color: th.success, sw: 1.5, fillOp: 0.22, bold: true };
+                if (bw >= 110) label = formatPhaseLabel(iv.rawName).short + ': ' + Math.round(iv.cycles) + 'c (' + Math.round(delta.delta) + 'c)';
+              } else if (delta.pct >= 5) {
+                st = { ...st, color: th.error, sw: 1.5, fillOp: 0.25, bold: true };
+                if (bw >= 110) label = formatPhaseLabel(iv.rawName).short + ': ' + Math.round(iv.cycles) + 'c (+' + Math.round(delta.delta) + 'c)';
+              }
+            }
+            drawSemanticBar(ctx, bx, ly + 1.5, bw, laneH - 7, st, label, false);
+            cmpState.hitBoxes.push({ x1: bx, x2: bx + bw, y1: ly, y2: ly + laneH - 4, side: isCand ? 'B' : 'A', lane: lane.label, iv, delta });
+          }
+        });
+      };
+
+      const titleA = `Baseline (A) · ${srcA.name}` + (dataA.block ? ` · ${smName(dataA.block.sm)} · CTA (${dataA.block.cta})` : '');
+      const titleB = `Candidate (B) · ${srcB.name}` + (dataB.block ? ` · ${smName(dataB.block.sm)} · CTA (${dataB.block.cta})` : '');
+      drawSide(topY, titleA, false, dataA, lanesA, zeroA);
+
+      // Middle dashed divider
+      ctx.save();
+      ctx.strokeStyle = th.border;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(8, divY + dividerH / 2);
+      ctx.lineTo(width - rPad, divY + dividerH / 2);
+      ctx.stroke();
+      ctx.restore();
+
+      drawSide(panelBY, titleB, true, dataB, lanesB, zeroB);
+
+      // Vertical alignment line at rel = 0
+      if (viewMin <= 0 && viewMax >= 0) {
+        const ax = x(0);
+        ctx.save();
+        ctx.strokeStyle = th.primary;
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(ax, topY + titleH);
+        ctx.lineTo(ax, panelBY + panelBH);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = th.primary;
+        ctx.font = '600 12px Menlo, Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(anchor ? 'Align: ' + formatPhaseLabel(anchor).short : 't = 0', ax, divY + dividerH / 2 + 4);
+        ctx.restore();
+      }
+
+      // Bottom time axis arrow line
+      ctx.strokeStyle = th.border;
+      ctx.beginPath();
+      ctx.moveTo(gutter, totalH - 22);
+      ctx.lineTo(width - rPad, totalH - 22);
+      ctx.stroke();
+    }
+
+    let cmpControlsBound = false;
+    function initCompareControls() {
+      if (cmpControlsBound || !ui.cmpSelectA) return;
+      cmpControlsBound = true;
+      ui.cmpSelectA.onchange = ui.cmpSelectB.onchange = () => rebuildCompare(true);
+      ui.cmpAnchor.onchange = ui.cmpOcc.onchange = () => rebuildCompare(false);
+      ui.cmpSwap.onclick = () => {
+        const a = ui.cmpSelectA.value;
+        ui.cmpSelectA.value = ui.cmpSelectB.value;
+        ui.cmpSelectB.value = a;
+        rebuildCompare(true);
+      };
+      ui.cmpLaneWG.onclick = ui.cmpLaneAll.onclick = event => {
+        ui.cmpLaneWG.setAttribute('aria-pressed', event.currentTarget === ui.cmpLaneWG);
+        ui.cmpLaneAll.setAttribute('aria-pressed', event.currentTarget === ui.cmpLaneAll);
+        rebuildCompare(false);
+      };
+      ui.cmpAxisCyc.onclick = ui.cmpAxisNs.onclick = event => {
+        ui.cmpAxisCyc.setAttribute('aria-pressed', event.currentTarget === ui.cmpAxisCyc);
+        ui.cmpAxisNs.setAttribute('aria-pressed', event.currentTarget === ui.cmpAxisNs);
+        rebuildCompare(true, true);
+      };
+      const zoomCompare = (factor, frac = 0.5) => {
+        if (!cmpState) return;
+        const span = cmpState.viewMax - cmpState.viewMin;
+        const next = Math.max(20, Math.min(cmpState.fullMax - cmpState.fullMin, span * factor));
+        const anchorT = cmpState.viewMin + span * frac;
+        cmpState.viewMin = anchorT - next * frac;
+        cmpState.viewMax = cmpState.viewMin + next;
+        drawCompare();
+      };
+      ui.cmpIn.onclick = () => zoomCompare(0.6);
+      ui.cmpOut.onclick = () => zoomCompare(1 / 0.6);
+      ui.cmpReset.onclick = () => rebuildCompare(true);
+      let cmpDrag = null;
+      ui.cmpCanvas.onpointerdown = e => {
+        if (!cmpState || e.button !== 0) return;
+        cmpDrag = { x: e.clientX, min: cmpState.viewMin, span: cmpState.viewMax - cmpState.viewMin };
+        ui.cmpCanvas.style.cursor = 'grabbing';
+        ui.cmpCanvas.setPointerCapture(e.pointerId);
+      };
+      ui.cmpCanvas.onpointerup = ui.cmpCanvas.onpointercancel = () => { cmpDrag = null; ui.cmpCanvas.style.cursor = 'crosshair'; };
+      ui.cmpCanvas.onpointerleave = () => {
+        ui.cmpDetailText.textContent = 'Hover any bar to compare baseline vs candidate · Drag to pan · Scroll to zoom · Click a phase row below to align on it';
+        ui.cmpDetailBadge.textContent = '';
+      };
+      ui.cmpCanvas.onpointermove = e => {
+        if (!cmpState) return;
+        const rect = ui.cmpCanvas.getBoundingClientRect();
+        if (cmpDrag) {
+          const plotW = Math.max(1, rect.width - 156 - 18);
+          const shift = (cmpDrag.x - e.clientX) * cmpDrag.span / plotW;
+          cmpState.viewMin = cmpDrag.min + shift;
+          cmpState.viewMax = cmpState.viewMin + cmpDrag.span;
+          drawCompare();
+          return;
+        }
+        const px = e.clientX - rect.left, py = e.clientY - rect.top;
+        const hit = cmpState.hitBoxes.find(b => px >= b.x1 && px <= b.x2 && py >= b.y1 && py <= b.y2);
+        if (!hit) {
+          ui.cmpDetailText.textContent = 'Hover any bar to compare baseline vs candidate · Drag to pan · Scroll to zoom · Click a phase row below to align on it';
+          ui.cmpDetailBadge.textContent = '';
+          return;
+        }
+        const f = formatPhaseLabel(hit.iv.rawName);
+        const sideLabel = hit.side === 'A' ? 'Baseline A' : 'Candidate B';
+        const d = hit.delta;
+        ui.cmpDetailText.innerHTML = `<b>${escapeHtml(sideLabel)} · ${escapeHtml(f.display)}</b>` +
+          (f.raw !== f.display ? ` <code>[${escapeHtml(f.raw)}]</code>` : '') +
+          ` · ${escapeHtml(hit.lane)} · this visit ${fmt(hit.iv.cycles)}c (${durationText(hit.iv.ns)})`;
+        ui.cmpDetailBadge.textContent = d
+          ? `p50: ${fmt(d.p50A)} → ${fmt(d.p50B)}c (${d.delta > 0 ? '+' : ''}${fmt(d.delta)}c / ${d.pct != null ? (d.pct > 0 ? '+' : '') + d.pct.toFixed(1) + '%' : '—'})`
+          : `${fmt(hit.iv.cycles)}c`;
+      };
+      ui.cmpCanvas.addEventListener('wheel', e => {
+        if (!cmpState) return;
+        e.preventDefault();
+        const rect = ui.cmpCanvas.getBoundingClientRect();
+        const frac = Math.max(0, Math.min(1, (e.clientX - rect.left - 156) / Math.max(1, rect.width - 156 - 18)));
+        if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+          const span = cmpState.viewMax - cmpState.viewMin;
+          const shift = (e.deltaX || e.deltaY) * span / Math.max(1, rect.width - 174);
+          cmpState.viewMin += shift;
+          cmpState.viewMax += shift;
+          drawCompare();
+        } else {
+          zoomCompare(Math.exp(Math.max(-1.5, Math.min(1.5, e.deltaY * 0.0025))), frac);
+        }
+      }, { passive: false });
+    }
+  </script>

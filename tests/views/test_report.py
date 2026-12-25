@@ -155,10 +155,10 @@ class ReportTests(unittest.TestCase):
         script = """
 const assert = require('node:assert/strict');
 const window = {}, view = [100, 300], bounds = [0, 400], left = 10, right = 10, topPad = 20, rowHeight = 25;
-const selection = null, gap = null, capture = {sites: {}}, colors = ['teal'], bars = [], sampleTracks = [];
+const selection = null, dragStart = null, gap = null, capture = {sites: {}}, colors = ['teal'], bars = [], sampleTracks = [];
 function drawLens() {}
 const durationText = String;
-const ctx = {scale() {}, fillText() {}, fillRect(...args) { if (this.fillStyle === 'teal') bars.push(args); }};
+const ctx = {setTransform() {}, clearRect() {}, fillText() {}, fillRect(...args) { if (this.fillStyle === 'teal') bars.push(args); }};
 const ui = {plot: {clientWidth: 220, style: {}, getContext: () => ctx}, zoomIn: {}, zoomOut: {},
             nsPanel: {}, timeScale: {}, pmZoom: {}, pmWarning: {}, gapSummary: {}, legend: {}};
 const activeRows = () => [[50,160], [150,350], [300,390]].map(([entry,exit],warp) =>
@@ -167,6 +167,56 @@ draw();
 assert.deepEqual(bars, [[10,23,60,16], [60,48,150,16]]);
 """
         subprocess.run(['node', '-e', draw + script], check=True)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node required to exercise the HTML timeline')
+    def test_timeline_hit_priority_at_coincident_and_nested_probes(self) -> None:
+        html = (Path(__file__).parents[2] / 'aiket' / 'views' / 'report.html').read_text()
+        lookup = (html[html.index('function timeIndex('):html.index('function drawTaskBand(')] +
+                  html[html.index('function nearbyMarks('):html.index('ui.plot.onpointerleave')])
+        script = """
+const assert = require('node:assert/strict');
+const view = [0,100], left = 10, right = 10, ui = {plot:{clientWidth:120}};
+const capture = {sites:{1:['A','mark'],2:['B','point']}};
+const row = {events:[[12,1],[70,2],[70,1],[72,1],[73,2]], intervals:[[1,90],[15,22],[70,70],[20,75]]};
+row.paint = row.intervals;
+// The last overlay starts before the preceding range. Both coincident probes survive.
+assert.deepEqual(atCursor(row,70), [1,2,3,[20,75],[70,70],[1,90]]);
+assert.deepEqual(atCursor(row,25), [[20,75],[1,90]]);
+row.paint = [[12,70],[70,72]];
+assert.deepEqual(atCursor(row,70), [[70,72],1,2,3]);
+const ranges = [{clock:1,interval:[0,0,99]}, {clock:10,interval:[0,0,5]}, {clock:95,interval:[0,0,9]}];
+assert.deepEqual(visibleSpans(ranges,80,84,true), [0,2]);
+"""
+        subprocess.run(['node', '-e', lookup + script], check=True)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node required to exercise the HTML timeline')
+    def test_wheel_gestures_preserve_anchor_and_paint_once_per_frame(self) -> None:
+        html = (Path(__file__).parents[2] / 'aiket' / 'views' / 'report.html').read_text()
+        gestures = (html[html.index('let timelineFrame;'):html.index('function draw()')] +
+                    html[html.index('function changeScale('):html.index('for (const canvas of [ui.map,ui.plot')])
+        script = """
+const assert = require('node:assert/strict');
+const bounds = [0,1000], left = 10, right = 10, currentCTA = {}, mapDrag = null, dragStart = null;
+const ui = {detail:{},nsPanel:{},cycleTip:{}}, activeRows = () => [{}];
+let view = [100,900], frames = [], paints = [];
+const requestAnimationFrame = callback => frames.push(callback);
+const draw = () => paints.push(view);
+const wheel = {currentTarget:{getBoundingClientRect:()=>({width:120,left:0})},
+    clientX:35,deltaMode:0,deltaY:-3,deltaX:0,preventDefault(){}};
+for (let i=0;i<20;i++) changeScale(wheel);
+assert.equal(frames.length,1);
+assert.equal(paints.length,0);
+const span = view[1]-view[0];
+assert.ok(Math.abs(span-800*Math.exp(-3*.003*20))<1e-8);
+assert.ok(Math.abs(view[0]+span/4-300)<1e-8);
+frames.shift()();
+const first = view[0];
+changeScale({...wheel, shiftKey:true, deltaY:10});
+frames.shift()();
+assert.equal(paints.length,2);
+assert.ok(Math.abs(view[0]-first-span*.1)<1e-8);
+"""
+        subprocess.run(['node', '-e', gestures + script], check=True)
 
     @unittest.skipUnless(shutil.which('node'), 'Node required to exercise the HTML pipeline panel')
     def test_html_pipeline_refuses_zero_length_and_ambiguous_rows(self) -> None:
@@ -193,3 +243,69 @@ assert.equal(cycleOrigin, tick);
 assert.equal(cycleLimit, 225);
 """
         subprocess.run(['node', '-e', function + script], check=True)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node required to verify HTML JS syntax and helpers')
+    def test_label_formatting_semantic_styles_and_compare_report_export(self) -> None:
+        from aiket.views.report import viewer_page
+
+        # Verify all inline scripts in both offline and interactive viewer pages parse cleanly in Node.
+        for interactive in (False, True):
+            page = viewer_page(interactive=interactive)
+            self.assertIn('data-theme="light"', page)
+            self.assertIn('id="compareView"', page)
+            self.assertIn('id="detailBar"', page)
+            self.assertIn('id="treePM"', page)
+            scripts = []
+            pos = 0
+            while True:
+                start = page.find('<script>', pos)
+                if start < 0:
+                    break
+                end = page.find('</script>', start)
+                self.assertGreater(end, start)
+                scripts.append(page[start + 8:end])
+                pos = end + 9
+            combined = '\n'.join(scripts)
+            subprocess.run(['node', '--check'], input=combined, text=True, check=True)
+
+        html = (Path(__file__).parents[2] / 'aiket' / 'views' / 'report.html').read_text()
+        helpers = (html[html.index('function T()'):html.index('function applyTheme(')] +
+                   html[html.index('function formatPhaseLabel('):html.index('function roundedBox(')])
+        subprocess.run(['node', '-e', 'let _themeCache = null; const colors = [], palette = {};\n' + helpers + """
+const assert = require('node:assert/strict');
+const f1 = formatPhaseLabel('L1_mbar_0');
+assert.equal(f1.display, 'Loop1 · mbarrier #0');
+assert.equal(f1.short, 'mbar #0');
+assert.equal(f1.raw, 'L1_mbar_0');
+const f2 = formatPhaseLabel('L2_mma_1');
+assert.equal(f2.display, 'Loop2 · WGMMA #1');
+assert.equal(f2.short, 'MMA #1');
+const f3 = formatPhaseLabel('loop0_wait_0');
+assert.equal(f3.display, 'Loop1 · WG wait #0');
+const f4 = formatPhaseLabel('PV_local');
+assert.equal(f4.display, 'PV_local');
+assert.equal(f4.short, 'PV_local');
+assert.deepEqual(semanticStyle(null, 'L1_mbar_0').dash, [4, 2]);
+assert.equal(semanticStyle(null, 'L1_mbar_0').styleType, 'dashed');
+assert.equal(semanticStyle('tma', 'tma_load').dash, null);
+assert.equal(semanticStyle('mma', 'L2_mma_1').dash, null);
+"""], check=True)
+
+        # Verify CLI `aiket report base --compare cand -o compare.html` embeds candidate blocks cleanly.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base_dir = root / 'baseline'
+            cand_dir = root / 'candidate'
+            save_capture(base_dir)
+            save_capture(cand_dir)
+            out_html = root / 'compare.html'
+            cli('report', base_dir, '--compare', cand_dir, '-o', out_html)
+            content = out_html.read_text()
+            base_idx = json.loads(report_json(content, 'capture-data'))
+            cand_idx = json.loads(report_json(content, 'compare-data'))
+            self.assertEqual(len(base_idx), 1)
+            self.assertEqual(len(cand_idx), 1)
+            self.assertEqual(cand_idx[0]['codeId'], 'cmp-code-data')
+            self.assertTrue(cand_idx[0]['blocks'][0]['id'].startswith('cmp-cta-'))
+            self.assertIn('rows', json.loads(report_json(content, cand_idx[0]['blocks'][0]['id'])))
+            self.assertIn('sites', json.loads(report_json(content, 'cmp-code-data')))

@@ -1,4 +1,5 @@
 """Acquire nvdisasm listings and retain raw instruction fields and inline frames."""
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -24,6 +25,34 @@ class KernelImage:
     @cached_property
     def listing(self) -> str:
         return line_info_listing(self.path)
+
+
+_WRAPPER_PATH_MARKERS = (
+    '/usr/local/cuda',
+    '/include/crt/',
+    '/include/cutlass/',
+    '/include/cute/',
+    '/ptx/',
+    '/common/',
+    '/targets/x86_64-linux/include/',
+)
+
+
+def pick_caller_frame(frames: Sequence[tuple[str, int]]) -> tuple[str, int] | None:
+    """Return the innermost non-wrapper caller frame, falling back to frames[1]."""
+    if len(frames) < 2:
+        return None
+    leaf = frames[0]
+    for candidate in frames[1:]:
+        if candidate == leaf:
+            continue
+        norm = candidate[0].replace('\\', '/')
+        if not any(marker in norm for marker in _WRAPPER_PATH_MARKERS):
+            return candidate
+    for candidate in frames[1:]:
+        if candidate != leaf:
+            return candidate
+    return None
 
 
 @dataclass(frozen=True)

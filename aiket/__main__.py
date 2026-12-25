@@ -392,7 +392,7 @@ def main(argv: list[str] | None = None) -> None:
         release = '0.0.1'
     parser.add_argument('-V', '--version', action='version', version=f'%(prog)s {release}')
     sub = parser.add_subparsers(dest='command', required=True,
-                                metavar='{trace,splice,match,profile,decode,show,compare,merge,export,report,inspect}')
+                                metavar='{trace,splice,match,profile,decode,show,compare,merge,export,ui,report,inspect}')
 
     p_splice = sub.add_parser('splice', allow_abbrev=False, help='Splice standalone SM-clock tracer into U.cubin')
     p_splice.add_argument('original', type=Path, help='Unmarked original cubin U')
@@ -430,21 +430,32 @@ def main(argv: list[str] | None = None) -> None:
         command.add_argument('--sm', type=int)
         command.add_argument('--include-events', action='store_true', help='Include raw event rows in decoded JSON')
 
-    p_report = sub.add_parser('report', help='Write a standalone interactive HTML report')
+    p_ui = sub.add_parser('ui', help='Open the local timeline viewer and drop in capture folders')
+    p_ui.add_argument('inputs', nargs='*', type=Path, metavar='TRACE',
+                      help='Capture folders or .aiket.jsonl.gz files to open on startup')
+    p_ui.add_argument('--port', type=int, default=0, help='Loopback port (default: choose a free port)')
+    p_ui.add_argument('--no-open', action='store_true', help='Print the local URL without launching a browser')
+    p_ui.add_argument('--combine', action='store_true',
+                      help='Open the initial directories as passes of the same kernel and input')
+
+    p_report = sub.add_parser('report', help='Write an HTML report or a compressed trace for aiket ui')
     p_report.add_argument('trace', type=Path, help='Capture directory')
-    p_report.add_argument('-o', '--output', type=Path, required=True, help='Output .html file')
+    p_report.add_argument('-o', '--output', type=Path, required=True, help='Output .html or .aiket.jsonl.gz file')
     p_report.add_argument('--title', help='Display name for this report, retaining the original kernel symbol')
     p_report.add_argument('--pass', dest='passes', action='append', default=[], type=Path, metavar='DIR',
                           help='Compare another probe layout of the same kernel and input (repeatable)')
-    p_report.add_argument('--task', dest='tasks', action='append', default=[], metavar='NAME=0xPC-0xPC',
-                          help='Label adjacent measured boundaries by resolved original PCs (repeatable)')
-    p_report.add_argument('--task-key', dest='task_keys', action='append', default=[], metavar='MARK',
-                          help='Use a marker payload as a unique work ID per rank and local warp (repeat by role)')
-    p_report.add_argument('--task-end', dest='task_ends', action='append', default=[], metavar='PC',
-                          type=lambda pc: int(pc, 0),
-                          help='Stop keyed work before a recorded original PC, e.g. the CTA epilogue (repeatable)')
-    p_report.add_argument('--task-names', type=Path, metavar='FILE',
-                          help='JSON object mapping decimal work IDs to display names')
+    p_report.add_argument('--compare', type=Path, metavar='CANDIDATE_DIR',
+                          help='Embed a candidate capture directory for aligned A/B timeline comparison')
+    for command in (p_ui, p_report):
+        command.add_argument('--task', dest='tasks', action='append', default=[], metavar='NAME=0xPC-0xPC',
+                             help='Label adjacent measured boundaries by resolved original PCs (repeatable)')
+        command.add_argument('--task-key', dest='task_keys', action='append', default=[], metavar='MARK',
+                             help='Use a marker payload as a unique work ID per rank and local warp (repeat by role)')
+        command.add_argument('--task-end', dest='task_ends', action='append', default=[], metavar='PC',
+                             type=lambda pc: int(pc, 0),
+                             help='Stop keyed work before a recorded original PC, e.g. the CTA epilogue (repeatable)')
+        command.add_argument('--task-names', type=Path, metavar='FILE',
+                             help='JSON object mapping decimal work IDs to display names')
     p_report.add_argument('--timings', type=Path, metavar='PAIRS.csv',
                           help='Matched whole-kernel timings in uninstrumented_us and instrumented_us columns')
     p_report.add_argument('--cubin', type=Path, metavar='U.cubin',
@@ -473,7 +484,7 @@ def main(argv: list[str] | None = None) -> None:
     p_show.add_argument('--block', type=int, nargs=3, default=None, metavar=('BX', 'BY', 'BZ'))
     p_show.add_argument('--peers', type=int, metavar='WARP', help='Compare the selected interval with its warpgroup')
     p_show.add_argument('--select', help='Read the warp rows and time window copied from a report (capture directory)')
-    for command in (p_show, p_report, p_export):
+    for command in (p_show, p_report, p_export, p_ui):
         binding = command.add_mutually_exclusive_group()
         binding.add_argument('--async', dest='infer_async', action='store_true',
                              help='Infer WGMMA and TMA waits from an automatic capture')
@@ -601,6 +612,23 @@ def main(argv: list[str] | None = None) -> None:
     p_rt.add_argument('--out-meta', type=Path, required=True)
 
     options = parser.parse_args(argv or ['--help'])
+    if options.command == 'ui':
+        from .views.server import serve
+
+        if options.combine and len(options.inputs) < 2:
+            parser.error('--combine needs at least two startup directories')
+        if (options.task_ends or options.task_names) and not options.task_keys:
+            parser.error('--task-end and --task-names require --task-key')
+        if not 0 <= options.port <= 65535:
+            parser.error('--port must be in 0..65535')
+        try:
+            serve(options.inputs, port=options.port, open_browser=not options.no_open,
+                  combine=options.combine, infer_async=options.infer_async, async_plan=options.async_plan,
+                  tasks=options.tasks, task_keys=options.task_keys, task_ends=options.task_ends,
+                  task_names=options.task_names)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        return
     if options.command == 'show':
         if options.top < 0:
             parser.error('--top cannot be negative')
@@ -719,7 +747,7 @@ def main(argv: list[str] | None = None) -> None:
             export_report(options.trace, options.output, cta=options.cta, infer_async=options.infer_async,
                           async_plan=options.async_plan, timings=timings, sass=sass, title=options.title,
                           passes=options.passes, tasks=options.tasks, task_keys=options.task_keys,
-                          task_ends=options.task_ends, task_names=options.task_names)
+                          task_ends=options.task_ends, task_names=options.task_names, compare=options.compare)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             parser.error(str(error))
         print(json.dumps(dict(report=str(options.output), perturbation=timings)) if timings else f'Wrote {options.output}')

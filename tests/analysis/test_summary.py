@@ -216,3 +216,103 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(summary['cta_work']['idle_ctas'], 1)
         self.assertEqual(summary['cta_work']['co_residency_peaks'], {'2': 1})
         self.assertIsNone(collect_trace(scan, cta_filter=(0, 0, 0))['cta_work']['co_residency_peaks'])
+
+    def test_agent_summary_trims_dips_surfaces_caller_and_handles_overflow_bubbles(self) -> None:
+        from aiket.analysis.agent_summary import build_agent_summary, format_agent_summary
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            capacity = 4
+            slab = 32 + 8 * capacity
+            raw = bytearray(slab)
+            # Entry at 1000 ns (clk 0), exit at 21000 ns (clk 20000 -> 1 ns/cyc),
+            # recorded range only covers 1000..1500 ns, followed by overflowed tail.
+            # Over full 20000 ns lifetime bubble_ratio would be 97.5%, whereas inside
+            # the recorded window [1000..1500] it is 0.0%.
+            struct.pack_into('<QIIQII', raw, 0, 1000, 0, 0, 21000, 20000, slab)
+            struct.pack_into('<II', raw, 32, (0 << 6) | 1, 0)
+            struct.pack_into('<II', raw, 40, (500 << 6) | 2, 0)
+            struct.pack_into('<II', raw, 48, (500 << 6) | 1, 0)
+            struct.pack_into('<II', raw, 56, (1000 << 6) | 2, 0)
+            (root / 'trace.bin').write_bytes(raw)
+            (root / 'launch.json').write_text(json.dumps(dict(grid=[1, 1, 1], block=[32, 1, 1])))
+            report = dict(
+                kernel='demo_moe',
+                backend='standalone_sm_clock',
+                capacity_per_warp=capacity,
+                overflow_mode='stop',
+                warp_header_bytes=32,
+                warp_record_bytes=8,
+                warp_slab_bytes=slab,
+                sites=[
+                    dict(site_id=1, name='wgmma_wait_0', phase='start', original_pc=0x100),
+                    dict(site_id=2, name='wgmma_wait_0', phase='end', original_pc=0x110),
+                ],
+                sass=dict(
+                    version=1,
+                    files=['/repo/ptx/wgmma.cuh', '/repo/impls/sm90_fp8_mega_moe.cuh'],
+                    file_lines={'256': [0, 22]},
+                    caller_lines={'256': [1, 1780]},
+                    lines={'256': 'wgmma.cuh:22'},
+                    instructions={'256': 'WARPGROUP.DEPBAR.LE gsb0, 0x0'},
+                ),
+            )
+            (root / 'patched.json').write_text(json.dumps(report))
+            (root / 'pcsamp.json').write_text(json.dumps(dict(
+                kernel='demo_moe',
+                launches_sampled=1,
+                sampling_period_cycles=1024,
+                total_samples=100,
+                stalled_samples=100,
+                dropped_samples=0,
+                pcs=[dict(pc=0x100, stalled_samples=100, dominant_reason='smsp__pcsamp_warps_issue_stalled_barrier')],
+            )))
+            # Build a saved summary with 25-metric PM dips to verify trimming keeps JSON < 4 KB.
+            big_metrics = {f'extra_metric_{i}': float(i) for i in range(20)}
+            big_metrics.update(dict(
+                sm_active_pct=100.0, tensor_active_pct=20.5, sfu_pipe_pct=1.2,
+                fma_pipe_pct=5.0, l2_throughput_pct=30.0, dram_throughput_pct=40.1,
+                stall_long_scoreboard_pct=3.5, nvlink_tx_bps=1e9, nvlink_rx_bps=0.0,
+            ))
+            scan = StandaloneScan(raw, report, (1, 1, 1), (32, 1, 1))
+            saved = collect_trace(scan)
+            # Mark overflow_warps explicitly matching the 1024-capacity slab test.
+            saved['overflow_warps'] = 1
+            saved['capacity_per_warp'] = 1024
+            saved['hardware_utilization'] = dict(
+                requested_interval_ns=10000, samples_in_window=20, alignment='anchored',
+                anchor_uncertainty_ns=500, primary_metric='dram_throughput_pct',
+                metrics={k: dict(mean=v, p10=v, p95=v) for k, v in big_metrics.items()},
+                dips=[
+                    dict(offset_us=[1.0, 2.0], duration_us=1.0, mean_pct=40.1, min_pct=40.1,
+                         metrics=big_metrics, top_active_phases=[dict(phase='wgmma_wait_0', warp_time_share_pct=100.0)]),
+                    dict(offset_us=[3.0, 4.0], duration_us=1.0, mean_pct=40.2, min_pct=40.2,
+                         metrics=big_metrics, top_active_phases=[]),
+                    dict(offset_us=[5.0, 6.0], duration_us=1.0, mean_pct=40.3, min_pct=40.3,
+                         metrics=big_metrics, top_active_phases=[]),
+                ],
+            )
+            (root / 'summary.json').write_text(json.dumps(saved))
+
+            brief = build_agent_summary(root)
+            rendered = format_agent_summary(brief)
+            self.assertLess(len(rendered), 4096)
+            self.assertEqual(brief['suggested_capacity'], 4096)
+            self.assertIn('--record-mode reg-sum', str(brief['overflow_guidance']))
+            self.assertIn('--overflow-mode ring', str(brief['overflow_guidance']))
+
+            dips = brief['hardware_utilization']['dips']
+            for dip in dips:
+                self.assertNotIn('extra_metric_0', dip['metrics'])
+                self.assertIn('dram_throughput_pct', dip['metrics'])
+                self.assertIn('nvlink_tx_bps', dip['metrics'])
+                self.assertNotIn('nvlink_rx_bps', dip['metrics'])
+
+            bn = brief['top_bottlenecks'][0]
+            self.assertEqual(bn['context']['callsite'], '/repo/impls/sm90_fp8_mega_moe.cuh:1780')
+            self.assertEqual(brief['pc_stalls']['top_pcs'][0]['caller'], 'sm90_fp8_mega_moe.cuh:1780')
+
+            bubbles = brief['bubbles']
+            self.assertEqual(bubbles['truncated_warps'], 1)
+            self.assertEqual(bubbles['scope'], 'recorded_window_only')
+            self.assertLess(bubbles['bubble_ratio_pct'], 10.0)

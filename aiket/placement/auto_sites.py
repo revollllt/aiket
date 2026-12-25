@@ -13,7 +13,7 @@ from ..isa.flow import control_flow as build_cfg
 from ..isa import PredicateInstruction, arch_spec, decode_predicate_instruction
 from ..isa.common import DISABLED_GUARDS, split_instruction_guard
 from ..isa.opcodes import ARITHMETIC, FALLTHROUGH_FAMILIES, MMA_FAMILIES, PHASE_CHECK_OPCODES, TMA_TRANSFER_FAMILIES
-from ..isa.lineinfo import KernelImage, SourceRow, parse_source_rows
+from ..isa.lineinfo import KernelImage, SourceRow, parse_source_rows, pick_caller_frame
 from .lines import detect_natural_loops
 from .ranges import audit_site_ranges, sync_family
 from .sites import MAX_STANDALONE_SITES
@@ -344,7 +344,7 @@ def discover_auto_sites_from_listing(
         )
 
     work = {head: sum(s.count for s in group if s.family not in sync) for head, group in loops.items()}
-    # Assign deterministic loop IDs purely from static CFG order so `L0`/`L1`
+    # Assign deterministic loop IDs purely from static CFG order so `loop0`/`loop1`
     # phase names never swap across captures when PC sampling weights fluctuate.
     static_order = sorted(loops, key=lambda h: (-work[h], -len(loops[h]), h))
     static_loop_id = {head: idx for idx, head in enumerate(static_order)}
@@ -360,7 +360,7 @@ def discover_auto_sites_from_listing(
     ranked: list[tuple[int, int, int, int, int, Span]] = []
     groups: dict[int, tuple[str, list[int]]] = {}
     for loop_head, candidates in selected.items():
-        prefix, bounds = ('body', []) if loop_head is None else (f'L{static_loop_id[loop_head]}', [loop_head, tails[loop_head]])
+        prefix, bounds = ('body', []) if loop_head is None else (f'loop{static_loop_id[loop_head]}', [loop_head, tails[loop_head]])
         counts: Counter[str] = Counter()
         for span in candidates:
             name = f'{prefix}_{span.family}_{counts[span.family]}'
@@ -392,7 +392,8 @@ def discover_auto_sites_from_listing(
             target = rows[pc // 16]
             if located:
                 nearest = target if target.frames else min(located, key=lambda row: abs(row.pc - pc))
-                path, line = nearest.frames[-1]
+                chosen = pick_caller_frame(nearest.frames) or nearest.frames[0]
+                path, line = chosen
                 hint = f'{path}:{line}'
             else:
                 hint = None

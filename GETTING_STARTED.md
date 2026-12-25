@@ -146,7 +146,7 @@ marker discovery and request a specific layout.
   default budget is eight ranges (16 sites), adjustable from 1 to 31.
   On SM90, complete sets of WGMMA commit/wait and TMA issue/wait sites
   take priority within that site budget. The remaining sites cover work ranges.
-  `L0_mma_0` labels a matrix work span, `body_wait_0` a wait outside loops.
+  `loop0_mma_0` labels a matrix work span, `body_wait_0` a wait outside loops.
   For kernels without reachable MMA, TMA, LDGSTS or LDSM instructions,
   contiguous arithmetic runs such as `FADD` followed by `FFMA` are also
   candidates. A straight-line `LDG → FADD → FFMA → STG` can yield
@@ -625,6 +625,53 @@ in p50 cycles. Percent changes are undefined for a zero baseline. Check
 visit counts, instrumentation and effective clocks before interpreting
 changes. Use uninstrumented benchmarks to measure performance.
 
+### Local timeline viewer
+
+```sh
+aiket ui
+aiket ui run_a run_b --no-open --port 8765
+aiket ui sparse stages fine --combine --task-key tile_idx
+```
+
+The first command starts a loopback server and opens a browser. Leave it
+running while you work. Drop one or more capture folders into the page, or
+use **Open folders**. A parent directory can contain several captures.
+Each run opens in its own tab. Switch tabs to revisit a time window or a
+pinned warp. Refreshing the page discards dropped files and reopens only
+the directories on the command line. Stop the server with Ctrl+C.
+
+* A capture contains `patched.json`, `launch.json` and `trace.bin` or
+  `trace.bin.gz`, with optional `pm.json`. For multiple ranks, drop the root
+  containing `patched.json` and `ranks/`. The browser sends the capture files
+  to the local decoder. Temporary copies are removed after decoding. Use
+  trusted captures. No CUDA installation is needed on the viewing machine.
+* **Reconstruct passes** opens a new tab for the selected runs, starting
+  with the fewest recorded events. Check that the binary, launch and input
+  are the same. The viewer checks saved binary identity and geometry. It
+  cannot verify the input. For a dynamic work queue, select the payload
+  markers carrying the work ID, and optionally enter end PCs before an
+  epilogue. Without a key, comparison stays within the same rank, CTA and
+  local warp. **Edit matching** lets you change the selection and load
+  `NAME=0xPC-0xPC` labels as a JSON list, a decimal work-ID dictionary, or a
+  `{"roles":{"4":"Compute"}}` mapping. See [warp tasks](#warp-tasks-across-profiling-passes)
+  for what the striped projections can establish.
+* The third command opens a joint view in the order given. Task and async
+  options apply to the startup directories. With no startup paths they
+  become defaults for dropped raw captures.
+* For frequent use, predecode a trace once with
+  `aiket report sparse --pass fine --task-key tile_idx -o run.aiket.jsonl.gz`.
+  Reopen it with `aiket ui run.aiket.jsonl.gz`. **Open trace files** accepts that compressed data or a recent AIKET HTML
+  report. The worker reads the report's JSON records without executing its
+  scripts. The separate `export --ui-json` format targets external frontends.
+  Open `.pftrace` in [Perfetto](https://ui.perfetto.dev).
+
+Use **W** and **S** to zoom, **A** and **D** to pan, **F** to frame the
+selection, and **0** or **Home** to reset. Drag with Shift or the middle
+mouse button to pan. **Esc** clears a selection or exits presentation mode.
+The timeline zooms around the pointer on wheel input. In **SM tree**, the
+wheel scrolls tracks. Use **/** to find an SM, CTA or warp, for example
+`SM 26` or `CTA 58,0,0 W4`. Pin tracks to keep them in view while scrolling.
+
 ### Interactive report
 
 Run `aiket report trace_out -o report.html` and open the file locally.
@@ -653,7 +700,7 @@ units and capture status. The image excludes the instruction inspector.
 3. In **SM tree**, expand an SM and then a CTA to see all its warps on a
    shared axis. Multiple CTAs can stay open. When CTAs overlap on an SM,
    click the stripe at the time of interest to choose the resident CTA.
-   Drag to zoom. **Focus CTA** returns to the active window.
+   Drag to select a time range and press **F** to zoom. **Focus CTA** returns to the active window.
    In **SM distribution**, select an SM and sort its CTAs by entry, duration
    or exit. An asterisk marks partial records. **All ranks** compares captures
    relative to each rank's first recorded warp. **Exit detail** magnifies
@@ -673,7 +720,7 @@ units and capture status. The image excludes the instruction inspector.
    a register link to its local definition or a confirmed async
    link to another warp. **Inspect wait** also works for waits bound to two
    separate marks. The report uses automatic bindings when present.
-6. For SM90 dense BF16 WGMMA, select a hatched interval in **Tensor Core**
+6. For SM90 dense BF16 WGMMA, select a hatched interval in **WGMMA completion bounds**
    or use **Group** and **Focus group**. Follow the four first MMA markers,
    commits and confirming returns. Clicking a wait highlights only the groups
    it confirms. **At cursor** distinguishes overlapping occurrences.
@@ -692,6 +739,24 @@ markers or inconsistent times leave the estimate unknown. Confirmed
 dependencies remain available. A subset or an SM with several CTAs shows
 local evidence only. The report makes no claim about shared SM activity
 in those cases.
+
+#### Tensor activity and WGMMA
+
+Each WG row identifies the four issuing warps. **Tensor active** is the
+device-wide PM metric. For a full launch with a compatible single-pass
+Tensor Active counter and resolved SM90 BF16 groups, **WGMMA / µs** bins
+each group's original SASS operation count once at its earliest first-MMA
+probe across the four warps. It includes only confirmed groups with bounds.
+Submission and execution can span several bins. The rate cannot establish
+physical Tensor Core assignment or the fraction of cycles each WG kept busy.
+
+Click either row to inspect a sample, then use **Inspect group** to open
+one example and its clocks. Choose 5 or 15 contiguous samples for a
+duration-weighted activity average. **Clock sensitivity** counts operations
+inside the window after shrinking or expanding both outer edges by the PM
+anchor uncertainty. It excludes other uncertainty such as probe overhead
+and the time between the marker and the actual operation. Within a narrow
+warp window, the hardware counter can be too coarse to order events.
 
 #### Warp tasks across profiling passes
 

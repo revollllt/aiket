@@ -1,0 +1,155 @@
+  <style>
+    body:has(#welcome:not([hidden])) > :is(header,nav,#facts,#overview,#atlas,#detail,#phasePanel,#hierarchy,#rankOverview,#compareView) {
+      display:none !important;
+    }
+    .presenting #workspace {display:none}
+    #welcome {max-width:995px;margin:clamp(26px,8vh,112px) auto 0}
+    #welcome .brand {display:flex;align-items:center;gap:11px;font-weight:700;letter-spacing:.1em;font-size:20px;color:var(--foreground)}
+    #welcome small {font:12px var(--mono);letter-spacing:normal;color:var(--muted-foreground)}
+    #welcome .local {margin-left:auto;color:var(--success)}
+    #dropzone {display:flex;align-items:center;flex-direction:column;text-align:center;
+      background:var(--panel);border:1.5px dashed var(--border);border-radius:14px;
+      margin:24px 0 18px;padding:clamp(30px,6vh,65px) 17px}
+    #dropzone svg {max-width:100%;margin-bottom:24px}
+    #dropzone h1 {font-size:clamp(25px,3.2vw,35px);font-weight:600;letter-spacing:-.03em;color:var(--foreground)}
+    #dropzone p {font-size:14px;color:var(--muted-foreground);max-width:565px;margin:9px 0 23px}
+    #dropzone .tools {justify-content:center}
+    #dropzone button {font-size:14px;padding:8px 17px}
+    #pickFolder, #joinPasses {background:var(--primary);border-color:var(--primary);color:var(--primary-foreground);font-weight:600}
+    #pickFolder:hover, #joinPasses:hover {filter:brightness(1.06)}
+    #welcome .inputs {display:flex;gap:14px 38px;flex-wrap:wrap;font-size:13px;color:var(--muted-foreground)}
+    #welcome .inputs b {font-weight:600;color:var(--foreground);margin-right:7px}
+    #welcome code {color:var(--ink);font-size:12px}
+    #workspace {display:flex;gap:8px;align-items:center;padding:7px 0;border-bottom:1px solid var(--line)}
+    #workspace > button {white-space:nowrap}
+    #traceTabs {flex:1;display:flex;gap:5px;overflow:auto;scrollbar-width:thin}
+    .traceTab {display:flex;align-items:center;min-width:88px;max-width:260px;border:1px solid var(--card-border);border-radius:6px;
+      background:var(--card);flex-shrink:0}
+    .traceTab button {border:0;background:none;padding:4px 8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted-foreground)}
+    .traceTab button:first-child {flex:1;min-width:0}
+    .traceTab button:last-child {font-size:15px;line-height:1}
+    .traceTab button:hover {color:var(--foreground);background:var(--control-hover)}
+    .traceTab.active {background:var(--active-bg);border-color:var(--active-border)}
+    .traceTab.active button {color:var(--active-fg);font-weight:550}
+    #combine {color:var(--success);border-color:var(--success)}
+    #compareBtn {color:var(--primary);border-color:var(--primary)}
+    .aux {display:none}
+    #statusLine {position:fixed;left:50%;transform:translateX(-50%);bottom:22px;border:1px solid var(--border);
+      background:var(--panel);color:var(--foreground);box-shadow:0 12px 36px rgba(15,23,42,.18);z-index:15;
+      display:flex;align-items:center;gap:16px;max-width:92vw;padding:11px 15px;border-radius:8px}
+    #statusText {overflow-wrap:anywhere}
+    #statusLine.error {background:var(--error-bg);border-color:var(--error);color:var(--error)}
+    #statusLine button {padding:4px 8px}
+    body.dropping::after {content:"Drop to open in AIKET";position:fixed;inset:12px;z-index:12;border:2px dashed var(--primary);border-radius:12px;
+      background:color-mix(in srgb, var(--panel) 92%, transparent);pointer-events:none;display:grid;place-items:center;font-size:24px;color:var(--primary);font-weight:600}
+    .workspaceDialog {background:var(--panel);color:var(--foreground);border:1px solid var(--border);border-radius:12px;padding:20px 23px;
+      width:min(720px,95vw);max-height:92dvh;overflow-y:auto}
+    .workspaceDialog::backdrop {background:rgba(15,23,42,.48)}
+    .workspaceDialog h1 {font-size:19px}
+    .workspaceDialog h2 {margin-top:16px;font-size:14px}
+    .workspaceDialog p {font-size:13px}
+    .workspaceDialog code {font-size:12px;color:var(--ink)}
+    .workspaceDialog kbd {color:var(--foreground);font:12px var(--mono);padding:2px 6px;border-radius:4px;background:var(--card);border:1px solid var(--border)}
+    .workspaceDialog td {text-align:left;white-space:normal}
+    .workspaceDialog input {max-width:100%}
+    .workspaceDialog .bottom {margin-top:17px;border-top:1px solid var(--line);padding-top:13px}
+    #joinList {max-height:200px;overflow:auto}
+    #joinList label {background:var(--card);border:1px solid var(--card-border);border-radius:6px;padding:8px 11px;margin:5px 0;cursor:pointer;flex-wrap:nowrap}
+    #joinList input, #keyList input {accent-color:var(--primary)}
+    #joinList span {flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    #joinList code {white-space:nowrap}
+    #keyList {display:flex;gap:5px;flex-wrap:wrap;margin:6px 0}
+    #keyList label {gap:5px;border:1px solid var(--border);border-radius:5px;padding:5px 8px;background:var(--card);
+      font-size:12px;cursor:pointer;overflow-wrap:anywhere}
+    #keyList label:has(input:checked) {background:var(--active-bg);border-color:var(--active-border);color:var(--active-fg)}
+    #keyList label small {color:var(--muted-foreground)}
+    #extraLabels {margin-top:12px;overflow-wrap:anywhere}
+    #extraLabels textarea {display:block;margin:7px 0 10px;width:100%;min-height:76px;padding:8px 10px;resize:vertical;
+      font:12px/1.6 var(--mono);background:var(--code-bg);color:inherit;border:1px solid var(--border);border-radius:6px}
+    #joinError {color:var(--error);overflow-wrap:anywhere}
+    #jointInfo {font-size:12px;color:var(--muted-foreground)}
+    #jointInfo button {font-size:12px;padding:3px 8px}
+    .presenting #jointInfo {display:none}
+    @media(max-width:760px) {
+      #workspace {flex-wrap:wrap;gap:5px}
+      #traceTabs {flex-basis:100%}
+      #workspace > button {padding:5px 7px}
+      #welcome .local, #joinList code {display:none}
+      .workspaceDialog {padding:16px}
+    }
+  </style>
+  <input type="file" id="folderInput" multiple webkitdirectory hidden />
+  <input type="file" id="fileInput" multiple hidden accept=".gz,.html,.jsonl,.json,.bin" />
+  <div id="welcome">
+    <div class="brand"><svg width="29" height="26" viewBox="0 0 28 25" aria-hidden="true">
+      <path fill="#509dff" d="M0 22 10 3h6L6 22zM10 22l7-13 3 6-4 7z"/>
+      <path fill="#5ee5ce" d="m18 3 10 19h-6L12 3z"/></svg>AIKET
+      <small>Kernel timeline</small><small class="local">● Local session</small></div>
+    <div id="dropzone">
+      <svg viewBox="0 0 370 91" width="370" height="91" aria-hidden="true">
+        <path stroke="#294562" stroke-dasharray="3 5" d="M15 7v80M72 7v80M129 7v80M186 7v80M243 7v80M300 7v80M357 7v80"/>
+        <path stroke="#25364c" stroke-width="10" d="M15 15h342M15 31h342M15 47h342M15 63h342M15 79h342"/>
+        <g fill="none" stroke-width="9">
+          <path stroke="#65e5ce" d="M15 15h65m66 0h72m44 0h42M106 63h37m37 16h39"/>
+          <path stroke="#5799f2" d="M41 31h70m38 0h107m42 0h45M35 47h98m47 0h52m33 0h65M55 63h46m94 0h73M61 79h70m124 0h93"/>
+          <path stroke="#b296f7" d="M117 31h26M139 47h35m64 0h21M149 63h40m85 0h57M137 79h37m51 0h24"/>
+        </g><rect x="125" y="4" width="67" height="85" rx="3" fill="#b4d2f811" stroke="#dedfff"/>
+      </svg>
+      <h1>Drop capture folders here</h1>
+      <p>Open one run or several at once. Reconstruct passes of the same workload to follow a task across SMs, CTAs and probe layouts.</p>
+      <div class="tools"><button id="pickFolder">Open folders</button><button id="pickFile">Open trace files</button></div>
+    </div>
+    <div class="inputs"><span><b>Capture</b> <code>trace.bin</code> + <code>launch.json</code> + <code>patched.json</code></span>
+      <span><b>Optional</b> <code>pm.json</code></span><span><b>Multi-rank</b> <code>ranks/</code></span></div>
+    <p>Also accepts AIKET report HTML and .aiket.jsonl.gz files. Data stays on this computer.</p>
+  </div>
+  <div id="workspace" hidden>
+    <div id="traceTabs" role="group" aria-label="Open traces"></div>
+    <button id="addFolder" title="Open capture folders">＋ Folder</button>
+    <button id="addTrace" title="Open AIKET trace files or reports">＋ File</button>
+    <button id="compareBtn" disabled title="Open two or more captures to compare">Compare A/B</button>
+    <button id="combine" aria-haspopup="dialog">Reconstruct passes</button>
+    <button id="shortcuts" aria-label="Keyboard shortcuts" aria-haspopup="dialog">?</button>
+  </div>
+  <div id="jointInfo" class="tools" hidden><span></span><button id="editJoint" class="push">Edit matching</button></div>
+  <div id="statusLine" role="status" hidden><span id="statusText"></span><button id="cancelLoad">Cancel</button></div>
+  <dialog class="workspaceDialog" id="joinDialog">
+    <div class="tools"><h1>Reconstruct passes</h1><button id="closeJoin" class="push" aria-label="Close reconstruction">×</button></div>
+    <p>Choose separate profiling runs of the same binary, input and launch geometry. Add a trace first to include it here.</p>
+    <div id="joinList"></div>
+    <div id="joinSettings">
+      <h2>Work ID markers</h2>
+      <p>Select the markers carrying a unique task ID per rank and local warp. Leave empty to compare within the same CTA and warp.</p>
+      <div id="keyList"></div>
+      <div class="tools">
+        <label>End before PC <input type="text" id="stopPC" placeholder="Optional · 0x…" size="22" list="stopCandidates" /></label>
+        <datalist id="stopCandidates"></datalist>
+        <span class="muted">Exclude CTA epilogues from the last task.</span>
+      </div>
+      <details id="extraLabels">
+        <summary>Task names, warp roles and interval labels</summary>
+        <p>Load a JSON list of interval labels, a work-ID dictionary, or a file containing a roles dictionary.</p>
+        <input type="file" id="labelsInput" accept=".json" multiple />
+        <p id="labelsSummary"></p>
+        <textarea id="labelText" aria-label="Interval labels" placeholder="One label per line, for example: Rescale=0x100-0x200"></textarea>
+      </details>
+      <p>Only matching sequences of shared PCs and phases can supply finer boundaries. Stripes show estimates. Each run keeps its clocks.</p>
+    </div>
+    <p id="joinError" role="alert"></p>
+    <div class="tools bottom">
+      <span class="muted" id="joinScope"></span>
+      <button id="joinPasses" class="push">Reconstruct</button>
+    </div>
+  </dialog>
+  <dialog class="workspaceDialog" id="keyDialog">
+    <div class="tools"><h1>Timeline controls</h1><button id="closeKeys" class="push">Close</button></div>
+    <table>
+      <tr><td><kbd>W</kbd> <kbd>S</kbd></td><td>Zoom in and out</td></tr>
+      <tr><td><kbd>A</kbd> <kbd>D</kbd></td><td>Pan left and right</td></tr>
+      <tr><td>Drag</td><td>Measure a window or select a time range</td></tr>
+      <tr><td><kbd>Shift</kbd> + drag / middle drag</td><td>Pan the timeline</td></tr>
+      <tr><td><kbd>F</kbd> / <kbd>0</kbd></td><td>Focus selection / reset zoom</td></tr>
+      <tr><td><kbd>/</kbd></td><td>Find an SM, CTA or warp in the SM tree</td></tr>
+      <tr><td><kbd>P</kbd> / <kbd>Esc</kbd></td><td>Presentation / exit or clear selection</td></tr>
+    </table>
+  </dialog>

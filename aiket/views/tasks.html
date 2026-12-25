@@ -2,54 +2,55 @@
         #tasks { margin-top:9px; border-block:1px solid var(--line); padding:9px 0; }
         #pass { max-width:min(190px,22vw); }
         #taskHead { gap:8px 14px; }
-        #alignedNote { color:#c8def7; font-size:12px; margin-block:6px 0; }
-        #alignedNote::before { content:''; display:inline-block; width:18px; height:9px; margin-right:6px;
-          background:repeating-linear-gradient(-55deg,#425975 0 3px,#b0d5f8 3px 4px); }
+        #alignedNote { color:var(--foreground); font-size:12px; margin-block:6px 0; }
+        #alignedNote::before { content:''; display:inline-block; width:18px; height:9px; margin-right:6px; border-radius:2px;
+          border:1px solid var(--primary);
+          background:repeating-linear-gradient(-55deg,color-mix(in srgb,var(--primary) 16%,transparent) 0 3px,color-mix(in srgb,var(--primary) 50%,transparent) 3px 4px); }
         #workSearch { gap:6px; }
-        #workId { width:13ch; height:27px; }
+        #workId { width:13ch; height:28px; }
         #workPicker { max-width:180px; }
         #workSearch label { gap:6px; }
         #workSequence { display:flex; gap:5px; align-items:center; overflow-x:auto; margin:10px 0 3px;
-          font:12px var(--mono); color:var(--muted); white-space:nowrap; }
-        #workSequence button { padding:3px 8px; font:inherit; color:#b9d2ee; }
-        #workSequence button[aria-pressed=true] { color:#fff; border-color:#8cbefa; }
+          font:12px var(--mono); color:var(--muted-foreground); white-space:nowrap; }
+        #workSequence button { padding:3px 8px; font:inherit; color:var(--foreground); }
+        #workSequence button[aria-pressed=true] { color:var(--primary); border-color:var(--primary); background:var(--active-bg); }
         #workSequence button + button { margin-left:2px; }
-        #taskTotals, #passTitle, #taskEvidence { font-size:12px; color:#b1c3d9; }
-        #taskTotals b, #passTitle b { color:#e6eef9; font-weight:500; }
+        #taskTotals, #passTitle, #taskEvidence { font-size:12px; color:var(--muted-foreground); }
+        #taskTotals b, #passTitle b { color:var(--foreground); font-weight:600; }
         #taskTotals b { border-left:4px solid var(--bar); padding-left:7px; }
-        #taskEvidence { padding:6px 10px; background:#172539; border-radius:4px; overflow-wrap:anywhere; }
-        #taskShare, .passBar { display:flex; overflow:hidden; border-radius:3px; }
-        #taskShare { height:10px; margin:7px 0; }
-        #taskShare button, .passBar button { padding:0; border:none; border-radius:0; min-width:0;
-          overflow:hidden; white-space:nowrap; color:#07121e; text-overflow:ellipsis; background:var(--bar);
-          box-shadow:inset -1px 0 0 #08132199; font:550 11px var(--mono); }
+        #taskEvidence { padding:7px 11px; background:var(--card); border:1px solid var(--card-border); border-radius:6px; color:var(--foreground); overflow-wrap:anywhere; }
+        #taskShare, .passBar { display:flex; overflow:hidden; border-radius:4px; gap:1px; }
+        #taskShare { height:12px; margin:7px 0; background:var(--card); padding:1px; border:1px solid var(--card-border); }
+        #taskShare button, .passBar button { padding:0; border:1px solid var(--bar); border-radius:3px; min-width:0;
+          overflow:hidden; white-space:nowrap; color:var(--foreground); text-overflow:ellipsis;
+          background:color-mix(in srgb, var(--bar) 24%, transparent); font:550 12px var(--mono); }
         #taskShare button:hover, .passBar button:hover, .passBar button[aria-current] {
-          box-shadow:inset 0 0 0 2px #fff; }
-        #taskRows button { text-align:left; background:transparent; border:0; padding:0; color:#d1e6ff; }
-        #taskRows button::before { content:''; display:inline-block; width:10px; height:10px;
-          margin-right:8px; background:var(--bar); border-radius:2px; }
-        #taskRows tr:hover { background:#17293e; }
-        #taskRows td { font:12px var(--mono); padding-block:4px; }
+          background:color-mix(in srgb, var(--bar) 40%, transparent); box-shadow:inset 0 0 0 1px var(--bar); }
+        #taskRows button { text-align:left; background:transparent; border:0; padding:0; color:var(--ink); font-weight:500; }
+        #taskRows button::before { content:''; display:inline-block; width:11px; height:11px; vertical-align:-1px;
+          margin-right:8px; background:color-mix(in srgb, var(--bar) 26%, transparent); border:1.3px solid var(--bar); border-radius:3px; }
+        #taskRows tr:hover { background:var(--row-hover); }
+        #taskRows td { font:12px var(--mono); padding-block:5px; }
         #taskBreakdown .scroll { max-height:310px; }
         #taskBreakdown p, #passNote { font-size:12px; }
         #passTracks { border-top:1px solid var(--line); margin-top:10px; padding-top:9px; }
         #passRows { margin-top:6px; }
         #passRows > div { display:grid; grid-template-columns:minmax(165px,19%) minmax(0,1fr) 105px;
-          gap:12px; align-items:center; margin-block:4px; }
-        #passRows .sourcePass { color:#acc4e2; border:0; background:none; padding:0; text-align:left;
+          gap:12px; align-items:center; margin-block:5px; }
+        #passRows .sourcePass { color:var(--muted-foreground); border:0; background:none; padding:0; text-align:left;
           overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-        #passRows .sourcePass[aria-current] { color:#fff; font-weight:600; opacity:1; }
-        #passRows small { font:12px var(--mono); text-align:right; }
-        .passBar { background:#1d2c40; min-height:23px; }
+        #passRows .sourcePass[aria-current] { color:var(--primary); font-weight:600; opacity:1; }
+        #passRows small { font:12px var(--mono); text-align:right; color:var(--foreground); }
+        .passBar { background:var(--card); border:1px solid var(--card-border); min-height:26px; padding:1px; }
         .passBar button { container-type:inline-size; }
-        .passBar button b { display:block; overflow:hidden; text-overflow:ellipsis; padding-inline:3px; }
+        .passBar button b { display:block; overflow:hidden; text-overflow:ellipsis; padding-inline:4px; }
         @container (max-width:46px) { .passBar button b { display:none; } }
-        .passBar span { font-size:12px; color:#ffc27d; align-self:center; padding-inline:8px; }
+        .passBar span { font-size:12px; color:var(--warning); align-self:center; padding-inline:8px; }
         #passNote { margin-bottom:0; }
         .presenting #tasks { display:none; }
         @media (max-width:740px) {
           #passRows > div { grid-template-columns:100px minmax(0,1fr) 68px; gap:5px; }
-          #passRows small { font-size:10px; }
+          #passRows small { font-size:12px; }
           #taskHead .push { margin-left:0; }
         }
       </style>
@@ -90,14 +91,14 @@
       <script>
         'use strict';
         const taskColors = {
-          sfu:'#e787cf', reduce:'#b99cfa', math:'#78cc93', memory:'#7ecfe6', sync:'#f0b25e',
-          control:'#d8b669', other:'#879cb7', unknown:'#536782'
+          sfu:'#7c3aed', reduce:'#6366f1', math:'#059669', memory:'#0d9488', sync:'#d97706',
+          control:'#ca8a04', other:'#64748b', unknown:'#64748b'
         };
         const taskLabels = {mma:'MMA region', mma_wait:'WGMMA wait', tma:'TMA + setup', tma_wait:'TMA wait',
           sfu:'SFU / EX2', reduce:'Shuffle / reduce', math:'FP math', memory:'Data movement', sync:'Sync',
           control:'Control flow', other:'Other', unknown:'Between probes'};
-        const namedShades = ['#b298f9','#55d2a1','#f58db3','#86db77','#f0ad8b','#4ad3c9','#e18beb','#99ccff',
-          '#67acfa','#bfdf91','#f8a0a6','#a7b8ed','#ffd398','#83dbea','#ed9ece','#a7d89c'];
+        const namedShades = ['#2563eb','#059669','#7c3aed','#d97706','#0d9488','#db2777','#4f46e5','#0891b2',
+          '#dc2626','#65a30d','#9333ea','#ea580c','#0284c7','#16a34a','#c026d3','#ca8a04'];
         const namedTasks = new Map();
         let passRows, passAnchors;
         // Each segment owns exactly one interval, even when explicit ranges nest.
@@ -173,7 +174,11 @@
             if (kinds.has(kind)) swatches.set(label,palette[kind]);
           if (kinds.has('tma')) swatches.set('TMA issue',palette.tma);
           if (swatches.size) swatches.set('Unmarked',palette.life);
-          for (const [name,shade] of swatches) keyItem(ui.warpKey,name,shade);
+          for (const [name,shade] of swatches) {
+            const label = typeof formatPhaseLabel === 'function' ? formatPhaseLabel(name).display : name;
+            const st = typeof semanticStyle === 'function' ? semanticStyle(null, name, shade) : {color: shade, styleType: 'solid'};
+            keyItem(ui.warpKey, label, st.color, st.styleType);
+          }
           displayPipeline(rows, capture.async?.groups.length);
           if (enabled) ui.cycleLegend.replaceChildren(...[...swatches].map(([name,shade]) => {
             const item = document.createElement('span');
@@ -289,23 +294,35 @@
             const t = bucket.visits.at(-1), share = cycles ? (100*bucket.cycles/cycles).toFixed(1)+'%' : '—';
             const width = Math.max(20,t.end-t.begin);
             const jump = () => openOccurrence(currentCTA,row.warp,t.startOrder,t.endOrder,[t.begin-width,t.end+width]);
+            const disp = typeof formatPhaseLabel === 'function' ? formatPhaseLabel(t.name) : {display:t.name, raw:t.name};
+            const st = typeof semanticStyle === 'function' ? semanticStyle(t.kind, t.name, t.shade) : {color:t.shade};
             const bar = button('',jump);
-            bar.style.setProperty('--bar',t.shade);
+            bar.style.setProperty('--bar',st.color);
             bar.style.flex = bucket.cycles+' 0 0';
-            bar.title = t.name+' · '+share+' · '+fmt(bucket.cycles)+' cycles · '+fmt(bucket.visits.length)+' intervals';
+            bar.title = disp.display+(disp.raw !== disp.display ? ' ['+disp.raw+']' : '')+' · '+share+' · '+fmt(bucket.cycles)+' cycles · '+fmt(bucket.visits.length)+' intervals';
             bar.setAttribute('aria-label',bar.title);
             ui.taskShare.append(bar);
             const tr = ui.taskRows.insertRow();
-            const link = button(t.name,jump);
-            link.style.setProperty('--bar',t.shade);
-            tr.insertCell().append(link);
+            const link = button(disp.display,jump);
+            link.title = disp.raw;
+            link.style.setProperty('--bar',st.color);
+            const nameCell = tr.insertCell();
+            nameCell.append(link);
+            if (disp.raw !== disp.display) {
+              const raw = document.createElement('span');
+              raw.className = 'rawTag';
+              raw.textContent = '[' + disp.raw + ']';
+              nameCell.append(raw);
+            }
             for (const value of [share,fmt(bucket.cycles),durationText(bucket.time),fmt(bucket.visits.length),
               fmt(bucket.visits[Math.floor(bucket.visits.length/2)].cycles),fmt(t.cycles),t.evidence])
               tr.insertCell().textContent = value;
           }
           const top = ranked[0], task = top.visits[0], lead = document.createElement('b');
-          lead.textContent = cycles ? task.name+' · '+(100*top.cycles/cycles).toFixed(1)+'%' : 'Coincident clocks';
-          lead.style.setProperty('--bar',task.shade);
+          const topDisp = typeof formatPhaseLabel === 'function' ? formatPhaseLabel(task.name).display : task.name;
+          const topSt = typeof semanticStyle === 'function' ? semanticStyle(task.kind, task.name, task.shade) : {color: task.shade};
+          lead.textContent = cycles ? topDisp+' · '+(100*top.cycles/cycles).toFixed(1)+'%' : 'Coincident clocks';
+          lead.style.setProperty('--bar',topSt.color);
           ui.taskTotals.replaceChildren(lead,'   /   '+fmt(cycles)+' cycles between probes'+
             (epoch ? ' · selected work' : ' · whole warp')+
             (currentCTA.partial ? ' · partial trace' : ''));
@@ -361,8 +378,9 @@
               launch.blocks.find(b => b.cta.join(',') === currentCTA.cta.join(','));
             let source = row;
             if (index !== +ui.capture.value) {
-              if (block && !decoded.has(block.id)) decoded.set(block.id,readBlock(block.id).rows);
-              source = block && decoded.get(block.id).find(r => r.warp === row.warp);
+              const key = block && block.id+'/'+row.warp;
+              if (block && !decoded.has(key)) decoded.set(key,readRow(block,row.warp));
+              source = block && decoded.get(key);
               if (source) source.tasks ??= taskSegments(source,launch);
             }
             runs.push({index,launch,block,epoch,row:source,tasks:source?.tasks});
@@ -530,11 +548,13 @@
                 openOccurrence(currentCTA,row.warp,t.startOrder,t.endOrder,region);
               });
               const name = document.createElement('b');
-              name.textContent = t.name;
+              const disp = typeof formatPhaseLabel === 'function' ? formatPhaseLabel(t.name) : {short:t.name, display:t.name, raw:t.name};
+              const st = typeof semanticStyle === 'function' ? semanticStyle(t.kind, t.name, t.shade) : {color:t.shade};
+              name.textContent = disp.short;
               part.append(name);
-              part.style.setProperty('--bar',t.shade);
+              part.style.setProperty('--bar',st.color);
               part.style.width = (100*t.cycles/longest)+'%';
-              part.title = t.name+' · '+fmt(t.cycles)+' cycles · events '+t.startOrder+'–'+t.endOrder;
+              part.title = disp.display+' ['+disp.raw+'] · '+fmt(t.cycles)+' cycles · events '+t.startOrder+'–'+t.endOrder;
               part.setAttribute('aria-label',part.title);
               part.toggleAttribute('aria-current',isActive && t.startOrder >= start && t.endOrder <= end);
               chart.append(part);
@@ -582,10 +602,12 @@
             return;
           }
           if (!row.tasks.length) return;
-          const epoch = capture.taskKey?.index[row.warp+'/'+ui.workPicker.value];
-          if (+ui.taskWarp.value !== row.warp || epoch && (epoch[1]>start || end>=epoch[2])) {
+          const work = capture.taskKey && ui.workPicker.value;
+          const epoch = work && capture.taskKey.index[row.warp+'/'+work];
+          const within = epoch && capture.blocks[epoch[0]] === currentCTA && epoch[1]<=start && end<epoch[2];
+          if (+ui.taskWarp.value !== row.warp || work && !within) {
             ui.taskWarp.value = row.warp;
-            taskBreakdown(row,epoch && epoch[1]<=start && end<epoch[2] ? epoch : null);
+            taskBreakdown(row,within ? epoch : null);
           }
           comparePasses(row,start,end);
           if (end !== start+1) return;

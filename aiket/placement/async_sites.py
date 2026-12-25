@@ -9,7 +9,7 @@ from ..isa.common import DISABLED_GUARDS
 from ..isa.opcodes import ASYNC_TENSOR_FAMILIES, PHASE_CHECK_OPCODES
 from ..isa.sm90 import WARPGROUP_WAIT, WGMMA_COMMIT, wgmma_keep
 from ..isa.wgmma import wgmma_wait as wgmma_wait, wgmma_work as wgmma_work
-from ..isa.lineinfo import SourceRow
+from ..isa.lineinfo import SourceRow, pick_caller_frame
 from ..isa.operands import decode_register_instruction
 
 
@@ -141,7 +141,8 @@ def discover_async_sites(rows: list[SourceRow], instructions: list[PredicateInst
     def emit(pc: int, name: str, phase: str = 'mark', ur: int | None = None, offset: int = 0) -> int:
         sid = len(sites) + 1
         row = rows[pc // 16]
-        hint = '%s:%d' % row.frames[-1] if row.frames else None
+        chosen = (pick_caller_frame(row.frames) or row.frames[0]) if row.frames else None
+        hint = '%s:%d' % chosen if chosen is not None else None
         sites.append(dict(site_id=sid, original_pc=pc, name=name, phase=phase, meaning=f'{name} {phase}',
                           has_payload=ur is not None, payload_ur=ur, payload_addend=offset,
                           auto_resolution=dict(family=name.split('_')[0], source_hint=hint,

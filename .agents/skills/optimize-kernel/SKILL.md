@@ -62,10 +62,15 @@ aiket show OUT                                   # Fidelity banner + phase laten
 aiket show OUT --pipeline                        # Measured SM-cycle ASCII pipeline (--cta X,Y,Z|tail, --rank N)
 aiket compare BASELINE_OUT CANDIDATE_OUT         # Side-by-side diff (multi-GPU slowest rank or --rank N, hw_sol_delta, Top PC Stalls, --json)
 aiket inspect OUT --uncovered                    # Map source lines ↔ SFU/ALU/WGMMA/TMA + PC stalls + ready --range flags
+aiket ui                                         # Open once and drop capture directories into the local viewer
+aiket ui sparse fine --combine --task-key tile   # Compare different layouts of the same work
+aiket report OUT -o run.aiket.jsonl.gz           # Predecode for repeated viewing in aiket ui
 aiket report OUT -o OUT/report.html              # GPU → SM → CTA → warp → original SASS
 aiket export OUT --ui-json OUT/ui_trace.json     # Hierarchical Rank→SM(lanes)→CTA→Warp + CS2R/STG SASS + grouped PM JSON
 aiket export OUT -o OUT/trace.pftrace            # Perfetto binary timeline
 ```
+
+In the [local viewer](../../../GETTING_STARTED.md#local-timeline-viewer), use **Reconstruct passes** only for the same input, original binary and launch geometry. Select a unique payload marker per rank and local warp for dynamic queues. Follow stripes to the measured source pass before interpreting the cycles. **Tensor active** is device-wide. **WGMMA / µs** bins confirmed groups by their earliest first probe. Inspect clock sensitivity before inferring overlap.
 
 Use **SM tree** for successive or overlapping CTAs. Add marks around unresolved work and export [warp tasks](../../../GETTING_STARTED.md#warp-tasks-across-profiling-passes) with `aiket report FINE --pass COARSE --task NAME=0xPC-0xPC -o tasks.html`. Use each layout’s resolved original PCs. For dynamic queues, add `--task-key MARK` only for a verified, unique work-ID payload at task entry. Repeat it for different roles. When CTA completion runs after the last task, stop before its observed entry with `--task-end PC`. Use `--task-names FILE` for display labels only. Compare the ordered shared boundaries within each task. Striped refinements use estimated positions. Inspect both patched SM clock reads, stores and any fallback with **Expand SASS**. Report mixed instruction windows as inclusive elapsed time.
 

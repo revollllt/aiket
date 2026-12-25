@@ -1,10 +1,11 @@
-"""Offline HTML reports and selections over standalone capture directories."""
+"""Timeline records shared by the offline report and the local viewer."""
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict
+import gzip
 from itertools import accumulate, groupby, pairwise
 import json
 from pathlib import Path
@@ -13,9 +14,10 @@ from tempfile import NamedTemporaryFile
 from typing import IO, cast
 import warnings
 
+from ..analysis.agent_summary import summarize_pc_stalls
 from ..analysis.async_trace import Analysis, Plan, Wait, WarpEvent
 from ..analysis.fidelity import paired_timings as paired_timings
-from ..analysis.pm import fit_pm_clock, sample_windows
+from ..analysis.pm import fit_pm_clock, metric_alias, sample_windows
 from ..analysis.selection import read_selection as read_selection
 from ..timeline.trace_format import Dimensions
 from ..timeline.capture import Capture, captures_from_dir
@@ -79,10 +81,37 @@ def hardware_tracks(capture: Capture, scan: StandaloneScan) -> dict[str, object]
     if not samples:
         return dict(reason='No PM samples overlap the launch')
     names = list(dict.fromkeys(name for sample in samples for name in sample.values))
+    passes = pm.get('pass_captures')
+    replayed = (pm.get('replay', 'none') != 'none' or pm.get('passes', 1) != 1 or
+                pm.get('passes_collected', 1) != 1 or isinstance(passes, list) and len(passes) > 1)
     return dict(names=names, interval=pm.get('requested_interval_ns'), uncertainty=clock.uncertainty_ns,
                 truncated=pm.get('truncated', False), chip=pm.get('chip'),
+                replayed=replayed,
                 windows=[(s.start_ns - origin, s.end_ns - origin, [s.values.get(name) for name in names])
                          for s in samples])
+
+
+def wgmma_samples(marks: list[tuple[int, int, int, int]], windows: Iterable[tuple[int, int]],
+                  uncertainty: int) -> list[dict[str, object]]:
+    """Bin a confirmed group's static operation count once, at its earliest first-MMA probe.
+
+    The inner and outer intervals bound sensitivity to the PM clock anchor alone.
+    They say nothing about when the individual instructions execute on hardware.
+    """
+    marks.sort()
+    times = [time for time, _, _, _ in marks]
+    ops = list(accumulate((count for _, count, _, _ in marks), initial=0))
+    samples: list[dict[str, object]] = []
+    for start, stop in windows:
+        first, end = bisect_left(times, start), bisect_left(times, stop)
+        # Store cumulative counts for both edges. Combining consecutive windows
+        # must apply the clock uncertainty only at the two outer boundaries.
+        left = [ops[bisect_left(times, start + shift)] for shift in (-uncertainty, uncertainty)]
+        right = [ops[bisect_left(times, stop + shift)] for shift in (-uncertainty, uncertainty)]
+        example = marks[(first + end) // 2][2:] if first < end else None
+        samples.append(dict(groups=end - first, operations=ops[end] - ops[first], left=left, right=right,
+                            example=example))
+    return samples
 
 
 def merged_windows(spans: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -151,17 +180,29 @@ def task_windows(report: Mapping[str, object], table: Mapping[str, object] | Non
     return windows
 
 
+def write_block(stream: IO[str], key: str, content: str, *, json_lines: bool) -> None:
+    """A named JSON block, either embedded in a report or streamed to the UI."""
+    if json_lines:
+        stream.write(f'["{key}",{content}]\n')
+    else:
+        stream.write(f'<script id="{key}" type="application/json">{content}</script>\n')
+
+
 def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | str, cta: Dimensions | None,
                      plan: Plan | None, layout: TensorLayout | None = None, *,
                      table: Mapping[str, object] | None = None,
                      labels: Mapping[tuple[int, int], str] | None = None,
-                     task_keys: Sequence[str] = (), task_ends: Sequence[int] = ()) -> dict[str, object]:
+                     task_keys: Sequence[str] = (), task_ends: Sequence[int] = (), json_lines: bool = False,
+                     pm: dict[str, object] | None = None, block_prefix: str = 'cta') -> dict[str, object]:
     """Stream one CTA at a time, retaining only the launch index and phase statistics."""
     origin = plan.origin if plan else scan.time_origin
     work = TraceWork()
     lifetimes: list[WarpLifetime] = []
     blocks: list[dict[str, object]] = []
     durations: dict[str, Counter[int]] = defaultdict(Counter)
+    marks: list[tuple[int, int, int, int]] = []
+    match_pm = (cta is None and pm is not None and not pm.get('replayed') and
+                any(metric_alias(name) == 'tensor_active_pct' for name in cast(list[str], pm.get('names', []))))
     transitions: set[tuple[int, int]] = set()
     task_sites: dict[int, str] = {}
     end_sites = {s['site_id']: s['original_pc'] for s in cast(list[dict[str, int]], scan.report['sites'])
@@ -188,10 +229,9 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
         unpaired: list[tuple[int, int, int]] = []
         event_count = 0
         incomplete = False
-        block_id = f'cta-{rank_index}-{len(blocks)}'
-        stream.write(f'<script id="{block_id}" type="application/json">')
-        stream.write('{"rows":[')
-        for row_index, warp in enumerate(records if plan else group):
+        block_id = f'{block_prefix}-{rank_index}-{len(blocks)}'
+        warp_rows: list[str] = []
+        for warp in records if plan else group:
             work.observe(warp)
             lifetime = WarpLifetime.from_warp(warp)
             lifetimes.append(lifetime)
@@ -227,7 +267,7 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
                        unmatched=warp.unmatched, overflow=warp.overflow, wrapped=warp.wrapped,
                        ambiguous_clock=warp.index in scan.ambiguous_clock_warps,
                        intervals=intervals, events=events)
-            stream.write((',' if row_index else '') + embedded_json(row))
+            warp_rows.append(embedded_json(row))
             if not warp.unmatched:
                 continue
             paired = {order for interval in intervals for order in interval}
@@ -244,6 +284,10 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
                 bounds, missing = tensor
                 packed['tensor'] = dict(bounds=bounds, missing=missing)
                 coverage = dict(tensor=(len(bounds), len(bounds) + sum(missing.values())))
+                if match_pm and not incomplete and coords not in scan.mixed_sm_ctas:
+                    for number, bound in enumerate(bounds):
+                        first = analysis.visits[bound.visit].first_mma[bound.edge]
+                        marks.append((min(p.ns for p in first), bound.operations, len(blocks), number))
                 # Keep the launch map independent of the per-CTA event payloads. A first
                 # marker and a confirming return bracket work, not physical busy time.
                 if (not analysis.health and not analysis.outstanding and
@@ -258,7 +302,8 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
                     coverage['mma'] = []
         else:
             packed, coverage = None, {}
-        stream.write('],"async":' + embedded_json(packed) + '}</script>\n')
+        content = '{"rows":[' + ','.join(warp_rows) + '],"async":' + embedded_json(packed) + '}'
+        write_block(stream, block_id, content, json_lines=json_lines)
         window = work.windows.get(coords)
         last = window[1] if window else None
         members = lifetimes[first_warp:]
@@ -269,6 +314,9 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
                            partial=incomplete or len(members) != scan.warps_per_cta, unpaired=unpaired, **coverage))
     if cta is not None and not blocks:
         raise ValueError(f'No warp records for CTA {cta}')
+    if marks and pm is not None:
+        windows = cast(list[tuple[int, int, list[float | None]]], pm['windows'])
+        pm['wgmma'] = wgmma_samples(marks, ((a, b) for a, b, _ in windows), cast(int, pm['uncertainty']))
     phases = {}
     for name, histogram in sorted(durations.items()):
         # Same zero-based quantile ranks as the original browser view.
@@ -285,6 +333,8 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
     return dict(
         kernel=scan.kernel, arch=scan.report.get('arch'), backend=scan.backend, origin=str(origin), grid=scan.grid,
         missing_headers=scan.missing_headers, warps_per_cta=scan.warps_per_cta,
+        block=scan.block, cluster=scan.cluster,
+        markers={i: s.name for i, s in scan.sites.items() if s.phase in ('mark', 'point') and s.has_payload},
         site_kinds=timeline_sites(plan) if plan else {},
         taskKey=dict(sites=task_sites, ends=end_sites, index=task_index) if task_sites else None,
         tasks=task_windows(scan.report, table, transitions, labels or {}),
@@ -308,13 +358,76 @@ def timeline_sites(plan: Plan) -> dict[int, str]:
     return kinds
 
 
-def export_report(directory: Path, output: Path, *, cta: Dimensions | None = None,
-                  infer_async: bool = False, async_plan: Path | None = None,
-                  timings: Mapping[str, object] | None = None, sass: Mapping[str, object] | None = None,
-                  title: str | None = None, passes: Sequence[Path] = (), tasks: Sequence[str] = (),
-                  task_keys: Sequence[str] = (), task_ends: Sequence[int] = (), task_names: Path | None = None) -> None:
-    if output.suffix.lower() != '.html':
-        raise ValueError('The report output must be an .html file')
+def viewer_page(*, interactive: bool) -> str:
+    """Both viewers use the same timeline and the same block reader."""
+    views = Path(__file__).parent
+    template = (views / 'report.html').read_text()
+    for part, filename in (('tasks', 'tasks.html'), ('hierarchy', 'hierarchy.html'),
+                           ('compare', 'compare_view.html'), ('workspace', 'workspace.html')):
+        include = interactive or part != 'workspace'
+        fragment = (views / filename).read_text() if include else ''
+        template = template.replace(f'<!--{part.upper()}-->', fragment)
+    script = (views / 'workspace.js').read_text() if interactive else 'startReport();'
+    return template.replace('<!--START-->', script)
+
+
+def _write_compare_candidate(stream: IO[str], candidate: Path, *, json_lines: bool, cta: Dimensions | None,
+                             infer_async: bool, async_plan: Path | None,
+                             labels: Mapping[tuple[int, int], str]) -> None:
+    """Stream an independent candidate capture for aligned A/B comparison."""
+    captures = captures_from_dir(candidate)
+    for capture in captures:
+        if not isinstance(capture.report, Mapping) or not isinstance(capture.launch, Mapping):
+            raise ValueError('Expected JSON objects in candidate patched.json and launch metadata')
+    report = captures[0].report
+    table = cast(Mapping[str, object] | None, report.get('sass'))
+    entries = cast(list[dict[str, object]], report['sites'])
+    pcs = {cast(int, entry['site_id']): cast(int, entry['original_pc']) for entry in entries
+           if entry.get('original_pc') is not None}
+    code_id = 'cmp-code-data'
+    index = []
+    for rank_index, capture in enumerate(captures):
+        with capture.scan() as scan:
+            try:
+                enabled = infer_async or async_plan is not None or 'async_bindings' in scan.report
+                plan = Plan(scan, async_plan) if enabled else None
+            except (KeyError, TypeError) as error:
+                raise ValueError(f'Invalid async bindings in {async_plan or candidate}: {error}') from error
+            layout = TensorLayout(plan, scan.report, table) if plan and plan.actions else None
+            pm = hardware_tracks(capture, scan)
+            launch = write_cta_blocks(stream, scan, rank_index, cta, plan, layout,
+                                      table=table, labels=labels, json_lines=json_lines, pm=pm,
+                                      block_prefix='cmp-cta')
+            rank_val = capture.launch.get('rank')
+            dev_val = capture.launch.get('device')
+            pc_stalls = summarize_pc_stalls(
+                candidate, capture.report, top=10,
+                expected_kernel=scan.kernel,
+                expected_rank=rank_val if isinstance(rank_val, int) else None,
+                expected_device=dev_val if isinstance(dev_val, int) else None,
+                is_multi_rank=len(captures) > 1,
+            )
+            launch.update(rank=rank_val, device=dev_val, timings=None, title=None, pm=pm,
+                          roles=plan.roles if plan else {}, passIndex=0, rankIndex=rank_index,
+                          passName=candidate.name or candidate.resolve().name,
+                          codeId=code_id, pcs=pcs, image=report.get('original_kernel_sha256'))
+            if pc_stalls is not None:
+                launch['pc_stalls'] = pc_stalls
+            index.append(launch)
+    code = dict(sites={entry['site_id']: entry for entry in entries}, sass=table,
+                arch=report.get('arch'), barriers=report.get('probe_barriers'),
+                machine=captures[0].machine_fields(table), schedule=report.get('probe_schedule'),
+                layout=report.get('probe_layout'))
+    write_block(stream, code_id, embedded_json(code), json_lines=json_lines)
+    write_block(stream, 'compare-data', embedded_json(index), json_lines=json_lines)
+
+
+def write_report_data(stream: IO[str], directory: Path, *, json_lines: bool, cta: Dimensions | None = None,
+                      infer_async: bool = False, async_plan: Path | None = None,
+                      timings: Mapping[str, object] | None = None, sass: Mapping[str, object] | None = None,
+                      title: str | None = None, passes: Sequence[Path] = (), tasks: Sequence[str] = (),
+                      task_keys: Sequence[str] = (), task_ends: Sequence[int] = (), task_names: Path | None = None,
+                      compare: Path | None = None) -> None:
     if (task_ends or task_names) and not task_keys:
         raise ValueError('--task-end and --task-names require --task-key')
     names = json.loads(task_names.read_text()) if task_names else {}
@@ -330,6 +443,13 @@ def export_report(directory: Path, output: Path, *, cta: Dimensions | None = Non
             raise ValueError(f'Duplicate task boundaries in {task!r}')
         labels[pair] = match[1].strip()
     layouts = [captures_from_dir(folder) for folder in (directory, *passes)]
+    for layout in layouts:
+        for capture in layout:
+            if not isinstance(capture.report, Mapping) or not isinstance(capture.launch, Mapping):
+                raise ValueError('Expected JSON objects in patched.json and the launch metadata')
+            kernel = capture.launch.get('kernel')
+            if kernel and capture.report.get('kernel') and kernel != capture.report['kernel']:
+                raise ValueError('Launch and patched.json refer to different kernels')
     unused = set(labels)
     if timings is not None and len(layouts[0]) != 1:
         raise ValueError('Supply paired timings for a single capture')
@@ -345,58 +465,87 @@ def export_report(directory: Path, output: Path, *, cta: Dimensions | None = Non
             for field in ('rank', 'grid', 'block', 'cluster'):
                 if base.launch.get(field) != run.launch.get(field):
                     raise ValueError(f'{folder}: --pass has a different launch {field}')
-    template = Path(__file__).with_name('report.html').read_text()
-    for part in ('tasks', 'hierarchy'):
-        template = template.replace(f'<!--{part.upper()}-->', Path(__file__).with_name(part + '.html').read_text())
-    before, after = template.split('<!--CAPTURES-->')
-    with NamedTemporaryFile(mode='w', dir=output.parent, encoding='utf-8', delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
+    write_block(stream, 'task-names', embedded_json(names), json_lines=json_lines)
+    index = []
+    for pass_index, (folder, captures) in enumerate(zip((directory, *passes), layouts, strict=True)):
+        report = captures[0].report
+        table = cast(Mapping[str, object] | None, report.get('sass'))
+        if not pass_index and sass is not None:
+            table = sass
+        code_id = f'code-data-{pass_index}' if pass_index else 'code-data'
+        entries = cast(list[dict[str, object]], report['sites'])
+        pcs = {cast(int, entry['site_id']): cast(int, entry['original_pc']) for entry in entries
+               if entry.get('original_pc') is not None}
+        for rank_index, capture in enumerate(captures):
+            with capture.scan() as scan:
+                binding = None if pass_index else async_plan
+                try:
+                    enabled = infer_async or binding is not None or 'async_bindings' in scan.report
+                    plan = Plan(scan, binding) if enabled else None
+                except (KeyError, TypeError) as error:
+                    raise ValueError(f'Invalid async bindings in {binding or folder}: {error}') from error
+                layout = TensorLayout(plan, scan.report, table) if plan and plan.actions else None
+                pm = hardware_tracks(capture, scan)
+                launch = write_cta_blocks(stream, scan, len(index), cta, plan, layout,
+                                          table=table, labels=labels, task_keys=task_keys, task_ends=task_ends,
+                                          json_lines=json_lines, pm=pm)
+                for transition in cast(dict[str, object], launch['tasks']) if unused else ():
+                    begin, end = map(int, transition.split(':'))
+                    if begin in pcs and end in pcs:
+                        unused.discard((pcs[begin], pcs[end]))
+                rank_val = capture.launch.get('rank')
+                dev_val = capture.launch.get('device')
+                pc_stalls = summarize_pc_stalls(
+                    folder, capture.report, top=10,
+                    expected_kernel=scan.kernel,
+                    expected_rank=rank_val if isinstance(rank_val, int) else None,
+                    expected_device=dev_val if isinstance(dev_val, int) else None,
+                    is_multi_rank=len(captures) > 1,
+                )
+                launch.update(rank=rank_val, device=dev_val,
+                              timings=None if pass_index else timings, title=title, pm=pm,
+                              roles=index[rank_index]['roles'] if pass_index else (plan.roles if plan else {}),
+                              passIndex=pass_index, rankIndex=rank_index, passName=folder.name or folder.resolve().name,
+                              codeId=code_id, pcs=pcs, image=report.get('original_kernel_sha256'))
+                if pc_stalls is not None:
+                    launch['pc_stalls'] = pc_stalls
+                index.append(launch)
+        # Site IDs, clock locations and writeback layouts are local to a profiling pass.
+        code = dict(sites={entry['site_id']: entry for entry in entries}, sass=table,
+                    arch=report.get('arch'), barriers=report.get('probe_barriers'),
+                    machine=captures[0].machine_fields(table), schedule=report.get('probe_schedule'),
+                    layout=report.get('probe_layout'))
+        write_block(stream, code_id, embedded_json(code), json_lines=json_lines)
+    if unused:
+        missing = ', '.join(f'{labels[pair]}={pair[0]:#x}-{pair[1]:#x}' for pair in sorted(unused))
+        warnings.warn(f'No adjacent recorded probes matched --task {missing}', stacklevel=2)
+    write_block(stream, 'capture-data', embedded_json(index), json_lines=json_lines)
+    if compare is not None:
+        _write_compare_candidate(stream, compare, json_lines=json_lines, cta=cta, infer_async=infer_async,
+                                 async_plan=async_plan, labels=labels)
+
+
+def export_report(directory: Path, output: Path, *, cta: Dimensions | None = None,
+                  infer_async: bool = False, async_plan: Path | None = None,
+                  timings: Mapping[str, object] | None = None, sass: Mapping[str, object] | None = None,
+                  title: str | None = None, passes: Sequence[Path] = (), tasks: Sequence[str] = (),
+                  task_keys: Sequence[str] = (), task_ends: Sequence[int] = (), task_names: Path | None = None,
+                  compare: Path | None = None) -> None:
+    archive = output.name.lower().endswith('.aiket.jsonl.gz')
+    if not archive and output.suffix.lower() != '.html':
+        raise ValueError('The report output must end in .html or .aiket.jsonl.gz')
+    before, after = ('', '') if archive else viewer_page(interactive=False).split('<!--CAPTURES-->')
+    with NamedTemporaryFile(dir=output.parent, delete=False) as temporary:
+        path = Path(temporary.name)
+    try:
+        with (gzip.open(path, 'wt', encoding='utf-8', compresslevel=1) if archive else
+              path.open('w', encoding='utf-8')) as stream:
             stream.write(before)
-            stream.write('<script id="task-names" type="application/json">' + embedded_json(names) + '</script>\n')
-            index = []
-            for pass_index, (folder, captures) in enumerate(zip((directory, *passes), layouts, strict=True)):
-                report = captures[0].report
-                table = cast(Mapping[str, object] | None, report.get('sass'))
-                if not pass_index and sass is not None:
-                    table = sass
-                code_id = f'code-data-{pass_index}' if pass_index else 'code-data'
-                entries = cast(list[dict[str, object]], report['sites'])
-                pcs = {cast(int, entry['site_id']): cast(int, entry['original_pc']) for entry in entries
-                       if entry.get('original_pc') is not None}
-                for rank_index, capture in enumerate(captures):
-                    with capture.scan() as scan:
-                        binding = None if pass_index else async_plan
-                        try:
-                            enabled = infer_async or binding is not None or 'async_bindings' in scan.report
-                            plan = Plan(scan, binding) if enabled else None
-                        except (KeyError, TypeError) as error:
-                            raise ValueError(f'Invalid async bindings in {binding or folder}: {error}') from error
-                        layout = TensorLayout(plan, scan.report, table) if plan and plan.actions else None
-                        launch = write_cta_blocks(stream.file, scan, len(index), cta, plan, layout,
-                                                  table=table, labels=labels, task_keys=task_keys, task_ends=task_ends)
-                        for transition in cast(dict[str, object], launch['tasks']) if unused else ():
-                            begin, end = map(int, transition.split(':'))
-                            if begin in pcs and end in pcs:
-                                unused.discard((pcs[begin], pcs[end]))
-                        launch.update(rank=capture.launch.get('rank'), device=capture.launch.get('device'),
-                                      timings=None if pass_index else timings, title=title, pm=hardware_tracks(capture, scan),
-                                      roles=index[rank_index]['roles'] if pass_index else (plan.roles if plan else {}),
-                                      passIndex=pass_index, rankIndex=rank_index, passName=folder.name or folder.resolve().name,
-                                      codeId=code_id, pcs=pcs, image=report.get('original_kernel_sha256'))
-                        index.append(launch)
-                # Site IDs, clock locations and writeback layouts are local to a profiling pass.
-                code = dict(sites={entry['site_id']: entry for entry in entries}, sass=table,
-                            arch=report.get('arch'), barriers=report.get('probe_barriers'),
-                            machine=captures[0].machine_fields(table), schedule=report.get('probe_schedule'),
-                            layout=report.get('probe_layout'))
-                stream.write(f'<script id="{code_id}" type="application/json">' + embedded_json(code) + '</script>\n')
-            if unused:
-                missing = ', '.join(f'{labels[pair]}={pair[0]:#x}-{pair[1]:#x}' for pair in sorted(unused))
-                warnings.warn(f'No adjacent recorded probes matched --task {missing}', stacklevel=2)
-            stream.write('<script id="capture-data" type="application/json">' + embedded_json(index) + '</script>')
+            write_report_data(stream, directory, json_lines=archive, cta=cta, infer_async=infer_async,
+                              async_plan=async_plan, timings=timings, sass=sass, title=title, passes=passes,
+                              tasks=tasks, task_keys=task_keys, task_ends=task_ends, task_names=task_names,
+                              compare=compare)
             stream.write(after)
-            stream.close()
-            temporary.replace(output)
-        finally:
-            temporary.unlink(missing_ok=True)
+        path.replace(output)
+    finally:
+        path.unlink(missing_ok=True)

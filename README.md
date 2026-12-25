@@ -95,12 +95,17 @@ aiket show trace_out --brief                      # JSON coverage, last exits, s
 aiket show trace_out --pipeline                   # Measured SM-cycle ASCII pipeline (median active CTA)
 aiket show trace_out --pipeline --cta tail        # Latest active CTA to exit
 aiket compare baseline_out candidate_out --json   # Side-by-side capture or summary diff
+aiket ui                                         # Drop capture directories into a local timeline
+aiket ui sparse fine --combine --task-key tile   # Follow the same work across two profiling runs
 aiket report trace_out -o trace_out/report.html   # GPU → SM → CTA → warp → instruction
 aiket export trace_out -o trace.pftrace           # Stream binary Perfetto trace (or .pftrace.gz)
 aiket merge rank0 rank1 -o merged.pftrace         # Multi-GPU / multi-rank binary merge
 ```
 
-In the [offline report](GETTING_STARTED.md#interactive-report), expand
+Start the [local viewer](GETTING_STARTED.md#local-timeline-viewer) once and
+drop in one or more captures. Choose **Reconstruct passes** for different
+probe layouts of the same workload. In the viewer or the
+[offline report](GETTING_STARTED.md#interactive-report), expand
 **SM tree** to compare CTA lifetimes and warp tasks. Click an interval to
 inspect its SM clock reads, writebacks, original SASS and confirmed dependencies.
 Use [multiple passes](GETTING_STARTED.md#warp-tasks-across-profiling-passes)
