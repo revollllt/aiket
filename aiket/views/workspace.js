@@ -63,17 +63,22 @@ function showTabs() {
   if (selected) ui.traceTabs.scrollLeft = selected.offsetLeft-ui.traceTabs.offsetLeft-ui.traceTabs.clientWidth/2;
   ui.combine.disabled = sessions.filter(s => s.index.every(c => !c.passIndex)).length < 2;
   ui.combine.title = ui.combine.disabled ? 'Open two or more individual profiling runs' : 'Align profiling runs';
-  if (typeof refreshCompareAvailability === 'function') refreshCompareAvailability();
+  refreshCompareAvailability();
 }
 
 function loadSession(next) {
-  if (active === next) return;
-  if (active && currentCTA) {
-    const {first,last,begin,end,label,groupId,item} = selection ?? {};
-    active.last = {capture:+ui.capture.value,cta:currentCTA.cta.join(','),region:view.slice(),
-      tree:!ui.hierarchy.hidden && treeView?.launch === capture ? treeView.save() : null,
-      tab:document.querySelector('nav [aria-current]')?.id,sm:currentSM,
-      hit:selection && {first,last,begin,end,label,groupId,item},costs:!ui.taskBreakdown.hidden,
+  if (active === next) {
+    if (next) ui.hierarchyTab.click();
+    return;
+  }
+  if (active) {
+    const ranks = !ui.rankOverview.hidden;
+    // A hidden tree has no scroll position to save.
+    showPage(ui.hierarchyTab);
+    const {first,last,begin,end,label,groupId,item,peer} = selection ?? {};
+    active.last = {capture:+ui.capture.value,tree:treeView.save(),ranks,tab:detailsTab,sm:currentSM,finding,
+      cta:currentCTA?.cta.join(','),region:currentCTA && view.slice(),
+      hit:selection && {first,last,begin,end,label,groupId,item,peer},costs:!ui.taskBreakdown.hidden,
       counters:ui.pmToggle.getAttribute('aria-pressed') === 'true',
       sample:ui.samplePanel.hidden ? null : {...ui.samplePanel.dataset,bins:ui.sampleBins.value},
       taskWarp:ui.taskWarp.value,work:ui.workPicker.value,cycles:ui.nsPanel.hidden ? [cycleBegin,cycleEnd] : null,
@@ -86,15 +91,11 @@ function loadSession(next) {
   ui.jointInfo.hidden = !next?.sources;
   ui.jointInfo.firstElementChild.textContent = next?.summary ?? '';
   clearClocks();
-  document.body.classList.remove('presenting');
-  rowHeight = 26;
-  ui.present.setAttribute('aria-pressed',false);
-  ui.present.textContent = 'Present';
-  ui.facts.hidden = ui.taskBreakdown.hidden = ui.cycleTip.hidden = true;
-  ui.status.setAttribute('aria-expanded',false);
+  ui.facts.hidePopover();
+  ui.taskBreakdown.hidden = ui.cycleTip.hidden = true;
   ui.toggleCosts.setAttribute('aria-expanded',false);
   treeView?.dispose();
-  treeView = mapRender = mapTasks = passRows = passAnchors = selection = code = capture = currentCTA = dragStart = null;
+  treeView = mapRender = mapTasks = passRows = passAnchors = selection = finding = listed = code = capture = currentCTA = dragStart = null;
   namedTasks.clear();
   reader = next ? traceReader(next) : null;
   showTabs();
@@ -107,8 +108,26 @@ function loadSession(next) {
   const last = next.last;
   ui.probesTab.setAttribute('aria-pressed',last?.layer === 'probes');
   ui.alignedTab.setAttribute('aria-pressed',last ? last.layer === 'aligned' : next.index.some(c => c.passIndex));
+  selectDetails('clocks');
   startReport(last?.capture ?? 0,last);
   if (!last) return;
+  currentSM = last.sm;
+  if (currentCTA) restoreCTA(last);
+  // Selecting its event also restores the finding. Otherwise restore the selection itself.
+  if (last.finding) showFinding(last.finding);
+  if (last.hit) {
+    const {first,last:finalWarp,begin,end,label,groupId,item,peer} = last.hit;
+    if (peer) inspectPeer(...peer);
+    else if (groupId != null) inspectGroup(groupId,false);
+    else if (item != null && !last.finding) inspect(rows[first],item);
+    else if (item == null) select(first,finalWarp,begin,end,label);
+  }
+  selectDetails(last.tab);
+  drawDetails();
+  if (last.ranks) ui.rankTab.click();
+}
+
+function restoreCTA(last) {
   ui.mapMode.value = last.mode;
   ui.mapWarp.value = last.warp;
   if (last.counters) ui.pmToggle.click();
@@ -121,27 +140,11 @@ function loadSession(next) {
     const epoch = last.work ? capture.taskKey?.index[last.taskWarp+'/'+last.work] : null;
     taskBreakdown(rows[+last.taskWarp],epoch);
     if (last.costs) ui.toggleCosts.click();
-    draw();
   }
   if (last.cycles && !ui.cyclePanel.hidden) {
     setCycles(last.cycles[0],last.cycles[1]-last.cycles[0]);
     setAxis(true);
   }
-  if (last.hit) {
-    const {first,last:finalWarp,begin,end,label,groupId,item} = last.hit;
-    if (groupId != null) inspectGroup(groupId,false);
-    else if (item != null) inspect(rows[first],item);
-    else {
-      select(first,finalWarp,begin,end,label);
-      draw();
-    }
-  }
-  drawMap();
-  if (last.tree) {
-    showPage(ui.hierarchyTab);
-    drawHierarchy(true,last.tree);
-  } else if (last.tab === 'home') overview(last.sm);
-  else if (last.tab === 'rankTab' || last.tab === 'phaseTab') ui[last.tab].click();
 }
 
 function importTrace(source,job) {
@@ -305,10 +308,7 @@ ui.fileInput.onchange = ui.folderInput.onchange = event => {
 };
 ui.shortcuts.onclick = () => ui.keyDialog.showModal();
 ui.closeKeys.onclick = () => ui.keyDialog.close();
-if (ui.compareBtn) ui.compareBtn.onclick = () => {
-  showPage(ui.compareTab);
-  if (typeof openCompareView === 'function') openCompareView();
-};
+ui.compareBtn.onclick = () => ui.compareTab.click();
 window.addEventListener('dragover',event => {
   event.preventDefault();
   if (event.dataTransfer.types.includes('Files')) document.body.classList.add('dropping');

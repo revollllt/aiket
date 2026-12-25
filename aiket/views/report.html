@@ -102,29 +102,38 @@
     }
     * { box-sizing: border-box; }
     [hidden] { display: none !important; }
-    body { margin: auto; padding: 0 clamp(12px, 1.9vw, 40px) 36px; background: var(--bg); color: var(--foreground); }
-    header, nav, .tools, label, .token, .legend { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    header { min-height: 50px; gap: 10px; flex-wrap: nowrap; }
-    header b { display:flex; gap:9px; align-items:center; letter-spacing:.09em; font-size:17px; color: var(--foreground); }
-    #reportName { font-size:15px; font-weight:550; border-left:1px solid var(--border); padding-left:14px;
-      min-width:0; flex:1; text-overflow:ellipsis; white-space:nowrap; overflow:hidden; }
+    /* The window never scrolls. The tree and the details panel scroll inside themselves. */
+    body { margin: 0; height: 100dvh; display: flex; flex-direction: column; overflow: hidden;
+      background: var(--bg); color: var(--foreground); }
+    nav, .tools, label, .token, .legend { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    body > header { flex: none; display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 5px 14px; overflow: hidden; }
+    body > header > * { flex: none; }
+    #logo { display:flex; gap:8px; align-items:center; letter-spacing:.09em; font-size:16px; }
+    #reportName { font-size:14.5px; font-weight:600; border-left:1px solid var(--border); padding-left:12px;
+      min-width:70px; flex:1 1 0; text-overflow:ellipsis; white-space:nowrap; overflow:hidden; }
     #arch, #status { font: 12px var(--mono); white-space: nowrap; }
     #arch { color: var(--muted-foreground); }
     #status { display: flex; gap:7px; align-items:center; }
     #status::before { content:""; border-radius:50%; width:7px; height:7px; background:currentColor; }
+    #views { gap:6px; }
+    #views button[aria-current] { background:var(--active-bg); color:var(--active-fg); border-color:var(--active-border); }
+    /* Compare has its own pickers. */
+    .comparing > header > :is(#passPicker, #rankPicker, #status, #unpaired) { display: none; }
     #unpaired { color:var(--error); border-color:var(--error); background:var(--error-bg); white-space:nowrap; }
-    #taskEvidence.orphan { background:var(--error-bg); color:var(--error); border:1px solid var(--error); }
-    #fullscreen { padding:6px; display:grid; }
-    #facts { margin:0 0 10px; padding:12px 16px; overflow-wrap:anywhere; }
-    #facts p { margin:4px 0 0; }
+    /* Numbers that do not fit wrap out of sight, the least important first. */
+    #captureStats { display:flex; flex:0 1 auto; flex-wrap:wrap; height:20px; overflow:hidden; gap:0 13px; font-size:12px; line-height:20px;
+      white-space:nowrap; color: var(--muted-foreground); }
+    #captureStats b { color: var(--foreground); font: 600 12.5px var(--mono); margin-right:4px; }
+    #facts { width:min(620px,94vw); max-height:min(420px,80vh); overflow:auto; inset:auto; margin:0; padding:12px 16px; overflow-wrap:anywhere;
+      color:var(--foreground); background:var(--panel); border:1px solid var(--border); border-radius:8px; box-shadow:0 10px 34px rgba(0,0,0,.2); }
+    #facts p { margin:6px 0 0; }
     #symbol { color:var(--muted-foreground); font-size:12px; }
     summary, button, select { cursor: pointer; }
     summary { color: var(--ink); font-weight: 500; }
-    header details[open] { flex-basis: 100%; order: 2; }
     code, input, pre { font: 12.5px/1.6 var(--mono); overflow-wrap: anywhere; }
     h1, h2, h3 { margin: 0; letter-spacing: -.015em; color: var(--foreground); }
     h1 { font-size: 16px; font-weight:600; }
-    h2 { font-size: 14.5px; font-weight:600; }
+    h2 { font-size: 14px; font-weight:600; }
     h3 { font-size: 13.5px; font-weight:600; }
     p { margin: 6px 0; color: var(--muted-foreground); }
     .push { margin-left: auto; }
@@ -134,32 +143,76 @@
     .bad { color: var(--error); }
     select, input, button {
       background: var(--control-bg); color: var(--foreground); border: 1px solid var(--border); border-radius: 6px;
-      font: inherit; font-size:12px; padding: 5px 10px; max-width: 100%; transition: background .12s, border-color .12s, color .12s;
+      font: inherit; font-size:12px; padding: 4px 9px; max-width: 100%; transition: background .12s, border-color .12s, color .12s;
     }
     button:hover, button[aria-pressed="true"] { background: var(--active-bg); color: var(--active-fg); border-color: var(--active-border); }
     button.primary { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); }
     button.primary:hover { filter: brightness(1.06); }
     button:disabled { opacity: .45; cursor: default; }
     :focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
-    nav { margin:0 0 10px; gap: 18px; border-bottom:1px solid var(--line); }
-    nav button { background:none; padding:7px 0 10px; border:0; border-bottom:2px solid transparent;
-      color:var(--muted-foreground); font-size:13px; font-weight:550; border-radius:0; }
-    nav button:hover, nav button[aria-current] { color: var(--primary); background:none; border-color:var(--primary); }
-    #captureStats { margin-left:auto; display:flex; align-items:baseline; gap:16px; font-size:12px; color: var(--muted-foreground); }
-    #captureStats b { color: var(--foreground); font: 13px var(--mono); font-weight: 600; margin-right:5px; }
     section, .card { background:var(--panel); padding:14px 16px; border:1px solid var(--card-border); border-radius:10px; margin:12px 0; }
+    #hierarchy { flex: 1; min-height: 0; display: flex; flex-direction: column; margin: 0; border-width: 1px 0 0; border-radius: 0; }
+    :where(#hierarchy > *) { flex: none; }
+    #rankOverview, #compareView { flex: 1; min-height: 0; overflow: auto; margin: 0; border-width: 1px 0 0; border-radius: 0; }
+    #divider { flex: none; height: 7px; position: relative; cursor: row-resize; touch-action: none;
+      background: var(--card); border-block: 1px solid var(--line); }
+    #divider::after { content:""; position:absolute; left:50%; top:1px; margin-left:-18px; width:36px; height:3px; border-radius:2px; background:var(--border); }
+    #divider:hover, #divider:focus-visible { background: var(--active-bg); outline-offset: -2px; }
+    #divider:hover::after { background: var(--primary); }
+    /* --details is a share of the window, so the split survives another screen. */
+    #details { flex: none; height: calc(var(--details, 38) * 1dvh); min-height: 130px; max-height: calc(100dvh - 230px); margin: 0; padding: 0;
+      border: 0; border-radius: 0; display: flex; flex-direction: column; }
+    #details.collapsed { height: auto; min-height: 0; }
+    #details.collapsed > #detailsBody { display: none; }
+    #detailsBar { flex: none; display: flex; align-items: center; gap: 8px; padding: 0 10px 0 14px; border-bottom: 1px solid var(--line); }
+    #detailTabs { flex: 1; min-width: 0; display: flex; align-items: center; gap: 2px; }
+    #detailTabs button { flex: none; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none;
+      padding: 7px 10px 6px; font-size: 12.5px; font-weight: 550; color: var(--muted-foreground); white-space: nowrap; }
+    #detailTabs button:hover { color: var(--foreground); }
+    #detailTabs button[aria-selected="true"] { color: var(--primary); border-color: var(--primary); }
+    #detailTabs button:focus-visible { outline-offset: -3px; }
+    #detailsBrief { flex: 1; min-width: 0; padding: 0 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      font: 12px var(--mono); color: var(--muted-foreground); }
+    #ctaTab::before { content:""; position:absolute; margin:1px 0 0 -13px; height:16px; border-left:1px solid var(--border); }
+    #collapse { padding: 2px 8px; border-color: transparent; background: none; color: var(--muted-foreground); }
+    #detailsBody { flex: 1; min-height: 0; display: flex; }
+    #evidence, #detail, #atlas, #overview, #phasePanel { flex: 1; min-width: 0; margin: 0; padding: 10px 14px 14px; border: 0; border-radius: 0; overflow: auto; }
+    #detail > section { margin: 0; padding: 0; border: 0; border-radius: 0; }
+    #detail > #asyncSection { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+    #emptyState { max-width: 820px; }
+    #emptyState p { margin: 0 0 8px; }
+    #emptyState strong { color: var(--foreground); font-weight: 600; }
+    #emptyState kbd { font: 12px var(--mono); padding: 1px 5px; border: 1px solid var(--border); border-radius: 4px; background: var(--card); }
+    #findingPanel { margin-bottom: 10px; padding: 8px 12px; border: 1px solid var(--active-border); border-radius: 7px; background: var(--active-bg); }
+    #findingPanel p { margin: 4px 0 0; color: var(--foreground); }
+    #findingNumbers { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--muted-foreground); }
+    #findingNumbers b { font: 600 13px var(--mono); color: var(--foreground); margin-left: 4px; }
+    #selectionBar { gap: 6px 12px; }
+    #selectionKind { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted-foreground); }
+    #selectionKind i { width: 11px; height: 11px; border-radius: 3px; border: 1.3px solid; }
+    #selectionTime { font: 600 13px var(--mono); }
+    #selected { margin: 3px 0 0; font-size: 12px; overflow-wrap: anywhere; }
+    #inspector { margin-top: 8px; }
+    #peerNote { gap: 10px; margin: 6px 0; padding: 6px 10px; border: 1px solid var(--active-border); border-radius: 6px; background: var(--active-bg); color: var(--foreground); }
+    .badge { font: 600 12px var(--mono); padding: 1px 8px; border-radius: 99px; border: 1px solid; white-space: nowrap; }
+    .badge.clean, .badge.measured { color: var(--success); border-color: var(--success); background: var(--good-bg); }
+    .badge.inside, .badge.bounded { color: var(--warning); border-color: var(--warning); background: var(--warn-bg); }
+    .badge.unknown { color: var(--muted-foreground); border-style: dashed; }
     #health, #perturbation { font-size: 13px; }
-    #metrics { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); padding: 14px 0; }
-    #metrics div { padding: 0 18px; border-right: 1px solid var(--line); color: var(--muted-foreground); font-size: 12px; }
-    #metrics div:last-child { border: 0; }
-    #metrics strong { display: block; font-size: 22px; font-weight: 600; letter-spacing: -.03em; color: var(--foreground); margin-top: 2px; }
+    #metrics { display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 12px; color: var(--muted-foreground); }
+    #metrics strong { margin-left: 6px; font: 600 12.5px var(--mono); color: var(--foreground); }
     table { border-collapse: collapse; width: 100%; }
-    td, th { border-bottom: 1px solid var(--line); padding: 6px 10px; text-align: right; white-space: nowrap; font-size: 12.5px; }
+    td, th { border-bottom: 1px solid var(--line); padding: 5px 10px; text-align: right; white-space: nowrap; font-size: 12.5px; }
     th:first-child, td:first-child, .left { text-align: left; }
     th { color: var(--muted-foreground); font-weight: 600; font-size: 12px; }
     thead { position: sticky; top: 0; z-index: 1; background: var(--table-head); }
     tbody tr:last-child td { border-bottom: 0; }
-    #distribution { max-height: 56vh; margin-top: 12px; }
+    #overview { display: flex; flex-direction: column; }
+    #overview > * { flex: none; }
+    #work, #scope { margin: 5px 0 0; font-size: 12px; }
+    #tailLinks { gap: 6px; margin-top: 6px; font-size: 12px; color: var(--muted-foreground); }
+    #tailLinks button { padding: 2px 8px; }
+    #overview > #distribution { flex: 1; min-height: 110px; margin-top: 8px; }
     #distribution tbody tr { cursor: pointer; }
     #distribution tbody tr:hover, #distribution tbody tr:focus-within { background: var(--row-hover); }
     #distribution button, .link { font-weight: 550; padding: 0; color: var(--ink); border: 0; background: none; }
@@ -168,13 +221,16 @@
     .track { width: 60%; min-width: 300px; }
     .track div { position: relative; height: 17px; background: var(--card); border: 1px solid var(--card-border); border-radius: 3px; overflow: hidden; }
     .track span { position: absolute; height: 100%; min-width: 1px; background: color-mix(in srgb, var(--chart-1) 45%, transparent); border-inline: 1px solid var(--chart-1); }
-    .plot, .scroll { overflow: auto; }
-    .plot { max-height: 60vh; margin: 4px 0; }
+    .scroll { overflow: auto; }
+    .plot { margin: 4px 0; }
     .plot canvas, #depthPlot { display: block; width: 100%; touch-action: none; cursor: crosshair; }
+    #plot:focus:not(:focus-visible), #pipeline:focus:not(:focus-visible), #map:focus:not(:focus-visible) { outline: none; }
+    #plot:focus-visible, #pipeline:focus-visible, #map:focus-visible { outline-width: 1.5px; outline-offset: -1px; }
     .legend { gap: 6px 14px; font-size: 12px; max-height: 68px; overflow: auto; margin-top: 8px; color: var(--muted-foreground); }
     .legend span { display: inline-flex; align-items: center; gap: 5px; }
     .legend span:before { content: ''; display: inline-block; width: 11px; height: 11px; border-radius: 3px;
       background: color-mix(in srgb, var(--ink) 26%, transparent); border: 1.3px solid var(--ink); }
+    .token { margin-top: 8px; }
     .token input { flex: 1; min-width: 120px; font: 12px var(--mono); }
     #cycleForm input { width: 9em; }
     #cycleTip {
@@ -184,40 +240,39 @@
     }
     .detailBar {
       display: flex; align-items: center; justify-content: space-between; gap: 12px;
-      min-height: 34px; padding: 7px 11px; margin-top: 6px;
+      min-height: 30px; padding: 5px 11px; margin-top: 6px;
       border: 1px solid var(--card-border); border-radius: 7px; background: var(--card);
       font-size: 12px; color: var(--muted-foreground);
     }
     .detailBar .detailMain { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .detailBar .detailMain b { color: var(--foreground); font-weight: 600; }
     .detailBar .detailBadge { font: 600 12px var(--mono); color: var(--foreground); white-space: nowrap; flex-shrink: 0; }
-    #inspector { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 12px 20px;
-      border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
-    #inspector > div { min-width: 0; }
-    #clockPanel { grid-column: 1 / -1; --edge: var(--clock-a); --shade: var(--clock-a-bg); }
+    #clockPanel { --edge: var(--clock-a); --shade: var(--clock-a-bg); }
+    #clockWindow > .tools { gap: 6px 12px; }
+    #clockWindow > .tools > .muted:not([id]) { flex: 1 1 340px; }
+    /* The selection line above already names the interval. The expanded dialog has to repeat it. */
+    #clockPanel > #clockWindow > .tools > :is(h2, #clockDelta, #clockLocation) { display: none; }
     #clockFocus { width: min(1440px, 96vw); max-height: 94vh; padding: 16px; border-radius: 10px;
       background: var(--panel); color: var(--foreground); border: 1px solid var(--border); }
     #clockFocus::backdrop { background: rgba(15, 23, 42, 0.55); }
-    #clockDelta { font: 600 14px var(--mono); color: var(--foreground); }
+    #clockDelta { font: 600 13px var(--mono); color: var(--foreground); }
     #clockOrder:not(:empty) { margin-right: 12px; color: var(--ink); font: 600 12px var(--mono); }
-    .clockBadge { font: 600 12px var(--mono); padding: 2px 8px; border-radius: 99px; border: 1px solid; }
-    .clockBadge.clean { color: var(--success); border-color: var(--success); background: var(--good-bg); }
-    .clockBadge.inside { color: var(--warning); border-color: var(--warning); background: var(--warn-bg); }
     #clockEnds { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 365px), 1fr));
-      gap: 10px; margin: 8px 0; }
+      gap: 10px; margin: 6px 0; }
     .clockEnd { min-width: 0; border: 1px solid var(--card-border);
       border-radius: 7px; background: var(--card); overflow-wrap: anywhere; }
     .clockEnd:last-child:not(:only-child), #clockPath .read:last-child { --edge: var(--clock-b); --shade: var(--clock-b-bg); }
-    .clockEnd header { min-height: 0; padding: 7px 10px; display: flex; flex-wrap: wrap; gap: 6px 10px;
+    .clockEnd header { padding: 5px 10px; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px;
       border-bottom: 1px solid var(--line); }
     .clockEnd header strong { color: var(--edge); font: 600 13px var(--mono); }
     .clockEnd header code { color: var(--edge); font-weight: 600; }
-    .clockEnd .original { display: block; margin: 7px 10px 5px; font: 12px/1.6 var(--mono); color: var(--foreground); }
+    .clockEnd .original { display: block; margin: 5px 10px 3px; font: 12px/1.6 var(--mono); color: var(--foreground); }
     .clockEnd .original b { color: var(--edge); font-weight: 600; }
-    .clockEnd p { margin: 4px 10px 7px; font-size: 12px; }
-    .clockListing { max-height: 32vh; overflow: auto; font: 12px/1.6 var(--mono); background: var(--code-bg);
+    .clockEnd p { margin: 3px 10px 5px; font-size: 12px; }
+    .clockListing { overflow: auto; font: 12px/1.6 var(--mono); background: var(--code-bg);
       border-radius: 0 0 7px 7px; border-top: 1px solid var(--line); padding: 3px 0; }
-    #clockFocus #clockPath { max-height: 32vh; margin-top: 6px; }
+    #clockFocus .clockListing { max-height: 32vh; }
+    #clockFocus #clockPath { margin-top: 6px; }
     #clockFocus #clockWindow > .tools { position: sticky; top: -16px; padding: 8px 0; background: var(--panel); }
     .clockListing > div { display: grid; grid-template-columns: 7ch 9ch minmax(0, 1fr); gap: 4px;
       padding: 1px 8px; color: var(--foreground); border-left: 3px solid transparent; }
@@ -226,8 +281,11 @@
     .clockListing .read span, .clockListing .anchor span { color: var(--edge); font-weight: 600; }
     .clockListing .store span { color: var(--success); font-weight: 600; }
     .clockListing button { display: block; margin: 2px 12px; }
-    #code, #links { max-height: 36vh; overflow: auto; overflow-wrap: anywhere; }
+    #sassPanel { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 8px 20px; align-items: start; }
+    #sassPanel:has(#word[hidden]) { grid-template-columns: minmax(0, 1fr); }
+    #code, #links { overflow-wrap: anywhere; }
     #code td, #code th { text-align: left; font: 12px/1.5 var(--mono); padding: 4px 6px; white-space: normal; }
+    #code thead { top: -10px; }
     #code td:first-child, #code td:last-child button { white-space: nowrap; }
     #code td:last-child button { display: block; }
     #code th:nth-child(2) { width: 43%; }
@@ -238,7 +296,7 @@
     #code .annotation, #code .instruction { color: var(--ink); text-align: left; font-weight: 500; }
     #code .instruction:hover { text-decoration: underline; }
     #code .annotation[aria-pressed="true"] { text-decoration: underline; }
-    #word { grid-column: 1 / -1; border-top: 1px solid var(--line); padding-top: 9px; }
+    #word { position: sticky; top: 0; border-left: 1px solid var(--line); padding-left: 16px; }
     #word p, #word summary { font-size: 13px; }
     #issue { white-space: pre-line; overflow-wrap: anywhere; }
     #probeEffect { background: var(--warn-bg); border-left: 3px solid var(--warning); padding: 6px 10px; border-radius: 0 4px 4px 0; }
@@ -256,6 +314,7 @@
     #links .target { border-bottom: 3px solid var(--primary); }
     #links article { border-left: 3px solid var(--success); padding-left: 10px; margin: 8px 0; }
     #relation, #diagnosis, #boundaries { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+    #boundaries { margin-top: 0; font-size: 12px; }
     #phase, #visit, #occurrence { max-width: min(65vw, 450px); }
     #cta { max-width: 148px; }
     #tensor { display:flex; flex-direction:column; }
@@ -274,10 +333,11 @@
     .switch button { border-radius:0; padding:4px 10px; }
     .switch button:first-child { border-radius:6px 0 0 6px; }
     .switch button:last-child { border-radius:0 6px 6px 0; }
+    .switch button:only-child { border-radius:6px; }
     .switch button + button { margin-left:-1px; }
     .switch button[aria-pressed=true] { position:relative; z-index: 1; }
-    #atlas { padding:10px 16px 8px; margin:0; }
     #atlas canvas, #pmZoom { width:100%; display:block; touch-action:none; cursor:crosshair; }
+    #launchView { margin-top: 6px; }
     #launchView, #localView { position:relative; }
     #launchCursor, #localCursor { position:absolute; width:1px; top:0; bottom:0; pointer-events:none;
       background:var(--primary); opacity:.75; }
@@ -295,7 +355,7 @@
     #mapKey i, #warpKey i { display:inline-block; width:14px; height:10px; border-radius:3px; border: 1.3px solid transparent; }
     #mapKey i.dashed, #warpKey i.dashed { border-style: dashed; }
     #mapKey i.pill, #warpKey i.pill { border-radius: 99px; }
-    #atlas .tools, #localTools { gap:8px 12px; }
+    #atlas .tools, #localTools { gap:6px 12px; }
     #mapKey, #warpKey, #interaction { font-size:12px; color:var(--muted-foreground); }
     #interaction { display:flex; gap:4px 18px; align-items:center; flex-wrap:wrap; margin-top:4px; }
     #pmNote { font-size:12px; margin:0; }
@@ -312,61 +372,28 @@
       color:var(--muted-foreground); font-size:12px; }
     #gapSummary strong { font:600 13px var(--mono); color:var(--foreground); }
     #gapSummary button { color:var(--success); border-color:var(--success); padding:3px 9px; }
-    #smCrumb { padding:3px 8px; font-family:var(--mono); }
+    #smCrumb { font-family:var(--mono); }
     #where { font-size:12px; }
-    #timeline { margin-top:9px; padding-top:10px; }
-    #timeline .legend:empty, #selected:empty, #perturbation:empty, #tensorReading:empty { display:none; }
-    #localTools .switch button, #localTools select { height:29px; }
+    .legend:empty, #selected:empty, #perturbation:empty, #tensorReading:empty { display:none; }
     #tensorNote { font-size:12px; }
     #timeline #tensor { margin:4px 0; }
-    #timeline .token { margin-top:8px; }
-    #present { white-space:nowrap; }
-    .presenting #phaseTab, .presenting #home, .presenting #rankTab, .presenting #explore, .presenting #hierarchyTab, .presenting #compareTab,
-    .presenting #timeline ~ *, .presenting #localTools .switch, .presenting #nsZoom,
-    .presenting #tensorPicker, .presenting #tensorFocus, .presenting #markers, .presenting #pmToggle, .presenting #pmZoom,
-    .presenting #selected, .presenting #inspector, .presenting #choices, .presenting #where,
-    .presenting #timeline .token, .presenting #interaction > span:first-child, .presenting #gapSummary button { display:none; }
-    .presenting #captureStats { margin:0 0 8px; }
-    .presenting #captureStats b { font-size:15px; }
-    .presenting #reportName { font-size:18px; }
-    .presenting #gapSummary { font-size:14px; }
-    .presenting #gapSummary strong { font-size:16px; color:var(--primary); }
-    .presenting #warpKey, .presenting #mapKey { font-size:13px; }
-    .presenting #timeline { padding-bottom:8px; }
-    .presenting h1 { font-size:19px; }
     #rankCaption { font-size:12px; }
-    #pmToggle { font-size:12px; }
     #pmZoom { margin-top:6px; }
     #localView .pmUncertain { opacity:.67; }
     #pmWarning { font-size:12px; margin:4px 0 0; }
-    .presenting #pmWarning { display:none; }
     #rankCanvas { display:block; width:100%; cursor:pointer; }
-    #rankOverview { margin-bottom:10px; }
+    #phasePanel > :is(h2, .tools:not(:first-child)) { margin-top: 16px; }
     .rawTag { font: 12px var(--mono); color: var(--muted-foreground); margin-left: 6px; }
-    @media (max-width: 990px) {
-      #captureStats { flex-basis:100%; margin:0 0 9px; flex-wrap:wrap; gap:5px 12px; }
-      nav { row-gap:5px; }
-      #arch { display:none; }
-      header { gap:8px; flex-wrap:wrap; padding:9px 0; }
-      #reportName { min-width:155px; }
-      #atlas { padding:10px; }
-      #mapKey { order:2; flex-basis:100%; }
-    }
-    @media (max-width: 560px) {
-      nav { column-gap:12px; }
-      #status { font-size:12px; }
-      #windowStatus { margin-left:0; }
-      #reportName { order:1; flex-basis:100%; border:0; padding:0; }
-      #rankPicker { margin-left:auto; }
-      #capture { max-width:130px; }
-      #tensorGroup { max-width:44vw; }
-    }
-    @media (max-width: 1050px) {
-      #inspector { grid-template-columns: minmax(0, 1fr); }
-      #word { grid-row: 2; }
-      #clockPanel:not([hidden]) ~ #word { grid-row: 3; }
+    @media (max-width: 1420px) { #arch { display: none; } }
+    @media (max-width: 980px) {
+      #sassPanel { grid-template-columns: minmax(0, 1fr); }
+      #word { position: static; border-left: 0; border-top: 1px solid var(--line); padding: 9px 0 0; }
     }
     @media (max-width: 720px) {
+      body > header { flex-wrap: wrap; }
+      #detailTabs { overflow-x: auto; }
+      #detailsBrief { display: none; }
+      #ctaTab { margin-left: 14px; }
       #code table, #code tbody { display: block; }
       #code thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
       #code tr { display: grid; grid-template-columns: auto minmax(0, 1fr); padding: 5px 4px;
@@ -377,270 +404,296 @@
       #code td:last-child:empty { display: none; }
       #code .link { min-height: 28px; }
     }
-    @media (max-width: 840px) {
-      #metrics { grid-template-columns: repeat(2, minmax(0,1fr)); row-gap: 14px; }
-      #metrics strong { font-size: 19px; }
-      .push { margin-left: 0; }
-      .card, section { padding: 12px; }
-    }
   </style>
   <!--WORKSPACE-->
+  <!--STYLE-->
   <header>
-    <b><svg width="26" height="23" viewBox="0 0 28 25" aria-hidden="true">
+    <b id="logo"><svg width="24" height="21" viewBox="0 0 28 25" aria-hidden="true">
       <path fill="var(--primary)" d="M0 22 10 3h6L6 22zM10 22l7-13 3 6-4 7z"/>
       <path fill="var(--success)" d="m18 3 10 19h-6L12 3z"/></svg>AIKET</b>
     <div id="reportName"></div><span id="arch"></span>
+    <nav id="views" aria-label="Views">
+      <button id="hierarchyTab" class="primary" hidden>← Back to the tree</button>
+      <button id="rankTab" hidden>All ranks</button>
+      <button id="compareTab" hidden>Compare A/B</button>
+    </nav>
     <label id="passPicker" hidden><select id="pass" aria-label="Profiling pass"></select></label>
     <label id="rankPicker"><select id="capture" aria-label="Capture"></select></label>
-    <button id="status" aria-controls="facts" aria-expanded="false"></button>
+    <button id="status" popovertarget="facts"></button>
     <button id="unpaired" hidden title="Go to the next unpaired range boundary"></button>
+    <div id="captureStats"></div>
     <button id="themeToggle" title="Switch light / dark theme">Dark</button>
-    <button id="present" aria-pressed="false" title="Toggle presentation layout (P)">Present</button>
-    <button id="snapshot" title="Save the overview and the selected launch window as a PNG">Save PNG</button>
-    <button id="fullscreen" title="Full screen" aria-label="Full screen"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1 6V1h5m4 0h5v5m0 4v5h-5m-4 0H1v-5"/></svg></button>
+    <button id="exportButton" title="Export the current selection as a figure">Export figure</button>
   </header>
-  <aside id="facts" class="card" hidden>
+  <aside id="facts" popover aria-label="Capture notes">
     <strong>Kernel symbol</strong> <code id="symbol"></code>
     <p id="health"></p><p id="perturbation"></p><p id="pmInfo"></p>
   </aside>
-  <nav aria-label="Execution path">
-    <button id="explore">Timeline</button><button id="hierarchyTab">SM tree</button><button id="home">SM distribution</button>
-    <button id="rankTab" hidden>All ranks</button>
-    <button id="phaseTab">Phase timing</button>
-    <button id="compareTab" hidden>Compare A/B</button>
-    <div id="captureStats"></div>
-  </nav>
   <section id="rankOverview" hidden>
     <div class="tools">
       <h1>Rank comparison</h1><span id="rankStats"></span>
       <div class="switch push"><button id="rankFull" aria-pressed="true">Whole launch</button>
         <button id="rankTail" aria-pressed="false">Exit detail</button></div>
     </div>
-    <p id="rankCaption">Relative start per rank · One line per observed SM · Select a rank to open its timeline. Cross-device event order is unknown.</p>
+    <p id="rankCaption">Relative start per rank · One line per observed SM · Select a rank to open its tree. Cross-device event order is unknown.</p>
     <canvas id="rankCanvas" aria-label="Ranks on a common elapsed time scale"></canvas>
     <div id="rankLinks" class="tools"></div>
   </section>
-  <section id="atlas" hidden>
-    <div class="tools">
-      <h1 id="launchTitle">SM timeline</h1>
-      <div id="mapKey"></div>
-      <select class="push" id="mapMode" aria-label="SM timeline metric">
-        <option value="mma">WGMMA windows</option>
-        <option value="ranges">Recorded ranges</option>
-        <option value="life">CTA lifetimes</option>
-        <option value="tasks">Warp tasks</option>
-      </select>
-      <select id="mapWarp" aria-label="Local warp across SMs" hidden></select>
-      <div id="gapNav" class="switch">
-        <button id="gapJump" title="Zoom to the longest interval between recorded WGMMA windows">Longest gap</button>
-        <button id="prevGap" aria-label="Previous gap" title="Previous gap by duration">‹</button>
-        <button id="nextGap" aria-label="Next gap" title="Next gap by duration">›</button>
-      </div>
-    </div>
-    <div id="launchView">
-      <canvas id="map" aria-label="Device samples and one execution track per observed SM"></canvas>
-      <div id="sampleBand" hidden></div>
-      <div id="focusRect" hidden></div>
-      <div id="smGuide" hidden><b id="smLabel"></b></div>
-      <div id="launchCursor" hidden></div>
-    </div>
-    <div id="interaction">
-      <span>Click an SM to focus · Drag to zoom · Scroll to scale · Shift + scroll to pan</span>
-      <span id="pmNote"></span>
-      <span id="windowStatus"></span>
-    </div>
-    <div id="samplePanel" hidden>
-      <div class="tools">
-        <button id="prevSample" aria-label="Previous PM sample">‹</button>
-        <span id="sampleTime"></span>
-        <button id="nextSample" aria-label="Next PM sample">›</button>
-        <select id="sampleBins" aria-label="Consecutive PM samples">
-          <option value="1">1 sample</option>
-          <option value="5">5 samples</option>
-          <option value="15">15 samples</option>
-        </select>
-        <strong id="sampleReading"></strong>
-        <strong id="sampleMMA"></strong>
-        <button class="push" id="sampleFocus">Zoom to sample</button>
-        <button id="sampleExample">Inspect group</button>
-        <button id="sampleClose" aria-label="Close sample">×</button>
-      </div>
-      <p id="sampleScope"></p>
-    </div>
-  </section>
-  <main id="overview">
-    <div id="metrics" class="card"></div>
-    <section>
-      <div class="tools">
-        <h1 id="level"></h1>
-        <button id="backToLaunch" hidden>All SMs</button>
-        <label class="push">Order by <select id="sort"></select></label>
-      </div>
-      <p id="work"></p>
-      <div id="tailLinks" class="tools"></div>
-      <div class="scroll" id="distribution">
-        <table><thead><tr id="head"></tr></thead><tbody id="placements"></tbody></table>
-      </div>
-      <p class="muted" id="scope"></p>
-    </section>
-  </main>
-  <div id="detail" hidden>
-    <section id="timeline">
-      <div class="tools" id="localTools">
-        <h1>Warp timeline</h1>
-        <span id="smStep" hidden><button id="smCrumb"></button></span>
-        <label>CTA <select id="cta"></select></label>
-        <span id="timeScale"></span>
-        <div id="taskMode" class="switch" hidden>
-          <button id="tasksTab" aria-pressed="true">Tasks</button>
-          <button id="probesTab" aria-pressed="false">Probes</button>
-          <button id="alignedTab" aria-pressed="false" hidden>Aligned</button>
-        </div>
-        <button id="pmToggle" aria-pressed="false" aria-controls="pmZoom" hidden>Device counters</button>
-        <div class="switch push"><button id="nsTab">Launch time</button><button id="cycleTab">SM cycles</button></div>
-        <div class="switch" id="nsZoom">
-          <button id="zoomOut" title="Zoom out" aria-label="Zoom out">−</button>
-          <button id="zoomIn" title="Zoom in" aria-label="Zoom in">+</button>
-          <button id="zoom" title="Zoom to selection">Selection</button>
-          <button id="reset">Full CTA</button>
-        </div>
-      </div>
-      <div id="gapSummary" hidden></div>
-      <p id="alignedNote" hidden></p>
-      <div id="localView">
-      <div id="nsPanel">
-        <p class="warn" id="pmWarning" hidden></p>
-        <canvas id="pmZoom" aria-label="Device samples in the selected time window" hidden></canvas>
-        <div class="plot"><canvas id="plot" aria-label="Warp intervals and recorded events"></canvas></div>
-        <div id="warpKey"></div>
-      </div>
-      <div id="tensor" hidden>
-        <div class="tools">
-          <h2>WGMMA completion bounds</h2>
-          <span class="muted" id="tensorCount"></span>
-          <label class="push" id="tensorPicker">Group <select id="tensorGroup"></select></label>
-          <button id="tensorFocus">Focus group</button>
-        </div>
-        <p class="muted"><span id="tensorNote"></span><span id="markers" hidden>
-          <span style="border-color:#5ee5ce">Before first MMA</span><span style="border-color:#ffb466">After commit</span>
-          <span style="border-color:#82b5ff">Wait return</span></span></p>
-        <canvas id="tensorPlot" aria-label="Possible WGMMA service ends by warpgroup"></canvas>
-        <p id="tensorReading" aria-live="polite"></p>
-      </div>
-      <div id="cycles" hidden>
-        <p id="cycleInfo"></p>
-        <div id="cyclePanel">
-          <div class="plot"><canvas id="pipeline" aria-label="Real-Cycle Pipeline (SM Cycles)"></canvas></div>
-          <form class="tools" id="cycleForm">
-            <label>From <input type="number" id="cycleStart" min="0" required /></label>
-            <label>To <input type="number" id="cycleEnd" min="1" required /></label>
-            <button>Apply window</button><button type="button" id="earlier">← Earlier</button>
-            <button type="button" id="later">Later →</button><button type="button" id="closer">Zoom in</button>
-            <button type="button" id="wider">Zoom out</button><button type="button" id="fullSpan">Full span</button>
-          </form>
-          <div id="cycleLegend" class="legend"></div>
-          <p class="muted" id="cycleNote">Zero is the first range start in this CTA. Blank space is unmarked. Switch to ns for point events.</p>
-        </div>
-      </div>
-      <div id="localCursor" hidden></div>
-      </div>
-      <div id="detailBar" class="detailBar">
-        <span id="detailText" class="detailMain">Hover any bar for source, SASS, p50/p95 and PC stalls · Click to verify SM clock boundaries</span>
-        <span id="detailBadge" class="detailBadge"></span>
-      </div>
-      <!--TASKS-->
-      <div id="legend" class="legend"></div>
-      <p id="where"></p>
-      <div class="tools" id="choices" hidden>
-        <label>At cursor <select id="occurrence"></select></label>
-      </div>
-      <div class="tools">
-        <p id="selected">Select a region in the timeline.</p>
-        <button class="push" id="backToWarp" hidden>Back to warp</button>
-      </div>
-      <p id="taskEvidence" hidden></p>
-      <div id="inspector" hidden>
-        <div id="clockPanel" hidden>
-          <div id="clockWindow">
-            <div class="tools">
-              <h2>SM clock</h2><span id="clockDelta"></span><span id="clockWriteback" class="clockBadge" hidden></span><span id="clockLocation" class="muted"></span>
-              <button id="clockExpand" class="push" aria-haspopup="dialog">Expand SASS</button>
-            </div>
-            <div id="clockEnds"></div>
-            <p class="muted"><span id="clockOrder"></span><span id="clockNote"></span></p>
-          </div>
-          <dialog id="clockFocus" aria-label="SM clock and instrumented SASS">
-            <div id="clockRange" hidden>
-              <div class="tools">
-                <h3>Patched SASS</h3><span class="muted" id="clockRangeNote"></span>
-                <button class="push" id="clockFirst">Jump to A</button><button id="clockLast">Jump to B</button>
-              </div>
-              <div class="clockListing" id="clockPath" tabindex="0" aria-label="Static SASS between clock reads"></div>
-            </div>
-          </dialog>
-        </div>
-        <div>
-          <h2>Original SASS</h2>
-          <p id="boundaries"></p>
-          <div id="code"></div>
-          <p class="muted" id="staticNote"></p>
-        </div>
-        <div>
-          <h2>Async dependencies</h2>
-          <div id="links"></div>
-        </div>
-        <div id="word" hidden>
-          <div class="tools"><h3 id="wordPC"></h3><code id="wordHex"></code></div>
-          <p id="issue" aria-live="polite"></p>
-          <p id="probeEffect" hidden></p>
-          <div id="controlBits"></div>
-          <details><summary>Opcode, guard and operands · bits 104–0<span id="machineForm"></span></summary><div id="operandBits"></div></details>
-        </div>
-      </div>
-      <div class="token">
-        <input id="token" readonly aria-label="Selection token" /><button id="copy" disabled>Copy selection</button>
-        <code id="queryCommand">aiket show CAPTURE --select TOKEN</code>
-      </div>
-    </section>
-    <details class="card"><summary>Site visits in this CTA</summary><div class="scroll">
-      <table><thead><tr><th>Site</th><th>Phase</th><th>Visits</th><th>Warps</th></tr></thead><tbody id="hits"></tbody></table>
-    </div></details>
-    <section id="asyncSection" hidden>
-      <h2>Async pipeline</h2>
-      <p id="asyncSummary"></p>
-      <canvas id="depthPlot" aria-label="Unconfirmed groups and selected visit"></canvas>
-      <p id="depthStats"></p>
-      <div class="tools">
-        <label>Visit <select id="visit"></select></label>
-        <button id="inspectWait">Inspect wait</button><button id="follow">Select related warps</button>
-      </div>
-      <p id="relation"></p>
-      <div class="scroll"><table>
-        <thead><tr><th>Warp</th><th>Declared</th><th>Observed · site IDs</th><th>Wait union / lifetime (cycles)</th></tr></thead>
-        <tbody id="roleRows"></tbody>
-      </table></div>
-      <p id="diagnosis"></p>
-    </section>
-  </div>
-  <section id="phasePanel" hidden>
-    <div class="tools">
-      <h2>Phase timing</h2>
-      <label class="push">Phase <select id="phase"></select></label><label>Warp <select id="warp"></select></label>
-      <button class="primary" id="longest">Find longest in capture</button>
-    </div>
-    <div class="scroll">
-      <table>
-        <thead><tr><th>Phase</th><th>Visits</th><th>p50 cycles</th><th>p95 cycles</th><th>Max cycles</th></tr></thead>
-        <tbody id="stats"></tbody>
-      </table>
-    </div>
-    <p class="muted" id="phaseNote"></p>
-  </section>
-  <div id="cycleTip" role="tooltip" hidden></div>
-  <!--STYLE-->
-  <!--FIGURE-->
   <!--COMPARE-->
   <!--HIERARCHY-->
+  <div id="divider" role="separator" tabindex="0" aria-orientation="horizontal" aria-controls="details" aria-label="Details height"
+    aria-valuemin="10" aria-valuemax="80" title="Drag to resize. Double-click to reset."></div>
+  <section id="details" aria-label="Details">
+    <div id="detailsBar">
+      <div id="detailTabs" role="tablist" aria-label="Details">
+        <button role="tab" id="clocksTab" aria-controls="clocksPanel">Clocks</button>
+        <button role="tab" id="sassTab" aria-controls="sassPanel">SASS</button>
+        <button role="tab" id="depsTab" aria-controls="depsPanel">Dependencies</button>
+        <span id="detailsBrief" aria-hidden="true"></span>
+        <button role="tab" id="ctaTab" aria-controls="detail">CTA timeline</button>
+        <button role="tab" id="mapTab" aria-controls="atlas">GPU map</button>
+        <button role="tab" id="ctasTab" aria-controls="overview">CTAs</button>
+        <button role="tab" id="phasesTab" aria-controls="phasePanel">Phases</button>
+      </div>
+      <button id="collapse" aria-controls="detailsBody" aria-expanded="true"></button>
+    </div>
+    <div id="detailsBody">
+      <div id="evidence">
+        <div id="emptyState"></div>
+        <div id="findingPanel" role="status" hidden>
+          <div class="tools"><h2 id="findingTitle"></h2><span id="findingNumbers"></span>
+            <span id="findingGrade" class="badge"></span><span id="findingReason" class="muted"></span>
+            <button id="findingReveal" class="push">Show in tree</button></div>
+          <p id="findingDetail"></p>
+        </div>
+        <div id="selectionHead" hidden>
+          <div class="tools" id="selectionBar">
+            <h2 id="selectionTitle"></h2><span id="selectionTime"></span>
+            <span id="selectionKind"></span><span id="selectionGrade" class="badge"></span><span id="gradeNote" class="muted"></span>
+            <label id="choices" hidden>At cursor <select id="occurrence"></select></label>
+            <button class="push" id="revealSelection" title="Scroll and zoom the tree to this interval">Show in tree</button>
+            <button id="openTimeline" title="Zoom the CTA timeline to this interval">Show in CTA timeline</button>
+          </div>
+          <div id="peerNote" class="tools" hidden><strong id="peerName"></strong><span id="peerText"></span>
+            <button id="peerOpen" class="push"></button></div>
+          <p id="selected" aria-live="polite"></p>
+          <p id="taskEvidence" hidden></p>
+        </div>
+        <div id="inspector" hidden>
+          <div id="clocksPanel" role="tabpanel" aria-labelledby="clocksTab">
+            <div id="clockPanel" hidden>
+              <div id="clockWindow">
+                <div class="tools">
+                  <h2>SM clock</h2><span id="clockDelta"></span><span id="clockLocation" class="muted"></span>
+                  <span id="clockWriteback" class="badge" hidden></span>
+                  <span class="muted"><span id="clockOrder"></span><span id="clockNote"></span></span>
+                  <button id="clockExpand" class="push" aria-haspopup="dialog">Expand SASS</button>
+                </div>
+                <div id="clockEnds"></div>
+              </div>
+              <dialog id="clockFocus" aria-label="SM clock and instrumented SASS">
+                <div id="clockRange" hidden>
+                  <div class="tools">
+                    <h3>Patched SASS</h3><span class="muted" id="clockRangeNote"></span>
+                    <button class="push" id="clockFirst">Jump to A</button><button id="clockLast">Jump to B</button>
+                  </div>
+                  <div class="clockListing" id="clockPath" tabindex="0" aria-label="Static SASS between clock reads"></div>
+                </div>
+              </dialog>
+            </div>
+          </div>
+          <div id="sassPanel" role="tabpanel" aria-labelledby="sassTab" hidden>
+            <div>
+              <p id="boundaries"></p>
+              <div id="code"></div>
+              <p class="muted" id="staticNote"></p>
+            </div>
+            <div id="word" hidden>
+              <div class="tools"><h3 id="wordPC"></h3><code id="wordHex"></code></div>
+              <p id="issue" aria-live="polite"></p>
+              <p id="probeEffect" hidden></p>
+              <div id="controlBits"></div>
+              <details><summary>Opcode, guard and operands · bits 104–0<span id="machineForm"></span></summary><div id="operandBits"></div></details>
+            </div>
+          </div>
+          <div id="depsPanel" role="tabpanel" aria-labelledby="depsTab" hidden>
+            <p id="tensorReading"></p>
+            <div id="links"></div>
+          </div>
+        </div>
+        <div class="token" id="tokenRow" hidden>
+          <input id="token" readonly aria-label="Selection token" /><button id="copy">Copy selection</button>
+          <code id="queryCommand"></code>
+        </div>
+      </div>
+      <div id="detail" role="tabpanel" aria-labelledby="ctaTab" hidden>
+        <section id="timeline">
+          <div class="tools" id="localTools">
+            <button id="smCrumb" title="List the CTAs of this SM"></button>
+            <label>CTA <select id="cta"></select></label>
+            <button id="revealCTA" title="Show this CTA and time window in the tree">Show in tree</button>
+            <span id="timeScale"></span>
+            <div id="taskMode" class="switch" hidden>
+              <button id="tasksTab" aria-pressed="true">Tasks</button>
+              <button id="probesTab" aria-pressed="false">Probes</button>
+              <button id="alignedTab" aria-pressed="false" hidden>Aligned</button>
+            </div>
+            <button id="pmToggle" aria-pressed="false" aria-controls="pmZoom" hidden>Device counters</button>
+            <div class="switch push"><button id="nsTab">Launch time</button><button id="cycleTab">SM cycles</button></div>
+            <div class="switch" id="nsZoom">
+              <button id="zoomOut" title="Zoom out" aria-label="Zoom out">−</button>
+              <button id="zoomIn" title="Zoom in" aria-label="Zoom in">+</button>
+              <button id="zoom" title="Zoom to selection">Selection</button>
+              <button id="reset">Full CTA</button>
+            </div>
+          </div>
+          <p id="alignedNote" hidden></p>
+          <div id="localView">
+          <div id="nsPanel">
+            <p class="warn" id="pmWarning" hidden></p>
+            <canvas id="pmZoom" aria-label="Device samples in the selected time window" hidden></canvas>
+            <div class="plot"><canvas id="plot" tabindex="0" aria-label="Warp intervals and recorded events"></canvas></div>
+            <div id="warpKey"></div>
+          </div>
+          <div id="tensor" hidden>
+            <div class="tools">
+              <h2>WGMMA completion bounds</h2>
+              <span class="muted" id="tensorCount"></span>
+              <label class="push" id="tensorPicker">Group <select id="tensorGroup"></select></label>
+              <button id="tensorFocus">Focus group</button>
+            </div>
+            <p class="muted"><span id="tensorNote"></span><span id="markers" hidden>
+              <span style="border-color:#5ee5ce">Before first MMA</span><span style="border-color:#ffb466">After commit</span>
+              <span style="border-color:#82b5ff">Wait return</span></span></p>
+            <canvas id="tensorPlot" aria-label="Possible WGMMA service ends by warpgroup"></canvas>
+          </div>
+          <div id="cycles" hidden>
+            <p id="cycleInfo"></p>
+            <div id="cyclePanel">
+              <div class="plot"><canvas id="pipeline" tabindex="0" aria-label="Real-Cycle Pipeline (SM Cycles)"></canvas></div>
+              <form class="tools" id="cycleForm">
+                <label>From <input type="number" id="cycleStart" min="0" required /></label>
+                <label>To <input type="number" id="cycleEnd" min="1" required /></label>
+                <button>Apply window</button><button type="button" id="earlier">← Earlier</button>
+                <button type="button" id="later">Later →</button><button type="button" id="closer">Zoom in</button>
+                <button type="button" id="wider">Zoom out</button><button type="button" id="fullSpan">Full span</button>
+              </form>
+              <div id="cycleLegend" class="legend"></div>
+              <p class="muted" id="cycleNote">Zero is the first range start in this CTA. Blank space is unmarked. Switch to ns for point events.</p>
+            </div>
+          </div>
+          <div id="localCursor" hidden></div>
+          </div>
+          <div id="detailBar" class="detailBar">
+            <span id="detailText" class="detailMain">Hover any bar for source, SASS, p50/p95 and PC stalls · Click to verify SM clock boundaries</span>
+            <span id="detailBadge" class="detailBadge"></span>
+          </div>
+          <!--TASKS-->
+          <div id="legend" class="legend"></div>
+          <p id="where"></p>
+        </section>
+        <section id="asyncSection" hidden>
+          <h2>Async pipeline</h2>
+          <p id="asyncSummary"></p>
+          <canvas id="depthPlot" aria-label="Unconfirmed groups and selected visit"></canvas>
+          <p id="depthStats"></p>
+          <div class="tools">
+            <label>Visit <select id="visit"></select></label>
+            <button id="inspectWait">Inspect wait</button><button id="follow">Select related warps</button>
+          </div>
+          <p id="relation"></p>
+          <div class="scroll"><table>
+            <thead><tr><th>Warp</th><th>Declared</th><th>Observed · site IDs</th><th>Wait union / lifetime (cycles)</th></tr></thead>
+            <tbody id="roleRows"></tbody>
+          </table></div>
+          <p id="diagnosis"></p>
+        </section>
+      </div>
+      <section id="atlas" role="tabpanel" aria-labelledby="mapTab" hidden>
+        <div class="tools">
+          <h2 id="launchTitle">SM timeline</h2>
+          <div id="mapKey"></div>
+          <select class="push" id="mapMode" aria-label="SM timeline metric">
+            <option value="mma">WGMMA windows</option>
+            <option value="ranges">Recorded ranges</option>
+            <option value="life">CTA lifetimes</option>
+            <option value="tasks">Warp tasks</option>
+          </select>
+          <select id="mapWarp" aria-label="Local warp across SMs" hidden></select>
+          <div id="gapNav" class="switch">
+            <button id="gapJump" title="Mark the longest interval between recorded WGMMA windows">Longest gap</button>
+            <button id="prevGap" aria-label="Previous gap" title="Previous gap by duration">‹</button>
+            <button id="nextGap" aria-label="Next gap" title="Next gap by duration">›</button>
+          </div>
+        </div>
+        <div id="windowNotes">
+          <div id="gapSummary" hidden></div>
+          <div id="samplePanel" hidden>
+            <div class="tools">
+              <button id="prevSample" aria-label="Previous PM sample">‹</button>
+              <span id="sampleTime"></span>
+              <button id="nextSample" aria-label="Next PM sample">›</button>
+              <select id="sampleBins" aria-label="Consecutive PM samples">
+                <option value="1">1 sample</option>
+                <option value="5">5 samples</option>
+                <option value="15">15 samples</option>
+              </select>
+              <strong id="sampleReading"></strong>
+              <strong id="sampleMMA"></strong>
+              <button class="push" id="sampleFocus">Zoom to sample</button>
+              <button id="sampleExample">Inspect group</button>
+              <button id="sampleClose" aria-label="Close sample">×</button>
+            </div>
+            <p id="sampleScope"></p>
+          </div>
+        </div>
+        <div id="launchView">
+          <canvas id="map" tabindex="0" aria-label="Device samples and one execution track per observed SM"></canvas>
+          <div id="sampleBand" hidden></div>
+          <div id="focusRect" hidden></div>
+          <div id="smGuide" hidden><b id="smLabel"></b></div>
+          <div id="launchCursor" hidden></div>
+        </div>
+        <div id="interaction">
+          <span>Click an SM or drag a window to open it in the CTA timeline · Scroll to scale · Shift + scroll to pan</span>
+          <span id="pmNote"></span>
+          <span id="windowStatus"></span>
+        </div>
+      </section>
+      <section id="overview" role="tabpanel" aria-labelledby="ctasTab" hidden>
+        <div class="tools">
+          <h2 id="level"></h2>
+          <button id="backToLaunch" hidden>All SMs</button>
+          <div id="metrics"></div>
+          <label class="push">Order by <select id="sort"></select></label>
+        </div>
+        <p id="work"></p>
+        <div id="tailLinks" class="tools"></div>
+        <div class="scroll" id="distribution">
+          <table><thead><tr id="head"></tr></thead><tbody id="placements"></tbody></table>
+        </div>
+        <p class="muted" id="scope"></p>
+      </section>
+      <section id="phasePanel" role="tabpanel" aria-labelledby="phasesTab" hidden>
+        <div class="tools">
+          <h2>Phase timing</h2>
+          <label class="push">Phase <select id="phase"></select></label><label>Warp <select id="warp"></select></label>
+          <button class="primary" id="longest">Find longest in capture</button>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Phase</th><th>Visits</th><th>p50 cycles</th><th>p95 cycles</th><th>Max cycles</th></tr></thead>
+            <tbody id="stats"></tbody>
+          </table>
+        </div>
+        <p class="muted" id="phaseNote"></p>
+        <h2 id="hitsTitle"></h2>
+        <div class="scroll"><table><thead><tr><th>Site</th><th>Phase</th><th>Visits</th><th>Warps</th></tr></thead><tbody id="hits"></tbody></table></div>
+      </section>
+    </div>
+  </section>
+  <!--FIGURE-->
+  <div id="cycleTip" role="tooltip" hidden></div>
   <!--CAPTURES-->
   <script>
     'use strict';
@@ -658,30 +711,29 @@
     }
     let spaceHeld = false;
     const left = 128, right = 16, topPad = 26;
-    let rowHeight = 26;
-    function applyTheme(mode, redraw = true) {
-      const next = mode === 'dark' ? 'dark' : 'light';
+    let rowHeight = 22;
+    // Browsers can refuse storage to a local file. The page then starts with its defaults.
+    function recall(key) {
+      try { return localStorage.getItem(key); } catch { return null; }
+    }
+    function remember(key, value) {
+      try { localStorage.setItem(key, value); } catch {}
+    }
+    function applyTheme(next) {
       document.documentElement.dataset.theme = next;
       _themeCache = null;
       T();
-      try { localStorage.setItem('aiket-theme', next); } catch {}
-      if (ui.themeToggle) ui.themeToggle.textContent = next === 'dark' ? 'Light' : 'Dark';
-      if (!redraw || !capture) return;
-      mapRender = null;
-      if (typeof tensorTracks !== 'undefined') {
-        if (capture.async?.groups) tensorTracks.delete(capture.async.groups);
-      }
-      if (!ui.rankOverview.hidden) drawRanks();
-      if (!ui.hierarchy.hidden && treeView) treeView.paint();
-      if (!ui.compareView?.hidden && typeof drawCompare === 'function') drawCompare();
-      if (!ui.detail.hidden) { drawMap(); draw(); drawPipeline(); }
+      ui.themeToggle.textContent = next === 'dark' ? 'Light' : 'Dark';
     }
-    try {
-      const savedTheme = localStorage.getItem('aiket-theme');
-      if (savedTheme === 'dark' || savedTheme === 'light') applyTheme(savedTheme, false);
-      else applyTheme('light', false);
-    } catch { applyTheme('light', false); }
-    if (ui.themeToggle) ui.themeToggle.onclick = () => applyTheme(T().mode === 'dark' ? 'light' : 'dark');
+    applyTheme(recall('aiket-theme') === 'dark' ? 'dark' : 'light');
+    ui.themeToggle.onclick = () => {
+      applyTheme(T().mode === 'dark' ? 'light' : 'dark');
+      remember('aiket-theme', T().mode);
+      if (!capture) return;
+      mapRender = null;
+      if (capture.async?.groups) tensorTracks.delete(capture.async.groups);
+      repaint();
+    };
 
     function setDetailBar(mainHtml, badgeText = '') {
       if (!ui.detailText) return;
@@ -759,21 +811,48 @@
       node.onclick = action;
       return node;
     }
-    let capture, blocks, sms, names, limit, currentSM, currentCTA, rows, bounds, view, selection, dragStart, code;
+    let capture, blocks, sms, names, limit, currentSM, currentCTA, rows, bounds, view, selection, finding, dragStart, code;
     let mapRows, mapTop, mapHeight, mapDrag, gap, gaps, sampleTracks, mapTasks, timelineLayout = null;
     const positions = new Map(), sorting = new Map();
     function clearSelection() {
-      selection = null;
+      selection = finding = null;
       clearClocks();
-      ui.backToWarp.hidden = true;
-      ui.taskEvidence.hidden = true;
-      ui.tensorReading.textContent = '';
+      ui.tensorReading.textContent = ui.detailsBrief.textContent = '';
       ui.tensorGroup.selectedIndex = 0;
-      ui.token.value = '';
-      ui.queryCommand.textContent = 'aiket show CAPTURE --select TOKEN';
-      ui.selected.textContent = 'Select an event to inspect instructions and dependencies, or drag across warps to measure a window.';
-      ui.copy.disabled = ui.zoom.disabled = ui.inspector.hidden = ui.choices.hidden = true;
+      ui.zoom.disabled = ui.inspector.hidden = ui.selectionHead.hidden = ui.tokenRow.hidden = ui.findingPanel.hidden = true;
+      ui.depsTab.textContent = 'Dependencies';
+      showEmptyState();
       resetDetailBar();
+      paintTree();
+    }
+    // Several selections can change in one task. The tree repaints once and keeps its position.
+    let treeFrame;
+    function paintTree() {
+      treeFrame ??= requestAnimationFrame(() => {
+        treeFrame = null;
+        treeView?.paint();
+      });
+    }
+    function showEmptyState() {
+      ui.emptyState.hidden = false;
+      ui.emptyState.replaceChildren();
+      const line = (...parts) => {
+        const p = document.createElement('p');
+        p.append(...parts);
+        ui.emptyState.append(p);
+      };
+      const node = (tag, text) => Object.assign(document.createElement(tag), {textContent:text});
+      line(node('strong', 'Nothing is selected.'), capture.findings?.items.length ?
+        ' Click a finding to see what was measured. Click any bar for its clock reads, SASS and dependencies.' :
+        ' Click any bar in the tree for its clock reads, SASS and dependencies.');
+      if (!capture.findings) line('This file predates findings. Export the capture again with ',
+        node('code', 'aiket report CAPTURE -o NAME.aiket.jsonl.gz'), ' to rank them.');
+      else {
+        if (!capture.findings.items.length) line('No unusual interval was found in this launch.');
+        for (const {title,reason} of capture.findings.skipped) line(title+' was not checked · '+reason);
+      }
+      line(node('kbd', 'W'), ' ', node('kbd', 'S'), ' zoom · ', node('kbd', 'A'), ' ', node('kbd', 'D'), ' pan · ',
+        node('kbd', 'F'), ' fit the selection · ', node('kbd', '0'), ' whole launch · ', node('kbd', '/'), ' find a track');
     }
     // Overview coordinates stay in launch ns. Cycle mode has a separate SM-local axis.
     function plotSurface(canvas, height, scale = Math.max(2,window.devicePixelRatio || 1)) {
@@ -1050,7 +1129,7 @@
       ui.nextSample.disabled = i+1 === pm.windows.length;
       ui.prevSample.onclick = () => inspectSample(i-1,track);
       ui.nextSample.onclick = () => inspectSample(i+1,track);
-      ui.sampleFocus.onclick = () => focusRegion([start,stop]);
+      ui.sampleFocus.onclick = () => openCTA(currentCTA,[start,stop]);
       ui.sampleFocus.disabled = start >= bounds[1] || stop <= bounds[0];
       const example = bins && (pm.wgmma[i].example ?? bins.find(m => m.example)?.example);
       ui.sampleExample.hidden = !example;
@@ -1058,7 +1137,6 @@
         const [position,number] = example;
         openCTA(capture.blocks[position],[start,stop]);
         inspectGroup(number,true);
-        ui.timeline.scrollIntoView({block:'start'});
       };
     }
     ui.sampleClose.onclick = () => { ui.samplePanel.hidden = ui.sampleBand.hidden = true; };
@@ -1083,9 +1161,9 @@
       const x = t => left + t / limit * spanWidth;
       const mode = ui.mapMode.value, mma = mode === 'mma', byTask = mode === 'tasks';
       const warp = byTask ? +ui.mapWarp.value : null;
-      const available = innerHeight - (document.body.classList.contains('presenting') ? 425 : 490) -
-        rowHeight * Math.min(capture.warps_per_cta, 14) - 33*sampleTracks.length;
-      const rowsHeight = Math.min(16*mapRows.length, Math.max(138,Math.min(innerHeight*.32,available)));
+      // Fill the details panel below the toolbar, the ruler and the device tracks.
+      const available = ui.detailsBody.clientHeight - 162 - 34*sampleTracks.length;
+      const rowsHeight = Math.min(16*mapRows.length, Math.max(110,available));
       const ratio = Math.max(2,devicePixelRatio || 1);
       if (mapRender?.groups === mapRows && mapRender.mode === mode && mapRender.warp === warp &&
           mapRender.width === width && mapRender.ratio === ratio && mapRender.metrics === sampleTracks &&
@@ -1160,7 +1238,6 @@
           if (groupIndex < mapRows.length && performance.now() >= deadline) {
             if (byTask) ui.mapKey.textContent = 'Preparing W'+warp+' · '+groupIndex+' / '+mapRows.length+' SMs';
             canvas.setAttribute('aria-busy','true');
-            ui.snapshot.disabled = true;
             requestAnimationFrame(paintRows);
             return;
           }
@@ -1188,12 +1265,12 @@
         ctx.fill();
         timeTicks(ctx,width,0,limit,height-6);
         canvas.removeAttribute('aria-busy');
-        ui.snapshot.disabled = ui.nsPanel.hidden;
       }
       paintRows();
       drawLens();
     }
     function drawLens(region = view) {
+      if (!ui.map.clientWidth) return;
       const width = ui.map.clientWidth-left-right;
       const y = mapTop + mapHeight * (mapRows.findIndex(group => group.sm === currentCTA.sm) + .5) / mapRows.length;
       ui.smLabel.textContent = smName(currentCTA.sm);
@@ -1264,7 +1341,6 @@
     };
     function focusRegion(region) {
       gap = null;
-      clearSelection();
       const span = Math.min(bounds[1]-bounds[0], Math.max(1, region[1]-region[0]));
       const start = Math.max(bounds[0], Math.min(bounds[1]-span, region[0]));
       view = [start, start+span];
@@ -1273,7 +1349,8 @@
     function focusGap(target) {
       const {start, end, block} = target, span = end-start;
       ui.mapMode.value = 'mma';
-      openCTA(block, [start-span*1.1, end+span*1.1]);
+      loadCTA(block);
+      focusRegion([start-span*1.1, end+span*1.1]);
       gap = {...target};
       ui.gapSummary.hidden = false;
       ui.gapSummary.replaceChildren();
@@ -1306,7 +1383,6 @@
           const wait = visit.waits.find(w => w.begin.ns < end && w.end.ns > start);
           const row = rows[wait.begin.warp];
           inspect(row, row.intervals.find(r => r[4] === wait.begin.order && r[5] === wait.end.order) ?? wait.end.order);
-          ui.inspector.scrollIntoView({block:'nearest'});
         });
         follow.title = 'Follow the transfer with the greatest wait overlap in this gap. Overlap does not imply cause.';
         ui.gapSummary.append(follow);
@@ -1337,9 +1413,14 @@
       ui.launchCursor.style.left = left + (ui.map.clientWidth-left-right)*time/limit + 'px';
     }
     ui.mapMode.onchange = ui.mapWarp.onchange = drawMap;
-    ui.gapJump.onclick = () => focusGap(gaps[0]);
-    ui.prevGap.onclick = () => focusGap(gaps[((gap?.rank ?? 0)-1+gaps.length)%gaps.length]);
-    ui.nextGap.onclick = () => focusGap(gaps[((gap?.rank ?? -1)+1)%gaps.length]);
+    // Stepping through gaps stays on the map. Clicking one opens its CTA timeline.
+    function stepGap(target) {
+      focusGap(target);
+      drawMap();
+    }
+    ui.gapJump.onclick = () => stepGap(gaps[0]);
+    ui.prevGap.onclick = () => stepGap(gaps[((gap?.rank ?? 0)-1+gaps.length)%gaps.length]);
+    ui.nextGap.onclick = () => stepGap(gaps[((gap?.rank ?? -1)+1)%gaps.length]);
     ui.map.onpointerdown = event => {
       if (event.button > 1 || event.offsetX < left) return;
       mapDrag = mapPoint(event);
@@ -1397,7 +1478,7 @@
       }
       if (click && ui.mapMode.value === 'mma' && block.mma) {
         const hit = gaps.find(g => g.block === block && g.start <= time && time < g.end);
-        if (hit) { focusGap(hit); return; }
+        if (hit) { focusGap(hit); showDetails('cta'); return; }
       }
       const half = Math.min((view[1]-view[0])/2, limit/15);
       const region = click ? [time-half,time+half] : [Math.min(start,time), Math.max(start,time)];
@@ -1487,6 +1568,7 @@
       gaps.sort((a,b) => (b.end-b.start)-(a.end-a.start));
       gaps.forEach((g,i) => g.rank=i);
       ui.gapNav.hidden = !gaps.length;
+      ui.gapSummary.hidden = true;
       ui.prevGap.disabled = ui.nextGap.disabled = gaps.length < 2;
       ui.launchTitle.textContent = capture.launch_tail ? 'SM timeline' : 'CTA subset';
       sampleTracks = metricTracks(capture.pm);
@@ -1506,7 +1588,7 @@
       ui.captureStats.replaceChildren();
       const total = key => capture.blocks.reduce((n,b) => n + b[key], 0);
       for (const [label, value] of [
-        [capture.launch_tail ? 'trace' : 'CTA', durationText(capture.launch_tail ? limit : limit - (capture.blocks[0]?.entry ?? 0))],
+        [capture.launch_tail ? 'span' : 'CTA', durationText(capture.launch_tail ? limit : limit - (capture.blocks[0]?.entry ?? 0))],
         ['SMs', mapRows.filter(s => s.sm !== null).length], ['CTAs', blocks.size],
         ['warps', total('warps')], ['events', total('events')]
       ]) {
@@ -1547,7 +1629,7 @@
         ui.legend.append(swatch);
       }
       const health = capture.fidelity, tail = capture.launch_tail;
-      ui.status.textContent = 'Capture · ' + health.status + (capture.timings?.ranking_reversed ? ' · ranking reversed' : '');
+      ui.status.textContent = 'Trust: ' + health.status + (capture.timings?.ranking_reversed ? ' · ranking reversed' : '');
       ui.status.className = health.status === 'ok' && !capture.timings?.ranking_reversed ? 'good' : 'warn';
       const unpaired = capture.blocks.flatMap(block => block.unpaired.map(([warp,order,time]) => ({block,warp,order,time})));
       ui.unpaired.hidden = !unpaired.length;
@@ -1559,6 +1641,7 @@
         ui.unpaired.textContent = 'Unpaired '+fmt(endpoint+1)+' / '+fmt(unpaired.length);
         endpoint = (endpoint+1)%unpaired.length;
         openOccurrence(block,warp,order,order,[time-margin,time+margin]);
+        revealInTree(block,warp,time-margin,time+margin);
       };
       ui.health.className = ui.status.className;
       ui.health.textContent = [tail ? 'Launch' : 'Selected CTA only', 'Fidelity ' + health.status, health.backend,
@@ -1579,47 +1662,166 @@
       ui.phaseNote.textContent = (tail ? 'Across the launch' : 'Selected CTA only') +
         (names.length ? ' · Recorded intervals only. Overlapping durations are not additive.' : ' · No named intervals.');
       ui.longest.disabled = !names.length;
-      ui.overview.hidden = true;
       ui.status.title = ui.health.textContent + '\n' + ui.perturbation.textContent;
-      ui.explore.disabled = ui.present.disabled = ui.hierarchyTab.disabled = !blocks.size;
+      ui.ctaTab.disabled = ui.mapTab.disabled = !blocks.size;
+      if (detailTabs[detailsTab][0].disabled) selectDetails('clocks');
       clearSelection();
-      if (!blocks.size) overview();
-      else if (focus && blocks.has(focus.cta)) openCTA(blocks.get(focus.cta), focus.region);
-      else if (!Object.keys(capture.roles).length && Object.values(capture.tasks).some(t => t.annotated)) {
-        openCTA(capture.blocks.find(b => b.events && !b.partial) ?? capture.blocks[0]);
-        focusTasks();
-      } else if (gaps.length) focusGap(gaps[0]);
-      else openCTA(capture.blocks.find(b => b.events && !b.partial) ?? capture.blocks[0]);
+      showPage(ui.hierarchyTab);
+      drawHierarchy(!!focus?.tree, focus?.tree);
+      if (focus && blocks.has(focus.cta)) {
+        loadCTA(blocks.get(focus.cta));
+        if (focus.region) focusRegion(focus.region);
+      }
+      drawDetails();
     }
-    function rememberPosition() {
-      if (!ui.overview.hidden) positions.set(currentSM, [ui.distribution.scrollTop, window.scrollY]);
-    }
+    // The tree is the page. All ranks and Compare replace it until the user goes back.
     function showPage(tab) {
-      document.body.classList.toggle('presenting', tab === ui.explore && ui.present.getAttribute('aria-pressed') === 'true');
-      ui.captureStats.hidden = tab === ui.rankTab || tab === ui.compareTab;
-      ui.arch.hidden = tab === ui.rankTab || tab === ui.compareTab;
-      for (const item of [ui.explore, ui.home, ui.phaseTab, ui.rankTab, ui.hierarchyTab, ui.compareTab])
-        if (item) item.toggleAttribute('aria-current', tab === item);
-      ui.detail.hidden = ui.atlas.hidden = tab !== ui.explore;
-      ui.snapshot.hidden = tab !== ui.explore;
-      ui.overview.hidden = tab !== ui.home;
-      ui.phasePanel.hidden = tab !== ui.phaseTab;
+      const tree = tab === ui.hierarchyTab;
+      document.body.classList.toggle('comparing', tab === ui.compareTab);
+      ui.hierarchy.hidden = ui.divider.hidden = ui.details.hidden = !tree;
+      ui.captureStats.hidden = ui.arch.hidden = ui.exportButton.hidden = !tree;
+      ui.hierarchyTab.hidden = tree;
       ui.rankOverview.hidden = tab !== ui.rankTab;
-      ui.hierarchy.hidden = tab !== ui.hierarchyTab;
-      if (ui.compareView) ui.compareView.hidden = tab !== ui.compareTab;
+      ui.compareView.hidden = tab !== ui.compareTab;
+      for (const item of [ui.rankTab, ui.compareTab]) item.toggleAttribute('aria-current', tab === item);
       ui.cycleTip.hidden = ui.launchCursor.hidden = ui.localCursor.hidden = true;
     }
-    function path(sm, block) {
+    ui.hierarchyTab.onclick = () => { showPage(ui.hierarchyTab); repaint(); };
+    ui.rankTab.onclick = () => { showPage(ui.rankTab); drawRanks(); };
+    ui.compareTab.onclick = () => { showPage(ui.compareTab); openCompareView(); };
+    ui.exportButton.onclick = () => exportFigure();
+    ui.facts.onbeforetoggle = event => {
+      if (event.newState !== 'open') return;
+      const chip = ui.status.getBoundingClientRect();
+      ui.facts.style.top = chip.bottom + 6 + 'px';
+      ui.facts.style.right = Math.max(8, innerWidth - chip.right - 120) + 'px';
+    };
+
+    // The first three tabs explain the selection. The other four describe the whole capture.
+    const detailTabs = {
+      clocks:[ui.clocksTab,ui.clocksPanel], sass:[ui.sassTab,ui.sassPanel], deps:[ui.depsTab,ui.depsPanel],
+      cta:[ui.ctaTab,ui.detail], map:[ui.mapTab,ui.atlas], ctas:[ui.ctasTab,ui.overview], phases:[ui.phasesTab,ui.phasePanel]
+    };
+    const evidenceTabs = ['clocks','sass','deps'];
+    let detailsTab = 'clocks', listed;
+    function selectDetails(tab) {
+      detailsTab = tab;
+      for (const [name, [button, panel]] of Object.entries(detailTabs)) {
+        button.setAttribute('aria-selected', name === tab);
+        button.tabIndex = name === tab ? 0 : -1;
+        panel.hidden = name !== tab;
+      }
+      ui.evidence.hidden = !evidenceTabs.includes(tab);
+      ui.cycleTip.hidden = ui.launchCursor.hidden = ui.localCursor.hidden = true;
+      // Both capture plots show the marked gap and the PM sample.
+      if (tab === 'cta') ui.localTools.after(ui.windowNotes);
+      if (tab === 'map') ui.launchView.before(ui.windowNotes);
+      showBrief();
+    }
+    function showDetails(tab) {
+      if (ui.details.classList.contains('collapsed')) collapseDetails(false);
+      selectDetails(tab);
+      drawDetails();
+    }
+    // Selecting evidence never resizes the tree, so a collapsed panel stays collapsed.
+    function revealClocks() {
+      if (evidenceTabs.includes(detailsTab)) return showBrief();
+      selectDetails('clocks');
+    }
+    function showBrief() {
+      ui.detailsBrief.style.visibility = ui.evidence.hidden || ui.details.classList.contains('collapsed') ? '' : 'hidden';
+    }
+    // A capture tab needs one loaded CTA. Prefer the one behind the first finding.
+    function ensureCTA() {
+      if (currentCTA) return;
+      const located = capture.findings?.items.map(item => item.cta && blocks.get(item.cta.join(','))).find(Boolean);
+      loadCTA(located ?? gaps[0]?.block ?? capture.blocks.find(b => b.events && !b.partial) ?? capture.blocks[0]);
+    }
+    function drawDetails() {
+      if (ui.details.hidden || ui.details.classList.contains('collapsed')) return;
+      if (detailsTab === 'cta' || detailsTab === 'map' || detailsTab === 'phases' && blocks.size) ensureCTA();
+      if (detailsTab === 'cta') { draw(); drawPipeline(); }
+      if (detailsTab === 'map') drawMap();
+      if (detailsTab === 'ctas' && (listed?.launch !== capture || listed.sm !== currentSM || document.getElementById('smTensor')))
+        overview(currentSM);
+    }
+    function repaint() {
+      if (!ui.rankOverview.hidden) return drawRanks();
+      if (!ui.compareView.hidden) return drawCompare();
+      drawHierarchy();
+      drawDetails();
+    }
+    const tabNames = Object.keys(detailTabs);
+    for (const [name, [button]] of Object.entries(detailTabs)) button.onclick = () => showDetails(name);
+    ui.detailTabs.onkeydown = event => {
+      const usable = tabNames.filter(name => !detailTabs[name][0].disabled), at = usable.indexOf(detailsTab);
+      const next = {ArrowRight:at+1, ArrowLeft:at-1+usable.length, Home:0, End:usable.length-1}[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      showDetails(usable[next%usable.length]);
+      detailTabs[detailsTab][0].focus();
+    };
+
+    // The split is a preference of this browser, not of one trace.
+    let splitDrag;
+    function setSplit(percent) {
+      const value = Math.max(10, Math.min(80, percent));
+      ui.details.style.setProperty('--details', value);
+      ui.divider.setAttribute('aria-valuenow', Math.round(value));
+      return value;
+    }
+    function collapseDetails(collapsed) {
+      ui.details.classList.toggle('collapsed', collapsed);
+      ui.collapse.textContent = collapsed ? '▴ Show details' : '▾ Hide';
+      ui.collapse.setAttribute('aria-expanded', !collapsed);
+      remember('aiket-details-collapsed', collapsed);
+      showBrief();
+    }
+    const splitShare = () => 100*ui.details.offsetHeight/innerHeight;
+    function saveSplit() {
+      remember('aiket-details', setSplit(splitShare()).toFixed(1));
+      repaint();
+    }
+    setSplit(Number(recall('aiket-details')) || 38);
+    selectDetails(detailsTab);
+    collapseDetails(recall('aiket-details-collapsed') === 'true');
+    ui.collapse.onclick = () => {
+      collapseDetails(!ui.details.classList.contains('collapsed'));
+      repaint();
+    };
+    ui.divider.onpointerdown = event => {
+      if (event.button) return;
+      splitDrag = {y:event.clientY, share:splitShare()};
+      ui.divider.setPointerCapture(event.pointerId);
+    };
+    ui.divider.onpointermove = event => {
+      if (!splitDrag || Math.abs(event.clientY-splitDrag.y) < 3) return;
+      collapseDetails(false);
+      setSplit(splitDrag.share + 100*(splitDrag.y-event.clientY)/innerHeight);
+      paintTree();
+    };
+    ui.divider.onpointerup = ui.divider.onpointercancel = event => {
+      if (splitDrag && Math.abs(event.clientY-splitDrag.y) >= 3) saveSplit();
+      splitDrag = null;
+    };
+    ui.divider.ondblclick = () => { collapseDetails(false); setSplit(38); saveSplit(); };
+    ui.divider.onkeydown = event => {
+      const step = {ArrowUp:3, ArrowDown:-3}[event.key];
+      if (!step) return;
+      event.preventDefault();
+      collapseDetails(false);
+      setSplit(splitShare()+step);
+      saveSplit();
+    };
+
+    function listCTAs(sm) {
+      if (!ui.overview.hidden) positions.set(currentSM, ui.distribution.scrollTop);
       currentSM = sm;
-      showPage(block ? ui.explore : ui.home);
-      ui.backToLaunch.hidden = sm === undefined;
-      ui.smCrumb.textContent = smName(sm);
-      ui.smStep.hidden = sm === undefined;
-      ui.cta.value = block ? block.cta.join(',') : '';
+      showDetails('ctas');
     }
     function overview(sm) {
-      rememberPosition();
-      path(sm, null);
+      listed = {launch:capture, sm};
+      ui.backToLaunch.hidden = sm === undefined;
       const launch = sm === undefined, tail = capture.launch_tail, group = sms.get(sm);
       const items = launch ? [...sms.values()] : group.blocks.slice();
       const scoped = !tail ? 'Selected CTA only · ' : '';
@@ -1688,7 +1890,7 @@
         const tr = ui.placements.insertRow(), related = launch ? item.blocks : [item];
         const name = launch ? smName(item.sm) : '(' + item.cta + ')';
         const warning = related.some(b => b.partial);
-        tr.onclick = () => launch ? overview(item.sm) : openCTA(item);
+        tr.onclick = () => launch ? listCTAs(item.sm) : openCTA(item);
         const target = document.createElement('button');
         target.textContent = name + (warning ? ' *' : '') + '  ›';
         tr.insertCell().append(target);
@@ -1733,206 +1935,49 @@
             ? 'No supported bounds. Select the CTA for details.' : 'Inspect the available evidence within each CTA.');
         }
       }
-      const [position, page] = positions.get(sm) ?? [0, 0];
-      ui.distribution.scrollTop = position;
-      window.scrollTo(0, page);
+      ui.distribution.scrollTop = positions.get(sm) ?? 0;
     }
-    ui.home.onclick = ui.backToLaunch.onclick = () => overview();
-    ui.smCrumb.onclick = () => {
-      if (document.body.classList.contains('presenting')) ui.present.click();
-      overview(currentSM);
-    };
-    ui.explore.onclick = () => openCTA(currentCTA);
-    ui.phaseTab.onclick = () => showPage(ui.phaseTab);
-    ui.hierarchyTab.onclick = () => { showPage(ui.hierarchyTab); drawHierarchy(); };
-    ui.rankTab.onclick = () => { showPage(ui.rankTab); drawRanks(); };
-    if (ui.compareTab) ui.compareTab.onclick = () => { showPage(ui.compareTab); if (typeof openCompareView === 'function') openCompareView(); };
-    ui.status.onclick = () => {
-      ui.facts.hidden = !ui.facts.hidden;
-      ui.status.setAttribute('aria-expanded', !ui.facts.hidden);
-    };
     ui.pmToggle.onclick = () => {
       ui.pmToggle.setAttribute('aria-pressed', ui.pmToggle.getAttribute('aria-pressed') !== 'true');
       draw();
     };
-    ui.fullscreen.hidden = !document.fullscreenEnabled;
-    ui.fullscreen.onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
-    ui.snapshot.onclick = () => {
-      // Reuse the visible plots at their backing resolution. Keep the full launch
-      // above the magnified CTA and include the units and provenance in the image.
-      const width = ui.map.clientWidth, padding = 32, chartLeft = padding + left, chartRight = padding + width - right;
-      const withTensor = !ui.tensor.hidden && !ui.tensorPlot.hidden;
-      const mapY = 106, overviewEnd = mapY + ui.map.clientHeight;
-      const showGap = !ui.gapSummary.hidden;
-      const localY = overviewEnd + (showGap ? 91 : 66) + (ui.alignedNote.hidden ? 0 : 25);
-      const withPM = ui.pmZoom.clientHeight > 0;
-      const warpY = localY + (withPM ? ui.pmZoom.clientHeight : 0);
-      const tensorY = warpY + ui.plot.clientHeight;
-      const footerY = tensorY + (withTensor ? ui.tensorPlot.clientHeight + 6 : 0);
-      const image = document.createElement('canvas');
-      const scale = ui.map.width/width;
-      const ctx = image.getContext('2d');
-      ctx.font = '12px system-ui, sans-serif';
-      const keys = [[]];
-      let occupied = 0;
-      for (const item of [...ui.warpKey.children, ...(ui.legend.hidden ? [] : ui.legend.children)]) {
-        if (item.hidden) continue;
-        const need = ctx.measureText(item.textContent).width+42;
-        if (occupied && occupied+need>width) {
-          keys.push([]);
-          occupied = 0;
-        }
-        keys.at(-1).push(item);
-        occupied += need;
-      }
-      const noteY = footerY+23*keys.length;
-      const comparison = passRows?.span && !ui.passTracks.hidden && !ui.tasks.hidden ? [...ui.passRows.children] : [];
-      const height = noteY+67+(comparison.length ? 68+comparison.length*29 : 0);
-      image.width = Math.round((width+padding*2)*scale);
-      image.height = Math.round(height*scale);
-      ctx.scale(scale,scale);
-      const th = T();
-      ctx.fillStyle = th.bg;
-      ctx.fillRect(0,0,width+padding*2,height);
-      const label = (text,x,y,size,shade,maxWidth=width) => {
-        ctx.fillStyle = shade;
-        ctx.font = (size>=15 ? '600 ' : '') + size + 'px system-ui, sans-serif';
-        ctx.fillText(text,x,y,maxWidth);
-      };
-      const legend = (items,y,maxWidth,offset=0) => {
-        if (!items.length) return;
-        ctx.font = '12px system-ui, sans-serif';
-        const needed = items.reduce((sum,item) => sum+42+ctx.measureText(item.textContent).width,0);
-        ctx.save();
-        ctx.translate(padding+offset,y);
-        const fit = Math.min(1,maxWidth/needed);
-        ctx.scale(fit,fit);
-        let x = 0;
-        for (const item of items) {
-          const sw = item.querySelector('i');
-          const stroke = sw?.style.borderColor || item.style.getPropertyValue('--ink');
-          ctx.fillStyle = hexAlpha(stroke, 0.28);
-          ctx.fillRect(x,-9,14,9);
-          ctx.strokeStyle = stroke;
-          ctx.strokeRect(x+0.5,-8.5,13,8);
-          label(item.textContent,x+21,0,12,th.muted);
-          x += 42 + ctx.measureText(item.textContent).width;
-        }
-        ctx.restore();
-      };
-      label('AIKET',padding,35,20,th.primary);
-      label(ui.reportName.textContent.slice(0,82),padding+82,35,20,th.fg,width-82);
-      const counts = [...ui.captureStats.children].map(item => item.firstChild.textContent + ' ' + item.lastChild.textContent);
-      label([ui.arch.textContent,capture.rank != null && 'Rank '+capture.rank,!ui.passPicker.hidden && capture.passName,...counts,ui.status.textContent]
-        .filter(Boolean).join('    /    '),padding,59,13,th.muted);
-      if (ui.mapMode.value === 'tasks') {
-        label('W'+ui.mapWarp.value,padding,91,12,th.fg);
-        legend([...ui.mapKey.children],91,width*.6-40,40);
-      }
-      else legend([...ui.mapKey.children],91,width*.52);
-      ctx.textAlign = 'right';
-      label(ui.pmNote.textContent,padding+width,91,12,th.muted,width*.38);
-      ctx.textAlign = 'left';
-      ctx.drawImage(ui.map,padding,mapY,width,ui.map.clientHeight);
-      const x = time => chartLeft + time/limit*(chartRight-chartLeft);
-      const y = mapY + mapTop + mapHeight*(mapRows.findIndex(g=>g.sm===currentCTA.sm)+.5)/mapRows.length;
-      ctx.strokeStyle = th.primary;
-      ctx.strokeRect(x(view[0]),mapY+topPad-3,Math.max(1,x(view[1])-x(view[0])),ui.map.clientHeight-topPad-2);
-      ctx.fillStyle = th.primary;
-      ctx.fillRect(chartLeft-13,y-2,10,4);
-      ctx.strokeStyle = th.border;
-      ctx.beginPath();
-      ctx.moveTo(x(view[0]),overviewEnd-5); ctx.lineTo(chartLeft,overviewEnd+21);
-      ctx.moveTo(x(view[1]),overviewEnd-5); ctx.lineTo(chartRight,overviewEnd+21);
-      ctx.stroke();
-      label(smName(currentCTA.sm) + '    /    CTA (' + currentCTA.cta + ')    /    ' + ui.windowStatus.textContent,
-        padding,overviewEnd+45,16,th.fg);
-      if (showGap) label([...ui.gapSummary.querySelectorAll('span')].map(item=>item.textContent).join('      '),
-        padding,overviewEnd+70,14,th.primary);
-      if (!ui.alignedNote.hidden) label('Striped intervals use estimated positions from other passes. Solid boundaries are recorded in '+
-        capture.passName+'.',padding,localY-19,13,th.muted);
-      if (withPM) ctx.drawImage(ui.pmZoom,padding,localY,width,ui.pmZoom.clientHeight);
-      ctx.drawImage(ui.plot,padding,warpY,width,ui.plot.clientHeight);
-      if (withTensor) ctx.drawImage(ui.tensorPlot,padding,tensorY+6,width,ui.tensorPlot.clientHeight);
-      keys.forEach((items,i) => legend(items,footerY+24+23*i,width));
-      label(withTensor ? ui.tensorNote.textContent : ui.where.textContent,padding,noteY+24,12,th.muted);
-      const perturbation = capture.timings ? ui.perturbation.textContent : 'No uninstrumented timing pair supplied.';
-      label(!ui.pmWarning.hidden && withPM ? ui.pmWarning.textContent : perturbation,
-        padding,noteY+45,12,th.muted);
-      if (comparison.length) {
-        label('Across passes    /    '+ui.passTitle.textContent,padding,noteY+78,15,th.fg);
-        const nameWidth = Math.min(220,width*.28), totalWidth = Math.min(100,width*.19);
-        const barWidth = width-nameWidth-totalWidth;
-        for (const [i,line] of comparison.entries()) {
-          const [source,chart,total] = line.children, y = noteY+94+29*i;
-          let pos = padding+nameWidth;
-          label(source.textContent,padding,y+14,12,th.fg,nameWidth-8);
-          ctx.fillStyle = th.lane;
-          ctx.fillRect(pos,y,barWidth,21);
-          for (const part of chart.children) {
-            if (part.tagName !== 'BUTTON') continue;
-            const length = barWidth*parseFloat(part.style.width)/100;
-            const c = part.style.getPropertyValue('--bar');
-            ctx.fillStyle = hexAlpha(c, 0.28);
-            ctx.fillRect(pos,y,Math.max(0,length-1),21);
-            ctx.strokeStyle = c;
-            ctx.strokeRect(pos+0.5,y+0.5,Math.max(0,length-2),20);
-            const name = fitTaskLabel(ctx,part.textContent,length-9);
-            if (name) label(name,pos+4,y+15,12,th.fg,length-8);
-            pos += length;
-          }
-          label(total.textContent,padding+width-totalWidth+8,y+14,12,th.fg,totalWidth-8);
-        }
-        label(ui.passNote.textContent,padding,height-19,12,th.muted);
-      }
-      const link = document.createElement('a');
-      link.href = image.toDataURL();
-      link.download = 'AIKET-rank' + (capture.rank ?? ui.capture.value) + '-CTA-' + currentCTA.cta.join('-') + '.png';
-      link.click();
-    };
-    ui.present.onclick = () => {
-      const present = !document.body.classList.contains('presenting');
-      ui.present.setAttribute('aria-pressed',present);
-      ui.present.textContent = present ? 'Exit presentation' : 'Present';
-      if (present && !ui.facts.hidden) ui.status.click();
-      rowHeight = present && innerHeight < 900 ? 22 : 26;
-      openCTA(currentCTA);
-      if (present) setAxis(false);
-    };
     window.addEventListener('blur', () => { spaceHeld = false; });
     document.addEventListener('keyup', event => { if (event.code === 'Space') spaceHeld = false; });
     document.addEventListener('keydown', event => {
-      if (!capture || document.querySelector('dialog[open]') || event.altKey || event.ctrlKey || event.metaKey ||
+      if (!capture || event.defaultPrevented || document.querySelector('dialog[open], :popover-open') ||
+          event.altKey || event.ctrlKey || event.metaKey ||
           ['INPUT','TEXTAREA','SELECT'].includes(event.target.tagName) || event.target.isContentEditable) return;
       if (event.code === 'Space' && event.target.tagName !== 'BUTTON') {
         spaceHeld = true;
         event.preventDefault();
         return;
       }
-      if (!ui.hierarchy.hidden && treeView?.key(event) || !ui.detail.hidden && mainTimelineKey(event)) {
-        event.preventDefault();
-        return;
-      }
-      if (event.key.toLowerCase() === 'p' || (event.key === 'Escape' && document.body.classList.contains('presenting')))
-        ui.present.click();
+      if (ui.hierarchy.hidden) return;
+      // Keys drive the tree unless the focus is in a capture plot below it.
+      const local = event.key !== '/' && (ui.detail.contains(event.target) || ui.atlas.contains(event.target));
+      if (local ? mainTimelineKey(event) : treeView.key(event)) event.preventDefault();
+      else if (event.key === 'Escape' && (selection || finding)) clearSelection();
     });
     ui.sort.onchange = () => {
       sorting.set(currentSM, ui.sort.value);
       overview(currentSM);
       ui.distribution.scrollTop = 0;
     };
-    ui.cta.onchange = () => ui.cta.value ? openCTA(blocks.get(ui.cta.value)) : overview();
+    ui.cta.onchange = () => openCTA(blocks.get(ui.cta.value));
+    ui.smCrumb.onclick = () => listCTAs(currentCTA.sm);
+    ui.backToLaunch.onclick = () => listCTAs();
+    ui.revealCTA.onclick = () => revealInTree(currentCTA,null,...view);
+    // Explicit navigation to the CTA timeline. Selecting evidence only needs loadCTA().
     function openCTA(block, region = null) {
-      rememberPosition();
-      path(block.sm, block);
-      window.scrollTo(0, 0);
-      if (currentCTA === block) {
-        if (region) focusRegion(region);
-        else { draw(); drawPipeline(); }
-        drawMap();
-        return;
-      }
+      loadCTA(block);
+      if (region) focusRegion(region);
+      showDetails('cta');
+    }
+    function loadCTA(block) {
+      if (currentCTA === block) return;
       currentCTA = block;
+      ui.cta.value = block.cta.join(',');
+      ui.smCrumb.textContent = smName(block.sm);
       gap = null;
       ui.gapSummary.hidden = true;
       clearSelection();
@@ -1960,6 +2005,7 @@
         }).sort((a,b) => a[4] - b[4]);
         return row;
       });
+      ui.hitsTitle.textContent = 'Site visits · ' + smName(block.sm) + ' · CTA (' + block.cta + ')';
       ui.hits.replaceChildren();
       for (const [site, [name, phase]] of Object.entries(capture.sites)) {
         const hit = hits.get(Number(site)), tr = ui.hits.insertRow();
@@ -1975,13 +2021,10 @@
       displayAsync();
       configureTasks();
       if (!mapTasks && !ui.tasks.hidden) ui.mapWarp.value = ui.taskWarp.value;
-      if (region) focusRegion(region);
-      else setAxis(false);
-      drawMap();
+      setAxis(false);
     }
     function setAxis(cycles) {
       ui.nsPanel.hidden = ui.nsZoom.hidden = cycles;
-      ui.snapshot.disabled = cycles || ui.map.hasAttribute('aria-busy');
       ui.pmToggle.hidden = cycles || !sampleTracks.length;
       ui.gapSummary.hidden = cycles || !gap;
       ui.cycles.hidden = !cycles;
@@ -2024,14 +2067,18 @@
       draw();
       drawPipeline();
     };
-    ui.backToWarp.onclick = () => ui.timeline.scrollIntoView({block:'start'});
     ui.toggleCosts.onclick = () => {
       ui.taskBreakdown.hidden = !ui.taskBreakdown.hidden;
       ui.toggleCosts.setAttribute('aria-expanded',!ui.taskBreakdown.hidden);
     };
     const hex = pc => pc == null ? 'unknown' : '0x' + pc.toString(16);
-    function showInstructions(startId, endId) {
-      code ??= readBlock(capture.codeId ?? 'code-data');
+    // A long table or a register link scrolls its own panel, never the page.
+    function scrollWithin(box, node) {
+      const outer = box.getBoundingClientRect(), inner = node.getBoundingClientRect();
+      if (inner.top < outer.top || inner.bottom > outer.bottom)
+        box.scrollTop += inner.top - outer.top - (outer.height-inner.height)/2;
+    }
+    function showInstructions({launch,code}, startId, endId) {
       const sass = code.sass?.version === 1 ? code.sass : null;
       const encoding = sass?.encoding?.version === 1 ? sass.encoding : null;
       const schedule = code.schedule?.version === 1 ? code.schedule : null;
@@ -2046,7 +2093,7 @@
         const source = resolution?.source_hint ?? (resolution?.file_name ?
           resolution.file_name + ':' + resolution.matched_line : '');
         const label = last ? (i ? 'End' : 'Start') : 'Point';
-        const probe = probePlacement(site);
+        const probe = probePlacement(site,code);
         const writeback = schedule ? ' · ' + probe.mode + ' · patched clock ' + hex(probe.clock) +
           ' → store ' + (probe.stores.map(hex).join(', ') || 'unknown') : '';
         return label + ' #' + site.site_id + ' · ' + site.name + ' · PC ' + hex(pc) +
@@ -2059,7 +2106,7 @@
       }).join('\n');
       ui.code.replaceChildren();
       if (!sass?.instructions[low]) {
-        ui.staticNote.textContent = 'Full SASS unknown · ' + (capture.backend === 'source_sm_clock'
+        ui.staticNote.textContent = 'Full SASS unknown · ' + (launch.backend === 'source_sm_clock'
           ? 'Source recording does not bind these sites to original instruction PCs.'
           : 'No supported original instruction table for this site. Use a matching --cubin when identity is recorded.');
         return;
@@ -2080,7 +2127,7 @@
           body.querySelector('.definition')?.classList.remove('definition');
           definition.classList.add('definition');
           definition.querySelector('.annotation')?.click();
-          definition.scrollIntoView({block:'nearest'});
+          scrollWithin(ui.evidence,definition);
         });
         jump.className = 'link';
         return jump;
@@ -2182,7 +2229,7 @@
             if (probe.store != null) {
               ui.probeEffect.append('STG for #' + probe.store + ' can move the wait ahead of this instruction.');
             } else if (schedule && site) {
-              const {pair, sunk} = probePlacement(site);
+              const {pair, sunk} = probePlacement(site,code);
               const target = sunk?.writeback_pc ?? (pair && Object.entries(placements).find(([, p]) =>
                 p.store === pair.site_ids[0])?.[0]);
               if (target != null)
@@ -2252,7 +2299,6 @@
         addInstruction(low);
         if (high < low && sass.instructions[high]) addInstruction(high);
       }
-      ui.code.scrollTop = 0;
       ui.staticNote.textContent = (forward
         ? 'Static [start, end) address range. The end row marks the excluded boundary. Execution can branch or be predicated.'
         : 'Only recorded boundaries shown. No dynamic instruction sequence inferred.') +
@@ -2260,9 +2306,9 @@
         (encoding ? ' Control fields constrain issue. Stall count is not instruction duration.'
                   : ' Control fields unknown. Use a matching --cubin to recover them.');
     }
-    function probePlacement(site) {
-      const schedule = code.schedule?.version === 1 ? code.schedule : null;
-      const layout = code.layout?.version === 1 ? code.layout : null;
+    function probePlacement(site, table = code) {
+      const schedule = table.schedule?.version === 1 ? table.schedule : null;
+      const layout = table.layout?.version === 1 ? table.layout : null;
       const shared = schedule?.shared_boundaries?.find(s => s.logical_site_ids.includes(site.site_id));
       const physical = shared?.physical_site_id ?? site.site_id;
       const pair = schedule?.pairs.find(p => p.site_ids.includes(physical));
@@ -2284,7 +2330,7 @@
       let mode = pair ? schedule.requested + ' #' + pair.site_ids.join(' + #') :
         sunk ? 'sink · writeback before original ' + hex(sunk.writeback_pc) :
         fallback ? 'immediate · ' + schedule.requested + ' fallback · ' + fallback :
-        !code.schedule && clock != null && stores.length ? 'immediate' : 'schedule unknown';
+        !table.schedule && clock != null && stores.length ? 'immediate' : 'schedule unknown';
       if (shared) mode += ' · shared clock #' + shared.logical_site_ids.join(' / #');
       if (site.coalesced_record) mode += ' · coalesced';
       const warning = !listing || !span.length ? 'Patched SASS unavailable' :
@@ -2316,18 +2362,17 @@
       ui.clockPath.replaceChildren();
       ui.clockPanel.style.minHeight = '';
     };
-    function inspectClocks(row, start, end) {
-      code ??= readBlock(capture.codeId ?? 'code-data');
+    function inspectClocks({launch,block,row,code}, start, end) {
       const point = start === end;
       const elapsed = row.events[end][2] - row.events[start][2];
       ui.clockDelta.textContent = row.ambiguous_clock ? 'Ambiguous clock' : point ? 'Single read' : 'Δ ' + fmt(elapsed) + ' cycles';
-      ui.clockLocation.textContent = smName(row.sm) + ' · CTA (' + currentCTA.cta + ') · Warp ' + row.warp +
-        (capture.passName ? ' · ' + capture.passName : '');
+      ui.clockLocation.textContent = smName(block.sm) + ' · CTA (' + block.cta + ') · Warp ' + row.warp +
+        (launch.passName ? ' · ' + launch.passName : '');
       ui.clockEnds.replaceChildren();
       ui.clockPanel.hidden = false;
       const orders = point ? [start] : [start, end];
       const sites = orders.map(order => code.sites[row.events[order][1]]);
-      const probes = sites.map(probePlacement);
+      const probes = sites.map(site => probePlacement(site,code));
       const [first, last] = probes;
       // The decoder expands one physical record in logical site order. Two
       // independent probes can also be attached to the same original PC.
@@ -2401,7 +2446,7 @@
           const allStores = [...first.stores, ...last.stores];
           const inside = allStores.some(pc => pc > first.clock && pc < last.clock);
           ui.clockWriteback.hidden = false;
-          ui.clockWriteback.className = 'clockBadge ' + (inside ? 'inside' : 'clean');
+          ui.clockWriteback.className = 'badge ' + (inside ? 'inside' : 'clean');
           ui.clockWriteback.textContent = inside ? 'STG inside [A, B]' : 'Clean [A, B] (STG outside)';
         } else ui.clockWriteback.hidden = true;
       }
@@ -2414,7 +2459,7 @@
           'A → B includes probe overhead. ') + (!resolved ?
         'The patched instruction placement could not be verified.' :
         !point && !linear ? 'Clock PCs repeat or run backwards. Only static contexts are shown.' :
-        'CLOCK marks the SM read (cycles unwrapped). STORE writes the record. TARGET marks the relocated boundary.');
+        'CLOCK reads the SM clock. STORE writes the record. TARGET is the relocated boundary.');
       ui.clockExpand.onclick = () => {
         if (ui.clockFocus.open) return ui.clockFocus.close();
         ui.clockPanel.style.minHeight = ui.clockPanel.offsetHeight + 'px';
@@ -2562,11 +2607,9 @@
         ui.occurrence.value = id;
         ui.occurrence.onchange = () => inspectGroup(+ui.occurrence.value, focus, choices);
       }
-      ui.inspector.hidden = false;
       const row = rows[first[0].warp], stop = commit?.order ?? first[0].order;
-      inspectClocks(row,first[0].order,stop);
+      showEvidence(ownEvidence(row),first[0].order,stop,groupName(g));
       inspectTask(row,first[0].order,stop);
-      showInstructions(first[0].site, commit?.site ?? null);
       if (commit) showLinks(commit.warp, commit.order, commit.order);
       else showLinks(first[0].warp, first[0].order, first[0].order);
       if (focus) {
@@ -2575,6 +2618,7 @@
         setCycles(low-(high-low)*.2, (high-low)*1.4);
         return;
       }
+      revealClocks();
       draw();
       drawPipeline();
     }
@@ -2670,7 +2714,6 @@
     }
     function showLinks(warp, start, end) {
       ui.links.replaceChildren();
-      ui.links.scrollTop = 0;
       const a = capture.async;
       if (!a) {
         ui.links.textContent = 'Unknown · No automatic bindings recorded. Capture supported operations with --auto async.';
@@ -2734,6 +2777,7 @@
         if (visit.pending.length) article.append(visit.pending.length + ' pending groups excluded.');
         ui.links.append(article);
       }
+      ui.depsTab.textContent = 'Dependencies' + (ui.links.childElementCount ? ' · ' + ui.links.childElementCount : '');
       if (selection.groups.length) {
         ui.tensorGroup.value = selection.groups[0].id;
         ui.tensorReading.textContent = selection.groups.map(g => {
@@ -2748,15 +2792,56 @@
           (a.health[0] ?? a.findings.find(f => f.toLowerCase().includes('unknown')) ?? 'Only confirmed wait returns create links.');
       }
     }
+    // Evidence belongs to the pass that recorded it, with its own sites, clocks and SASS.
+    function ownEvidence(row) {
+      code ??= readBlock(capture.codeId ?? 'code-data');
+      return {launch:capture, block:currentCTA, row, code};
+    }
+    function showGrade(badge, note, grade, reason) {
+      badge.hidden = !grade;
+      if (grade) {
+        badge.className = 'badge ' + grade;
+        badge.textContent = GRADES.find(([id]) => id === grade)[1];
+        badge.title = reason ?? '';
+      }
+      note.textContent = grade === 'measured' ? '' : reason ?? '';
+    }
+    function showEvidence(source, start, end, name) {
+      const {launch,block,row} = source, a = row.events[start], b = row.events[end], point = start === end;
+      const task = end === start+1 ? row.tasks[start] : null, label = formatPhaseLabel(name);
+      ui.selectionTitle.textContent = label.display;
+      ui.selectionTitle.title = label.raw;
+      ui.selectionTime.textContent = point ? 'at ' + durationText(a[0]) :
+        (row.ambiguous_clock ? '' : fmt(b[2]-a[2]) + ' cycles · ') + durationText(b[0]-a[0]);
+      // One clock read has no duration to grade.
+      const {grade,reason} = point ? {grade:null,reason:null} : intervalGrade(row,start,end,launch);
+      showGrade(ui.selectionGrade,ui.gradeNote,grade,reason);
+      const kind = workKind(task ?? name,launch);
+      ui.selectionKind.hidden = kind === 'unknown';
+      const swatch = document.createElement('i'), shade = barStyle(kind).color;
+      swatch.style.cssText = 'background:' + hexAlpha(shade,.28) + ';border-color:' + shade;
+      ui.selectionKind.replaceChildren(swatch,WORK_KINDS.find(([id]) => id === kind)[1]);
+      const role = launch.roles[row.warp];
+      const info = [smName(block.sm), 'CTA (' + block.cta + ')', 'W' + row.warp + (role ? ' ' + role : ''),
+        point ? 'event ' + start : 'events ' + start + ' → ' + end, fmt(a[0]) + (point ? '' : '–' + fmt(b[0])) + ' ns'];
+      if (row.ambiguous_clock) info.push('ambiguous SM clock');
+      else if (point) info.push('SM clock ' + fmt(a[2]));
+      if (a[3] !== undefined) info.push('payload ' + a[3]);
+      if (!point && b[3] !== undefined) info.push('end payload ' + b[3]);
+      ui.selected.textContent = info.join(' · ');
+      ui.detailsBrief.textContent = ['W' + row.warp, label.display, ui.selectionTime.textContent].join(' · ');
+      ui.inspector.hidden = false;
+      inspectClocks(source,start,end);
+      showInstructions(source,a[1],point ? null : b[1]);
+    }
     function inspect(row, item, choices = []) {
       const point = typeof item === 'number';
       const start = point ? item : item[4], end = point ? item : item[5];
-      const a = eventAt([row.warp,start]), b = eventAt([row.warp,end]);
-      const name = point ? capture.sites[a.site][0] : phaseName(item);
-      const label = 'W' + row.warp + ' · ' + name + ' · event ' + start + (point ? '' : ' → ' + end);
+      const a = row.events[start], b = row.events[end];
+      const name = point ? capture.sites[a[1]][0] : phaseName(item);
       const unique = !point && !item[6] && !row.ambiguous_clock && currentCTA.sm !== null &&
-        row.intervals.filter(s => s[0] === a.ns && s[1] === b.ns).length === 1;
-      select(row.warp, row.warp, a.ns, b.ns, label, unique ? row.warp : null);
+        row.intervals.filter(s => s[0] === a[0] && s[1] === b[0]).length === 1;
+      select(row.warp, row.warp, a[0], b[0], name, unique ? row.warp : null);
       selection.startOrder = start;
       selection.item = point ? item : item.slice(0,7);
       ui.choices.hidden = choices.length < 2;
@@ -2766,19 +2851,85 @@
         ui.occurrence.value = choices.indexOf(item);
         ui.occurrence.onchange = () => inspect(row, choices[ui.occurrence.value], choices);
       }
-      ui.inspector.hidden = false;
-      const info = [label, a.ns + (point ? '' : '–' + b.ns) + ' ns'];
-      if (row.ambiguous_clock) info.push('ambiguous clock');
-      else info.push(point ? 'SM clock ' + a.cycle : fmt(b.cycle-a.cycle) + ' cycles');
-      if (a.payload !== undefined) info.push('payload ' + a.payload);
-      if (!point && b.payload !== undefined) info.push('end payload ' + b.payload);
-      ui.selected.textContent = info.join(' · ');
-      inspectClocks(row, start, end);
+      showEvidence(ownEvidence(row),start,end,name);
       inspectTask(row, start, end);
-      showInstructions(a.site, point ? null : b.site);
       showLinks(row.warp, start, end);
+      revealClocks();
       draw();
       drawPipeline();
+    }
+    // An aligned stripe was measured in another pass. Explain it with the clocks of that pass and
+    // stay on this one. `within` is the interval of this pass that contains it.
+    function inspectPeer(index, cta, warp, start, end, within) {
+      const launch = captures[index], block = launch.blocks.find(b => b.cta.join(',') === cta), row = readRow(block,warp);
+      row.tasks = taskSegments(row,launch);
+      const task = row.tasks[start], from = row.events[start][0], until = row.events[end][0], width = Math.max(20,until-from);
+      select(warp,warp,within[0],within[1],task.name);
+      selection.startOrder = within[4];
+      selection.peer = [index,cta,warp,start,end,within.slice(0,6)];
+      setToken(launch,cta,warp,warp,from,until);
+      showEvidence({launch,block,row,code:readBlock(launch.codeId)},start,end,task.name);
+      describeTask(task);
+      const pass = 'pass ' + (launch.passIndex+1);
+      ui.peerNote.hidden = false;
+      ui.peerName.textContent = 'Measured in ' + pass + ' · ' + launch.passName;
+      ui.peerText.textContent = capture.passName + ' only shows its estimated position.';
+      ui.peerOpen.textContent = 'Open ' + pass;
+      ui.peerOpen.onclick = () => {
+        const region = [from-width*2,until+width*2];
+        displayCapture(index,{cta});
+        openOccurrence(currentCTA,warp,start,end,region);
+        revealInTree(currentCTA,warp,...region);
+      };
+      ui.links.textContent = 'Open ' + pass + ' to follow its async links.';
+      ui.depsTab.textContent = 'Dependencies';
+      revealClocks();
+      draw();
+      drawPipeline();
+    }
+    // Explicit navigation. Selecting an interval never calls this.
+    function revealInTree(block, warp, begin, end) {
+      treeView.reveal(block,{warp,range:[Math.max(0,begin),Math.min(limit,end)]});
+    }
+    ui.revealSelection.onclick = () => {
+      const pad = Math.max(10,(selection.end-selection.begin)/2);
+      revealInTree(currentCTA,selection.first,selection.begin-pad,selection.end+pad);
+    };
+    ui.openTimeline.onclick = () => {
+      setAxis(false);
+      setViewport((selection.begin+selection.end)/2,Math.max(20,2*(selection.end-selection.begin)),.5);
+      showDetails('cta');
+    };
+    // Explain a finding above the evidence for its event. Without an item, say why there are none.
+    function showFinding(item) {
+      if (item?.event) {
+        const [warp,start,end] = item.event;
+        openOccurrence(blocks.get(item.cta.join(',')),warp,start,end,item.range);
+      } else {
+        clearSelection();
+        revealClocks();
+      }
+      if (!item) return;
+      finding = item;
+      ui.emptyState.hidden = true;
+      ui.findingPanel.hidden = false;
+      ui.findingTitle.textContent = item.title;
+      ui.findingDetail.textContent = item.detail;
+      showGrade(ui.findingGrade,ui.findingReason,item.grade,item.reason);
+      ui.findingNumbers.replaceChildren(...[['Observed',item.observed_ns],['Typical',item.typical_ns],['Excess',item.excess_ns]]
+        .map(([name,ns]) => {
+          const part = document.createElement('span'), value = document.createElement('b');
+          value.textContent = durationText(ns);
+          part.append(name,value);
+          return part;
+        }));
+      // The selected event has its own button. Without one, lead to the place that the finding covers.
+      const block = item.cta ? blocks.get(item.cta.join(',')) : sms.get(item.sm)?.blocks[0];
+      ui.findingReveal.hidden = !!item.event || !block;
+      ui.findingReveal.onclick = () => revealInTree(block,item.warps[0],...item.range);
+      if (item.event) return;
+      ui.findingDetail.append(' No single interval holds this finding. Select one in the tree for its clock reads.');
+      ui.detailsBrief.textContent = item.title + ' · ' + durationText(item.observed_ns);
     }
     function drawRelated(ctx, x, start, end, cycles) {
       const th = T();
@@ -3001,7 +3152,7 @@
       else drawPipeline();
     }
     function drawPipeline() {
-      if (ui.cyclePanel.hidden || ui.cycles.hidden) return;
+      if (ui.cyclePanel.hidden || ui.cycles.hidden || !ui.pipeline.clientWidth) return;
       const th = T();
       ui.timeScale.textContent = fmt(cycleEnd-cycleBegin) + ' cycles';
       drawTensor(ui.tensorPlot,capture.async?.groups);
@@ -3113,7 +3264,6 @@
       if (event.type === 'click') {
         const choices = [...hits.map(h => h.interval), ...points];
         inspect(source, choices[0], choices);
-        revealClocks();
         return;
       }
       if (!hits.length) {
@@ -3128,7 +3278,7 @@
       if (timelineFrame) return;
       timelineFrame = requestAnimationFrame(() => {
         timelineFrame = null;
-        if (!currentCTA || ui.detail.hidden) return;
+        if (!currentCTA) return;
         if (mapDrag?.preview) return drawLens(mapDrag.preview);
         if (ui.nsPanel.hidden) drawPipeline();
         else draw();
@@ -3143,7 +3293,7 @@
     }
     function draw() {
       drawLens();
-      if (ui.nsPanel.hidden) return;
+      if (ui.nsPanel.hidden || !ui.plot.clientWidth) return;
       const th = typeof T === 'function' ? T() : {
         lane:'#f1f5f9', cardBorder:'#e2e8f0', fg:'#0f172a', muted:'#475569',
         primary:'#2563eb', unmarked:'#cbd5e1', error:'#dc2626', warning:'#d97706'
@@ -3151,8 +3301,7 @@
       ui.gapSummary.hidden = !gap || gap.end <= view[0] || gap.start >= view[1];
       if (capture.async?.groups.length) drawTensor(ui.tensorPlot,capture.async.groups);
       ui.timeScale.textContent = durationText(view[1]-view[0]);
-      if (sampleTracks.length && ui.pmToggle.getAttribute('aria-pressed') === 'true' &&
-          !document.body.classList.contains('presenting')) {
+      if (sampleTracks.length && ui.pmToggle.getAttribute('aria-pressed') === 'true') {
         ui.pmZoom.hidden = false;
         ui.pmWarning.hidden = capture.pm.uncertainty * 2 < view[1]-view[0];
         ui.pmZoom.classList.toggle('pmUncertain', !ui.pmWarning.hidden);
@@ -3315,7 +3464,6 @@
         setAxis(false);
         setViewport((begin.ns + end.ns) / 2, Math.max(3, 3 * (end.ns - begin.ns)), .5);
         inspect(row, span ?? end.order);
-        ui.timeline.scrollIntoView({block:'start'});
       };
       ui.follow.onclick = () => {
         const related = [...points, ...visit.first_mma.flat(), ...visit.pending.flat(), ...visit.releases,
@@ -3324,55 +3472,41 @@
         setAxis(false);
         select(Math.min(...warps), Math.max(...warps), Math.min(...times), Math.max(...times), ui.visit.selectedOptions[0].text);
         setViewport((selection.begin + selection.end) / 2, Math.max(2, 1.3 * (selection.end - selection.begin)), .5);
-        ui.timeline.scrollIntoView({block:'start'});
+        ui.detail.scrollTop = 0;
       };
     }
     ui.visit.onchange = drawAsync;
-    function select(first, last, begin, end, label, referenceWarp = null) {
-      clearClocks();
-      ui.backToWarp.hidden = true;
-      ui.taskEvidence.hidden = true;
-      ui.taskEvidence.classList.remove('orphan');
+    function setToken(launch, cta, first, last, begin, end, referenceWarp = null) {
+      ui.token.value = ['aiket', launch.rankIndex, launch.origin, cta, first + ',' + last, begin + ',' + end].join('/');
       ui.queryCommand.textContent = 'aiket show CAPTURE --select TOKEN' +
         (referenceWarp === null ? '' : ' --peers ' + referenceWarp) +
-        (ui.passPicker.hidden ? '' : '  ·  CAPTURE = ' + capture.passName);
+        (ui.passPicker.hidden ? '' : '  ·  CAPTURE = ' + launch.passName);
+    }
+    function select(first, last, begin, end, label, referenceWarp = null) {
+      clearClocks();
+      finding = null;
+      ui.selectionHead.hidden = ui.tokenRow.hidden = false;
+      ui.emptyState.hidden = ui.findingPanel.hidden = ui.peerNote.hidden = ui.taskEvidence.hidden = true;
+      ui.choices.hidden = ui.inspector.hidden = ui.selectionGrade.hidden = ui.selectionKind.hidden = true;
+      ui.taskEvidence.classList.remove('orphan');
       selection = { first, last, begin, end, label, related: [], groups: [] };
-      ui.tensorReading.textContent = '';
-      ui.choices.hidden = ui.inspector.hidden = true;
-      ui.token.value = [
-        'aiket',
-        capture.rankIndex,
-        capture.origin,
-        ui.cta.value,
-        first + ',' + last,
-        begin + ',' + end,
-      ].join('/');
-      ui.copy.disabled = false;
+      ui.tensorReading.textContent = ui.gradeNote.textContent = '';
+      ui.depsTab.textContent = 'Dependencies';
+      setToken(capture, ui.cta.value, first, last, begin, end, referenceWarp);
       ui.zoom.disabled = end <= begin;
-      const rows = activeRows().filter((r) => r.warp >= first && r.warp <= last);
-      let count = 0,
-        events = 0;
-      for (const row of rows) {
+      let count = 0, events = 0;
+      for (const row of activeRows()) {
+        if (row.warp < first || row.warp > last) continue;
         count += row.paint.filter((v) => v[1] >= begin && v[0] <= end).length;
         events += row.events.filter((v) => v[0] >= begin && v[0] <= end).length;
       }
-      ui.selected.textContent =
-        (label ? label + ' · ' : '') +
-        'CTA ' +
-        ui.cta.value +
-        ' · W' +
-        first +
-        '–W' +
-        last +
-        ' · ' +
-        begin +
-        '–' +
-        end +
-        ' ns · ' +
-        count +
-        ' intersecting intervals · ' +
-        events +
-        ' events in window';
+      const warps = 'W' + first + (last === first ? '' : '–W' + last);
+      ui.selectionTitle.textContent = ui.selectionTitle.title = label || 'Selected window';
+      ui.selectionTime.textContent = durationText(end-begin);
+      ui.selected.textContent = [smName(currentCTA.sm), 'CTA (' + ui.cta.value + ')', warps, fmt(begin) + '–' + fmt(end) + ' ns',
+        fmt(count) + ' intersecting intervals', fmt(events) + ' events. Select one interval to see its clock reads.'].join(' · ');
+      ui.detailsBrief.textContent = [warps, label || 'window', durationText(end-begin), fmt(count) + ' intervals'].join(' · ');
+      paintTree();
     }
     function cursor(event) {
       const rect = ui.plot.getBoundingClientRect(),
@@ -3488,7 +3622,7 @@
       else setViewport(from,span,0,true);
     }
     function mainTimelineKey(event) {
-      if (!currentCTA || ui.detail.hidden) return false;
+      if (!currentCTA) return false;
       const cycles = ui.nsPanel.hidden;
       if (event.key === 'Escape') {
         if (mapDrag) ui.map.onpointercancel();
@@ -3569,12 +3703,10 @@
       if (click && b.pill) {
         if (b.pill.kind === 'wgmma') {
           inspectGroup(b.pill.group.id, false);
-          revealClocks();
         } else {
           const row = rows[b.pill.target.warp];
           const span = row.intervals.find(s => s[5] === b.pill.target.order) ?? b.pill.target.order;
           inspect(row, span);
-          revealClocks();
         }
         return;
       }
@@ -3583,7 +3715,6 @@
         const hit = hits[0];
         if (typeof hit !== 'number' && projectedTask(b.row,hit,(b.time-hit[0])/(hit[1]-hit[0]),e)) return;
         inspect(b.row, hits[0], hits);
-        revealClocks();
         return;
       }
       if (!click && a.row === b.row && a.row.tasks.length) {
@@ -3594,7 +3725,6 @@
           inspect(a.row, end === start+1 ? taskSpan(a.row.tasks[start]) :
             [first[0],last[0],last[2]-first[2],first[1],start,end,'Enclosing probes']);
           ui.selected.textContent += ' · snapped to enclosing probes';
-          revealClocks();
           return;
         }
       }
@@ -3605,7 +3735,7 @@
         Math.round(Math.max(a.time, b.time)),
         '',
       );
-      if (a.row === b.row) ui.selected.textContent += ' · No enclosing pair of SM clock reads';
+      if (a.row === b.row) ui.selected.textContent += ' No probes enclose this window.';
       draw();
     };
     ui.longest.onclick = () => {
@@ -3616,7 +3746,7 @@
         return;
       }
       const [,warp,,block,start] = matches.sort((a,b) => b[2] - a[2])[0];
-      openCTA(capture.blocks[block]);
+      loadCTA(capture.blocks[block]);
       setAxis(false);
       const row = rows[warp], span = row.intervals.find(s => s[4] === start);
       setViewport((span[0] + span[1]) / 2, Math.max(3, 3*(span[1] - span[0])), 0.5);
@@ -3627,11 +3757,8 @@
     ui.zoom.onclick = () => setViewport(selection.begin, selection.end - selection.begin, 0);
     ui.reset.onclick = () => focusRegion(bounds);
     ui.capture.onchange = ui.pass.onchange = event => {
-      const tree = !ui.hierarchy.hidden;
-      const index = event.currentTarget === ui.capture ? +ui.capture.value :
-        captures.findIndex(c => c.passIndex === +ui.pass.value && c.rankIndex === capture.rankIndex);
-      followPass(index);
-      if (tree && !ui.hierarchyTab.disabled) ui.hierarchyTab.click();
+      followPass(event.currentTarget === ui.capture ? +ui.capture.value :
+        captures.findIndex(c => c.passIndex === +ui.pass.value && c.rankIndex === capture.rankIndex));
     };
     ui.copy.onclick = async () => {
       ui.token.select();
@@ -3649,22 +3776,10 @@
       for (const c of captures) if (c.rankIndex === 0)
         ui.pass.add(option('Pass ' + (c.passIndex + 1) + ' · ' + c.passName, c.passIndex));
       ui.passPicker.hidden = ui.pass.length < 2;
-      if (typeof refreshCompareAvailability === 'function') refreshCompareAvailability();
+      refreshCompareAvailability();
       displayCapture(index,focus);
     }
-    window.addEventListener('resize', () => {
-      if (!capture) return;
-      if (!ui.rankOverview.hidden) { drawRanks(); return; }
-      if (!ui.hierarchy.hidden) { drawHierarchy(); return; }
-      if (ui.compareView && !ui.compareView.hidden && typeof drawCompare === 'function') { drawCompare(); return; }
-      if (ui.detail.hidden) {
-        if (!ui.overview.hidden && document.getElementById('smTensor')) overview(currentSM);
-        return;
-      }
-      drawMap();
-      draw();
-      drawPipeline();
-    });
+    window.addEventListener('resize', () => { if (capture) repaint(); });
     <!--START-->
   </script>
 </html>

@@ -1,9 +1,10 @@
   <style>
-    body:has(#welcome:not([hidden])) > :is(header,nav,#facts,#overview,#atlas,#detail,#phasePanel,#hierarchy,#rankOverview,#compareView) {
+    body:has(#welcome:not([hidden])) > :is(header,#hierarchy,#divider,#details,#rankOverview,#compareView) {
       display:none !important;
     }
-    .presenting #workspace {display:none}
-    #welcome {max-width:995px;margin:clamp(26px,8vh,112px) auto 0}
+    /* The trace tabs already offer Compare. */
+    #workspace ~ header #compareTab {display:none}
+    #welcome {flex:1;min-height:0;overflow:auto;width:min(995px,100%);margin:0 auto;padding:clamp(26px,8vh,112px) 16px 20px}
     #welcome .brand {display:flex;align-items:center;gap:11px;font-weight:700;letter-spacing:.1em;font-size:20px;color:var(--foreground)}
     #welcome small {font:12px var(--mono);letter-spacing:normal;color:var(--muted-foreground)}
     #welcome .local {margin-left:auto;color:var(--success)}
@@ -20,7 +21,7 @@
     #welcome .inputs {display:flex;gap:14px 38px;flex-wrap:wrap;font-size:13px;color:var(--muted-foreground)}
     #welcome .inputs b {font-weight:600;color:var(--foreground);margin-right:7px}
     #welcome code {color:var(--ink);font-size:12px}
-    #workspace {display:flex;gap:8px;align-items:center;padding:7px 0;border-bottom:1px solid var(--line)}
+    #workspace {flex:none;display:flex;gap:8px;align-items:center;padding:5px 14px;border-bottom:1px solid var(--line)}
     #workspace > button {white-space:nowrap}
     #traceTabs {flex:1;display:flex;gap:5px;overflow:auto;scrollbar-width:thin}
     .traceTab {display:flex;align-items:center;min-width:88px;max-width:260px;border:1px solid var(--card-border);border-radius:6px;
@@ -67,9 +68,8 @@
     #extraLabels textarea {display:block;margin:7px 0 10px;width:100%;min-height:76px;padding:8px 10px;resize:vertical;
       font:12px/1.6 var(--mono);background:var(--code-bg);color:inherit;border:1px solid var(--border);border-radius:6px}
     #joinError {color:var(--error);overflow-wrap:anywhere}
-    #jointInfo {font-size:12px;color:var(--muted-foreground)}
+    #jointInfo {flex:none;padding:4px 14px;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted-foreground)}
     #jointInfo button {font-size:12px;padding:3px 8px}
-    .presenting #jointInfo {display:none}
     @media(max-width:760px) {
       #workspace {flex-wrap:wrap;gap:5px}
       #traceTabs {flex-basis:100%}
@@ -142,14 +142,19 @@
     </div>
   </dialog>
   <dialog class="workspaceDialog" id="keyDialog">
-    <div class="tools"><h1>Timeline controls</h1><button id="closeKeys" class="push">Close</button></div>
+    <div class="tools"><h1>Keyboard and mouse</h1><button id="closeKeys" class="push">Close</button></div>
     <table>
-      <tr><td><kbd>W</kbd> <kbd>S</kbd></td><td>Zoom in and out</td></tr>
-      <tr><td><kbd>A</kbd> <kbd>D</kbd></td><td>Pan left and right</td></tr>
-      <tr><td>Drag</td><td>Measure a window or select a time range</td></tr>
-      <tr><td><kbd>Shift</kbd> + drag / middle drag</td><td>Pan the timeline</td></tr>
-      <tr><td><kbd>F</kbd> / <kbd>0</kbd></td><td>Focus selection / reset zoom</td></tr>
-      <tr><td><kbd>/</kbd></td><td>Find an SM, CTA or warp in the SM tree</td></tr>
-      <tr><td><kbd>P</kbd> / <kbd>Esc</kbd></td><td>Presentation / exit or clear selection</td></tr>
+      <tr><td><kbd>W</kbd> <kbd>S</kbd></td><td>Zoom the tree in and out</td></tr>
+      <tr><td><kbd>A</kbd> <kbd>D</kbd></td><td>Pan the tree left and right</td></tr>
+      <tr><td><kbd>F</kbd> / <kbd>0</kbd></td><td>Fit the selection / show the whole launch</td></tr>
+      <tr><td><kbd>/</kbd></td><td>Find an SM, CTA or warp</td></tr>
+      <tr><td><kbd>Esc</kbd></td><td>Clear the selection</td></tr>
+      <tr><td>Click</td><td>Explain an interval in the details panel. The tree stays where it is</td></tr>
+      <tr><td>Drag</td><td>Measure a window. Drag the ruler to zoom</td></tr>
+      <tr><td><kbd>Shift</kbd> + drag / middle drag</td><td>Pan</td></tr>
+      <tr><td><kbd>Ctrl</kbd> + scroll</td><td>Zoom at the pointer</td></tr>
+      <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>Change the details tab, when a tab has the focus</td></tr>
+      <tr><td><kbd>↑</kbd> <kbd>↓</kbd></td><td>Resize the details panel, when the divider has the focus</td></tr>
     </table>
+    <p>Click the CTA timeline or the GPU map to use the same keys there.</p>
   </dialog>
