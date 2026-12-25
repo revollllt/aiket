@@ -2,6 +2,13 @@
 
 Every item is one recorded occurrence next to the median of comparable ones. Waits
 overlap across warps, so nothing here is a sum, a cause or a recoverable time.
+
+An interval between two probes is measured in SM cycles. Its ns use the average rate
+between the nearest global timer readings, which only warp entries, exits and --sync
+probes take. The rate can change in between: one H100 launch ran at 1,988 MHz up to
+its first exits and at 1,688 MHz on average over the next 430 us without a reading.
+CTAs share nearly the same average, so a comparison of them is one of cycles. The ns
+of one interval can still be 15% off there. An item therefore also gives its cycles.
 """
 from __future__ import annotations
 
@@ -13,10 +20,8 @@ from typing import NamedTuple, cast
 
 from .async_trace import Analysis, Plan, WarpEvent, analyze_cta
 from .diagnostics import TraceWork
-from .trust import EndpointGrade, interval_grade, site_trust
-from ..isa.common import DISABLED_GUARDS, branch_target, split_instruction_guard
-from ..isa.opcodes import CALL_RET_CONTROL_FAMILIES, UNSUPPORTED_LINE_CONTROL_FAMILIES
-from ..placement.inspect import classify_instruction_kind
+from .trust import EndpointGrade, interval_grade, site_trust, weakest
+from .work_kind import Work, WorkKinds
 from ..timeline.calibration import GLOBALTIMER_TICK_NS
 from ..timeline.scan import StandaloneScan
 from ..timeline.trace_format import Dimensions, Warp
@@ -27,22 +32,18 @@ MAX_PER_KIND = 2
 MIN_PEERS = 4  # Fewer values cannot fill four quarters
 CLOCK_RESOLUTION_NS = 2 * GLOBALTIMER_TICK_NS  # One timer tick at each end
 
-BLOCKING_SYNC = ('BAR.SYNC', 'SYNCS.PHASECHK', 'DEPBAR', 'WARPGROUP.DEPBAR', 'MEMBAR', 'ACQBULK', 'UCGABAR_WAIT')
-FLAG_LOADS = ('LD.E.STRONG', 'LDG.E.STRONG')
-WORK_KINDS = {'wgmma', 'mma', 'sfu', 'fp_math', 'memory', 'sys_mem'}
-UNRESOLVED_FLOW = CALL_RET_CONTROL_FAMILIES | UNSUPPORTED_LINE_CONTROL_FAMILIES
-
 NO_TIMELINE = 'this capture has no event timeline. Capture with --auto async.'
 
 
 class Occurrence(NamedTuple):
-    """One interval in launch-relative ns. Sites and event are known only between two probes."""
+    """One interval in launch-relative ns. Sites, event and cycles are known only between two probes."""
 
     ns: int
     start: int
     warps: tuple[int, ...]
     sites: tuple[int, int] | None = None
     event: tuple[int, int, int] | None = None
+    cycles: int | None = None
 
     def overlaps(self, other: Occurrence) -> bool:
         return self.start < other.start + other.ns and other.start < self.start + self.ns
@@ -83,7 +84,8 @@ class Candidate(NamedTuple):
                if self.peers and self.cta in windows else None)
         title = 'Long wait or TMA' if self.transfers else TITLES[self.kind]
         return dict(kind=self.kind, title=title, detail=self.detail, check=f'{self.check}{shared}.',
-                    observed_ns=self.row.ns, typical_ns=self.typical, excess_ns=self.excess, exit_lag_ns=lag,
+                    observed_ns=self.row.ns, observed_cycles=self.row.cycles, typical_ns=self.typical,
+                    excess_ns=self.excess, exit_lag_ns=lag,
                     range=[self.row.start, self.row.start + self.row.ns], sm=self.sm, cta=list(self.cta),
                     warps=list(self.row.warps), event=list(self.row.event) if self.row.event else None,
                     grade=self.grade.grade, reason=self.grade.reason)
@@ -131,94 +133,11 @@ def too_few(number: int, noun: str, condition: str) -> Check:
     return unchecked(f'{counted(number, noun)} {condition}, and a comparison needs {MIN_PEERS}.')
 
 
-def bound_waits(plan: Plan) -> set[tuple[int, int]]:
-    """Site pairs that open and close a resolved WGMMA or TMA wait."""
-    pairs = {(begin, end) for begin, actions in plan.actions.items() for kind, end in actions if kind == 'wait'}
-    pairs.update(plan.waits.items())
-    pairs.update(span for transfer in plan.transfers for span in (transfer.wait, transfer.acquire) if span)
-    return pairs
-
-
-def static_waits(report: Mapping[str, object], table: Mapping[str, object] | None) -> dict[tuple[int, int], bool]:
-    """Site pairs whose code only waits, and whether it also issues asynchronous transfers.
-
-    Follow every path from one probe to the next, including retry loops placed elsewhere. A
-    path with math, a data load or store, or an unresolved jump proves nothing, so it is refused.
-    """
-    if not table or table.get('version') != 1:
-        return {}
-    code = {int(pc): split_instruction_guard(text)
-            for pc, text in cast(Mapping[int | str, str], table['instructions']).items()}
-    words = {int(pc): int(word[0], 16) for pc, word in cast(
-        Mapping[int | str, Sequence[str]], cast(Mapping[str, object], table.get('encoding', {})).get('words', {})).items()}
-    sites: dict[int, list[int]] = defaultdict(list)
-    for entry in cast(list[Mapping[str, object]], report['sites']):
-        if entry.get('original_pc') is not None and entry.get('phase') != 'sync':
-            sites[cast(int, entry['original_pc'])].append(cast(int, entry['site_id']))
-
-    def successors(pc: int) -> set[int] | None:
-        if pc not in code:
-            return None
-        guard, body = code[pc]
-        opcode, _, operands = body.partition(' ')
-        family = opcode.partition('.')[0]
-        if guard in DISABLED_GUARDS:
-            return {pc + 16}
-        if family == 'BRA':
-            if pc not in words:
-                return None
-            # Some forms carry their condition as the first operand.
-            conditional = guard is not None or ',' in operands
-            return {branch_target(words[pc], pc), *([pc + 16] if conditional else [])}
-        if family == 'EXIT':
-            return {pc + 16} if guard else set()
-        return None if family in UNRESOLVED_FLOW or opcode == 'WARPSYNC.COLLECTIVE' else {pc + 16}
-
-    pairs: dict[tuple[int, int], bool] = {}
-    for begin, starts in sites.items():
-        before: dict[int, set[int]] = defaultdict(set)
-        region, pending = {begin}, [begin]
-        while pending:
-            pc = pending.pop()
-            following = successors(pc)
-            if following is None:
-                break
-            for target in following:
-                before[target].add(pc)
-                if target not in sites and target not in region:
-                    region.add(target)
-                    pending.append(target)
-        else:
-            for end in before.keys() & sites.keys():
-                transfers = only_waits(code, before, end)
-                if transfers is not None:
-                    pairs.update(((start, stop), transfers) for start in starts for stop in sites[end])
-    return pairs
-
-
-def only_waits(code: Mapping[int, tuple[str | None, str]], before: Mapping[int, set[int]], end: int) -> bool | None:
-    """Check the code on the paths into one probe. Return whether it issues transfers, or None if it does other work."""
-    def leading(target: int) -> set[int]:
-        found: set[int] = set()
-        pending = [target]
-        while pending:
-            fresh = before.get(pending.pop(), set()) - found
-            found |= fresh
-            pending.extend(fresh)
-        return found
-
-    blocking = transfers = False
-    for pc in leading(end):
-        opcode = code[pc][1].split()[0]
-        kind = classify_instruction_kind(opcode)
-        if kind in ('memory', 'sys_mem') and opcode.startswith(FLAG_LOADS):
-            # A strong load that repeats until the warp leaves polls a flag that others write.
-            blocking |= pc in leading(pc)
-        elif kind in WORK_KINDS:
-            return None
-        transfers |= kind == 'tma'
-        blocking |= opcode.startswith(BLOCKING_SYNC)
-    return transfers if blocking else None
+def wait_sites(plan: Plan) -> set[int]:
+    """Sites that begin a resolved WGMMA or TMA wait."""
+    waits = {begin for begin, actions in plan.actions.items() if any(kind == 'wait' for kind, _ in actions)}
+    declared = {span[0] for transfer in plan.transfers for span in (transfer.wait, transfer.acquire) if span}
+    return waits | plan.waits.keys() | declared
 
 
 class LaunchFindings:
@@ -233,10 +152,9 @@ class LaunchFindings:
         self.plan = plan
         self.origin = scan.time_origin
         self.trust = site_trust({**scan.report, 'sass': table})
-        static = static_waits(scan.report, table)
-        self.transfers = {pair for pair, transfers in static.items() if transfers}
-        self.waits: dict[tuple[int, int], dict[int, Longest]] = {
-            pair: defaultdict(dict) for pair in sorted(static.keys() | (bound_waits(plan) if plan else set()))}
+        self.kinds = WorkKinds(scan.report, table, wait_sites(plan) if plan else set())
+        self.work: dict[tuple[int, int], Work] = {}
+        self.waits: dict[tuple[tuple[int, int], int], Longest] = defaultdict(dict)
         self.gaps: dict[tuple[int, int], Longest] = defaultdict(dict)
         self.warps = self.incomplete_warps = self.ctas = self.unresolved_ctas = 0
 
@@ -250,14 +168,17 @@ class LaunchFindings:
         longest: dict[tuple[int, int], tuple[int, int]] = {}
         for order, (first, second) in enumerate(pairwise(warp.events)):
             pair = first.site_id, second.site_id
-            if pair not in self.waits:
-                continue
             ns = second.timestamp - first.timestamp
             if pair not in longest or ns > longest[pair][0]:
                 longest[pair] = ns, order
         for pair, (ns, order) in longest.items():
-            self.waits[pair][warp.local][warp.cta] = Occurrence(
-                ns, warp.events[order].timestamp - self.origin, (warp.local,), pair, (warp.local, order, order + 1))
+            if pair not in self.work:
+                self.work[pair] = self.kinds.work(*pair)
+            if self.work[pair].only_waits:
+                begin, end = warp.events[order], warp.events[order + 1]
+                self.waits[pair, warp.local][warp.cta] = Occurrence(
+                    ns, begin.timestamp - self.origin, (warp.local,), pair, (warp.local, order, order + 1),
+                    end.clock - begin.clock)
 
     def observe_async(self, analysis: Analysis) -> None:
         """Measure the gaps between merged WGMMA windows, each from a first MMA to its confirming return."""
@@ -280,7 +201,8 @@ class LaunchFindings:
                 if analysis.cta not in longest or ns > longest[analysis.cta].ns:
                     longest[analysis.cta] = Occurrence(
                         ns, closing.ns, tuple(sorted({closing.warp, opening.warp})), (closing.site, opening.site),
-                        (closing.warp, closing.order, opening.order) if closing.warp == opening.warp else None)
+                        (closing.warp, closing.order, opening.order) if closing.warp == opening.warp else None,
+                        opening.cycle - closing.cycle)
             if closing is None or end.ns > closing.ns:
                 closing = end
 
@@ -335,17 +257,22 @@ class LaunchFindings:
                               for order, (a, b) in enumerate(pairwise(warp.events))), default=(0, 0))
         detail = f'{cta_name(cta)} exits {duration(last - typical)} after the median CTA'
         detail += f', and {late} of {len(windows)} CTAs exit unusually late.' if late > 1 else '.'
-        if overlap > 0 and warp.index not in self.scan.ambiguous_clock_warps:
-            event = warp.local, order, order + 1
-            sites = warp.events[order].site_id, warp.events[order + 1].site_id
-            check = f'Check its last warp first: W{warp.local} spends {duration(overlap)} of that time {self.place(sites)}'
-        else:
-            event = None
-            check = 'Compare its work with a CTA that exits at the median'
         # Lifetimes are read from the global timer, so only missing CTAs weaken them.
         missing = self.missing_ctas(windows)
         grade = EndpointGrade('bounded', f'The lifetimes of {counted(missing, "CTA")} are incomplete, so a later exit is possible'
                               ) if missing else EndpointGrade('measured', None)
+        if overlap > 0 and warp.index not in self.scan.ambiguous_clock_warps:
+            event = warp.local, order, order + 1
+            sites = warp.events[order].site_id, warp.events[order + 1].site_id
+            check = f'Check its last warp first: W{warp.local} spends {duration(overlap)} of that time {self.place(sites)}'
+            named = interval_grade(self.trust, *sites)
+            if named.reason is not None:
+                named = named._replace(reason=f'The exit time is measured, but the interval of W{warp.local} is '
+                                              f'{named.grade}. {named.reason}')
+            grade = weakest(grade, named)
+        else:
+            event = None
+            check = 'Compare its work with a CTA that exits at the median'
         row = Occurrence(last - typical, typical, warps, event=event)
         return Check([Candidate('late_cta', cta, sm, 0, row, grade, detail, check, {})])
 
@@ -413,21 +340,27 @@ class LaunchFindings:
             return unchecked(f'none of {self.ctas} CTAs has a complete WGMMA history. Try a larger --capacity.')
         partial = (f'Incomplete WGMMA histories from {self.unresolved_ctas} of {self.ctas} CTAs were not compared'
                    if self.unresolved_ctas else None)
-        return self.longest('compute_gap', list(self.gaps.values()), work, partial)
+        return self.longest('compute_gap', list(self.gaps.values()), work, partial, 0)
 
     def long_wait(self, work: TraceWork) -> Check:
         if self.scan.record_mode != 'timeline' or not self.scan.capacity:
             return unchecked(NO_TIMELINE)
-        if not self.waits:
-            return unchecked('no two adjacent probes hold only a wait. Capture with --auto async or --sync.')
         if self.incomplete_warps == self.warps:
             return unchecked(f'all {self.warps} warps have incomplete records. Try a larger --capacity.')
+        unknown = sum(work.kind == 'unknown' for work in self.work.values())
+        if not self.waits:
+            return unchecked(f'the code between {counted(unknown, "pair")} of adjacent probes is not known, and no other pair '
+                             'holds only a wait. Capture again with the current AIKET.' if unknown else
+                             'no two adjacent probes hold only a wait. Capture with --auto async or --sync.')
         partial = (f'Incomplete records from {self.incomplete_warps} of {self.warps} warps were not compared'
                    if self.incomplete_warps else None)
-        return self.longest('long_wait', [rows for warps in self.waits.values() for rows in warps.values()], work, partial)
+        return self.longest('long_wait', list(self.waits.values()), work, partial, unknown)
 
-    def longest(self, kind: str, groups: Sequence[Longest], work: TraceWork, partial: str | None) -> Check:
-        """Keep the CTAs whose longest occurrence lies outside the usual spread at the same sites and warp."""
+    def longest(self, kind: str, groups: Sequence[Longest], work: TraceWork, partial: str | None, unknown: int) -> Check:
+        """Keep the CTAs whose longest occurrence lies outside the usual spread at the same sites and warp.
+
+        ``unknown`` counts the site pairs whose code could hold a wait that nobody can identify.
+        """
         noun = 'gap' if kind == 'compute_gap' else 'wait'
         compared: set[Dimensions] = set()
         candidates = []
@@ -447,17 +380,26 @@ class LaunchFindings:
                 if kind == 'compute_gap':
                     detail, check = f'{cta_name(cta)} has no WGMMA window for', f'Check what {who} do there'
                 else:
-                    verb = 'waits or issues transfers for' if sites in self.transfers else 'waits'
+                    verb = 'waits or issues transfers for' if self.work[sites].transfers else 'waits'
                     detail, check = f'{who} of {cta_name(cta)} {verb}', 'Check what ends this wait'
-                detail += (f' {duration(row.ns)} {self.place(sites)}, '
+                detail += (f' {duration(row.ns)} ({row.cycles:,} cycles) {self.place(sites)}, '
                            f'and the longest such {noun} in the median CTA is {duration(typical)}.')
                 candidates.append(Candidate(kind, cta, work.windows[cta][2], typical, row, grade, detail, check, unusual,
-                                            sites in self.transfers))
+                                            kind == 'long_wait' and self.work[sites].transfers))
         if not compared:
             return too_few(max(map(len, groups), default=0), 'CTA', f'recorded the same {noun}')
-        return Check(candidates) if candidates else Check(
-            [], f'Checked the longest {noun}s of {len(compared)} CTAs. None is unusually long.'
-                + (f' {partial}.' if partial else ''))
+        few = sum(len(rows) < MIN_PEERS for rows in groups)
+        left_out = [partial] if partial else []
+        if few:
+            left_out.append(f'{few} of {len(groups)} {noun}s were not compared, because fewer than {MIN_PEERS} CTAs recorded '
+                            'the same probes' + (' on the same warp' if kind == 'long_wait' else ''))
+        if unknown:
+            left_out.append(f'{counted(unknown, "more pair")} of adjacent probes may hold a wait, but the code between them '
+                            'is not known')
+        result = ('The unusual ones rank below the findings listed or repeat the same time.' if candidates else
+                  'None of those is unusually long.' if left_out else 'None is unusually long.')
+        return Check(candidates, ' '.join([f'Checked the longest {noun}s of {len(compared)} CTAs. {result}',
+                                           *(f'{reason}.' for reason in left_out)]))
 
 
 def summarize_findings(scan: StandaloneScan) -> dict[str, object]:

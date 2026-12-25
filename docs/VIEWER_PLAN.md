@@ -52,7 +52,8 @@ additive. A reader that does not find one says so and never guesses a value.
 {"version": 1,
  "items": [{"kind": "late_cta", "title": "Late CTA",
             "detail": "What was measured.", "check": "What to look at next.",
-            "observed_ns": 7456, "typical_ns": 0, "excess_ns": 7456, "exit_lag_ns": null,
+            "observed_ns": 7456, "observed_cycles": null, "typical_ns": 0,
+            "excess_ns": 7456, "exit_lag_ns": null,
             "range": [216000, 223456], "sm": 128, "cta": [0, 0, 0], "warps": [4],
             "event": [4, 120, 121], "grade": "measured", "reason": null}],
  "skipped": [{"kind": "compute_gap", "title": "WGMMA gap", "checked": false,
@@ -60,7 +61,11 @@ additive. A reader that does not find one says so and never guesses a value.
 ```
 
 `kind` is `late_cta`, `compute_gap`, `long_wait` or `uneven_sm`. `observed_ns`
-is the recorded duration. `typical_ns` is the median of comparable
+is the recorded duration. `observed_cycles` is the same duration in SM cycles for
+an interval between two probes, and null for a duration read from the global
+timer. The cycles are the measurement. Their ns use the average clock rate
+between the nearest timer readings and can be off by the change of that rate.
+In one H100 launch it was 15%. `typical_ns` is the median of comparable
 observations in this launch, and `excess_ns` is their difference. Items are
 sorted by `excess_ns`, so a wait that every CTA performs by design does not
 outrank an unusual one. `range` is in launch-relative ns. `event` is
@@ -69,14 +74,24 @@ outrank an unusual one. `range` is in launch-relative ns. `event` is
 exits. A value near zero means that the CTA still finished with the others.
 `skipped` lists every kind without an item. `checked` is true when the launch
 was compared and nothing stood out, and false when the capture cannot answer.
+`reason` counts the waits and probe pairs that could not be compared.
+
+`long_wait` compares the intervals whose `work_kind` is `wait`, and the moves
+that hold both a wait and a TMA. Colors and findings share this rule, which is
+`Work.only_waits` in `analysis/work_kind.py`. The grade of an item is the weaker
+of its own and that of the interval that it names.
 
 `site_trust` maps a site ID to `[[grade, reason], [grade, reason]]`. The first
 pair applies when the site opens an interval and the second when it closes
-one. An interval takes the weaker of its two grades. See `analysis/trust.py`.
+one. An interval takes the weaker of its two grades. A probe that may share a
+scoreboard with the original code is bounded, and so is a later interval that
+may have lost that wait. See `analysis/trust.py`.
 
 `tasks[pair].work_kind` and `phase_kinds[name]` hold one of `compute`, `move`,
 `wait`, `control`, `other` or `unknown`. They come from the SASS between the
 two probes and the resolved async actions. Names and labels never decide them.
+One test of a barrier phase is not a wait. A deferred CTA barrier belongs to the
+interval in which the code can no longer pass it.
 
 ## Shared browser functions
 

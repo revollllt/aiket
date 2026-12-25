@@ -11,7 +11,7 @@ import unittest
 
 from aiket.__main__ import collect_and_write_outputs
 from aiket.analysis.agent_summary import build_agent_summary
-from aiket.analysis.findings import static_waits, summarize_findings
+from aiket.analysis.findings import summarize_findings
 from aiket.placement.auto_sites import discover_auto_sites_from_listing
 from aiket.timeline.capture import captures_from_dir
 from aiket.views.report import export_report
@@ -23,7 +23,7 @@ EPOCH = 1_780_000_000_000_000_000
 CAPACITY = 16
 BARRIER = 'BAR.SYNC.DEFER_BLOCKING 0x0'
 POLL = 'SYNCS.PHASECHK.TRANS64.TRYWAIT P0, [UR5+0x80], R9'
-FLAG = 'LDG.E.STRONG.GPU R4, [R2]'
+TEST = 'SYNCS.PHASECHK.TRANS64 P0, [UR5+0x80], R9'
 LOAD = 'UTMALDG.4D [UR8], [UR26], desc[UR34]'
 MMA = 'HGMMA.64x128x16.F32.BF16 R24, gdesc[UR4], R24, gsb0'
 
@@ -58,6 +58,13 @@ def pair_report(*names: str) -> dict[str, object]:
     return dict(sites=sites, sass=sass_table([*body, 'EXIT']))
 
 
+def between(body: list[str]) -> dict[str, object]:
+    """Sites 1 and 2 enclose the body. Its branch targets are instruction indices."""
+    body = [*body, 'MOV R1, R2', 'EXIT']
+    return dict(sites=[dict(site_id=1, name='load', phase='start', original_pc=0),
+                       dict(site_id=2, name='load', phase='end', original_pc=16 * (len(body) - 2))], sass=sass_table(body))
+
+
 class FindingsTests(unittest.TestCase):
     def setUp(self) -> None:
         directory = TemporaryDirectory()
@@ -65,13 +72,13 @@ class FindingsTests(unittest.TestCase):
         self.root = Path(directory.name)
 
     def save(self, ctas: Sequence[Cta], report: Mapping[str, object], *, sms: Sequence[int] | None = None,
-             tag: str = '', capacity: int = CAPACITY) -> None:
-        """Write a launch whose SM clocks advance one cycle per ns."""
+             tag: str = '', capacity: int = CAPACITY, rate: int = 1) -> None:
+        """Write a launch whose SM clocks advance ``rate`` cycles per ns."""
         width = len(ctas[0].warps)
         raw = b''.join(
             bytes(32 + 8 * capacity) if events is None else warp_slab(
-                capacity, sm, (EPOCH + cta.entry, 100 + cta.entry), (EPOCH + cta.exit, 100 + cta.exit),
-                [(site, 100 + ns, 0) for site, ns in events])
+                capacity, sm, (EPOCH + cta.entry, 100 + rate * cta.entry), (EPOCH + cta.exit, 100 + rate * cta.exit),
+                [(site, 100 + rate * ns, 0) for site, ns in events])
             for sm, cta in zip(sms or range(len(ctas)), ctas) for events in cta.warps)
         launch = dict(grid=[len(ctas), 1, 1], block=[32 * width, 1, 1], **({'rank': int(tag)} if tag else {}))
         folder = self.root / 'ranks' if tag else self.root
@@ -83,8 +90,8 @@ class FindingsTests(unittest.TestCase):
         (folder / f'launch{"_" * bool(tag)}{tag}.json').write_text(json.dumps(launch))
 
     def findings(self, ctas: Sequence[Cta], report: Mapping[str, object], *, sms: Sequence[int] | None = None,
-                 capacity: int = CAPACITY) -> tuple[list[Item], dict[str, str]]:
-        self.save(ctas, report, sms=sms, capacity=capacity)
+                 capacity: int = CAPACITY, rate: int = 1) -> tuple[list[Item], dict[str, str]]:
+        self.save(ctas, report, sms=sms, capacity=capacity, rate=rate)
         with captures_from_dir(self.root)[0].scan() as scan:
             found = summarize_findings(scan)
         self.assertEqual(found['version'], 1)
@@ -126,9 +133,10 @@ class FindingsTests(unittest.TestCase):
         items, skipped = self.findings(ctas, pair_report('dispatch', 'ready'))
         item, = items
         self.assertEqual({key: item[key] for key in item if key not in ('detail', 'check', 'reason', 'grade')}, dict(
-            kind='long_wait', title='Long wait', observed_ns=3000, typical_ns=200, excess_ns=2800, exit_lag_ns=0,
+            kind='long_wait', title='Long wait', observed_ns=3000, observed_cycles=3000, typical_ns=200, excess_ns=2800,
+            exit_lag_ns=0,
             range=[70_000, 73_000], sm=5, cta=[5, 0, 0], warps=[1], event=[1, 2, 3]))
-        self.assertIn('W1 of CTA 5,0,0 waits 3.00 µs in ready', item['detail'])
+        self.assertIn('W1 of CTA 5,0,0 waits 3.00 µs (3,000 cycles) in ready', item['detail'])
         self.assertIn('the median CTA is 200 ns', item['detail'])
         self.assertEqual(skipped['late_cta'], 'Checked 8 CTAs. The last exit is within their usual spread.')
         self.assertIn('no async bindings', skipped['compute_gap'])
@@ -153,8 +161,8 @@ class FindingsTests(unittest.TestCase):
         items, _ = self.findings(ctas, pair_report('ready', 'drain'))
         late, idle = items
         self.assertEqual((late['kind'], late['cta'], late['sm'], late['range'], late['observed_ns'], late['typical_ns'],
-                          late['event'], late['grade'], late['reason']),
-                         ('late_cta', [3, 0, 0], 3, [100_000, 107_008], 7008, 0, [0, 2, 3], 'measured', None))
+                          late['observed_cycles'], late['event']),
+                         ('late_cta', [3, 0, 0], 3, [100_000, 107_008], 7008, 0, None, [0, 2, 3]))
         self.assertIn('W0 spends 5.50 µs of that time in drain', late['check'])
         self.assertEqual((idle['kind'], idle['cta'], idle['sm'], idle['range'], idle['observed_ns'], idle['event']),
                          ('uneven_sm', [6, 0, 0], 6, [96_000, 100_000], 4000, None))
@@ -243,35 +251,56 @@ class FindingsTests(unittest.TestCase):
             overflowed = [warp.cta for warp in scan.warps(include_events=True) if warp.overflow or warp.unmatched]
             skipped = {row['kind']: row['reason'] for row in cast(list[dict[str, str]], summarize_findings(scan)['skipped'])}
         self.assertEqual(overflowed, [(5, 0, 0)])
-        self.assertEqual(skipped['long_wait'], 'Checked the longest waits of 7 CTAs. None is unusually long. '
+        self.assertEqual(skipped['long_wait'], 'Checked the longest waits of 7 CTAs. None of those is unusually long. '
                                                'Incomplete records from 1 of 8 warps were not compared.')
 
-    def test_static_waits_follow_control_flow(self) -> None:
-        def waits(body: list[str], *pcs: int, table: Mapping[str, object] | None = None) -> dict[tuple[int, int], bool]:
-            sites = [dict(site_id=i, original_pc=16 * pc, phase='mark') for i, pc in enumerate(pcs, 1)]
-            return static_waits(dict(sites=sites), table or sass_table(body))
+    def test_every_wait_is_compared_even_next_to_loads(self) -> None:
+        ctas = [Cta([[(1, 1000), (2, 1200)]]) for _ in range(8)]
+        ctas[5] = Cta([[(1, 1000), (2, 51_000)]])
+        for body, title in [(['NOP', POLL, '@!P0 BRA 1', 'LDS R3, [R4]'], 'Long wait'),
+                            ([POLL, LOAD, 'STS [R4], R3'], 'Long wait or TMA')]:
+            with self.subTest(body=body):
+                item, = self.findings(ctas, between(body))[0]
+                self.assertEqual((item['title'], item['cta'], item['observed_ns']), (title, [5, 0, 0], 50_000))
+        # One test of a phase returns at once. The loads after it are the work.
+        items, skipped = self.findings(ctas, between([TEST, 'LDS R3, [R4]']))
+        self.assertEqual(items, [])
+        self.assertIn('no two adjacent probes hold only a wait', skipped['long_wait'])
 
-        self.assertEqual(waits([BARRIER, 'MOV R1, R2', 'EXIT'], 0, 2), {(1, 2): False})
-        self.assertEqual(waits([BARRIER, LOAD, 'EXIT'], 0, 2), {(1, 2): True})
-        for work in ('FADD R1, R1, R2', 'LDG.E R4, [R2]', 'STG.E [R2], R4', MMA, 'CALL.REL.NOINC 0', 'BRX R2'):
-            with self.subTest(work=work):
-                self.assertEqual(waits([BARRIER, work, 'EXIT'], 0, 2), {})
-        # A transfer without a wait proves nothing.
-        self.assertEqual(waits([LOAD, 'NOP', 'EXIT'], 0, 2), {})
-        # A strong load is a wait only when it repeats.
-        self.assertEqual(waits(['NOP', FLAG, 'ISETP.NE.AND P0, PT, R4, R9, PT', '@P0 BRA 1', 'EXIT'], 0, 4), {(1, 2): False})
-        self.assertEqual(waits(['NOP', FLAG, 'ISETP.NE.AND P0, PT, R4, R9, PT', 'EXIT'], 0, 3), {})
-        # The retry loop sits after EXIT. Work inside it counts.
-        for stub, expected in (('YIELD', {(1, 2): False}), ('FADD R1, R1, R2', {})):
-            self.assertEqual(waits(['NOP', POLL, '@!P0 BRA 5', 'NOP', 'EXIT', stub, 'BRA 1'], 0, 3), expected)
-        # The next probe ends the region, so work behind it does not count.
-        self.assertEqual(waits([BARRIER, 'FADD R1, R1, R2', 'EXIT'], 0, 1, 2), {(1, 2): False})
-        # Without encoded branches a jump cannot be followed.
-        body = ['NOP', POLL, '@!P0 BRA 1', 'EXIT']
-        self.assertEqual(waits(body, 0, 3), {(1, 2): False})
-        plain = dict(version=1, instructions=sass_table(body)['instructions'])
-        self.assertEqual(waits(body, 0, 3, table=plain), {})
-        self.assertEqual(static_waits(dict(sites=[]), None), {})
+    def test_waits_that_cannot_be_compared_are_counted(self) -> None:
+        # Two CTAs also wait in drain, on two warps. Nothing says whether those waits are unusual.
+        ctas = [Cta([[(1, 1000), (2, 1200)]] * 2) for _ in range(8)]
+        ctas[2] = ctas[3] = Cta([[(1, 1000), (2, 1200), (3, 2000), (4, 60_000)]] * 2)
+        _, skipped = self.findings(ctas, pair_report('ready', 'drain'))
+        self.assertEqual(skipped['long_wait'],
+                         'Checked the longest waits of 8 CTAs. None of those is unusually long. 2 of 4 waits were not '
+                         'compared, because fewer than 4 CTAs recorded the same probes on the same warp.')
+        # The code from site 2 back to site 1 is not on any recorded path.
+        ctas = [Cta([[(1, 1000), (2, 1200), (1, 2000), (2, 2200)]]) for _ in range(8)]
+        _, skipped = self.findings(ctas, pair_report('ready'))
+        self.assertIn('None of those is unusually long. 1 more pair of adjacent probes may hold a wait',
+                      skipped['long_wait'])
+        report = dict(pair_report('ready'), sass=None)
+        self.assertIn('Not checked: the code between 2 pairs of adjacent probes is not known',
+                      self.findings(ctas, report)[1]['long_wait'])
+
+    def test_an_interval_gives_its_cycles_beside_the_converted_time(self) -> None:
+        ctas = [Cta([[(1, 1000), (2, 1200)]]) for _ in range(8)]
+        ctas[5] = Cta([[(1, 1000), (2, 4000)]])
+        item, = self.findings(ctas, pair_report('ready'), rate=2)[0]
+        self.assertEqual((item['observed_ns'], item['observed_cycles']), (3000, 6000))
+        self.assertIn('3.00 µs (6,000 cycles)', item['detail'])
+
+    def test_a_late_cta_is_no_better_than_the_interval_it_names(self) -> None:
+        ctas = [Cta([[(1, 1000), (2, 1200)]]) for _ in range(8)]
+        ctas[3] = Cta([[(1, 100_500), (2, 106_000)]], exit=107_008)
+        report = pair_report('ready')
+        late = next(item for item in self.findings(ctas, report)[0] if item['kind'] == 'late_cta')
+        self.assertEqual(late['grade'], 'unknown')
+        self.assertIn('the interval of W0 is unknown. No barrier audit for this probe', cast(str, late['reason']))
+        audited = dict(report, arch=90, sites=[dict(site, window_shift_insns=0) for site in cast(list[Item], report['sites'])])
+        late = next(item for item in self.findings(ctas, audited)[0] if item['kind'] == 'late_cta')
+        self.assertEqual((late['grade'], late['reason']), ('measured', None))
 
     def wgmma_report(self) -> dict[str, object]:
         body = [MMA, 'WARPGROUP.DEPBAR.LE gsb0, 0x0', 'NOP', '@P0 BRA 0', 'EXIT']

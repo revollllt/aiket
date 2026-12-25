@@ -17,6 +17,9 @@ PASSES = ('CS2R.32 R7, SR_CLOCKLO', encode_cs2r_clock32(7, Control(6, False)))
 WAITS = ('NOP', encode_nop(Control(2, False)))
 ADD = ('FADD R4, R5, 0.03125', CTRL.apply(0x3d00000005047421))
 EXIT = ('EXIT', encode_exit(7, False, CTRL))
+# The flush holds scoreboard 0 and names no register. The DEPBAR waits until the slot is empty.
+FLUSH = ('UTMACMDFLUSH', Control(stall=2, read_barrier=0).apply(0x79b7))
+DEPBAR = ('DEPBAR.LE SB0, 0x0', 0x000fc80000000000000080000000791a)
 MEASURED = EndpointGrade('measured', None)
 # The original code waits at the NOP, after both probes.
 BODY = [DEFERRED, ADD, PASSES, WAITS, ADD, EXIT]
@@ -111,6 +114,63 @@ class SiteTrustTests(SpliceTestCase):
         opens, closes = site_trust(report)[1]
         self.assertEqual((opens.grade, closes.grade), ('unknown', 'unknown'))
         self.assertIn('scoreboard 3', opens.reason or '')
+
+    def test_a_probe_that_shares_the_scoreboard_of_a_flush_is_bounded(self) -> None:
+        body = [FLUSH, ADD, ADD, ADD, DEPBAR, ADD, EXIT]
+        after = StandaloneSite(80, 'after')
+        trust = self.grades(body, [A, StandaloneSite(48, 'late'), after])
+        self.assertEqual([side.grade for side in trust[1]], ['bounded', 'measured'])
+        self.assertIn('scoreboard 0, which UTMACMDFLUSH at 0x0 can still hold', trust[1].opens.reason or '')
+        self.assertIn('can belong to a later interval', trust[1].opens.reason or '')
+        self.assertEqual([side.grade for side in trust[2]], ['bounded', 'measured'])
+        self.assertIn('can be missing here', trust[2].opens.reason or '')
+        self.assertEqual(trust[3], SiteTrust(MEASURED, MEASURED))
+        # The wait stays inside the interval when the original code waits before the next clock.
+        trust = self.grades(body, [A, after])
+        self.assertIn('no longer overlap', trust[1].opens.reason or '')
+        self.assertEqual(trust[2], SiteTrust(MEASURED, MEASURED))
+
+    def test_a_probe_moves_no_scoreboard_wait_without_a_held_slot(self) -> None:
+        for body, site in [([ADD, ADD, ADD, ADD, DEPBAR, ADD, EXIT], A),
+                           # The instruction at the site waits for the slot itself.
+                           ([FLUSH, ADD, ADD, ADD, DEPBAR, ADD, EXIT], StandaloneSite(64, 'depbar')),
+                           ([FLUSH, DEPBAR, ADD, ADD, EXIT], StandaloneSite(48, 'after'))]:
+            with self.subTest(site=site.original_pc):
+                self.assertEqual(self.grades(body, [site])[1], SiteTrust(MEASURED, MEASURED))
+
+    def test_only_a_named_range_can_enclose_an_earlier_probe(self) -> None:
+        sites = [StandaloneSite(16, 'inner'), StandaloneSite(32, 'range', phase='end'), StandaloneSite(0, 'range', phase='start')]
+        trust = self.grades([FLUSH, ADD, ADD, ADD, DEPBAR, ADD, EXIT], sites)
+        self.assertEqual(trust[2].closes.grade, 'bounded')
+        self.assertIn('can be counted here', trust[2].closes.reason or '')
+        self.assertEqual(trust[1].closes, MEASURED)
+
+    def test_a_scheduled_store_waits_where_it_was_placed(self) -> None:
+        # Both stores follow the second clock, so only the interval that B opens holds the wait.
+        body = [ADD, FLUSH, ADD, ADD, ADD, DEPBAR, ADD, EXIT]
+        sites = [StandaloneSite(32, 'A'), StandaloneSite(48, 'B')]
+        trust = self.grades(body, sites, schedule='deferred')
+        self.assertEqual([trust[1].opens.grade, trust[2].opens.grade], ['measured', 'bounded'])
+        _, report = self.splice_kernel(90, body, sites, probe_schedule='deferred')
+        del report['probe_layout']
+        self.assertEqual(site_trust(report)[1].opens.grade, 'unknown')
+        self.assertIn('probe layout is incomplete', site_trust(report)[1].opens.reason or '')
+
+    def test_a_clock_anchor_weakens_the_interval_around_it(self) -> None:
+        sites = [StandaloneSite(0, 'before'), StandaloneSite(48, 'anchor', phase='sync'), StandaloneSite(80, 'after')]
+        trust = self.grades([ADD, ADD, FLUSH, ADD, DEPBAR, ADD, EXIT], sites)
+        self.assertEqual([side.grade for side in trust[1]], ['bounded', 'measured'])
+        self.assertEqual(trust[3], SiteTrust(MEASURED, MEASURED))
+
+    def test_an_unproven_scoreboard_is_not_measured(self) -> None:
+        for first, grade in [(FLUSH, 'unknown'), (ADD, 'measured')]:
+            _, report = self.splice_kernel(90, [first, ADD, ADD, ADD, ADD, EXIT], [A])
+            report['sass']['instructions'][64] = 'UNKNOWN R2'
+            opens, closes = site_trust(report)[1]
+            self.assertEqual((opens.grade, closes.grade), (grade, grade))
+            if first is FLUSH:
+                self.assertIn('control flow is incomplete, so UTMACMDFLUSH at 0x0 may still hold scoreboard 0',
+                              opens.reason or '')
 
     def test_incomplete_records_override_site_grades(self) -> None:
         trust = {1: SiteTrust(MEASURED, MEASURED)}
