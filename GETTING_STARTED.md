@@ -634,6 +634,11 @@ delta, because the JSON always carries the deltas. Each phase row also says
 whether the static `instructions` between its probes are the same, and
 grades each side in `grade_a` and `grade_b`.
 
+**Compare** in the viewer follows the same rule. It starts from the pass on
+the screen, and A and B name every open pass and rank. Warnings about either
+capture stay above the numbers. Kernel times are left out when a side does
+not hold the whole launch, such as an export of one CTA.
+
 ### Local timeline viewer
 
 ```sh
@@ -708,10 +713,11 @@ Use **W** and **S** to zoom, **A** and **D** to pan, **F** to frame the
 selection, and **0** or **Home** to reset. Drag to measure a time window, or
 drag with Shift or the middle mouse button to pan. The wheel scrolls the
 tree. **Esc** clears the selection. Use **/** to find an SM, CTA or warp, for
-example `SM 26` or `CTA 58,0,0 W4`. Pin rows to keep them in view.
+example `SM 26` or `CTA 58,0,0 W4`. Pin rows to keep them in view, also in the
+other passes and ranks of the trace.
 
-**Export figure** draws a paper or slide figure of a selection, a finding, the
-tree window or a whole CTA, as SVG with editable text or PNG at 3x. Its
+**Export figure** draws a paper or slide figure of a selection, a finding, a
+measured or visible window, or a whole CTA, as SVG with editable text or PNG at 3x. Its
 caption states the window, what the colors mean and the trust of the capture.
 
 ### Interactive report
