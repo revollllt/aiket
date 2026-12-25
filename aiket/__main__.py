@@ -7,7 +7,6 @@ from dataclasses import asdict
 from importlib import metadata
 import json
 from pathlib import Path
-import signal
 import subprocess
 import sys
 from typing import cast
@@ -34,7 +33,7 @@ from .placement.ranges import RangeAudit, audit_site_ranges, format_line_site_pr
 from .placement.match import match_cubin_files
 from .views.pftrace import TrackWriter, packet_stream, write_aligned_captures
 from .runtime.profile import PM_PRESETS, execute_runtime_splice, run_runtime_trace, run_standalone_profile
-from .views.report import DECODE_PROCESSES, export_report
+from .views.report import DECODE_PROCESSES, export_report, unwind_on_signals
 from .views.ui_export import export_ui_trace
 from .views.show import brief_summary, format_merged_summary, format_pipeline_ascii, format_trace_summary, load_decoded_or_raw
 from .placement.sites import MAX_STANDALONE_SITES, RECORD_MODES, SpliceConfig, check_plan_output, default_trace_capacity
@@ -619,6 +618,8 @@ def main(argv: list[str] | None = None) -> None:
     p_rt.add_argument('--out-meta', type=Path, required=True)
 
     options = parser.parse_args(argv or ['--help'])
+    if options.command in ('ui', 'report'):
+        unwind_on_signals()
     if options.command == 'ui':
         from .views.decoded import DecodeOptions, user_cache
         from .views.server import serve
@@ -629,8 +630,6 @@ def main(argv: list[str] | None = None) -> None:
             parser.error('--task-end and --task-names require --task-key')
         if not 0 <= options.port <= 65535:
             parser.error('--port must be in 0..65535')
-        # Stop on kill as on Ctrl+C, so that decoder processes and temporary files go away.
-        signal.signal(signal.SIGTERM, signal.default_int_handler)
         try:
             serve(options.inputs, port=options.port, open_browser=not options.no_open, combine=options.combine,
                   options=DecodeOptions(options.infer_async, options.async_plan, tuple(options.tasks),

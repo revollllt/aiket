@@ -18,7 +18,9 @@ from pathlib import Path
 import re
 from shutil import copyfileobj
 import signal
+import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from types import FrameType
 from typing import IO, NamedTuple, cast
 import warnings
 
@@ -454,6 +456,27 @@ class DecodedLaunch(NamedTuple):
     pm: dict[str, object] | None
     roles: dict[int, str]
     pc_stalls: dict[str, object] | None
+
+
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def _unwind(number: int, frame: FrameType | None) -> None:
+    # A closing terminal sends SIGHUP more than once, and a second signal must not interrupt the cleanup.
+    # SIG_IGN would do that too, but a process that starts later would inherit it.
+    for later in STOP_SIGNALS:
+        signal.signal(later, lambda number, frame: None)
+    sys.exit(128 + number)
+
+
+def unwind_on_signals() -> None:
+    """Leave through `finally` on Ctrl+C, on kill and when the terminal closes.
+
+    Every process that starts decoders calls this, so that they stop with it and no temporary file stays.
+    """
+    for number in STOP_SIGNALS:
+        if signal.getsignal(number) != signal.SIG_IGN:  # Set by nohup and for background jobs.
+            signal.signal(number, _unwind)
 
 
 LaunchJob = Callable[[IO[str]], DecodedLaunch]

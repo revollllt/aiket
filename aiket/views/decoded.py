@@ -8,19 +8,18 @@ import gzip
 from hashlib import sha256
 from io import TextIOWrapper
 import json
-from multiprocessing import get_context
+from multiprocessing import active_children, get_context
 import os
 from pathlib import Path
 from shutil import copyfileobj, rmtree
-import signal
 import sys
 from tempfile import TemporaryDirectory
+from threading import Lock
 import time
-from types import FrameType
 from typing import BinaryIO
 import warnings
 
-from .report import DECODE_PROCESSES, embedded_json, write_block, write_report_data
+from .report import DECODE_PROCESSES, embedded_json, unwind_on_signals, write_block, write_report_data
 
 SUFFIX = '.aiket.jsonl.gz'
 SCRATCH = '.partial-'
@@ -28,6 +27,7 @@ CACHE_LIMIT_BYTES = 2 * 1024**3
 # What a malformed or incomplete capture can raise. The browser shows the message.
 CAPTURE_ERRORS = (ValueError, TypeError, OSError, EOFError, KeyError, IndexError, RecursionError)
 WARNED = 3  # Exit code of a decoder that finished and printed a warning.
+STARTING = Lock()  # Held while a decoder starts, and for good once the viewer stops.
 
 
 @dataclass(frozen=True)
@@ -164,14 +164,9 @@ def user_cache() -> DecodedCaptures | None:
         return None
 
 
-def _stop(number: int, frame: FrameType | None) -> None:
-    sys.exit(1)
-
-
 def _decode(path: Path, folders: Sequence[Path], options: DecodeOptions) -> None:
     """Child process entry. Exit code 0 means that the file holds a complete decode to keep."""
-    signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C reaches the viewer, which stops this process.
-    signal.signal(signal.SIGTERM, _stop)  # Unwind, so that the launch processes stop too.
+    unwind_on_signals()
     # Without a time in the header, two viewers that decode the same capture store the same entry.
     with (gzip.GzipFile(path, 'wb', compresslevel=1, mtime=0) as packed, TextIOWrapper(packed, encoding='utf-8') as stream,
           warnings.catch_warnings(record=True) as raised):
@@ -190,6 +185,13 @@ def _decode(path: Path, folders: Sequence[Path], options: DecodeOptions) -> None
         sys.exit(WARNED)  # A kept result would open without the warning.
 
 
+def stop_decoders() -> None:
+    """Stop every decoder of a viewer that is about to exit. A request that comes to start one later waits forever."""
+    STARTING.acquire()
+    for process in active_children():
+        process.terminate()
+
+
 def send_decoded(sink: BinaryIO, inputs: DecodeInputs, cache: DecodedCaptures | None) -> None:
     """Decode in a child process and send its gzip file while it grows. Keep the file only if it is complete.
 
@@ -199,7 +201,8 @@ def send_decoded(sink: BinaryIO, inputs: DecodeInputs, cache: DecodedCaptures | 
         path = Path(scratch, 'trace.gz')
         path.touch()
         process = get_context('spawn').Process(target=_decode, args=(path, inputs.folders, inputs.options))
-        process.start()
+        with STARTING:
+            process.start()
         try:
             with path.open('rb') as source:
                 while process.exitcode is None:
