@@ -14,9 +14,13 @@ from ..timeline.scan import StandaloneScan
 from ..timeline.trace_format import Dimensions, Warp
 
 
-@dataclass(frozen=True)
+@dataclass(slots=True)
 class WarpEvent:
-    """A dynamic event identified by (warp, order) within the selected CTA."""
+    """A dynamic event identified by (warp, order) within the selected CTA.
+
+    Treat it as read-only. A frozen dataclass takes three times as long to build,
+    and one launch can bind more than half a million events.
+    """
 
     warp: int
     order: int
@@ -232,7 +236,7 @@ def collective_epoch(track: str, epoch: tuple[list[WarpEvent], ...], actions: di
     for group in zip(*epoch):
         points = list(group)
         sid = points[0].site
-        boundary = max(p.ns for p in points)
+        boundary = max([p.ns for p in points])
         for kind, value in actions[sid]:
             if kind == 'start' and not first and not waiting:
                 first = points
@@ -582,8 +586,8 @@ def analyze_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions, *, records: I
             result.findings.append(f'W{w}: only outer range visible. Bind or capture one critical wait.')
         bound = {sid for ids in role.evidence.values() for sid in ids}
         # Skip unbound sites while retaining their positions in the original event stream.
-        rows[w] = [WarpEvent(w, i, e.site_id, e.clock, e.timestamp - origin, e.payload)
-                   for i, e in enumerate(events) if e.site_id in bound]
+        rows[w] = [WarpEvent(w, i, site, clock, ns - origin, payload)
+                   for i, (site, ns, clock, payload, _) in enumerate(events) if site in bound]
         for sid in sorted(sites - bound):
             role.evidence.setdefault(f'site {scan.sites[sid].name}', []).append(sid)
         role.state = 'observed' if role.evidence and not faults else role.state

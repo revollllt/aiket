@@ -4,7 +4,6 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import asdict
 import gzip
 from itertools import accumulate, groupby, pairwise
 import json
@@ -52,8 +51,9 @@ def pack_analysis(analysis: Analysis) -> dict[str, object]:
             next_acquire=wait_pair(visit.next_acquire) if visit.next_acquire else None,
             missing_consumers=visit.missing_consumers,
         ))
-    return dict(visits=visits, depths=[asdict(d) for d in analysis.depths],
-                roles={warp: asdict(role) for warp, role in analysis.roles.items()},
+    # The result is only serialized. asdict() would first copy every depth sample.
+    return dict(visits=visits, depths=[vars(d) for d in analysis.depths],
+                roles={warp: vars(role) for warp, role in analysis.roles.items()},
                 health=analysis.health, findings=analysis.findings, inference=analysis.inference,
                 unseen_sites=analysis.unseen_sites)
 
@@ -220,6 +220,7 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
             raise ValueError(f'--task-key {task_key} cannot also end the same task')
         task_sites[candidates[0]] = task_key
     longest: dict[tuple[str, int], tuple[int, int, int]] = {}
+    with_payload = {number for number, site in scan.sites.items() if site.has_payload}
     warps = scan.warps(cta, include_events=True, visit_order=True)
     for coords, group in groupby(warps, key=lambda w: w.cta):
         # Async matching needs the whole CTA. Ordinary timelines can stream one warp at a time.
@@ -247,11 +248,10 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
                 if key in longest and longest[key][0] >= span.cycles:
                     continue
                 longest[key] = span.cycles, len(blocks), start - 1
-            events = [(e.timestamp - origin, e.site_id, e.clock,
-                       str(e.payload) if scan.sites[e.site_id].payload_width == 64 else e.payload)
-                      if scan.sites[e.site_id].has_payload else (e.timestamp - origin, e.site_id, e.clock)
-                      for e in warp.events]
-            transitions.update((first.site_id, second.site_id) for first, second in pairwise(warp.events))
+            events = [(ns - origin, site, clock, str(payload) if site in scan.wide_ids else payload)
+                      if site in with_payload else (ns - origin, site, clock)
+                      for site, ns, clock, payload, _ in warp.events]
+            transitions.update(pairwise(site for site, *_ in warp.events))
             if task_sites:
                 # Scope ends just before the next key or an explicit epilogue.
                 # A repeated key is ambiguous even when its two CTAs differ.
@@ -293,10 +293,10 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
                 if (not analysis.health and not analysis.outstanding and
                         analysis.inference.get('wgmma_issue') != 'unknown'):
                     coverage['mma'] = merged_windows(
-                        (min(p.ns for p in first), max(w.end.ns for w in visit.waits))
+                        (min([p.ns for p in first]), max([w.end.ns for w in visit.waits]))
                         for visit in analysis.visits if visit.keep is not None for first in visit.first_mma)
                     coverage['before_end'] = merged_windows(
-                        (min(p.ns for p in analysis.visits[g.visit].first_mma[g.edge]), g.earliest_ns)
+                        (min([p.ns for p in analysis.visits[g.visit].first_mma[g.edge]]), g.earliest_ns)
                         for g in bounds)
                 else:
                     coverage['mma'] = []
