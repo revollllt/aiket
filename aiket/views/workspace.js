@@ -95,7 +95,6 @@ function loadSession(next) {
   ui.toggleCosts.setAttribute('aria-expanded',false);
   treeView?.dispose();
   treeView = mapRender = mapTasks = passRows = passAnchors = selection = code = capture = currentCTA = dragStart = null;
-  namedTasks.clear();
   reader = next ? traceReader(next) : null;
   showTabs();
   if (!next) {

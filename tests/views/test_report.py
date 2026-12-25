@@ -151,16 +151,21 @@ class ReportTests(unittest.TestCase):
         html = (Path(__file__).parents[2] / 'aiket' / 'views' / 'report.html').read_text()
         draw = (html[html.index('function plotSurface('):html.index('function timeTicks(')] +
                 html[html.index('function timeTicks('):html.index('function metricTracks(')] +
+                html[html.index('function drawWarpLabel('):html.index('function drawSelection(')] +
+                html[html.index('function buildTimelineLayout('):html.index('function displayPipeline(')] +
                 html[html.index('function draw()'):html.index('function drawAsync()')])
         script = """
 const assert = require('node:assert/strict');
 const window = {}, view = [100, 300], bounds = [0, 400], left = 10, right = 10, topPad = 20, rowHeight = 25;
-const selection = null, dragStart = null, gap = null, capture = {sites: {}}, colors = ['teal'], bars = [], sampleTracks = [];
+const selection = null, dragStart = null, gap = null, capture = {sites: {}}, bars = [], sampleTracks = [];
+let timelineLayout = null;
 function drawLens() {}
+function drawMarkers() {}
+const T = () => ({muted: '#008080'}), hexAlpha = color => color === '#008080' ? 'teal' : color;
 const durationText = String;
-const ctx = {setTransform() {}, clearRect() {}, fillText() {}, fillRect(...args) { if (this.fillStyle === 'teal') bars.push(args); }};
+const ctx = {setTransform() {}, clearRect() {}, fillText() {}, strokeRect() {}, fillRect(...args) { if (this.fillStyle === 'teal') bars.push(args); }};
 const ui = {plot: {clientWidth: 220, style: {}, getContext: () => ctx}, zoomIn: {}, zoomOut: {},
-            nsPanel: {}, timeScale: {}, pmZoom: {}, pmWarning: {}, gapSummary: {}, legend: {}};
+            nsPanel: {}, timeScale: {}, pmZoom: {}, pmWarning: {}, gapSummary: {}};
 const activeRows = () => [[50,160], [150,350], [300,390]].map(([entry,exit],warp) =>
     ({entry, exit, warp, intervals: [], events: []}));
 draw();
@@ -225,7 +230,7 @@ assert.ok(Math.abs(view[0]-first-span*.1)<1e-8);
         script = """
 const assert = require('node:assert/strict');
 const ui = {cycleTip: {}, cyclePanel: {}, cycleInfo: {}, cycleNote: {}, cycleStart: {}, cycleEnd: {},
-            legend: {children: []}, cycleLegend: {replaceChildren() {}}};
+            };
 let cycleRows, cycleLimit, cycleOrigin;
 function setCycles(begin, span) { assert.deepEqual([begin, span], [0, 225]); }
 const row = {sm: 0, intervals: [[1,1,0,1],[2,2,0,1]], cycle_sites: [[100,2],[200,2]]};
@@ -245,7 +250,7 @@ assert.equal(cycleLimit, 225);
         subprocess.run(['node', '-e', function + script], check=True)
 
     @unittest.skipUnless(shutil.which('node'), 'Node required to verify HTML JS syntax and helpers')
-    def test_label_formatting_semantic_styles_and_compare_report_export(self) -> None:
+    def test_label_formatting_and_compare_report_export(self) -> None:
         from aiket.views.report import viewer_page
 
         # Verify all inline scripts in both offline and interactive viewer pages parse cleanly in Node.
@@ -269,9 +274,8 @@ assert.equal(cycleLimit, 225);
             subprocess.run(['node', '--check'], input=combined, text=True, check=True)
 
         html = (Path(__file__).parents[2] / 'aiket' / 'views' / 'style.html').read_text()
-        helpers = (html[html.index('function T()'):html.index('function formatPhaseLabel(')] +
-                   html[html.index('function formatPhaseLabel('):html.index('function roundedBox(')])
-        subprocess.run(['node', '-e', 'let _themeCache = null; const colors = [], palette = {};\n' + helpers + """
+        helpers = html[html.index('function formatPhaseLabel('):html.index('function formatBarText(')]
+        subprocess.run(['node', '-e', helpers + """
 const assert = require('node:assert/strict');
 const f1 = formatPhaseLabel('L1_mbar_0');
 assert.equal(f1.display, 'Loop1 · mbarrier #0');
@@ -285,10 +289,6 @@ assert.equal(f3.display, 'Loop1 · WG wait #0');
 const f4 = formatPhaseLabel('PV_local');
 assert.equal(f4.display, 'PV_local');
 assert.equal(f4.short, 'PV_local');
-assert.deepEqual(semanticStyle(null, 'L1_mbar_0').dash, [4, 2]);
-assert.equal(semanticStyle(null, 'L1_mbar_0').styleType, 'dashed');
-assert.equal(semanticStyle('tma', 'tma_load').dash, null);
-assert.equal(semanticStyle('mma', 'L2_mma_1').dash, null);
 """], check=True)
 
         # Verify CLI `aiket report base --compare cand -o compare.html` embeds candidate blocks cleanly.

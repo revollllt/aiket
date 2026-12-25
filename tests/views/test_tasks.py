@@ -129,7 +129,6 @@ class TaskWindowTests(unittest.TestCase):
         script = fragment.split('<script>')[1].split('</script>')[0]
         subprocess.run(['node', '-e', script + """
 const assert = require('node:assert/strict');
-const palette = {};
 const launch = {image:'A', pcs:{1:16,2:32,3:48,4:64}, site_kinds:{},
   sites:{1:['outer','start','outer'],2:['inner','start','inner'],3:['inner','end'],4:['outer','end']},
   tasks:{'1:2':{kind:'other'},'2:3':{kind:'math'},'3:4':{kind:'other'}}};
@@ -153,17 +152,21 @@ assert.match(peer.reason,/Incomplete/);
     @unittest.skipUnless(shutil.which('node'), 'Node required for pass projection')
     def test_projection_follows_work_to_another_cta_without_retiming_the_source(self) -> None:
         fragment = (Path(__file__).parents[2]/'aiket/views/tasks.html').read_text()
-        script = fragment.split('<script>')[1].split('</script>')[0]
+        style = (Path(__file__).parents[2]/'aiket/views/style.html').read_text()
+        script = ''.join(part.split('<script>')[1].split('</script>')[0] for part in (style,fragment))
         subprocess.run(['node', '-e', script + """
 const assert = require('node:assert/strict');
-const ui = {capture:{value:'0'}}, palette = {}, workNames = {23:'FC1'};
+const ui = {capture:{value:'0'}}, workNames = {23:'FC1'};
 const capture = {rankIndex:0,image:'same',passName:'sparse',blocks:[{sm:7,cta:[0,0,0]}],
   pcs:{1:16,3:48},sites:{1:['job','mark'],3:['end','mark']},tasks:{'1:3':{name:'region',kind:'math'}},
   taskKey:{sites:{1:'job'},ends:{},index:{'4/23':[0,0,2]}}};
 const peer = {...capture,passName:'fine',blocks:[{sm:3},{sm:9,id:'other',cta:[1,0,0]}],
   taskKey:{sites:{7:'job',10:'producer'},ends:{},index:{'4/23':[1,1,4]}},pcs:{7:16,8:32,9:48},
   sites:{7:['job','mark'],8:['extra','mark'],9:['end','mark']},
-  tasks:{'9:7':{kind:'control'},'7:8':{kind:'sfu',name:'exp'},'8:9':{kind:'math',name:'scale'}}};
+  tasks:{'9:7':{kind:'control'},'7:8':{kind:'sfu',name:'exp',work_kind:'compute'},
+    '8:9':{kind:'math',name:'scale',work_kind:'move'}},
+  site_trust:{7:[['measured',null],['measured',null]],8:[['unknown','Shared PC'],['measured',null]],
+    9:[['measured',null],['measured',null]]}};
 const captures = [capture,peer];
 const row = {warp:4,events:[[2,1,10,23],[12,3,30]],intervals:[]};
 row.tasks = taskSegments(row);
@@ -175,6 +178,8 @@ function readRow(block,warp) {
 const parts = refineTasks(row,new Map()).get(0);
 assert.deepEqual(parts.map(p=>[p.begin,p.end,p.task.cycles]),[[0,.25,8],[.25,1,24]]);
 assert.deepEqual(parts[0].cta,[1,0,0]);
+// A projected position is an estimate even when the source pass measured the interval.
+assert.deepEqual(parts.map(p=>[p.kind,p.grade]),[['compute','bounded'],['move','unknown']]);
 assert.equal(parts[0].task.work,'job 23 · FC1');
 assert.equal(row.tasks[0].cycles,20);
 peer.taskKey.index['4/23'] = null;
