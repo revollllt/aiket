@@ -1,0 +1,169 @@
+"""Decode captures in a separate process and keep the result for the next open."""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from functools import cached_property
+import gzip
+from hashlib import sha256
+import json
+from multiprocessing import get_context
+import os
+from pathlib import Path
+from shutil import copyfileobj, rmtree
+import signal
+import sys
+from tempfile import TemporaryDirectory
+import time
+from types import FrameType
+from typing import BinaryIO
+
+from .report import DECODE_PROCESSES, embedded_json, write_block, write_report_data
+
+SUFFIX = '.aiket.jsonl.gz'
+SCRATCH = '.partial-'
+CACHE_LIMIT_BYTES = 2 * 1024**3
+# What a malformed or incomplete capture can raise. The browser shows the message.
+CAPTURE_ERRORS = (ValueError, TypeError, OSError, EOFError, KeyError, IndexError)
+
+
+@dataclass(frozen=True)
+class DecodeOptions:
+    """Command-line choices that change the decoded data."""
+    infer_async: bool = False
+    async_plan: Path | None = None
+    tasks: tuple[str, ...] = ()
+    task_keys: tuple[str, ...] = ()
+    task_ends: tuple[int, ...] = ()
+    task_names: Path | None = None
+
+
+class DecodeInputs:
+    """One trace to decode, and every file that can change the result.
+
+    That is each file of a capture folder, since the decoder may read any of them, the option
+    files and the AIKET package. Page templates and scripts only change how the data is shown.
+    """
+
+    def __init__(self, folders: Sequence[Path], options: DecodeOptions) -> None:
+        self.folders = folders
+        self.options = options
+        package = Path(__file__).parents[1]
+        found = {f'aiket/{path.relative_to(package)}': path for path in package.rglob('*')
+                 if path.suffix not in ('.pyc', '.html', '.js')}
+        for number, folder in enumerate(folders):
+            for path in (*folder.glob('*'), *folder.glob('ranks/*')):
+                found[f'{number}/{folder.name}/{path.relative_to(folder)}'] = path
+        self.files = {name: path for name, path in sorted(found.items())
+                      if path.is_file() and not path.name.startswith('.')}
+        for name, option in (('async_plan', options.async_plan), ('task_names', options.task_names)):
+            if option is not None:
+                self.files[name] = option
+        states = {name: path.stat() for name, path in self.files.items()}
+        self.stamps = {name: (state.st_size, state.st_mtime_ns) for name, state in states.items()}
+
+    @cached_property
+    def key(self) -> str:
+        """Identify the result by content, so a copied or uploaded capture finds the same entry."""
+        digests = []
+        for name, path in self.files.items():
+            digest = sha256()
+            with path.open('rb') as stream:
+                while chunk := stream.read(1024 * 1024):
+                    digest.update(chunk)
+            digests.append((name, digest.hexdigest()))
+        return sha256(json.dumps([digests, asdict(self.options)], default=str).encode()).hexdigest()
+
+    def unchanged(self) -> bool:
+        return DecodeInputs(self.folders, self.options).stamps == self.stamps
+
+
+def cache_directory() -> Path:
+    base = os.environ.get('XDG_CACHE_HOME', '')
+    # The runtime injector keeps its own files in the parent folder.
+    return (Path(base) if os.path.isabs(base) else Path.home() / '.cache') / 'aiket' / 'decoded'
+
+
+class DecodedCaptures:
+    """Decoded captures on disk. Each entry is a prepared trace that `aiket ui` can also open directly."""
+
+    def __init__(self, directory: Path, limit: int = CACHE_LIMIT_BYTES) -> None:
+        directory.mkdir(parents=True, exist_ok=True)
+        directory.chmod(0o700)
+        self.directory = directory
+        self.limit = limit
+
+    def open(self, key: str) -> BinaryIO | None:
+        path = self.directory / (key + SUFFIX)
+        try:
+            entry = path.open('rb')
+        except FileNotFoundError:
+            return None
+        os.utime(entry.fileno())  # Eviction goes by the modification time.
+        return entry
+
+    def store(self, key: str, complete: Path) -> None:
+        """Publish a finished file from the same file system, then drop the least recently used entries."""
+        complete.chmod(0o600)
+        complete.replace(self.directory / (key + SUFFIX))
+        entries = []
+        for entry in os.scandir(self.directory):
+            try:
+                state = entry.stat()
+            except FileNotFoundError:
+                continue  # Another viewer removed it.
+            if entry.name.endswith(SUFFIX):
+                entries.append((state.st_mtime_ns, state.st_size, entry.path))
+            elif entry.name.startswith(SCRATCH) and time.time() - state.st_mtime > 24 * 3600:
+                rmtree(entry.path, ignore_errors=True)  # Left by a viewer that was killed.
+        total = 0
+        for _, size, path in sorted(entries, reverse=True):
+            total += size
+            if total > self.limit:
+                Path(path).unlink(missing_ok=True)
+
+
+def _stop(number: int, frame: FrameType | None) -> None:
+    sys.exit(1)
+
+
+def _decode(path: Path, folders: Sequence[Path], options: DecodeOptions) -> None:
+    """Child process entry. Only exit code 0 means that the file holds a complete decode."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C reaches the viewer, which stops this process.
+    signal.signal(signal.SIGTERM, _stop)  # Unwind, so that the launch processes stop too.
+    with gzip.open(path, 'wt', encoding='utf-8', compresslevel=1) as stream:
+        try:
+            write_report_data(stream, folders[0], json_lines=True, passes=folders[1:], infer_async=options.infer_async,
+                              async_plan=options.async_plan, tasks=options.tasks, task_keys=options.task_keys,
+                              task_ends=options.task_ends, task_names=options.task_names, processes=DECODE_PROCESSES)
+        except Exception as error:
+            write_block(stream, 'error', embedded_json(str(error)), json_lines=True)
+            if not isinstance(error, CAPTURE_ERRORS):
+                raise
+            sys.exit(1)
+
+
+def send_decoded(sink: BinaryIO, inputs: DecodeInputs, cache: DecodedCaptures | None) -> None:
+    """Decode in a child process and send its gzip file while it grows. Keep the file only if it is complete.
+
+    A child imports the AIKET sources as they are now, even if they changed after the viewer started.
+    """
+    with TemporaryDirectory(prefix=SCRATCH, dir=cache.directory if cache else None) as scratch:
+        path = Path(scratch, 'trace.gz')
+        path.touch()
+        process = get_context('spawn').Process(target=_decode, args=(path, inputs.folders, inputs.options))
+        process.start()
+        try:
+            with path.open('rb') as source:
+                while process.exitcode is None:
+                    copyfileobj(source, sink, 1024 * 1024)
+                    process.join(0.05)
+                copyfileobj(source, sink, 1024 * 1024)
+        finally:
+            process.terminate()
+            process.join()
+        if process.exitcode < 0:
+            print(f'The decoder was stopped by signal {-process.exitcode}. The trace is incomplete.', file=sys.stderr)
+        # A capture or source file that changed meanwhile no longer matches the key.
+        if cache and process.exitcode == 0 and inputs.unchanged():
+            cache.store(inputs.key, path)

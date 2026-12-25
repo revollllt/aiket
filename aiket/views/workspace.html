@@ -38,7 +38,7 @@
       background:var(--panel);color:var(--foreground);box-shadow:0 12px 36px rgba(15,23,42,.18);z-index:15;
       display:flex;align-items:center;gap:16px;max-width:92vw;padding:11px 15px;border-radius:8px}
     #statusText {overflow-wrap:anywhere}
-    #statusLine.error {background:var(--error-bg);border-color:var(--error);color:var(--error)}
+    #statusLine.error {background:linear-gradient(var(--error-bg),var(--error-bg)) var(--panel);border-color:var(--error);color:var(--error)}
     #statusLine button {padding:4px 8px}
     body.dropping::after {content:"Drop to open in AIKET";position:fixed;inset:12px;z-index:12;border:2px dashed var(--primary);border-radius:12px;
       background:color-mix(in srgb, var(--panel) 92%, transparent);pointer-events:none;display:grid;place-items:center;font-size:24px;color:var(--primary);font-weight:600}
