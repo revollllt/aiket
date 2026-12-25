@@ -121,6 +121,8 @@ function loadSession(next) {
     else if (item != null && !last.finding) inspect(rows[first],item);
     else if (item == null) select(first,finalWarp,begin,end,label);
   }
+  // Selecting set the map to the selected warp. The user may have chosen another one since.
+  ui.mapWarp.value = last.warp;
   treeView.adopt();
   selectDetails(last.tab);
   drawDetails();
@@ -129,7 +131,6 @@ function loadSession(next) {
 
 function restoreCTA(last) {
   ui.mapMode.value = last.mode;
-  ui.mapWarp.value = last.warp;
   if (last.counters) ui.pmToggle.click();
   if (last.sample) {
     ui.sampleBins.value = last.sample.bins;

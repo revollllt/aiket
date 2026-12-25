@@ -3475,6 +3475,7 @@
       ui.choices.hidden = ui.inspector.hidden = ui.selectionGrade.hidden = ui.selectionKind.hidden = true;
       ui.taskEvidence.classList.remove('orphan');
       selection = { first, last, begin, end, label, related: [], groups: [] };
+      ui.mapWarp.value = first;
       ui.tensorReading.textContent = ui.gradeNote.textContent = '';
       ui.depsTab.textContent = 'Dependencies';
       setToken(capture, ui.cta.value, first, last, begin, end, referenceWarp);
