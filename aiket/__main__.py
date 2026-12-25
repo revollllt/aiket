@@ -17,6 +17,7 @@ from .views.compare import compare_traces, format_comparison, resolve_rank_summa
 from .analysis.decode import collect_trace, summarize_captures, write_json
 from .analysis.agent_summary import build_agent_summary, format_agent_summary, select_target_capture, summarize_pc_stalls
 from .analysis.fidelity import describe_probe_schedule, observation_filters, paired_timings
+from .analysis.findings import summarize_findings
 from .analysis.selection import read_selection
 from .timeline.capture import Capture, captures_from_dir, read_capture
 from .timeline.scan import dimensions
@@ -82,6 +83,7 @@ def collect_and_write_outputs(out_dir: Path, *, emit_pftrace: bool = False,
             capture.path = trace_bin
         with capture.scan() as scan:
             summary = collect_trace(scan, launch_meta=capture.launch, pm_data=capture.load_pm())
+            summary['findings'] = summarize_findings(scan)
             if emit_pftrace:
                 with packet_stream(out_dir / 'trace.pftrace') as stream:
                     TrackWriter(stream).scan(scan, None, None, None, 0, None)

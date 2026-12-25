@@ -17,6 +17,7 @@ import warnings
 from ..analysis.agent_summary import summarize_pc_stalls
 from ..analysis.async_trace import Analysis, Plan, Wait, WarpEvent
 from ..analysis.fidelity import paired_timings as paired_timings
+from ..analysis.findings import LaunchFindings
 from ..analysis.pm import fit_pm_clock, metric_alias, sample_windows
 from ..analysis.selection import read_selection as read_selection
 from ..timeline.trace_format import Dimensions
@@ -201,6 +202,7 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
     """Stream one CTA at a time, retaining only the launch index and phase statistics."""
     origin = plan.origin if plan else scan.time_origin
     work = TraceWork()
+    findings = LaunchFindings(scan, plan, table)
     lifetimes: list[WarpLifetime] = []
     blocks: list[dict[str, object]] = []
     durations: dict[str, Counter[int]] = defaultdict(Counter)
@@ -238,6 +240,7 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
         warp_rows: list[str] = []
         for warp in records if plan else group:
             work.observe(warp)
+            findings.observe(warp)
             lifetime = WarpLifetime.from_warp(warp)
             lifetimes.append(lifetime)
             event_count += warp.event_count
@@ -283,6 +286,7 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
         coverage: dict[str, object]
         if plan:
             analysis, tensor = analyze_execution(scan, plan, coords, records=records, layout=layout)
+            findings.observe_async(analysis)
             packed = pack_analysis(analysis)
             if tensor is None:
                 coverage = {}
@@ -349,7 +353,7 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
         tasks=task_windows(scan.report, table, transitions, labels or {}, kinds),
         sites={n: [s.name, s.phase, s.range_name] for n, s in scan.sites.items()},
         blocks=blocks, phases=phases, longest=[(*key, *best) for key, best in longest.items()],
-        launch_tail=tail, peaks=peaks, **diagnostics,
+        launch_tail=tail, peaks=peaks, findings=findings.summarize(work, filtered=cta is not None), **diagnostics,
     )
 
 
