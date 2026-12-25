@@ -73,7 +73,8 @@ was compared and nothing stood out, and false when the capture cannot answer.
 
 `long_wait` compares the intervals whose `work_kind` is `wait`, and the moves
 that hold both a wait and a TMA. Colors and findings share this rule, which is
-`Work.only_waits` in `analysis/work_kind.py`.
+`Work.only_waits` in `analysis/work_kind.py`. The grade of an item is the weaker
+of its own and that of the interval that it names.
 
 `site_trust` maps a site ID to `[[grade, reason], [grade, reason]]`. The first
 pair applies when the site opens an interval and the second when it closes

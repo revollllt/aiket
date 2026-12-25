@@ -13,7 +13,7 @@ from typing import NamedTuple, cast
 
 from .async_trace import Analysis, Plan, WarpEvent, analyze_cta
 from .diagnostics import TraceWork
-from .trust import EndpointGrade, interval_grade, site_trust
+from .trust import EndpointGrade, interval_grade, site_trust, weakest
 from .work_kind import Work, WorkKinds
 from ..timeline.calibration import GLOBALTIMER_TICK_NS
 from ..timeline.scan import StandaloneScan
@@ -253,6 +253,11 @@ class LaunchFindings:
             event = warp.local, order, order + 1
             sites = warp.events[order].site_id, warp.events[order + 1].site_id
             check = f'Check its last warp first: W{warp.local} spends {duration(overlap)} of that time {self.place(sites)}'
+            named = interval_grade(self.trust, *sites)
+            if named.reason is not None:
+                named = named._replace(reason=f'The exit time is measured, but the interval of W{warp.local} is '
+                                              f'{named.grade}. {named.reason}')
+            grade = weakest(grade, named)
         else:
             event = None
             check = 'Compare its work with a CTA that exits at the median'

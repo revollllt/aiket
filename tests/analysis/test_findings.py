@@ -283,6 +283,17 @@ class FindingsTests(unittest.TestCase):
         self.assertIn('Not checked: the code between 2 pairs of adjacent probes is not known',
                       self.findings(ctas, report)[1]['long_wait'])
 
+    def test_a_late_cta_is_no_better_than_the_interval_it_names(self) -> None:
+        ctas = [Cta([[(1, 1000), (2, 1200)]]) for _ in range(8)]
+        ctas[3] = Cta([[(1, 100_500), (2, 106_000)]], exit=107_008)
+        report = pair_report('ready')
+        late = next(item for item in self.findings(ctas, report)[0] if item['kind'] == 'late_cta')
+        self.assertEqual(late['grade'], 'unknown')
+        self.assertIn('the interval of W0 is unknown. No barrier audit for this probe', cast(str, late['reason']))
+        audited = dict(report, arch=90, sites=[dict(site, window_shift_insns=0) for site in cast(list[Item], report['sites'])])
+        late = next(item for item in self.findings(ctas, audited)[0] if item['kind'] == 'late_cta')
+        self.assertEqual((late['grade'], late['reason']), ('measured', None))
+
     def wgmma_report(self) -> dict[str, object]:
         body = [MMA, 'WARPGROUP.DEPBAR.LE gsb0, 0x0', 'NOP', '@P0 BRA 0', 'EXIT']
         listing, text = assemble(body)
