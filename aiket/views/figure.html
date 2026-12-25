@@ -482,7 +482,9 @@
       if (selection) {
         const {first,last,begin,end,label} = selection, pad = Math.max(50,(end-begin)*.6);
         const warps = Array.from({length:last-first+1},(_,i) => first+i);
-        const mark = end > begin ? {name:label ? formatPhaseLabel(label).short : 'Selected',begin,end,ns:end-begin,warps} : null;
+        // An interval measured in another pass has no exact place here. The figure marks the interval of this pass around it.
+        const name = selection.peer ? rows[first].tasks[selection.startOrder].name : label;
+        const mark = end > begin ? {name:name ? formatPhaseLabel(name).short : 'Selected',begin,end,ns:end-begin,warps} : null;
         if (tree) sources.push({name:'Selection in the tree window',block:currentCTA,range:crop(tree.start,tree.end),mark});
         sources.push({name:'Selection, close up',block:currentCTA,range:crop(begin-pad,end+pad),mark});
       }
@@ -495,6 +497,7 @@
           mark:{name:item.title,begin,end,ns:item.observed_ns,warps:item.warps ?? []}});
       });
       const block = currentCTA ?? sources[0]?.block ?? capture.blocks.find(b => b.events) ?? capture.blocks[0];
+      if (!selection && !finding && tree?.range) sources.unshift({name:'Measured window',block,range:crop(...tree.range),mark:null});
       if (!selection && tree && (tree.start > 0 || tree.end < limit))
         sources.unshift({name:'Tree window',block,range:crop(tree.start,tree.end),mark:null});
       sources.push({name:'Whole CTA',block,range:[block.entry < .01*limit ? 0 : block.entry,Math.max(block.entry+1,block.exit ?? limit)],mark:null});
@@ -503,7 +506,9 @@
 
     function figureSpec() {
       const {launch,source:{block,mark},rows,recorded,warps,represents,range:[begin,end]} = figureState;
-      const marked = ui.figureMark.checked && mark && mark.begin < end && mark.end > begin;
+      // A bracket without its warp would name the bar of another row.
+      const marked = ui.figureMark.checked && mark && mark.begin < end && mark.end > begin &&
+        (!mark.warps.length || mark.warps.some(warp => warps.has(warp)));
       return {launch, block, recorded, represents, size:ui.figureSize.value, rows:rows.filter(row => warps.has(row.warp)),
         begin, end, mark:marked ? mark : null,
         overview:ui.figureOverview.checked, zero:ui.figureZero.checked, title:ui.figureTitle.value.trim(),

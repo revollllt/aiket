@@ -13,7 +13,7 @@ const assert = require('node:assert/strict');
 class Node {
   constructor() { Object.assign(this,{children:[],listeners:{},attributes:{},dataset:{},parts:{},hidden:false,scrollTop:0,
     clientWidth:1100,clientHeight:240,offsetWidth:200,offsetHeight:400,value:'',
-    classList:{toggle() {}},style:{setProperty() {}}}); }
+    classList:{toggle() {},contains() { return false; }},style:{setProperty() {}}}); }
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
   setAttribute(name,value) { this.attributes[name] = String(value); }

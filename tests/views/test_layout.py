@@ -44,6 +44,14 @@ class LayoutTests(unittest.TestCase):
             for removed in ('Save PNG', 'presenting', 'scrollIntoView', 'window.scrollTo'):
                 self.assertNotIn(removed, page)
 
+    def test_trace_values_cannot_become_markup_in_the_hover_text(self) -> None:
+        # A prepared trace can hold a string where a number belongs.
+        html = (VIEWS / 'report.html').read_text()
+        hover = html[html.index('ui.plot.onpointermove ='):html.index('ui.plot.onpointerdown =')]
+        values = re.findall(r'\$\{([^}]*)\}', hover)
+        self.assertIn('escapeHtml(ev.payload)', values)
+        self.assertEqual([value for value in values if not re.match(r'(escapeHtml|fmt|durationText)\(', value)], ['row.warp', 'hit'])
+
     @unittest.skipUnless(shutil.which('node'), 'Node required for the details panel')
     def test_selection_keeps_every_tab_that_can_show_it(self) -> None:
         html = (VIEWS / 'report.html').read_text()

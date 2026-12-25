@@ -96,16 +96,19 @@
       if (typeof sessions !== 'undefined' && Array.isArray(sessions) && sessions.length) {
         for (const s of sessions) {
           const rdr = traceReader(s);
-          list.push({
-            id: 'session:' + s.name,
-            name: s.name,
-            launch: s.index[0],
+          // Every pass and rank is a capture of its own. Taking the first one silently would compare the wrong data.
+          for (const [i,launch] of s.index.entries()) list.push({
+            id: 'session:' + s.name + ':' + i,
+            name: s.name + (s.index.length > 1 ? ' · ' + (launch.passName ?? 'rank ' + launch.rank) : ''),
+            session: s,
+            launch,
             readBlock: id => rdr.block(id),
           });
           if (s.compare?.length) {
             list.push({
               id: 'cmp:' + s.name,
               name: (s.compare[0].passName || 'candidate') + ' (embedded)',
+              session: s,
               launch: s.compare[0],
               readBlock: id => rdr.block(id),
             });
@@ -292,13 +295,18 @@
       initCompareControls();
       const sources = compareSources();
       if (sources.length < 2) return;
-      const curA = preferA ?? cmpState?.idA ?? sources[0].id;
-      const kernel = sources.find(s => s.id === curA)?.launch.kernel, others = sources.filter(s => s.id !== curA);
-      const curB = preferB ?? cmpState?.idB ?? (others.find(s => s.launch.kernel === kernel) ?? others[0]).id;
+      const find = id => sources.find(s => s.id === id);
+      // Start from the pass on the screen. `capture` is a shallow copy of its launch.
+      const a = find(preferA ?? cmpState?.idA) ?? sources.find(s => s.launch.blocks === capture.blocks) ?? sources[0];
+      const others = sources.filter(s => s !== a);
+      // Prefer the same pass of the same kernel in another trace, then its other passes, then anything else.
+      const likeness = s => 4*(s.launch.kernel === a.launch.kernel)+2*(s.session !== a.session)+(s.launch.passName === a.launch.passName && s.launch.rank === a.launch.rank);
+      const b = others.find(s => s.id === (preferB ?? cmpState?.idB)) ??
+        others.reduce((best,s) => likeness(s) > likeness(best) ? s : best);
       ui.cmpSelectA.replaceChildren(...sources.map(s => option(s.name, s.id)));
       ui.cmpSelectB.replaceChildren(...sources.map(s => option(s.name, s.id)));
-      ui.cmpSelectA.value = sources.some(s => s.id === curA) ? curA : sources[0].id;
-      ui.cmpSelectB.value = sources.some(s => s.id === curB) ? curB : sources[1].id;
+      ui.cmpSelectA.value = a.id;
+      ui.cmpSelectB.value = b.id;
       rebuildCompare(true);
     }
 
@@ -392,10 +400,23 @@
       if (!comparable) note(identity.reason + (identity.sameName ? ' They may not be versions of one kernel, so no differences are shown.' :
         ' Differences between them mean nothing, so none are shown.'), true, button('Compare anyway', accept(true)));
       else if (!identity.same) note(identity.reason + ' Compared because you asked for it.', true, button('Hide differences', accept(false)));
+      for (const [side, {launch}] of [['A', cmpState.srcA], ['B', cmpState.srcB]]) {
+        if (!launch.launch_tail) note(side + ' does not hold the whole launch, so kernel times are left out. ' +
+          'Its phase times describe the exported CTAs only.', true);
+        if (launch.fidelity.status !== 'ok') note(side + ' fidelity: ' + launch.fidelity.status + '. ' + launch.fidelity.issues.map(issue => issue.replace(/\.?$/,'.')).join(' '), true);
+      }
       if (identity.shape.length) note('Different launch shape: ' + identity.shape.join(', ') + '. Whole-kernel times cover different work.', true);
       if (identity.sameCode) note('Both captures ran the same code' + (identity.sameProbes ?
         '. A difference is run-to-run variation or a different input.' :
         ' with different probes. A difference can be probe cost, run-to-run variation or a different input.'), false);
+    }
+
+    // Only a whole launch has a tail. The last exit of a few exported CTAs says nothing about the kernel.
+    function kernelTimes(srcA, srcB) {
+      const a = srcA.launch.launch_tail, b = srcB.launch.launch_tail;
+      if (!a || !b) return [];
+      return [['Kernel span', a.kernel_span_ns, b.kernel_span_ns],
+        ['Median to last CTA exit', a.median_to_last_exit_ns, b.median_to_last_exit_ns]].filter(([, x, y]) => x != null && y != null);
     }
 
     function renderCompareSummary() {
@@ -411,11 +432,8 @@
         const pct = 100 * (b - a) / a;
         stat(label, durationText(a), durationText(b), b < a ? 'shorter' : b > a ? 'longer' : '', a > 0 ? (pct ? 'B ' : '') + compareWords(pct) : '');
       };
-      const spanOf = launch => launch.launch_tail?.kernel_span_ns ?? launch.blocks.reduce((m, b) => Math.max(m, b.exit ?? 0), 0);
       ui.cmpSummary.replaceChildren();
-      times('Kernel span', spanOf(srcA.launch), spanOf(srcB.launch));
-      const tails = [srcA, srcB].map(source => source.launch.launch_tail?.median_to_last_exit_ns);
-      if (tails.every(tail => tail != null)) times('Median to last CTA exit', ...tails);
+      for (const [label, a, b] of kernelTimes(srcA, srcB)) times(label, a, b);
       if (comparable) for (const [label, d] of [['Largest drop', deltas.rows.find(d => compareTone(d) === 'shorter')],
         ['Largest rise', deltas.rows.find(d => compareTone(d) === 'longer')]])
         if (d) stat(label + ' · ' + formatPhaseLabel(d.name).short, fmt(d.p50A) + 'c', fmt(d.p50B) + 'c', compareTone(d), compareSigned(d.delta) + 'c');

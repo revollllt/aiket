@@ -1704,15 +1704,16 @@
         (names.length ? ' · Recorded intervals only. Overlapping durations are not additive.' : ' · No named intervals.');
       ui.longest.disabled = !names.length;
       ui.status.title = ui.health.textContent + '\n' + ui.perturbation.textContent;
-      ui.ctaTab.disabled = ui.mapTab.disabled = !blocks.size;
+      ui.ctaTab.disabled = ui.mapTab.disabled = ui.exportButton.disabled = !blocks.size;
       if (detailTabs[detailsTab][0].disabled) selectDetails('clocks');
       clearSelection();
       showPage(ui.hierarchyTab);
-      drawHierarchy(!!focus?.tree, focus?.tree);
+      // A restored tree marks the selected row while it paints, so the CTA of that row comes first.
       if (focus && blocks.has(focus.cta)) {
         loadCTA(blocks.get(focus.cta));
         if (focus.region) focusRegion(focus.region);
       }
+      drawHierarchy(!!focus?.tree, focus?.tree);
       drawDetails();
     }
     // The tree is the page. All ranks and Compare replace it until the user goes back.
@@ -1730,7 +1731,7 @@
     ui.hierarchyTab.onclick = () => { showPage(ui.hierarchyTab); repaint(); };
     ui.rankTab.onclick = () => { showPage(ui.rankTab); drawRanks(); };
     ui.compareTab.onclick = () => { showPage(ui.compareTab); openCompareView(); };
-    ui.exportButton.onclick = () => exportFigure();
+    ui.exportButton.onclick = () => exportFigure(selection ? null : finding);
     ui.facts.onbeforetoggle = event => {
       if (event.newState !== 'open') return;
       const chip = ui.status.getBoundingClientRect();
@@ -3556,7 +3557,7 @@
       if (asyncLane) {
         if (pill) {
           const desc = pill.kind === 'tma'
-            ? `<b>${escapeHtml(pill.label)}</b> · Producer W${pill.source.warp} → Consumer W${pill.target.warp} · gen ${pill.visit.generation}`
+            ? `<b>${escapeHtml(pill.label)}</b> · Producer W${escapeHtml(pill.source.warp)} → Consumer W${escapeHtml(pill.target.warp)} · gen ${escapeHtml(pill.visit.generation)}`
             : `<b>${escapeHtml(pill.label)}</b> · ${escapeHtml(pill.group.issuer)} · click to inspect WGMMA bounds`;
           setDetailBar(desc, `${fmt(pill.cycles)}c (${durationText(pill.end - pill.begin)})`);
         } else resetDetailBar();
@@ -3569,7 +3570,7 @@
         const ev = eventAt([row.warp, hit]);
         const f = formatPhaseLabel(capture.sites[ev.site][0]);
         setDetailBar(`<b>${escapeHtml(f.display)}</b> <code>[${escapeHtml(f.raw)}]</code> · W${row.warp} · event ${hit}` +
-          (ev.payload !== undefined ? ` · payload ${ev.payload}` : ''), `SM clock ${fmt(ev.cycle)} · ${durationText(ev.ns)}`);
+          (ev.payload !== undefined ? ` · payload ${escapeHtml(ev.payload)}` : ''), `SM clock ${fmt(ev.cycle)} · ${durationText(ev.ns)}`);
       } else {
         describeSpanDetail(row, hit);
         const {grade, reason} = intervalGrade(row,hit[4],hit[5]);

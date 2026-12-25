@@ -10,7 +10,7 @@
     #treeControls > :nth-child(3) { margin-right:auto; }
     #treeScale { position:relative; background:var(--card); border-block:1px solid var(--line); }
     #treeCount { position:absolute; left:10px; top:4px; color:var(--muted-foreground); font:12px var(--mono);
-      max-width:calc(var(--rail) - 86px); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+      max-width:calc(var(--rail) - 139px); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
     #treeTime { position:absolute; top:4px; transform:translateX(-50%); padding:0 5px; border-radius:4px; pointer-events:none;
       font:600 12px/18px var(--mono); white-space:nowrap; background:var(--foreground); color:var(--panel); }
     #hierarchy canvas { display:block; width:100%; cursor:crosshair; touch-action:pan-y; }
@@ -26,6 +26,11 @@
     #treeStack > #treePMWrap { flex:0 1000 auto; min-height:calc(1.5*var(--row)); max-height:calc(5*var(--row)); overflow:auto; border-bottom:1px solid var(--border); }
     #treeStack > #treePins { flex:0 1000 auto; min-height:var(--row); max-height:calc(4*var(--row)); border-bottom:1px solid var(--border); }
     #treeStack > #treeViewport { flex:1 1 0; min-height:calc(5*var(--row)); }
+    /* A short window keeps the rows that were asked for and drops the overview of all SMs. */
+    @media (max-height:700px) {
+      #treeStack > #treeOverview { display:none; }
+      #treeStack > #treeViewport { min-height:calc(3*var(--row)); }
+    }
     .treeContent { position:relative; }
     .treeSheet { position:absolute; inset-inline:0; }
     .treeNames { position:absolute; top:0; left:0; width:var(--rail); border-right:1px solid var(--border); background:var(--panel); }
@@ -232,8 +237,11 @@
       }
 
       // The spare pixels at the end let the last row scroll into view without cutting the first one.
-      function fitContent({pane,content,tracks}) {
-        content.style.height = tracks.length*height+(pane === body.pane ? pane.clientHeight%height : 0)+'px';
+      function fitContent({pane,content,sheet,tracks}) {
+        const full = tracks.length*height+(pane === body.pane ? pane.clientHeight%height : 0);
+        content.style.height = full+'px';
+        // Rows drawn far down would hold the old scroll height open after a collapse.
+        if (sheet.offsetTop >= full) sheet.style.top = '0px';
       }
 
       function rebuild() {
@@ -481,7 +489,9 @@
       }
 
       function renderLabels(s) {
-        const held = s.names.contains(document.activeElement) ? document.activeElement.title : null;
+        // A pin button changes its title when it is used, but it stays the same button.
+        const same = node => node.className+node.title.replace(/^(Pin|Unpin) /,'');
+        const held = s.names.contains(document.activeElement) ? same(document.activeElement) : null;
         s.names.replaceChildren(...s.visible.map(track => {
           const line = document.createElement('div');
           if (s === findings) findingLabel(line,track);
@@ -489,7 +499,7 @@
           return line;
         }));
         // Rows are rebuilt on every toggle. Keep the keyboard where it was.
-        if (held) [...s.names.querySelectorAll('button')].find(node => node.title === held)?.focus({preventScroll:true});
+        if (held) [...s.names.querySelectorAll('button')].find(node => same(node) === held)?.focus({preventScroll:true});
       }
 
       const sans = '12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
@@ -899,7 +909,11 @@
 
       // A whole CTA has no selected interval, so its row carries the mark instead.
       function openBlock(block, row) {
-        openCTA(block);
+        // Opening the panel would resize the tree under the pointer.
+        if (ui.details.classList.contains('collapsed')) {
+          loadCTA(block);
+          selectDetails('cta');
+        } else openCTA(block);
         priorSelection = highlight = selection;
         range = visited = null;
         matched = trackKey(row);
@@ -1044,7 +1058,11 @@
           return;
         }
         if (group) revealSM(group);
-        else reveal(block,{warp});
+        else {
+          // The details follow, so a later search for a warp alone means this CTA.
+          loadCTA(block);
+          reveal(block,{warp});
+        }
         body.canvas.focus({preventScroll:true});
       });
       listen(ui.treePMToggle,'click',() => {
@@ -1125,7 +1143,13 @@
         });
       }
       const resized = new ResizeObserver(schedule);
-      treeView = {launch,paint,key,reveal,save,dispose};
+      // A selection restored together with this tree belongs to it. It must not clear the visited finding.
+      function adopt() {
+        priorSelection = highlight = selection;
+        paint();
+      }
+
+      treeView = {launch,paint,key,reveal,save,adopt,dispose};
       rebuild();
       resized.observe(ui.treeStack);
     }

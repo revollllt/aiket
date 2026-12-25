@@ -393,6 +393,28 @@ console.log(JSON.stringify(sides.map(side => {
                     None if row['instructions'] == 'unknown' else row.get('instruction_changes', {}),
                 ] for row in diff['phases']])
 
+    def test_page_leaves_kernel_times_out_when_a_side_is_partial(self) -> None:
+        base = self.side(summary(MATMUL_A, dict(load=100)), patched(MATMUL_A, 'aa', []))
+        self.run_page([base, base], """
+const ui = {cmpSummary:{replaceChildren() {}}, cmpVerdict:{notes:[],replaceChildren() { this.notes = []; }, append(line) { this.notes.push(line.text); }}};
+const shown = [], tail = span => ({kernel_span_ns:span,median_to_last_exit_ns:1});
+document.createElement = () => ({classList:{toggle() {}},append(words) { this.text = words.textContent; }});
+sides[0].launch.fidelity = {status:'ok',issues:[]};
+sides[1].launch.fidelity = {status:'incomplete',issues:['2 warps overflowed']};
+const check = (tails,times,notes) => {
+  sides.forEach((side,i) => { side.launch.launch_tail = tails[i]; });
+  cmpState = {srcA:sides[0],srcB:sides[1],pair:'',comparable:true,identity:{same:true,shape:[],sameCode:false}};
+  renderCompareVerdict();
+  assert.deepEqual(kernelTimes(cmpState.srcA,cmpState.srcB).map(([name,a,b]) => [name,a,b]),times);
+  assert.deepEqual(ui.cmpVerdict.notes,notes);
+};
+const overflow = 'B fidelity: incomplete. 2 warps overflowed.';
+check([tail(860),tail(420)],[['Kernel span',860,420],['Median to last CTA exit',1,1]],[overflow]);
+// The export of one CTA ends early. That is not a faster kernel.
+check([tail(860),null],[],['B does not hold the whole launch, so kernel times are left out. '+
+  'Its phase times describe the exported CTAs only.',overflow]);
+""")
+
     def test_page_draws_lifetimes_when_a_capture_has_no_probes(self) -> None:
         self.run_page([], """
 const rows = [{warp:0,entry:10,exit:90,events:[],intervals:[]},{warp:1,entry:20,exit:null,events:[],intervals:[]}];

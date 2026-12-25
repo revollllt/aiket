@@ -121,6 +121,7 @@ function loadSession(next) {
     else if (item != null && !last.finding) inspect(rows[first],item);
     else if (item == null) select(first,finalWarp,begin,end,label);
   }
+  treeView.adopt();
   selectDetails(last.tab);
   drawDetails();
   if (last.ranks) ui.rankTab.click();

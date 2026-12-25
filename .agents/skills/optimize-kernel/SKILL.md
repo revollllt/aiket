@@ -62,7 +62,7 @@ aiket show OUT                                   # Fidelity banner + phase laten
 aiket show OUT --pipeline                        # Measured SM-cycle ASCII pipeline (--cta X,Y,Z|tail, --rank N)
 aiket compare BASELINE_OUT CANDIDATE_OUT         # Side-by-side diff, same kernel symbol only unless --same-kernel (multi-GPU slowest rank or --rank N, hw_sol_delta, Top PC Stalls, --json)
 aiket inspect OUT --uncovered                    # Map source lines ↔ SFU/ALU/WGMMA/TMA + PC stalls + ready --range flags
-aiket ui                                         # Open once and drop capture directories into the local viewer
+aiket ui                                         # Open once and drop capture directories into the local viewer (decodes are cached; --no-cache bypasses it)
 aiket ui sparse fine --combine --task-key tile   # Compare different layouts of the same work
 aiket report OUT -o run.aiket.jsonl.gz           # Predecode for repeated viewing in aiket ui
 aiket report OUT -o OUT/report.html              # GPU → SM → CTA → warp → original SASS
