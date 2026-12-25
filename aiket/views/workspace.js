@@ -1,4 +1,4 @@
-// One worker at a time keeps large captures from competing for decode memory.
+// A few workers load side by side. Tabs still open in the order given.
 // The logical run owns its immutable packed records, even when several views share them.
 const sessions = [], decodeText = new TextDecoder();
 let active, importJob, nextId = 0;
@@ -144,21 +144,31 @@ function loadSession(next) {
   else if (last.tab === 'rankTab' || last.tab === 'phaseTab') ui[last.tab].click();
 }
 
-function importTrace(source,job) {
+function progressText({launches,launch,done,events,read}) {
+  // Launches decode side by side but arrive in order. Report the one that is arriving.
+  const [name,total] = launches[launch] ?? [], parts = [];
+  if (launches.length > 1) parts.push((launch+1)+' of '+launches.length+' launches',name);
+  parts.push(total ? done+' of '+fmt(total)+' CTAs' : read == null ? fmt(done)+' CTAs' : Math.floor(100*read)+'%');
+  if (events) parts.push(fmt(events)+' events');
+  return parts.join(' · ');
+}
+
+function importTrace(source,job,report) {
   return new Promise((resolve,reject) => {
+    const keys = source.files?.map(f => f.name);
+    if (keys && new Set(keys).size !== keys.length) throw Error('Duplicate files. Drop separate capture folders.');
+    if (keys && !keys.includes('patched.json')) throw Error('Missing patched.json. Drop the full capture folder.');
+    if (keys && !keys.some(k => k.startsWith('ranks/trace_')) &&
+        (!keys.includes('launch.json') || !keys.some(k => k.startsWith('trace.bin'))))
+      throw Error('Missing launch.json or trace.bin. Drop the full capture folder.');
     const worker = new Worker('/loader.js');
-    job.cancel = () => {
-      job.aborted = true;
-      worker.terminate();
-      reject(new DOMException('Cancelled','AbortError'));
-    };
-    worker.onerror = event => {worker.terminate(); reject(Error(event.message));};
+    const stop = () => {job.stops.delete(cancel); worker.terminate();};
+    const cancel = () => {stop(); reject(new DOMException('Cancelled','AbortError'));};
+    job.stops.add(cancel);
+    worker.onerror = event => {stop(); reject(Error(event.message));};
     worker.onmessage = ({data}) => {
-      if (data.progress) {
-        ui.statusText.textContent = job.label+' · '+fmt(data.count)+' CTAs · '+fmt(data.events)+' events';
-        return;
-      }
-      worker.terminate();
+      if (data.progress) return report(progressText(data));
+      stop();
       if (data.error) return reject(Error(data.error));
       const prefix = ++nextId+'/';
       const records = new Map();
@@ -229,13 +239,17 @@ async function readFolder(folder,path,sources) {
   sources.push({name:path,files});
 }
 
+const PARALLEL_LOADS = 3;  // Each one holds a decoder process and a worker with one trace.
 async function openFiles(collect) {
   if (importJob) {
     importJob.queue.push(collect);
     ui.cancelLoad.textContent = 'Cancel · '+importJob.queue.length+' queued';
     return;
   }
-  const job = importJob = {queue:[collect],cancel:() => {job.aborted = true;}};
+  const job = importJob = {queue:[collect],stops:new Set(),cancel() {
+    job.aborted = true;
+    for (const stop of [...job.stops]) stop();
+  }};
   ui.statusLine.hidden = false;
   ui.statusLine.classList.remove('error');
   ui.statusText.textContent = 'Reading folders…';
@@ -253,22 +267,28 @@ async function openFiles(collect) {
         failures.push(error.message);
         continue;
       }
-      let opened = false;
+      let opened = false, current;
+      const loads = [];
+      function start(position) {
+        const source = sources[position];
+        const label = (sources.length > 1 ? (position+1)+' / '+sources.length+' · ' : '')+source.name;
+        const load = {status:'Opening '+label};
+        // Settle to a trace or an error, so that an early failure waits for its turn.
+        load.result = importTrace(source,job,progress => {
+          load.status = label+' · '+progress;
+          if (load === current) ui.statusText.textContent = load.status;
+        }).then(session => ({session}),error => ({error}));
+        return load;
+      }
       for (const [position,source] of sources.entries()) {
         if (job.aborted) break;
-        let session;
-        try {
-          const keys = source.files?.map(f => f.name);
-          if (keys && new Set(keys).size !== keys.length) throw Error('Duplicate files. Drop separate capture folders.');
-          if (keys && !keys.includes('patched.json')) throw Error('Missing patched.json. Drop the full capture folder.');
-          if (keys && !keys.some(k => k.startsWith('ranks/trace_')) &&
-              (!keys.includes('launch.json') || !keys.some(k => k.startsWith('trace.bin'))))
-            throw Error('Missing launch.json or trace.bin. Drop the full capture folder.');
-          job.label = (position+1)+' / '+sources.length+' · '+source.name;
-          ui.statusText.textContent = 'Opening '+job.label;
-          session = await importTrace(source,job);
-        } catch (error) {
-          if (error.name === 'AbortError' && job.aborted) break;
+        for (let ahead=position; ahead<Math.min(position+PARALLEL_LOADS,sources.length); ahead++)
+          loads[ahead] ??= start(ahead);
+        current = loads[position];
+        ui.statusText.textContent = current.status;
+        const {session,error} = await current.result;
+        if (job.aborted) break;
+        if (error) {
           failures.push(source.name+' · '+error.message);
           continue;
         }

@@ -1,19 +1,54 @@
 """The live viewer and offline report must refer to the same original events."""
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import gzip
+from http.client import HTTPConnection
 from io import BytesIO, StringIO
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
+from aiket.views.decoded import DecodedCaptures, DecodeInputs, DecodeOptions
 from aiket.views.report import export_report, viewer_page, wgmma_samples, write_report_data
-from aiket.views.server import receive_capture
-from tests.fixtures.capture import capture_bytes, cli, report_json
+from aiket.views.server import launch_sizes, receive_capture
+from tests.fixtures.capture import capture_bytes, cli, report_json, save_capture
 from tests.views.test_tasks import save_work_queue
+
+
+@contextmanager
+def running_viewer(cache: Path, *args: str | Path) -> Iterator[str]:
+    """Start `aiket ui` with its cache in a test folder and return its host."""
+    process = subprocess.Popen([sys.executable, '-u', '-m', 'aiket', 'ui', *args, '--no-open'], text=True,
+                               env={**os.environ, 'XDG_CACHE_HOME': str(cache)},
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        yield process.stdout.readline().split()[2].removeprefix('http://').rstrip('/')
+    finally:
+        process.terminate()
+        process.communicate()
+
+
+def post(host: str, path: str, body: bytes = b'') -> tuple[int, list[object], bytes]:
+    """Return the status, the announced launches and the body, as the browser would read them."""
+    connection = HTTPConnection(host)
+    connection.request('POST', path, body, {'Origin': 'http://' + host, 'Content-Type': 'application/octet-stream'})
+    response = connection.getresponse()
+    content = response.read()
+    if response.getheader('Content-Encoding') == 'gzip':
+        content = gzip.decompress(content)
+    return response.status, json.loads(response.getheader('X-Aiket-Launches', '[]')), content
+
+
+def upload_body(files: dict[str, bytes]) -> bytes:
+    header = json.dumps([(name, len(content)) for name, content in files.items()]).encode()
+    return header + b'\n' + b''.join(files.values())
 
 
 class ViewerTests(unittest.TestCase):
@@ -26,8 +61,7 @@ class ViewerTests(unittest.TestCase):
                 files[f'ranks/launch_{rank}.json'] = json.dumps(launch).encode()
                 files[f'ranks/trace_{rank}.bin.gz'] = gzip.compress(raw)
             files['patched.json'] = json.dumps(report).encode()
-            header = json.dumps([(name, len(content)) for name, content in files.items()]).encode()
-            body = header + b'\n' + b''.join(files.values())
+            body = upload_body(files)
             receive_capture(BytesIO(body), len(body), root)
             stream = StringIO()
             write_report_data(stream, root, json_lines=True)
@@ -69,6 +103,104 @@ class ViewerTests(unittest.TestCase):
             self.assertEqual(second['taskKey']['index']['0/0'], [1, 0, 3])
             self.assertEqual(records[second['blocks'][1]['id']]['rows'][0]['events'][0][1:], [1, 1110, 0])
 
+    def test_child_processes_write_the_same_bytes_and_raise_the_same_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_work_queue(root / 'coarse', (0, 80), detailed=False)
+            save_work_queue(root / 'fine', (80, 0), detailed=True)
+            texts = []
+            for processes in (0, 1, 2):
+                stream = StringIO()
+                write_report_data(stream, root / 'coarse', json_lines=True, passes=[root / 'fine'],
+                                  task_keys=['tile'], processes=processes)
+                texts.append(stream.getvalue())
+            self.assertEqual(texts[0], texts[1])
+            self.assertEqual(texts[0], texts[2])
+            with self.assertRaisesRegex(ValueError, 'No recorded site at --task-end 0x90'):
+                write_report_data(StringIO(), root / 'coarse', json_lines=True, passes=[root / 'fine'],
+                                  task_keys=['tile'], task_ends=[0x90], processes=2)
+            self.assertEqual(launch_sizes([root / 'coarse', root / 'fine']), [('coarse', 2), ('fine', 2)])
+
+    def test_cache_key_follows_content_options_and_folder_name(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_capture(root / 'a' / 'run')
+            shutil.copytree(root / 'a', root / 'b')
+            base = DecodeInputs([root / 'a' / 'run'], DecodeOptions())
+            self.assertEqual(DecodeInputs([root / 'b' / 'run'], DecodeOptions()).key, base.key)
+            names = root / 'names.json'
+            names.write_text('{"0": "first"}')
+            keyed = DecodeOptions(task_keys=('point',), task_names=names)
+            keys = {base.key, DecodeInputs([root / 'a' / 'run'], keyed).key,
+                    DecodeInputs([root / 'a' / 'run', root / 'b' / 'run'], DecodeOptions()).key}
+            names.write_text('{"0": "other"}')
+            keys.add(DecodeInputs([root / 'a' / 'run'], keyed).key)
+            # The decoder reads this optional file, so its arrival must change the key.
+            (root / 'b' / 'run' / 'pcsamp.json').write_text('{}')
+            keys.add(DecodeInputs([root / 'b' / 'run'], DecodeOptions()).key)
+            (root / 'b' / 'run').rename(root / 'b' / 'renamed')
+            keys.add(DecodeInputs([root / 'b' / 'renamed'], DecodeOptions()).key)
+            self.assertEqual(len(keys), 6)
+            self.assertTrue(any(name.endswith('scan.py') for name in base.files))
+            self.assertFalse(any(name.endswith(('.html', '.js', '.pyc')) for name in base.files))
+            self.assertTrue(base.unchanged())
+            with (root / 'a' / 'run' / 'trace.bin').open('ab') as trace:
+                trace.write(b'\0')
+            self.assertFalse(base.unchanged())
+
+    def test_cache_is_private_and_drops_the_least_recently_used(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cache = DecodedCaptures(Path(directory) / 'aiket' / 'decoded', limit=250)
+            for age, key in enumerate(('old', 'used', 'new')):
+                partial = cache.directory / '.partial-x'
+                partial.write_bytes(key.encode().ljust(100))
+                cache.store(key, partial)
+                os.utime(cache.directory / f'{key}.aiket.jsonl.gz', (1000 + age, 1000 + age))
+                if key == 'used':
+                    with cache.open('old') as entry:
+                        self.assertEqual(entry.read().strip(), b'old')
+            # Reading `old` made it newer than `used`.
+            self.assertIsNone(cache.open('used'))
+            self.assertEqual(sorted(path.name for path in cache.directory.iterdir()),
+                             ['new.aiket.jsonl.gz', 'old.aiket.jsonl.gz'])
+            self.assertEqual(cache.directory.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((cache.directory / 'new.aiket.jsonl.gz').stat().st_mode & 0o777, 0o600)
+
+    def test_viewer_caches_complete_decodes_only(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_capture(root / 'run')
+            stream = StringIO()
+            write_report_data(stream, root / 'run', json_lines=True)
+            entries = root / 'cache' / 'aiket' / 'decoded'
+            raw, report, launch = capture_bytes('stop')
+            files = {'patched.json': json.dumps(report).encode(), 'launch.json': json.dumps(launch).encode(),
+                     'trace.bin': raw}
+            with running_viewer(root / 'cache', root / 'run') as host:
+                first = post(host, '/initial/0')
+                self.assertEqual(first, (200, [['', launch_sizes([root / 'run'])[0][1]]], stream.getvalue().encode()))
+                stored, = entries.iterdir()
+                self.assertEqual(gzip.decompress(stored.read_bytes()), first[2])
+                # Only a cached response can return this altered copy.
+                stored.write_bytes(gzip.compress(b'cached'))
+                self.assertEqual(post(host, '/initial/0')[2], b'cached')
+                # Uploads use the same cache, whatever temporary folder they arrive in.
+                uploads = [post(host, '/decode', upload_body(files)) for _ in range(2)]
+                self.assertEqual(uploads[0], uploads[1])
+                self.assertEqual(len(list(entries.iterdir())), 2)
+                files['trace.bin'] = raw[:40]
+                status, _, content = post(host, '/decode', upload_body(files))
+                self.assertEqual(status, 200)
+                self.assertIn('Trace buffer too short', json.loads(content.splitlines()[-1])[1])
+                self.assertEqual(json.loads(content.splitlines()[-1])[0], 'error')
+                files['launch.json'] = b'{}'
+                self.assertEqual(post(host, '/decode', upload_body(files))[::2],
+                                 (400, b'Raw trace decoding requires launch grid and block dimensions'))
+                self.assertEqual(len(list(entries.iterdir())), 2)
+            with running_viewer(root / 'unused', root / 'run', '--no-cache') as host:
+                self.assertEqual(post(host, '/initial/0'), first)
+            self.assertFalse((root / 'unused').exists())
+
     def test_group_starts_use_half_open_windows_and_one_outer_clock_error(self) -> None:
         # Uniform work in two adjacent windows. The same clock error applies at their shared edge.
         marks = [(t, 8, 2, i) for i, t in enumerate((8, 10, 12, 19, 20, 28, 30))]
@@ -86,15 +218,25 @@ class ViewerTests(unittest.TestCase):
         workspace = (views / 'workspace.js').read_text()
         logic = (worker[:worker.index('async function loadTrace')] +
                  workspace[:workspace.index('function showTabs')] +
+                 workspace[workspace.index('function progressText('):workspace.index('function importTrace(')] +
                  workspace[workspace.index('function mismatch('):workspace.index('let editing,')] +
                  workspace[workspace.index('function indexWork('):workspace.index('ui.joinPasses.onclick')])
         subprocess.run(['node', '-e', logic + """
 const assert = require('node:assert/strict'), fmt = String;
 const wide = '18446744073709551615';
 const events = [[5,2,99,wide],[6,1,100],[6,4,104],[9,2,109,0],[10,1,110],[10,4,111]];
-const raw = {rows:[{warp:3,events,intervals:[[0,1],[3,4]]}],async:null};
-const records = new Map([['a',packCTA(raw,[])]]);
+const rows = JSON.stringify([{warp:3,events,intervals:[[0,1],[3,4]]}]);
+const analysis = {visits:[{track:'a "],\\"async\\":" b',waits:[]}]};
+const records = new Map([['a',packCTA(`{"rows":${rows},"async":null}`,[])],
+                         ['c',packCTA(`{"rows":${rows},"async":${JSON.stringify(analysis)}}`,[])]]);
 const reader = traceReader({records});
+assert.equal(reader.block('a').async,null);
+assert.deepEqual(reader.block('c').async,analysis);
+assert.throws(() => packCTA('{"rows":[]}',[]),/Unknown CTA block layout/);
+const passes = [['coarse',2],['fine',132]];
+assert.equal(progressText({launches:passes,launch:1,done:57,events:9}),'2 of 2 launches · fine · 57 of 132 CTAs · 9 events');
+assert.equal(progressText({launches:[['',132]],launch:0,done:0,events:0}),'0 of 132 CTAs');
+assert.equal(progressText({launches:[],launch:0,done:7,events:1,read:.429}),'42% · 1 events');
 assert.deepEqual(reader.row('a',3).events,events);
 reader.block('a').rows[0].intervals = [];
 assert.deepEqual(reader.row('a',3).intervals,[[0,1],[3,4]]);

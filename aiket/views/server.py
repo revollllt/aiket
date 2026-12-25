@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import cache as once
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from io import TextIOWrapper
 import json
+from math import prod
+from multiprocessing import active_children
+import os
 from pathlib import Path
 import re
 from shutil import copyfileobj
@@ -12,7 +15,8 @@ from tempfile import TemporaryDirectory
 from typing import BinaryIO
 import webbrowser
 
-from .report import embedded_json, viewer_page, write_block, write_report_data
+from .decoded import CAPTURE_ERRORS, DecodedCaptures, DecodeInputs, DecodeOptions, SUFFIX, send_decoded
+from .report import embedded_json, read_layouts, viewer_page
 
 # A single launch or the native multi-rank layout. Never accept client paths.
 CAPTURE_FILE = re.compile(
@@ -61,26 +65,43 @@ def receive_capture(stream: BinaryIO, length: int, directory: Path) -> None:
                 size -= len(chunk)
 
 
-def serve(inputs: Sequence[Path] = (), *, port: int = 0, open_browser: bool = True,
-          combine: bool = False, infer_async: bool = False, async_plan: Path | None = None,
-          tasks: Sequence[str] = (), task_keys: Sequence[str] = (), task_ends: Sequence[int] = (),
-          task_names: Path | None = None) -> None:
+def launch_sizes(folders: Sequence[Path]) -> list[tuple[str, int]]:
+    """Name each launch in decoding order and count the CTAs in its grid, so the browser can show progress."""
+    sizes = []
+    for folder, captures in zip(folders, read_layouts(folders), strict=True):
+        for number, capture in enumerate(captures):
+            parts = [folder.name] if len(folders) > 1 else []
+            if len(captures) > 1:
+                parts.append(f"rank {capture.launch.get('rank', number)}")
+            grid, _ = capture.shape()
+            sizes.append((' · '.join(parts), prod(grid)))
+    return sizes
+
+
+def serve(inputs: Sequence[Path] = (), *, port: int = 0, open_browser: bool = True, combine: bool = False,
+          options: DecodeOptions = DecodeOptions(), cache: DecodedCaptures | None = None) -> None:
     """Keep the UI open across imports. The browser owns the trace tabs."""
     roots = [path.resolve() for path in inputs]
-    archives = {path for path in roots if path.is_file() and path.name.lower().endswith('.aiket.jsonl.gz')}
+    archives = {path for path in roots if path.is_file() and path.name.lower().endswith(SUFFIX)}
     if archives and combine:
         raise ValueError('--combine takes raw capture directories. Open prepared traces separately.')
     for path in roots:
         if path not in archives and not (path / 'patched.json').is_file():
             raise ValueError(f'Expected a capture folder containing patched.json or an .aiket.jsonl.gz file: {path}')
     initial = [roots] if combine else [[path] for path in roots]
-    names = [' + '.join(p.name.removesuffix('.aiket.jsonl.gz') for p in group) for group in initial]
+    names = [' + '.join(p.name.removesuffix(SUFFIX) for p in group) for group in initial]
     page = viewer_page(interactive=True).replace('<!--CAPTURES-->', '')
     assets = {
         '/': ('text/html; charset=utf-8', page.encode()),
         '/loader.js': ('text/javascript; charset=utf-8', Path(__file__).with_name('loader.js').read_bytes()),
         '/initial': ('application/json', embedded_json(names).encode()),
     }
+
+    @once
+    def announce_cache() -> None:
+        if cache:
+            print(f'Decoded captures are kept in {cache.directory}, up to {cache.limit / 1024**3:g} GB. '
+                  'Use --no-cache to turn this off.', flush=True)
 
     class Viewer(BaseHTTPRequestHandler):
         def handle_one_request(self) -> None:
@@ -121,50 +142,52 @@ def serve(inputs: Sequence[Path] = (), *, port: int = 0, open_browser: bool = Tr
             if group and group[0] in archives:
                 try:
                     with group[0].open('rb') as source:
-                        self.send_response(200)
-                        self.send_header('Content-Type', 'application/x-ndjson')
-                        self.send_header('Content-Encoding', 'gzip')
-                        self.send_header('Cache-Control', 'no-store')
-                        self.end_headers()
-                        copyfileobj(source, self.wfile, 1024 * 1024)
+                        self.send_trace(source)
                 except FileNotFoundError:
                     return self.send_error(404)
                 return
 
             with TemporaryDirectory(prefix='aiket-ui-') as temporary:
-                if not group:
-                    try:
-                        receive_capture(self.rfile, int(self.headers.get('Content-Length', '0')), Path(temporary))
-                    except ConnectionError:
-                        raise
-                    except (ValueError, OSError) as error:
-                        self.send_response(400)
-                        self.send_header('Content-Type', 'text/plain; charset=utf-8')
-                        self.end_headers()
-                        self.wfile.write(str(error).encode())
-                        return
-                    group = [Path(temporary)]
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/x-ndjson')
-                self.send_header('Cache-Control', 'no-store')
-                self.end_headers()
-                # Stream per CTA so the UI can count progress and index incoming rows
-                # while Python is still decoding the rest of the launch.
-                output = TextIOWrapper(self.wfile, encoding='utf-8', write_through=True)
                 try:
+                    if not group:
+                        # The folder name becomes the pass name and part of the cache key.
+                        group = [Path(temporary, 'capture')]
+                        group[0].mkdir()
+                        receive_capture(self.rfile, int(self.headers.get('Content-Length', '0')), group[0])
+                    launches = launch_sizes(group)
                     # Options on an explicitly preloaded kernel must not label unrelated later drops.
-                    if preload or not roots:
-                        write_report_data(output, group[0], json_lines=True, passes=group[1:], infer_async=infer_async,
-                                          async_plan=async_plan, tasks=tasks, task_keys=task_keys, task_ends=task_ends,
-                                          task_names=task_names)
-                    else:
-                        write_report_data(output, group[0], json_lines=True)
+                    inputs = DecodeInputs(group, options if preload or not roots else DecodeOptions())
+                    entry = cache.open(inputs.key) if cache else None
                 except ConnectionError:
                     raise
-                except (ValueError, TypeError, OSError, EOFError, KeyError, IndexError) as error:
-                    write_block(output, 'error', embedded_json(str(error)), json_lines=True)
-                finally:
-                    output.detach()
+                except CAPTURE_ERRORS as error:
+                    self.send_response(400)
+                    self.send_header('Content-Type', 'text/plain; charset=utf-8')
+                    self.end_headers()
+                    self.wfile.write(str(error).encode())
+                    return
+                announce_cache()
+                if entry is None:
+                    self.send_trace_headers(launches)
+                    send_decoded(self.wfile, inputs, cache)
+                else:
+                    with entry:
+                        self.send_trace(entry, launches)
+
+        def send_trace(self, source: BinaryIO, launches: Sequence[tuple[str, int]] = ()) -> None:
+            self.send_trace_headers(launches, os.fstat(source.fileno()).st_size)
+            copyfileobj(source, self.wfile, 1024 * 1024)
+
+        def send_trace_headers(self, launches: Sequence[tuple[str, int]], size: int | None = None) -> None:
+            """Begin a gzip JSON Lines response. Its rows arrive while the rest is still decoding."""
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/x-ndjson')
+            self.send_header('Content-Encoding', 'gzip')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Aiket-Launches', json.dumps(launches))
+            if size is not None:
+                self.send_header('Content-Length', str(size))
+            self.end_headers()
 
     with ThreadingHTTPServer(('127.0.0.1', port), Viewer) as server:
         hosts = {f'127.0.0.1:{server.server_port}', f'localhost:{server.server_port}'}
@@ -176,3 +199,6 @@ def serve(inputs: Sequence[Path] = (), *, port: int = 0, open_browser: bool = Tr
             server.serve_forever()
         except KeyboardInterrupt:
             print('AIKET UI stopped.', flush=True)
+        finally:
+            for process in active_children():
+                process.terminate()
