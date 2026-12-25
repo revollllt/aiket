@@ -6,7 +6,6 @@ from functools import cache as once
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from math import prod
-from multiprocessing import active_children
 import os
 from pathlib import Path
 import re
@@ -15,7 +14,7 @@ from tempfile import TemporaryDirectory
 from typing import BinaryIO
 import webbrowser
 
-from .decoded import CAPTURE_ERRORS, DecodedCaptures, DecodeInputs, DecodeOptions, SUFFIX, send_decoded
+from .decoded import CAPTURE_ERRORS, DecodedCaptures, DecodeInputs, DecodeOptions, SUFFIX, send_decoded, stop_decoders
 from .report import embedded_json, read_layouts, viewer_page
 
 # A single launch or the native multi-rank layout. Never accept client paths.
@@ -197,8 +196,7 @@ def serve(inputs: Sequence[Path] = (), *, port: int = 0, open_browser: bool = Tr
             print('Open the URL above in a browser.', flush=True)
         try:
             server.serve_forever()
-        except KeyboardInterrupt:
+        except SystemExit:  # From unwind_on_signals(). Stopping is the normal end of the viewer.
             print('AIKET UI stopped.', flush=True)
         finally:
-            for process in active_children():
-                process.terminate()
+            stop_decoders()

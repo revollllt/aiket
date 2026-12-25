@@ -6,25 +6,28 @@ from dataclasses import asdict, dataclass
 from functools import cached_property
 import gzip
 from hashlib import sha256
+from io import TextIOWrapper
 import json
-from multiprocessing import get_context
+from multiprocessing import active_children, get_context
 import os
 from pathlib import Path
 from shutil import copyfileobj, rmtree
-import signal
 import sys
 from tempfile import TemporaryDirectory
+from threading import Lock
 import time
-from types import FrameType
 from typing import BinaryIO
+import warnings
 
-from .report import DECODE_PROCESSES, embedded_json, write_block, write_report_data
+from .report import DECODE_PROCESSES, embedded_json, unwind_on_signals, write_block, write_report_data
 
 SUFFIX = '.aiket.jsonl.gz'
 SCRATCH = '.partial-'
 CACHE_LIMIT_BYTES = 2 * 1024**3
 # What a malformed or incomplete capture can raise. The browser shows the message.
-CAPTURE_ERRORS = (ValueError, TypeError, OSError, EOFError, KeyError, IndexError)
+CAPTURE_ERRORS = (ValueError, TypeError, OSError, EOFError, KeyError, IndexError, RecursionError)
+WARNED = 3  # Exit code of a decoder that finished and printed a warning.
+STARTING = Lock()  # Held while a decoder starts, and for good once the viewer stops.
 
 
 @dataclass(frozen=True)
@@ -36,6 +39,13 @@ class DecodeOptions:
     task_keys: tuple[str, ...] = ()
     task_ends: tuple[int, ...] = ()
     task_names: Path | None = None
+
+
+def content_digest(stream: BinaryIO) -> str:
+    digest = sha256()
+    while chunk := stream.read(1024 * 1024):
+        digest.update(chunk)
+    return digest.hexdigest()
 
 
 class DecodeInputs:
@@ -67,11 +77,8 @@ class DecodeInputs:
         """Identify the result by content, so a copied or uploaded capture finds the same entry."""
         digests = []
         for name, path in self.files.items():
-            digest = sha256()
             with path.open('rb') as stream:
-                while chunk := stream.read(1024 * 1024):
-                    digest.update(chunk)
-            digests.append((name, digest.hexdigest()))
+                digests.append((name, content_digest(stream)))
         return sha256(json.dumps([digests, asdict(self.options)], default=str).encode()).hexdigest()
 
     def unchanged(self) -> bool:
@@ -85,27 +92,50 @@ def cache_directory() -> Path:
 
 
 class DecodedCaptures:
-    """Decoded captures on disk. Each entry is a prepared trace that `aiket ui` can also open directly."""
+    """Decoded captures on disk. Each entry is a prepared trace that `aiket ui` can also open directly.
+
+    The name of an entry holds its key and the digest of its own bytes. One rename publishes both, and
+    a damaged entry shows without decompressing it.
+    """
 
     def __init__(self, directory: Path, limit: int = CACHE_LIMIT_BYTES) -> None:
-        directory.mkdir(parents=True, exist_ok=True)
-        directory.chmod(0o700)
         self.directory = directory
         self.limit = limit
+        self.prepare()
+
+    def prepare(self) -> None:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.directory.chmod(0o700)
 
     def open(self, key: str) -> BinaryIO | None:
-        path = self.directory / (key + SUFFIX)
-        try:
-            entry = path.open('rb')
-        except FileNotFoundError:
-            return None
-        os.utime(entry.fileno())  # Eviction goes by the modification time.
-        return entry
+        """Return an intact entry, or None when the capture has to be decoded."""
+        self.prepare()  # The user may have deleted the folder since the viewer started.
+        for path in self.directory.glob(f'{key}.*{SUFFIX}'):
+            try:
+                entry = path.open('rb')
+            except FileNotFoundError:
+                continue  # Another viewer removed it.
+            if f'{key}.{content_digest(entry)}{SUFFIX}' == path.name:
+                entry.seek(0)
+                os.utime(entry.fileno())  # Eviction goes by the modification time.
+                return entry
+            entry.close()
+            print(f'Decoding again, because {path} is damaged.', file=sys.stderr)
+            path.unlink(missing_ok=True)
+        return None
 
     def store(self, key: str, complete: Path) -> None:
         """Publish a finished file from the same file system, then drop the least recently used entries."""
+        if complete.stat().st_size > self.limit:
+            # It would push out every other entry, and then itself.
+            print(f'The decoded capture is not kept, because it is over the cache limit of {self.limit / 1024**3:g} GB.',
+                  file=sys.stderr)
+            return
+        with complete.open('rb') as stream:
+            digest = content_digest(stream)
+            os.fsync(stream.fileno())  # Otherwise the new name can reach the disk before the data.
         complete.chmod(0o600)
-        complete.replace(self.directory / (key + SUFFIX))
+        complete.replace(self.directory / f'{key}.{digest}{SUFFIX}')
         entries = []
         for entry in os.scandir(self.directory):
             try:
@@ -123,15 +153,23 @@ class DecodedCaptures:
                 Path(path).unlink(missing_ok=True)
 
 
-def _stop(number: int, frame: FrameType | None) -> None:
-    sys.exit(1)
+def user_cache() -> DecodedCaptures | None:
+    """Open the cache of this user. It only saves time, so a read-only home folder must not stop the viewer."""
+    directory = cache_directory()
+    try:
+        return DecodedCaptures(directory)
+    except OSError as error:
+        print(f'Decoded captures are not kept, because {directory} cannot be written ({error.strerror}). '
+              'Every open decodes again. Use --no-cache to leave out this message.', file=sys.stderr)
+        return None
 
 
 def _decode(path: Path, folders: Sequence[Path], options: DecodeOptions) -> None:
-    """Child process entry. Only exit code 0 means that the file holds a complete decode."""
-    signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C reaches the viewer, which stops this process.
-    signal.signal(signal.SIGTERM, _stop)  # Unwind, so that the launch processes stop too.
-    with gzip.open(path, 'wt', encoding='utf-8', compresslevel=1) as stream:
+    """Child process entry. Exit code 0 means that the file holds a complete decode to keep."""
+    unwind_on_signals()
+    # Without a time in the header, two viewers that decode the same capture store the same entry.
+    with (gzip.GzipFile(path, 'wb', compresslevel=1, mtime=0) as packed, TextIOWrapper(packed, encoding='utf-8') as stream,
+          warnings.catch_warnings(record=True) as raised):
         try:
             write_report_data(stream, folders[0], json_lines=True, passes=folders[1:], infer_async=options.infer_async,
                               async_plan=options.async_plan, tasks=options.tasks, task_keys=options.task_keys,
@@ -141,6 +179,17 @@ def _decode(path: Path, folders: Sequence[Path], options: DecodeOptions) -> None
             if not isinstance(error, CAPTURE_ERRORS):
                 raise
             sys.exit(1)
+    for warning in raised:
+        warnings.showwarning(warning.message, warning.category, warning.filename, warning.lineno)
+    if raised:
+        sys.exit(WARNED)  # A kept result would open without the warning.
+
+
+def stop_decoders() -> None:
+    """Stop every decoder of a viewer that is about to exit. A request that comes to start one later waits forever."""
+    STARTING.acquire()
+    for process in active_children():
+        process.terminate()
 
 
 def send_decoded(sink: BinaryIO, inputs: DecodeInputs, cache: DecodedCaptures | None) -> None:
@@ -152,7 +201,8 @@ def send_decoded(sink: BinaryIO, inputs: DecodeInputs, cache: DecodedCaptures | 
         path = Path(scratch, 'trace.gz')
         path.touch()
         process = get_context('spawn').Process(target=_decode, args=(path, inputs.folders, inputs.options))
-        process.start()
+        with STARTING:
+            process.start()
         try:
             with path.open('rb') as source:
                 while process.exitcode is None:
@@ -164,6 +214,11 @@ def send_decoded(sink: BinaryIO, inputs: DecodeInputs, cache: DecodedCaptures | 
             process.join()
         if process.exitcode < 0:
             print(f'The decoder was stopped by signal {-process.exitcode}. The trace is incomplete.', file=sys.stderr)
-        # A capture or source file that changed meanwhile no longer matches the key.
-        if cache and process.exitcode == 0 and inputs.unchanged():
-            cache.store(inputs.key, path)
+        if cache and process.exitcode == 0:
+            try:
+                # A capture or source file that changed meanwhile no longer matches the key.
+                if inputs.unchanged():
+                    cache.store(inputs.key, path)
+            except OSError as error:
+                # The browser has the whole trace. A deleted folder only means that the next open decodes again.
+                print(f'The decoded capture is not kept: {error}', file=sys.stderr)
