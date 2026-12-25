@@ -42,7 +42,9 @@ def sass_table(body: list[str]) -> dict[str, object]:
     _, text = assemble(body)
     words = {str(pc): [f'{int.from_bytes(text[pc:pc + 16], "little"):032x}', 0] for pc in range(0, len(text), 16)}
     return dict(version=1, instructions={str(i * 16): row for i, row in enumerate(body)},
-                encoding=dict(version=1, words=words))
+                encoding=dict(version=1, words=words, pending={}, forms=[dict(
+                    fields=[], pipeline='', asynchronous=False, deferred_barrier='pass',
+                    reuse_mask=None, scheduling_mark=None)]))
 
 
 def pair_report(*names: str) -> dict[str, object]:
