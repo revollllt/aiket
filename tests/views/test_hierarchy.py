@@ -82,7 +82,7 @@ const click = (pane,x,y) => {
   for (const type of ['pointerdown','pointerup']) canvas(pane).listeners[type]({button:0,offsetX:x,offsetY:y,pointerId:1});
 };
 const press = (key,shiftKey = false) => { treeView.key({key,shiftKey,target:{closest: () => null}}); flush(); };
-const finding = {kind:'long_wait',title:'Long wait',detail:'W5 waits',observed_ns:1405,typical_ns:3,excess_ns:1402,
+const finding = {kind:'long_wait',title:'Long wait',detail:'W5 waits.',check:'Check it.',observed_ns:1405,typical_ns:3,excess_ns:1402,
   range:[500,1905],sm:7,cta:[1,0,0],warps:[5],event:[5,200,201],grade:'bounded',reason:'late read'};
 """
 

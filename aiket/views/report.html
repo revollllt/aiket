@@ -2940,7 +2940,7 @@
       ui.emptyState.hidden = true;
       ui.findingPanel.hidden = false;
       ui.findingTitle.textContent = item.title;
-      ui.findingDetail.textContent = item.detail;
+      ui.findingDetail.textContent = item.detail + ' ' + item.check;
       showGrade(ui.findingGrade,ui.findingReason,item.grade,item.reason);
       ui.findingNumbers.replaceChildren(...[['Observed',item.observed_ns],['Typical',item.typical_ns],['Excess',item.excess_ns]]
         .map(([name,ns]) => {

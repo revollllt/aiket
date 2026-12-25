@@ -165,13 +165,13 @@ def _async_inflight_summary(capture: Capture, cta: Dimensions | None = None) -> 
 
 
 def _findings_brief(findings: Mapping[str, object], top: int) -> dict[str, object]:
-    """The ranked places to look first, in the ASCII units of this brief."""
+    """The ranked places to look first, in the ASCII units of this brief. A kind that was checked needs no action."""
     items = [dict(kind=item['kind'], excess_us=round(cast(int, item['excess_ns']) / 1000, 2),
                   range_us=[round(ns / 1000, 2) for ns in cast(Sequence[int], item['range'])],
                   grade=item['grade'], detail=cast(str, item['detail']).replace('µs', 'us'))
              for item in cast(Sequence[Mapping[str, object]], findings['items'])[:top]]
-    skipped = cast(Sequence[Mapping[str, str]], findings['skipped'])
-    return dict(items=items, skipped={entry['kind']: entry['reason'] for entry in skipped})
+    skipped = cast(Sequence[Mapping[str, object]], findings['skipped'])
+    return dict(items=items, unchecked={entry['kind']: entry['reason'] for entry in skipped if not entry['checked']})
 
 
 def select_target_capture(captures: Sequence[Capture], rank: int | None = None,

@@ -78,7 +78,7 @@ class Candidate(NamedTuple):
         together = sum(self.row.overlaps(row) for cta, row in self.peers.items() if cta != self.cta)
         shared = (f', and compare {counted(together, "other CTA")} with an unusually long one at the same time'
                   if together else '')
-        return dict(kind=self.kind, title=TITLES[self.kind], detail=f'{self.detail} {self.check}{shared}.',
+        return dict(kind=self.kind, title=TITLES[self.kind], detail=self.detail, check=f'{self.check}{shared}.',
                     observed_ns=self.row.ns, typical_ns=self.typical, excess_ns=self.excess,
                     range=[self.row.start, self.row.start + self.row.ns], sm=self.sm, cta=list(self.cta),
                     warps=list(self.row.warps), event=list(self.row.event) if self.row.event else None,

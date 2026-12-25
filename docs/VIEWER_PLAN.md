@@ -50,7 +50,8 @@ additive. A reader that does not find one says so and never guesses a value.
 
 ```json
 {"version": 1,
- "items": [{"kind": "late_cta", "title": "Late CTA", "detail": "…",
+ "items": [{"kind": "late_cta", "title": "Late CTA",
+            "detail": "What was measured.", "check": "What to look at next.",
             "observed_ns": 7456, "typical_ns": 0, "excess_ns": 7456,
             "range": [216000, 223456], "sm": 128, "cta": [0, 0, 0], "warps": [4],
             "event": [4, 120, 121], "grade": "measured", "reason": null}],

@@ -918,7 +918,7 @@
         if (head) return;
         if (note) return text && showTip(event,note+'\n'+(full ?? text));
         showTip(event,[item.title+' · '+excessText(item),smName(item.sm)+' · '+ctaName(item)+
-          (item.warps.length ? ' · '+item.warps.map(w => 'W'+w).join(' ') : ''),item.detail,
+          (item.warps.length ? ' · '+item.warps.map(w => 'W'+w).join(' ') : ''),item.detail+' '+item.check,
           'Observed '+durationText(item.observed_ns)+' · typical '+durationText(item.typical_ns),
           gradeText(item)].join('\n'));
       }

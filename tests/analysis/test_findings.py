@@ -125,7 +125,7 @@ class FindingsTests(unittest.TestCase):
         ctas[5] = Cta([[(1, 1000), (2, 61_000)], [(3, 2000), (4, 2200), (3, 70_000), (4, 73_000)]])
         items, skipped = self.findings(ctas, pair_report('dispatch', 'ready'))
         item, = items
-        self.assertEqual({key: item[key] for key in item if key not in ('detail', 'reason', 'grade')}, dict(
+        self.assertEqual({key: item[key] for key in item if key not in ('detail', 'check', 'reason', 'grade')}, dict(
             kind='long_wait', title='Long wait', observed_ns=3000, typical_ns=200, excess_ns=2800,
             range=[70_000, 73_000], sm=5, cta=[5, 0, 0], warps=[1], event=[1, 2, 3]))
         self.assertIn('W1 of CTA 5,0,0 waits 3.00 µs in ready', item['detail'])
@@ -155,7 +155,7 @@ class FindingsTests(unittest.TestCase):
         self.assertEqual((late['kind'], late['cta'], late['sm'], late['range'], late['observed_ns'], late['typical_ns'],
                           late['event'], late['grade'], late['reason']),
                          ('late_cta', [3, 0, 0], 3, [100_000, 107_008], 7008, 0, [0, 2, 3], 'measured', None))
-        self.assertIn('W0 spends 5.50 µs of that time in drain', late['detail'])
+        self.assertIn('W0 spends 5.50 µs of that time in drain', late['check'])
         self.assertEqual((idle['kind'], idle['cta'], idle['sm'], idle['range'], idle['observed_ns'], idle['event']),
                          ('uneven_sm', [6, 0, 0], 6, [96_000, 100_000], 4000, None))
 
@@ -179,7 +179,7 @@ class FindingsTests(unittest.TestCase):
         ctas[7] = Cta([[(1, 5100), (2, 8900)]])
         items, _ = self.findings(ctas, pair_report('ready'))
         self.assertEqual([item['cta'] for item in items], [[4, 0, 0]])
-        self.assertIn('compare 1 other CTA with an unusually long one', items[0]['detail'])
+        self.assertIn('compare 1 other CTA with an unusually long one', items[0]['check'])
 
     def test_limits_distinct_ctas_and_ties(self) -> None:
         ctas = [Cta([[(1, 1000), (2, 1200)]]) for _ in range(16)]
@@ -297,7 +297,7 @@ class FindingsTests(unittest.TestCase):
         ctas[3] = Cta(exit=107_008)
         items, skipped = self.findings(ctas, dict(sites=[]), capacity=0)
         self.assertEqual([(item['kind'], item['event']) for item in items], [('late_cta', None)])
-        self.assertIn('Compare its work with a CTA that exits at the median', items[0]['detail'])
+        self.assertIn('Compare its work with a CTA that exits at the median', items[0]['check'])
         for kind in ('compute_gap', 'long_wait'):
             self.assertIn('no event timeline', skipped[kind])
 
