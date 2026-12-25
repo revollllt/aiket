@@ -326,6 +326,8 @@
       const dataB = extractCompareRows(srcB, useCycles);
       const deltas = computePhaseDeltas(srcA, srcB), identity = compareIdentity(srcA, srcB);
       const pair = [srcA.launch.kernel, srcB.launch.kernel].sort().join('\n'), comparable = identity.same || cmpAccepted.has(pair);
+      // The order by size of the change would give the withheld changes away. The command line sorts by name too.
+      if (!comparable) deltas.rows.sort((a, b) => a.name < b.name ? -1 : 1);
 
       const prevAnchor = (resetWindow && !keepAnchor) ? '' : ui.cmpAnchor.value;
       ui.cmpAnchor.replaceChildren(option('CTA start (t = 0)', ''));
@@ -455,7 +457,7 @@
     }
 
     function renderCompareTable() {
-      const {rows, onlyA, onlyB} = cmpState.deltas;
+      const {deltas: {rows, onlyA, onlyB}, comparable} = cmpState;
       const list = names => names.slice(0, 8).map(name => formatPhaseLabel(name).display).join(', ') + (names.length > 8 ? ` and ${names.length - 8} more` : '');
       ui.cmpTableWrap.hidden = !rows.length;
       ui.cmpUnmatched.textContent = [
@@ -486,7 +488,7 @@
         cell(fmt(d.p95B));
         cell(fmt(d.cntA) + ' / ' + fmt(d.cntB));
         const code = cell(!d.changes ? 'unknown' : d.changes.length ? 'different' : 'same', 'left ' + (d.changes?.length ? 'flag' : 'muted'));
-        if (d.changes?.length) {
+        if (comparable && d.changes?.length) {
           const detail = document.createElement('small');
           detail.textContent = d.changes.slice(0, 3).map(([opcode, change]) => compareSigned(change) + ' ' + opcode).join(', ') +
             (d.changes.length > 3 ? ', …' : '');

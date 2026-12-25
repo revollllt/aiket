@@ -629,8 +629,8 @@ Two captures are comparable when both ran the same kernel symbol. Otherwise
 the command prints **NOT COMPARABLE** with the reason and shows both sides
 without deltas. After a change that renames the symbol, such as a new
 template argument, state that both are versions of one kernel with
-`--same-kernel`. With `--json`, read `comparability.comparable` before any
-delta, because the JSON always carries the deltas. Each phase row also says
+`--same-kernel`. With `--json`, `comparability.comparable` says which case it
+is. Every delta is null when it is false. Each phase row also says
 whether the static `instructions` between its probes are the same, and
 grades each side in `grade_a` and `grade_b`.
 
