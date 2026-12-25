@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 import gzip
+from hashlib import sha256
 from http.client import HTTPConnection
 from io import BytesIO, StringIO
 import json
@@ -23,11 +24,12 @@ from tests.views.test_tasks import save_work_queue
 
 
 @contextmanager
-def running_viewer(cache: Path, *args: str | Path) -> Iterator[str]:
-    """Start `aiket ui` with its cache in a test folder and return its host."""
-    process = subprocess.Popen([sys.executable, '-u', '-m', 'aiket', 'ui', *args, '--no-open'], text=True,
-                               env={**os.environ, 'XDG_CACHE_HOME': str(cache)},
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+def running_viewer(cache: Path, *args: str | Path, log: Path | None = None) -> Iterator[str]:
+    """Start `aiket ui` with its cache in a test folder and return its host. Its messages go to the log."""
+    with (log or Path(os.devnull)).open('w') as messages:
+        process = subprocess.Popen([sys.executable, '-u', '-m', 'aiket', 'ui', *args, '--no-open'], text=True,
+                                   env={**os.environ, 'XDG_CACHE_HOME': str(cache)},
+                                   stdout=subprocess.PIPE, stderr=messages)
     try:
         yield process.stdout.readline().split()[2].removeprefix('http://').rstrip('/')
     finally:
@@ -155,16 +157,15 @@ class ViewerTests(unittest.TestCase):
                 partial = cache.directory / '.partial-x'
                 partial.write_bytes(key.encode().ljust(100))
                 cache.store(key, partial)
-                os.utime(cache.directory / f'{key}.aiket.jsonl.gz', (1000 + age, 1000 + age))
+                os.utime(next(cache.directory.glob(f'{key}.*')), (1000 + age, 1000 + age))
                 if key == 'used':
                     with cache.open('old') as entry:
                         self.assertEqual(entry.read().strip(), b'old')
             # Reading `old` made it newer than `used`.
             self.assertIsNone(cache.open('used'))
-            self.assertEqual(sorted(path.name for path in cache.directory.iterdir()),
-                             ['new.aiket.jsonl.gz', 'old.aiket.jsonl.gz'])
+            self.assertEqual(sorted(path.name.partition('.')[0] for path in cache.directory.iterdir()), ['new', 'old'])
             self.assertEqual(cache.directory.stat().st_mode & 0o777, 0o700)
-            self.assertEqual((cache.directory / 'new.aiket.jsonl.gz').stat().st_mode & 0o777, 0o600)
+            self.assertEqual({path.stat().st_mode & 0o777 for path in cache.directory.iterdir()}, {0o600})
 
     def test_viewer_caches_complete_decodes_only(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -181,8 +182,10 @@ class ViewerTests(unittest.TestCase):
                 self.assertEqual(first, (200, [['', launch_sizes([root / 'run'])[0][1]]], stream.getvalue().encode()))
                 stored, = entries.iterdir()
                 self.assertEqual(gzip.decompress(stored.read_bytes()), first[2])
-                # Only a cached response can return this altered copy.
-                stored.write_bytes(gzip.compress(b'cached'))
+                # Only a cached response can return this other entry of the same key.
+                other = gzip.compress(b'cached')
+                stored.rename(stored.with_name(f"{stored.name.partition('.')[0]}.{sha256(other).hexdigest()}.aiket.jsonl.gz")
+                              ).write_bytes(other)
                 self.assertEqual(post(host, '/initial/0')[2], b'cached')
                 # Uploads use the same cache, whatever temporary folder they arrive in.
                 uploads = [post(host, '/decode', upload_body(files)) for _ in range(2)]

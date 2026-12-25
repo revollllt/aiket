@@ -620,7 +620,7 @@ def main(argv: list[str] | None = None) -> None:
 
     options = parser.parse_args(argv or ['--help'])
     if options.command == 'ui':
-        from .views.decoded import DecodedCaptures, DecodeOptions, cache_directory
+        from .views.decoded import DecodeOptions, user_cache
         from .views.server import serve
 
         if options.combine and len(options.inputs) < 2:
@@ -635,7 +635,7 @@ def main(argv: list[str] | None = None) -> None:
             serve(options.inputs, port=options.port, open_browser=not options.no_open, combine=options.combine,
                   options=DecodeOptions(options.infer_async, options.async_plan, tuple(options.tasks),
                                         tuple(options.task_keys), tuple(options.task_ends), options.task_names),
-                  cache=None if options.no_cache else DecodedCaptures(cache_directory()))
+                  cache=None if options.no_cache else user_cache())
         except (OSError, ValueError) as error:
             parser.error(str(error))
         return

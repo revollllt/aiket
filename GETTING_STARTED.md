@@ -657,7 +657,9 @@ the directories on the command line. Stop the server with Ctrl+C.
 * The decoded result stays in `$XDG_CACHE_HOME/aiket/decoded`, or
   `~/.cache/aiket/decoded`, so the next open is fast. It is reused only
   while the capture, the decode options and the AIKET sources are unchanged.
-  The cache holds at most 2 GB. Use `aiket ui --no-cache` to bypass it.
+  The cache holds at most 2 GB. A damaged entry is decoded again. If the
+  folder cannot be written, the viewer says so and decodes at every open.
+  Use `aiket ui --no-cache` to bypass it.
 * **Reconstruct passes** opens a new tab for the selected runs, starting
   with the fewest recorded events. Check that the binary, launch and input
   are the same. The viewer checks saved binary identity and geometry. It
