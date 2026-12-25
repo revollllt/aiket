@@ -168,7 +168,9 @@ def _findings_brief(findings: Mapping[str, object], top: int) -> dict[str, objec
     """The ranked places to look first, in the ASCII units of this brief. A kind that was checked needs no action."""
     items = [dict(kind=item['kind'], excess_us=round(cast(int, item['excess_ns']) / 1000, 2),
                   range_us=[round(ns / 1000, 2) for ns in cast(Sequence[int], item['range'])],
-                  grade=item['grade'], detail=cast(str, item['detail']).replace('µs', 'us'))
+                  grade=item['grade'], detail=cast(str, item['detail']).replace('µs', 'us'),
+                  **({} if item['exit_lag_ns'] is None else
+                     {'cta_exit_vs_median_us': round(cast(int, item['exit_lag_ns']) / 1000, 2)}))
              for item in cast(Sequence[Mapping[str, object]], findings['items'])[:top]]
     skipped = cast(Sequence[Mapping[str, object]], findings['skipped'])
     return dict(items=items, unchecked={entry['kind']: entry['reason'] for entry in skipped if not entry['checked']})

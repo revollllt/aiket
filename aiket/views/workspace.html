@@ -142,8 +142,9 @@
     </div>
   </dialog>
   <dialog class="workspaceDialog" id="keyDialog">
-    <div class="tools"><h1>Keyboard and mouse</h1><button id="closeKeys" class="push">Close</button></div>
+    <div class="tools"><h1>Help</h1><button id="closeKeys" class="push">Close</button></div>
     <table>
+      <tr><td><kbd>N</kbd> / <kbd>Shift</kbd> + <kbd>N</kbd></td><td>Go to the next / previous finding</td></tr>
       <tr><td><kbd>W</kbd> <kbd>S</kbd></td><td>Zoom the tree in and out</td></tr>
       <tr><td><kbd>A</kbd> <kbd>D</kbd></td><td>Pan the tree left and right</td></tr>
       <tr><td><kbd>F</kbd> / <kbd>0</kbd></td><td>Fit the selection / show the whole launch</td></tr>
@@ -157,4 +158,11 @@
       <tr><td><kbd>↑</kbd> <kbd>↓</kbd></td><td>Resize the details panel, when the divider has the focus</td></tr>
     </table>
     <p>Click the CTA timeline or the GPU map to use the same keys there.</p>
+    <table>
+      <tr><td>Finding</td><td>One recorded interval, CTA or SM far above the median of this launch. It is neither a cause nor a saving</td></tr>
+      <tr><td>Color</td><td>The kind of code between two probes. A compute bar can still contain waiting</td></tr>
+      <tr><td>Solid</td><td>Measured. The time belongs to the code between the probes</td></tr>
+      <tr><td>Hatched</td><td>Bounded. A probe or a barrier wait sits slightly off, or the position is estimated from another pass</td></tr>
+      <tr><td>Dashed</td><td>The time cannot be attributed to the code between the probes</td></tr>
+    </table>
   </dialog>

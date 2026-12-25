@@ -45,7 +45,7 @@ class LayoutTests(unittest.TestCase):
                 self.assertNotIn(removed, page)
 
     @unittest.skipUnless(shutil.which('node'), 'Node required for the details panel')
-    def test_selection_leaves_capture_tabs_but_keeps_evidence_tabs(self) -> None:
+    def test_selection_keeps_every_tab_that_can_show_it(self) -> None:
         html = (VIEWS / 'report.html').read_text()
         script = html[html.index('const detailTabs = {'):html.index('// A capture tab needs one loaded CTA.')]
         subprocess.run(['node', '-e', """
@@ -67,10 +67,12 @@ for (const tab of ['cta','map','ctas','phases']) {
   assert.equal(ui.evidence.hidden,true);
   assert.equal(detailTabs[tab][1].hidden,false);
   revealClocks();
-  assert.equal(detailsTab,'clocks');
-  assert.equal(detailTabs[tab][1].hidden,true);
+  // The CTA timeline and GPU map mark the selection. The two tables cannot, so they give way to its clocks.
+  const kept = tab === 'cta' || tab === 'map' ? tab : 'clocks';
+  assert.equal(detailsTab,kept);
+  assert.equal(detailTabs[tab][1].hidden,kept !== tab);
   assert.deepEqual(Object.entries(detailTabs).filter(([,[button]]) => button.attributes['aria-selected'] &&
-    button.tabIndex === 0).map(([name]) => name),['clocks']);
+    button.tabIndex === 0).map(([name]) => name),[kept]);
 }
 // Selecting an interval must not reopen the panel, because that would resize the tree.
 collapsed = true;

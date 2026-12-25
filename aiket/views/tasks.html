@@ -149,8 +149,11 @@
             kinds.add(lane.kind);
             grades.add('bounded');
           }
-          ui.alignedNote.textContent = refined ? fmt(refined)+' intervals with extra probes in another pass. '+
-            'Hatched positions are estimated from relative cycles. Click one to open its measured source. Totals use this pass only.' :
+          const sources = new Set(rows.flatMap(row => [...row.refined?.values() ?? []].flat().map(p => 'CTA '+p.cta+' in pass '+p.launch)));
+          ui.alignedNote.textContent = refined ? fmt(refined)+' intervals carry detail measured on '+
+            (sources.size > 2 ? sources.size+' other CTAs or passes' : [...sources].join(' and '))+
+            (capture.taskKey ? ', which ran the same work ID. ' : '. ')+
+            'Hatched positions are estimates. Click one for its measured source. Totals use this pass only.' :
             'No finer matched intervals in this CTA. Showing this pass only.';
           drawWorkLegend(ui.warpKey,kinds,grades);
           drawWorkLegend(ui.cycleLegend,kinds,grades);

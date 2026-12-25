@@ -549,7 +549,7 @@
         ctx.fillStyle = th.muted;
         if (track.note) return ctx.fillText(clipText(ctx,track.text,width-gutter-right-10),gutter+8,y+16);
         if (!folded) {
-          if (items.length) ctx.fillText('Time above the median of this launch, and its share of the launch. A cost that every CTA pays is not listed.',gutter+8,y+16);
+          if (items.length) ctx.fillText('One CTA or SM against the median, as a share of the launch. Not a saving. For costs that every CTA pays, see Phases.',gutter+8,y+16);
           return;
         }
         ctx.font = '600 '+sans;

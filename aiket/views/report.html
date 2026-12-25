@@ -846,7 +846,8 @@
           'This capture cannot show unusual intervals.');
         for (const {title,reason} of skipped) line(node('strong', title), ' · '+reason);
       }
-      line(node('kbd', 'W'), ' ', node('kbd', 'S'), ' zoom · ', node('kbd', 'A'), ' ', node('kbd', 'D'), ' pan · ',
+      line('Color is the kind of code between two probes. A compute bar can still contain waiting.');
+      line(node('kbd', 'N'), ' next finding · ', node('kbd', 'W'), ' ', node('kbd', 'S'), ' zoom · ', node('kbd', 'A'), ' ', node('kbd', 'D'), ' pan · ',
         node('kbd', 'F'), ' fit the selection · ', node('kbd', '0'), ' whole launch · ', node('kbd', '/'), ' find a track');
     }
     // Overview coordinates stay in launch ns. Cycle mode has a separate SM-local axis.
@@ -1765,7 +1766,8 @@
     }
     // Selecting evidence never resizes the tree, so a collapsed panel stays collapsed.
     function revealClocks() {
-      if (evidenceTabs.includes(detailsTab)) return showBrief();
+      // The CTA timeline and GPU map mark the selection themselves. Leaving them would lose the place.
+      if (evidenceTabs.includes(detailsTab) || detailsTab === 'cta' || detailsTab === 'map') return showBrief();
       selectDetails('clocks');
     }
     function showBrief() {
@@ -2892,7 +2894,7 @@
       describeTask(task);
       const pass = 'pass ' + (launch.passIndex+1);
       ui.peerNote.hidden = false;
-      ui.peerName.textContent = 'Measured in ' + pass + ' · ' + launch.passName;
+      ui.peerName.textContent = 'Measured on CTA ' + cta + ' in ' + pass + ' · ' + launch.passName;
       ui.peerText.textContent = capture.passName + ' only shows its estimated position.';
       ui.peerOpen.textContent = 'Open ' + pass;
       ui.peerOpen.onclick = () => {
@@ -2930,7 +2932,8 @@
         // Every details tab must describe the CTA behind this finding, not the one opened before it.
         if (block) {
           loadCTA(block);
-          focusRegion(item.range);
+          // An SM can be idle after its last CTA has exited. That time is not on the CTA timeline.
+          focusRegion(item.range[0] < bounds[1] && item.range[1] > bounds[0] ? item.range : bounds);
         }
         clearSelection();
         revealClocks();
@@ -2942,10 +2945,13 @@
       ui.findingTitle.textContent = item.title;
       ui.findingDetail.textContent = item.detail + ' ' + item.check;
       showGrade(ui.findingGrade,ui.findingReason,item.grade,item.reason);
-      ui.findingNumbers.replaceChildren(...[['Observed',item.observed_ns],['Typical',item.typical_ns],['Excess',item.excess_ns]]
-        .map(([name,ns]) => {
+      const lag = item.exit_lag_ns;
+      ui.findingNumbers.replaceChildren(...[['Observed',durationText(item.observed_ns)],['Typical',durationText(item.typical_ns)],
+        ['Excess',durationText(item.excess_ns)],
+        ...lag == null ? [] : [['CTA exit',durationText(Math.abs(lag))+(lag < 0 ? ' before' : ' after')+' the median']]]
+        .map(([name,text]) => {
           const part = document.createElement('span'), value = document.createElement('b');
-          value.textContent = durationText(ns);
+          value.textContent = text;
           part.append(name,value);
           return part;
         }));
@@ -3566,6 +3572,10 @@
           (ev.payload !== undefined ? ` · payload ${ev.payload}` : ''), `SM clock ${fmt(ev.cycle)} · ${durationText(ev.ns)}`);
       } else {
         describeSpanDetail(row, hit);
+        const {grade, reason} = intervalGrade(row,hit[4],hit[5]);
+        showTip(event,[formatPhaseLabel(phaseName(hit)).display,'W'+row.warp+(row.role ? ' · '+row.role : ''),
+          fmt(hit[2])+' cycles · '+durationText(hit[1]-hit[0]),
+          [GRADES.find(([id]) => id === grade)?.[1] ?? 'Not graded',reason].filter(Boolean).join(': ')].join('\n'));
       }
     };
     ui.plot.onpointerdown = (e) => {
@@ -3643,9 +3653,11 @@
     function changeScale(event) {
       const cycles = ui.nsPanel.hidden;
       if (dragStart || mapDrag || !activeRows().length || (cycles && (event.currentTarget===ui.map || ui.cyclePanel.hidden))) return;
+      const rect = event.currentTarget.getBoundingClientRect(), width = rect.width - left - right;
+      // Over the row names the wheel scrolls the panel, so the lower warps stay in reach.
+      if (event.clientX - rect.left < left && !event.ctrlKey) return;
       event.preventDefault();
       ui.cycleTip.hidden = true;
-      const rect = event.currentTarget.getBoundingClientRect(), width = rect.width - left - right;
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? width : 1;
       const [begin,end] = cycles ? [cycleBegin,cycleEnd] : view;
       const span = end-begin;

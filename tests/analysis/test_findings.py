@@ -126,7 +126,7 @@ class FindingsTests(unittest.TestCase):
         items, skipped = self.findings(ctas, pair_report('dispatch', 'ready'))
         item, = items
         self.assertEqual({key: item[key] for key in item if key not in ('detail', 'check', 'reason', 'grade')}, dict(
-            kind='long_wait', title='Long wait', observed_ns=3000, typical_ns=200, excess_ns=2800,
+            kind='long_wait', title='Long wait', observed_ns=3000, typical_ns=200, excess_ns=2800, exit_lag_ns=0,
             range=[70_000, 73_000], sm=5, cta=[5, 0, 0], warps=[1], event=[1, 2, 3]))
         self.assertIn('W1 of CTA 5,0,0 waits 3.00 µs in ready', item['detail'])
         self.assertIn('the median CTA is 200 ns', item['detail'])
@@ -179,7 +179,15 @@ class FindingsTests(unittest.TestCase):
         ctas[7] = Cta([[(1, 5100), (2, 8900)]])
         items, _ = self.findings(ctas, pair_report('ready'))
         self.assertEqual([item['cta'] for item in items], [[4, 0, 0]])
-        self.assertIn('compare 1 other CTA with an unusually long one', items[0]['check'])
+        self.assertIn('compare it with CTA 7,0,0, unusually long at the same time', items[0]['check'])
+
+    def test_a_wait_says_whether_its_cta_finished_late(self) -> None:
+        for end, lag in ((100_000, 0), (104_000, 4000)):
+            ctas = [Cta([[(1, 1000), (2, 1200)]]) for _ in range(8)]
+            ctas[5] = Cta([[(1, 1000), (2, 9000)]], exit=end)
+            items, _ = self.findings(ctas, pair_report('ready'))
+            self.assertEqual({item['kind']: item['exit_lag_ns'] for item in items}['long_wait'], lag)
+            self.assertTrue(all(item['exit_lag_ns'] is None for item in items if item['kind'] != 'long_wait'))
 
     def test_limits_distinct_ctas_and_ties(self) -> None:
         ctas = [Cta([[(1, 1000), (2, 1200)]]) for _ in range(16)]

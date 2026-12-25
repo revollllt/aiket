@@ -61,6 +61,7 @@ class Candidate(NamedTuple):
     detail: str
     check: str
     peers: Longest
+    transfers: bool = False
 
     @property
     def excess(self) -> int:
@@ -74,12 +75,15 @@ class Candidate(NamedTuple):
         return (self.cta == other.cta and overlap
                 or self.sm == other.sm and {self.kind, other.kind} == {'late_cta', 'uneven_sm'})
 
-    def item(self) -> dict[str, object]:
-        together = sum(self.row.overlaps(row) for cta, row in self.peers.items() if cta != self.cta)
-        shared = (f', and compare {counted(together, "other CTA")} with an unusually long one at the same time'
-                  if together else '')
-        return dict(kind=self.kind, title=TITLES[self.kind], detail=self.detail, check=f'{self.check}{shared}.',
-                    observed_ns=self.row.ns, typical_ns=self.typical, excess_ns=self.excess,
+    def item(self, windows: Mapping[Dimensions, tuple[int, int, int]]) -> dict[str, object]:
+        together = [cta_name(cta) for cta, row in self.peers.items() if cta != self.cta and self.row.overlaps(row)]
+        shared = f', and compare it with {listed(together)}, unusually long at the same time' if together else ''
+        # Whether the CTA of a long wait or gap still finished with the others. This is no proof of the cause.
+        lag = (windows[self.cta][1] - round(median(end for _, end, _ in windows.values()))
+               if self.peers and self.cta in windows else None)
+        title = 'Long wait or TMA' if self.transfers else TITLES[self.kind]
+        return dict(kind=self.kind, title=title, detail=self.detail, check=f'{self.check}{shared}.',
+                    observed_ns=self.row.ns, typical_ns=self.typical, excess_ns=self.excess, exit_lag_ns=lag,
                     range=[self.row.start, self.row.start + self.row.ns], sm=self.sm, cta=list(self.cta),
                     warps=list(self.row.warps), event=list(self.row.event) if self.row.event else None,
                     grade=self.grade.grade, reason=self.grade.reason)
@@ -114,6 +118,13 @@ def cta_name(cta: Dimensions) -> str:
 
 def counted(number: int, noun: str) -> str:
     return f'{number} {noun}' if number == 1 else f'{number} {noun}s'
+
+
+def listed(names: Sequence[str]) -> str:
+    """Name the first three. A bare count would leave the reader to search for them."""
+    if len(names) > 3:
+        return f'{", ".join(names[:3])} and {len(names) - 3} more'
+    return ' and '.join([', '.join(names[:-1]), names[-1]] if len(names) > 1 else names)
 
 
 def too_few(number: int, noun: str, condition: str) -> Check:
@@ -274,13 +285,13 @@ class LaunchFindings:
                 closing = end
 
     def summarize(self, work: TraceWork, *, filtered: bool = False) -> dict[str, object]:
+        # Global timer values exceed the integer range of a float. Subtract before any median.
+        windows = {cta: (start - self.origin, end - self.origin, sm)
+                   for cta, (start, end, sm) in work.exit_windows(self.scan).items()}
         if filtered:
             partial = unchecked('only one CTA was exported. Export the whole launch to compare CTAs.')
             checks = dict.fromkeys(TITLES, partial)
         else:
-            # Global timer values exceed the integer range of a float. Subtract before any median.
-            windows = {cta: (start - self.origin, end - self.origin, sm)
-                       for cta, (start, end, sm) in work.exit_windows(self.scan).items()}
             checks = dict(late_cta=self.late_cta(windows), compute_gap=self.compute_gap(work),
                           long_wait=self.long_wait(work), uneven_sm=self.uneven_sm(windows))
         ranked = sorted((row for check in checks.values() for row in check.candidates), key=lambda row: -row.excess)
@@ -291,7 +302,7 @@ class LaunchFindings:
             if sum(other.kind == row.kind for other in chosen) < MAX_PER_KIND and not any(map(row.repeats, chosen)):
                 chosen.append(row)
         shown = {row.kind for row in chosen}
-        return dict(version=1, items=[row.item() for row in chosen],
+        return dict(version=1, items=[row.item(windows) for row in chosen],
                     skipped=[dict(kind=kind, title=TITLES[kind], checked=check.checked, reason=check.note)
                              for kind, check in checks.items() if kind not in shown])
 
@@ -379,8 +390,9 @@ class LaunchFindings:
             ns, start, cta, entry = idle[sm]
             detail = (f'SM {sm} has no CTA for {duration(ns)} {"before" if entry else "after"} {cta_name(cta)}, while the '
                       f'median SM still has work.')
+            others = [f'SM {other}' for other in uneven if other != sm]
             check = (f'It holds CTAs for {duration(held[sm])}, against {duration(typical_held)} on the median SM, so check '
-                     f'how work reaches it' + (f' and {counted(len(uneven) - 1, "more short SM")}' if len(uneven) > 1 else ''))
+                     f'how work reaches it' + (f', and {listed(others)}, which are short as well' if others else ''))
             candidates.append(Candidate('uneven_sm', cta, sm, typical, Occurrence(ns, start, ()),
                                         EndpointGrade('measured', None), detail, check, {}))
         return Check(candidates) if candidates else Check(
@@ -439,7 +451,8 @@ class LaunchFindings:
                     detail, check = f'{who} of {cta_name(cta)} {verb}', 'Check what ends this wait'
                 detail += (f' {duration(row.ns)} {self.place(sites)}, '
                            f'and the longest such {noun} in the median CTA is {duration(typical)}.')
-                candidates.append(Candidate(kind, cta, work.windows[cta][2], typical, row, grade, detail, check, unusual))
+                candidates.append(Candidate(kind, cta, work.windows[cta][2], typical, row, grade, detail, check, unusual,
+                                            sites in self.transfers))
         if not compared:
             return too_few(max(map(len, groups), default=0), 'CTA', f'recorded the same {noun}')
         return Check(candidates) if candidates else Check(
