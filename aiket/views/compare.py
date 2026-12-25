@@ -1,10 +1,27 @@
-"""Compare recorded launch statistics and like-named phase distributions."""
+"""Compare recorded launch statistics and like-named phase distributions.
 
+A delta only means something between two versions of one kernel. The recorded identity decides:
+
+- The same kernel symbol is comparable. An edit changes the code hash and keeps the symbol.
+- Different symbols are not comparable. New template arguments also change the symbol, so the
+  user can state that both are versions of one kernel. A missing symbol proves nothing either way.
+- A different architecture, grid, block or cluster stays comparable and is flagged.
+- Equal code hashes mean that no edit explains a delta. It is run-to-run variation, input or
+  probe cost.
+
+A phase name is no proof of the same computation. Each matched phase also compares the static
+SASS between its two probes. compare_view.html applies the same rules in the browser.
+"""
+
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from math import isfinite, prod
-from typing import TypedDict, cast
+import re
+from typing import Literal, TypedDict, cast
 
 from ..analysis.fidelity import observation_filters
+from ..analysis.trust import SiteTrust, interval_grade, site_trust
+from ..isa.common import split_instruction_guard
 
 Number = int | float
 
@@ -16,13 +33,31 @@ class Metric(TypedDict):
     delta_pct: float | None
 
 
+class LaunchDifference(TypedDict):
+    field: str
+    a: object
+    b: object
+
+
+class Comparability(TypedDict):
+    comparable: bool
+    basis: Literal['same_symbol', 'user', 'none']
+    reason: str | None
+    same_code: bool | None
+    same_probes: bool | None
+    launch_differences: list[LaunchDifference]
+    unrecorded: list[str]
+    matched_phases: int
+
+
 class Comparison(TypedDict, total=False):
     label_a: str
     label_b: str
+    comparability: Comparability
     selected_ranks: dict[str, int | None]
     fidelity_warnings: list[str]
     overview: dict[str, Metric]
-    phases: list[dict[str, str | Number | None]]
+    phases: list[dict[str, str | Number | dict[str, int] | None]]
     only_in_a: list[str]
     only_in_b: list[str]
     tail_comparison: dict[str, Metric]
@@ -33,6 +68,89 @@ class Comparison(TypedDict, total=False):
 def metric(a: Number | None, b: Number | None) -> Metric:
     delta = b - a if a is not None and b is not None else None
     return dict(a=a, b=b, delta=delta, delta_pct=100 * delta / a if a and delta is not None else None)
+
+
+def kernel_name(symbol: str) -> str:
+    """The qualified function name in an Itanium symbol, without template arguments. For display only."""
+    prefix = re.match(r'_ZN?', symbol)
+    names: list[str] = []
+    position = prefix.end() if prefix else len(symbol)
+    while length := re.match(r'L?([1-9][0-9]*)', symbol[position:]):
+        start = position + length.end()
+        position = start + int(length[1])
+        names.append(symbol[start:position])
+    return '::'.join(names) or symbol
+
+
+def comparability(a: Mapping[str, object], b: Mapping[str, object], label_a: str, label_b: str, *,
+                  report_a: Mapping[str, object] | None, report_b: Mapping[str, object] | None,
+                  matched_phases: int, same_kernel: bool) -> Comparability:
+    """Judge two captures by their recorded identity. The code hash and architecture need patched.json."""
+    def shape(summary: Mapping[str, object], report: Mapping[str, object] | None) -> dict[str, object]:
+        return dict(arch=report.get('arch') if report else None,
+                    **{field: summary.get(field) for field in ('grid', 'block', 'cluster')})
+
+    kernels = [cast(str | None, summary.get('kernel')) for summary in (a, b)]
+    codes = [report.get('original_kernel_sha256') if report else None for report in (report_a, report_b)]
+    probes = [({(site.get('original_pc'), site.get('name'), site.get('phase'))
+                for site in cast(list[Mapping[str, object]], report['sites'])}, report.get('probe_schedule'))
+              if report else None for report in (report_a, report_b)]
+    shapes = shape(a, report_a), shape(b, report_b)
+    missing = [label for label, kernel in zip((label_a, label_b), kernels) if kernel is None]
+    reason = None
+    if missing:
+        reason = f'No kernel symbol recorded for {" or ".join(missing)}.'
+    elif kernels[0] != kernels[1]:
+        first, second = (kernel_name(cast(str, kernel)) for kernel in kernels)
+        reason = (f'The kernels are different. {label_a} ran {first} and {label_b} ran {second}.' if first != second else
+                  f'The kernel symbols differ. Both name {first}, with other template arguments or parameters.')
+    known = {field for field in shapes[0] if None not in (shapes[0][field], shapes[1][field])}
+    return dict(
+        comparable=reason is None or same_kernel, basis='user' if reason and same_kernel else 'none' if reason else 'same_symbol',
+        reason=reason, same_code=codes[0] == codes[1] if None not in codes else None,
+        same_probes=probes[0] == probes[1] if None not in probes else None,
+        launch_differences=[dict(field=field, a=shapes[0][field], b=shapes[1][field])
+                            for field in shapes[0] if field in known and shapes[0][field] != shapes[1][field]],
+        unrecorded=[*(field for field in shapes[0] if field not in known), *(['code'] if None in codes else [])],
+        matched_phases=matched_phases)
+
+
+def range_probes(report: Mapping[str, object], name: str) -> tuple[Mapping[str, object], Mapping[str, object]] | None:
+    """The opening and closing site of a range with exactly one of each."""
+    sites = {phase: [site for site in cast(list[Mapping[str, object]], report['sites'])
+                     if site.get('name') == name and site.get('phase') == phase] for phase in ('start', 'end')}
+    return (sites['start'][0], sites['end'][0]) if len(sites['start']) == len(sites['end']) == 1 else None
+
+
+def phase_instructions(report: Mapping[str, object] | None, name: str) -> Counter[str] | None:
+    """Static opcodes between the two probes of a named range, or None when these are not established."""
+    table = cast(Mapping[str, object] | None, report.get('sass')) if report else None
+    probes = range_probes(report, name) if report else None
+    if probes is None or table is None or table.get('version') != 1:
+        return None
+    start, end = (cast(int | None, site.get('original_pc')) for site in probes)
+    code = {int(pc): text for pc, text in cast(Mapping[int | str, str], table['instructions']).items()}
+    if start is None or end is None or end <= start or any(pc not in code for pc in range(start, end, 16)):
+        return None
+    return Counter(split_instruction_guard(code[pc])[1].split()[0] for pc in range(start, end, 16))
+
+
+def compare_instructions(a: Counter[str] | None, b: Counter[str] | None) -> dict[str, str | dict[str, int]]:
+    if a is None or b is None:
+        return dict(instructions='unknown')
+    changes = {opcode: b[opcode] - a[opcode] for opcode in sorted(a.keys() | b.keys()) if a[opcode] != b[opcode]}
+    return dict(instructions='different', instruction_changes=changes) if changes else dict(instructions='same')
+
+
+def phase_grade(report: Mapping[str, object] | None, trust: Mapping[int, SiteTrust], name: str) -> str | None:
+    """How far the time of a named range can be attributed to its instructions. None without patched.json."""
+    if report is None:
+        return None
+    probes = range_probes(report, name)
+    if probes is None:
+        return 'unknown'
+    start, end = (cast(int, site['site_id']) for site in probes)
+    return interval_grade(trust, start, end).grade
 
 
 def _extract_int_field(summary: Mapping[str, object], key: str) -> int | None:
@@ -104,6 +222,9 @@ def compare_traces(
     selected_ranks: Mapping[str, int | None] | None = None,
     pc_stalls_a: Mapping[str, object] | None = None,
     pc_stalls_b: Mapping[str, object] | None = None,
+    report_a: Mapping[str, object] | None = None,
+    report_b: Mapping[str, object] | None = None,
+    same_kernel: bool = False,
 ) -> Comparison:
     warnings = []
     backends = []
@@ -182,8 +303,9 @@ def compare_traces(
     registers = overview['candidate_register_count']
     if registers['delta']:
         warnings.append(f"Candidate register counts differ — {registers['a']} vs {registers['b']}")
-    phases: list[dict[str, str | Number | None]] = []
+    phases: list[dict[str, str | Number | dict[str, int] | None]] = []
     first, second = tables
+    trust_a, trust_b = (site_trust(report) if report else {} for report in (report_a, report_b))
     for name in sorted(first.keys() & second.keys()):
         a, b = first[name], second[name]
         cycles = metric(a.get('p50_cycles', a.get('median_sm_cycles')), b.get('p50_cycles', b.get('median_sm_cycles')))
@@ -191,10 +313,15 @@ def compare_traces(
                            p50_cycles_a=cycles['a'], p50_cycles_b=cycles['b'],
                            delta_cycles=cycles['delta'], delta_cycles_pct=cycles['delta_pct'],
                            p50_ns_a=a.get('p50_ns', a.get('median_ns')), p50_ns_b=b.get('p50_ns', b.get('median_ns')),
-                           p95_ns_a=a.get('p95_ns'), p95_ns_b=b.get('p95_ns')))
+                           p95_ns_a=a.get('p95_ns'), p95_ns_b=b.get('p95_ns'),
+                           grade_a=phase_grade(report_a, trust_a, name), grade_b=phase_grade(report_b, trust_b, name),
+                           **compare_instructions(phase_instructions(report_a, name), phase_instructions(report_b, name))))
     phases.sort(key=lambda row: -abs(cast(Number, row['delta_cycles'] or 0)))
     comp: Comparison = dict(
-        label_a=label_a, label_b=label_b, fidelity_warnings=warnings, overview=overview, phases=phases,
+        label_a=label_a, label_b=label_b,
+        comparability=comparability(resolved_a, resolved_b, label_a, label_b, report_a=report_a, report_b=report_b,
+                                    matched_phases=len(phases), same_kernel=same_kernel),
+        fidelity_warnings=warnings, overview=overview, phases=phases,
         only_in_a=sorted(first.keys() - second.keys()), only_in_b=sorted(second.keys() - first.keys()),
         tail_comparison={key: metric(tails[0].get(key), tails[1].get(key))
                          for key in ('duration_ns', 'duration_vs_peer_p50_ns')},
@@ -243,23 +370,40 @@ def compare_traces(
     return comp
 
 
+def describe_comparability(verdict: Comparability) -> list[str]:
+    lines = []
+    if not verdict['comparable']:
+        lines.extend([f"NOT COMPARABLE  {verdict['reason']}",
+                      '                Deltas are withheld. Add --same-kernel if these are versions of one kernel.'])
+    elif verdict['basis'] == 'user':
+        lines.append(f"WARNING  {verdict['reason']} Compared because --same-kernel was given.")
+    if verdict['launch_differences']:
+        shapes = ', '.join(f"{item['field']} {item['a']} vs {item['b']}" for item in verdict['launch_differences'])
+        lines.append(f'WARNING  Different launch shape — {shapes}. Whole-kernel times cover different work.')
+    if verdict['same_code']:
+        lines.append('NOTE  Both captures ran the same code' + (
+            '. A delta is run-to-run variation or a different input.' if verdict['same_probes'] else
+            ' with different probes. A delta can be probe cost, run-to-run variation or a different input.'))
+    return lines
+
+
 def format_comparison(diff: Comparison) -> str:
-    def number(value: str | Number | None, signed: bool = False) -> str:
+    def number(value: Number | None, signed: bool = False) -> str:
         if value is None:
             return '—'
-        if isinstance(value, str):
-            return value
         sign = '+' if signed else ''
         return f'{value:{sign}.3f}'.rstrip('0').rstrip('.') if isinstance(value, float) else f'{value:{sign}d}'
 
-    def percent(value: str | Number | None) -> str:
-        return f'{value:+.2f}%' if isinstance(value, (float, int)) else '—'
+    def percent(value: float | None) -> str:
+        return f'{value:+.2f}%' if value is not None else '—'
 
     sel_ranks = diff.get('selected_ranks')
     rank_a_tag = f" [rank {sel_ranks['a']}]" if isinstance(sel_ranks, Mapping) and sel_ranks.get('a') is not None else ''
     rank_b_tag = f" [rank {sel_ranks['b']}]" if isinstance(sel_ranks, Mapping) and sel_ranks.get('b') is not None else ''
     lines = [f"AIKET compare   A = {diff['label_a']}{rank_a_tag}   B = {diff['label_b']}{rank_b_tag}   Δ = B − A"]
+    lines.extend(describe_comparability(diff['comparability']))
     lines.extend('WARNING  ' + message for message in diff['fidelity_warnings'])
+    comparable = diff['comparability']['comparable']
     sections: list[tuple[str, dict[str, Metric]]] = [
         ('Overview', diff['overview']),
         ('Latest active CTA', diff['tail_comparison']),
@@ -267,21 +411,32 @@ def format_comparison(diff: Comparison) -> str:
     if 'hw_sol_delta' in diff and diff['hw_sol_delta']:
         sections.append(('Hardware SOL & Timeline', diff['hw_sol_delta']))
     for heading, rows in sections:
-        lines.extend(['', f'{heading:<30} {"A":>12} {"B":>12} {"Δ":>12} {"Δ %":>10}'])
+        lines.extend(['', f'{heading:<30} {"A":>12} {"B":>12}' + (f' {"Δ":>12} {"Δ %":>10}' if comparable else '')])
         for key, values in rows.items():
-            lines.append(f"{key:<30} {number(values['a']):>12} {number(values['b']):>12} "
-                         f"{number(values['delta'], True):>12} {percent(values['delta_pct']):>10}")
+            lines.append(f"{key:<30} {number(values['a']):>12} {number(values['b']):>12}" + (
+                f" {number(values['delta'], True):>12} {percent(values['delta_pct']):>10}" if comparable else ''))
+    width = max([22, *(len(cast(str, phase['name'])) for phase in diff['phases'])])
     if not diff['phases']:
-        lines.extend(['', 'No matched phase ranges.'])
+        lines.extend(['', 'No phases match. A phase needs the same name in both captures.' if diff['only_in_a'] or diff['only_in_b'] else
+                      'Neither capture has a named phase.'])
     else:
-        lines.extend(['', 'Matched phases by absolute change in p50 cycles',
-                      f'{"Phase":<22} {"Count A/B":>15} {"p50 cyc A/B":>15} {"Δ cyc":>9} {"Δ %":>10} '
-                      f'{"p50 ns A/B":>13} {"p95 ns A/B":>13}'])
-    for phase in diff['phases']:
-        pairs = [number(phase[key + '_a']) + '/' + number(phase[key + '_b'])
+        deltas = f' {"Δ cyc":>9} {"Δ %":>10}' if comparable else ''
+        lines.extend(['', 'Matched phases by absolute change in p50 cycles' if comparable else
+                      'Phases with the same name. They may be different computations',
+                      f'{"Phase":<{width}} {"Count A/B":>15} {"p50 cyc A/B":>15}{deltas} '
+                      f'{"p50 ns A/B":>13} {"p95 ns A/B":>13}  {"Code":<9}  Attribution A/B'])
+    for phase in diff['phases'] if comparable else sorted(diff['phases'], key=lambda row: cast(str, row['name'])):
+        pairs = [number(cast(Number | None, phase[key + '_a'])) + '/' + number(cast(Number | None, phase[key + '_b']))
                  for key in ('count', 'p50_cycles', 'p50_ns', 'p95_ns')]
-        lines.append(f"{phase['name']:<22} {pairs[0]:>15} {pairs[1]:>15} {number(phase['delta_cycles'], True):>9} "
-                     f"{percent(phase['delta_cycles_pct']):>10} {pairs[2]:>13} {pairs[3]:>13}")
+        deltas = (f" {number(cast(Number | None, phase['delta_cycles']), True):>9} "
+                  f"{percent(cast(float | None, phase['delta_cycles_pct'])):>10}") if comparable else ''
+        lines.append(f"{phase['name']:<{width}} {pairs[0]:>15} {pairs[1]:>15}{deltas} {pairs[2]:>13} {pairs[3]:>13}  "
+                     f"{phase['instructions']:<9}  {phase['grade_a'] or '—'}/{phase['grade_b'] or '—'}")
+        if phase['instructions'] == 'different':
+            changes = cast(dict[str, int], phase['instruction_changes'])
+            largest = sorted(changes, key=lambda opcode: -abs(changes[opcode]))
+            lines.append('  B − A instructions: ' + ', '.join(f'{changes[opcode]:+d} {opcode}' for opcode in largest[:6]) +
+                         (f', {len(changes) - 6} more' if len(changes) > 6 else ''))
     lines.extend(['Only in A  ' + (', '.join(diff['only_in_a']) or '—'),
                   'Only in B  ' + (', '.join(diff['only_in_b']) or '—')])
     pc_stalls = diff.get('pc_stalls')
