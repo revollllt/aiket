@@ -119,7 +119,7 @@
               name = taskLabels[kind] ?? phase;
               evidence = 'Probe range';
             }
-            // A declared range decides the kind of every interval inside it. See workKind().
+            // The range only names the interval. Its kind stays its own, so a wait inside a compute range shows as a wait.
             tasks.push({begin,end,cycles:until-clock,site,startOrder:i,endOrder:i+1,kind,name,phase,evidence,info,
               work:launch.taskKey?.sites[stop] || launch.taskKey?.ends[stop] != null ? undefined : work});
           }

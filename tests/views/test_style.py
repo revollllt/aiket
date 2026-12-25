@@ -71,7 +71,8 @@ assert.equal(workKind('load_tma',launch),'compute');
 assert.equal(workKind('wait_0',launch),'unknown');
 assert.equal(workKind('load_tma',{}),'unknown');
 assert.equal(workKind({phase:'',info:{work_kind:'wait'}},launch),'wait');
-assert.equal(workKind({phase:'load_tma',info:{work_kind:'wait'}},launch),'compute');
+// A wait inside a compute range is still a wait.
+assert.equal(workKind({phase:'load_tma',info:{work_kind:'wait'}},launch),'wait');
 const row = {events:[[0,1],[5,2],[9,1]]};
 assert.deepEqual(intervalGrade(row,0,1,launch),{grade:'measured',reason:null});
 assert.deepEqual(intervalGrade(row,0,2,launch),{grade:'bounded',reason:'Late clock'});

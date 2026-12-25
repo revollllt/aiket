@@ -85,8 +85,7 @@
 
     // Accepts a taskSegments() entry or a phase name.
     function workKind(item, launch = capture) {
-      const phase = typeof item === 'string' ? item : item.phase;
-      return (phase ? launch.phase_kinds?.[phase] : item.info.work_kind) ?? 'unknown';
+      return (typeof item === 'string' ? launch.phase_kinds?.[item] : item.info.work_kind) ?? 'unknown';
     }
 
     // Null means that the file predates interval grading. Never report it as measured.
