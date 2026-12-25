@@ -9,6 +9,7 @@ from typing import cast
 from .async_trace import summarize_async_tracks
 from .decode import collect_trace, summarize_captures
 from .fidelity import suggested_capacity
+from .findings import summarize_findings
 from ..placement.inspect import inspect_target
 from ..timeline.capture import Capture, captures_from_dir
 from ..timeline.trace_format import Dimensions
@@ -163,6 +164,16 @@ def _async_inflight_summary(capture: Capture, cta: Dimensions | None = None) -> 
         return summarize_async_tracks(scan, cta=cta)
 
 
+def _findings_brief(findings: Mapping[str, object], top: int) -> dict[str, object]:
+    """The ranked places to look first, in the ASCII units of this brief."""
+    items = [dict(kind=item['kind'], excess_us=round(cast(int, item['excess_ns']) / 1000, 2),
+                  range_us=[round(ns / 1000, 2) for ns in cast(Sequence[int], item['range'])],
+                  grade=item['grade'], detail=cast(str, item['detail']).replace('µs', 'us'))
+             for item in cast(Sequence[Mapping[str, object]], findings['items'])[:top]]
+    skipped = cast(Sequence[Mapping[str, str]], findings['skipped'])
+    return dict(items=items, skipped={entry['kind']: entry['reason'] for entry in skipped})
+
+
 def select_target_capture(captures: Sequence[Capture], rank: int | None = None,
                           merged: Mapping[str, object] | None = None) -> tuple[int, Capture]:
     """Select an explicit rank or default to the slowest rank in a multi-GPU capture."""
@@ -290,7 +301,7 @@ def summarize_pc_stalls(
 
 
 def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int = 5) -> dict[str, object]:
-    """Build a compact ~1.5-2.5 KB optimization brief for a Coding Agent."""
+    """Build a compact ~2-4 KB optimization brief for a Coding Agent."""
     if not trace_path.is_dir():
         raise ValueError('--agent requires a capture directory')
     captures = captures_from_dir(trace_path)
@@ -390,6 +401,14 @@ def build_agent_summary(trace_path: Path, *, rank: int | None = None, top: int =
                 'Slab overflowed; use --record-mode reg-sum (O(1) totals) '
                 'or --overflow-mode ring (tail).'
             )
+
+    findings = cast(Mapping[str, object] | None, focus_summary.get('findings'))
+    # A saved summary can outlive its raw trace.
+    if findings is None and focus_capture.path.is_file():
+        with focus_capture.scan() as scan:
+            findings = summarize_findings(scan)
+    if findings is not None:
+        out['findings'] = _findings_brief(findings, min(top, 2))
 
     launch_meta = focus_capture.launch
     dev_info: dict[str, object] = {}
