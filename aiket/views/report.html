@@ -637,6 +637,8 @@
     <p class="muted" id="phaseNote"></p>
   </section>
   <div id="cycleTip" role="tooltip" hidden></div>
+  <!--STYLE-->
+  <!--FIGURE-->
   <!--COMPARE-->
   <!--HIERARCHY-->
   <!--CAPTURES-->
@@ -655,63 +657,8 @@
       return reader ? reader.row(block.id,warp) : readRows(block).find(row => row.warp === warp);
     }
     let spaceHeld = false;
-    const colors = ['#2563eb', '#0d9488', '#7c3aed', '#d97706', '#db2777', '#059669', '#4f46e5'];
-    const palette = {mma:'#2563eb', mma_wait:'#d97706', tma:'#059669', tma_wait:'#dc2626', life:'#cbd5e1'};
     const left = 128, right = 16, topPad = 26;
     let rowHeight = 26;
-    let _themeCache = null;
-    function T() {
-      if (_themeCache) return _themeCache;
-      if (typeof document === 'undefined' || !document.documentElement) {
-        return {
-          mode:'light', bg:'#f8fafc', panel:'#ffffff', card:'#f1f5f9', cardBorder:'#e2e8f0', border:'#cbd5e1',
-          fg:'#0f172a', muted:'#475569', primary:'#2563eb', ink:'#1d4ed8', lane:'#f1f5f9', laneAlt:'#f8fafc',
-          grid:'rgba(15,23,42,0.08)', chart1:'#2563eb', chart2:'#0d9488', chart3:'#7c3aed', chart4:'#d97706',
-          chart5:'#db2777', success:'#059669', warning:'#d97706', error:'#dc2626', unmarked:'#cbd5e1'
-        };
-      }
-      const cs = getComputedStyle(document.documentElement);
-      const get = (k, d) => cs.getPropertyValue(k).trim() || d;
-      _themeCache = {
-        mode: document.documentElement.dataset.theme || 'light',
-        bg: get('--bg', '#f8fafc'), panel: get('--panel', '#ffffff'), card: get('--card', '#f1f5f9'),
-        cardBorder: get('--card-border', '#e2e8f0'), border: get('--border', '#cbd5e1'),
-        fg: get('--foreground', '#0f172a'), muted: get('--muted-foreground', '#475569'),
-        primary: get('--primary', '#2563eb'), ink: get('--ink', '#1d4ed8'),
-        lane: get('--lane-bg', '#f1f5f9'), laneAlt: get('--lane-alt', '#f8fafc'),
-        grid: get('--grid-line', 'rgba(15,23,42,0.08)'),
-        chart1: get('--chart-1', '#2563eb'), chart2: get('--chart-2', '#0d9488'),
-        chart3: get('--chart-3', '#7c3aed'), chart4: get('--chart-4', '#d97706'),
-        chart5: get('--chart-5', '#db2777'), success: get('--success', '#059669'),
-        warning: get('--warning', '#d97706'), error: get('--error', '#dc2626'),
-        unmarked: get('--unmarked', '#cbd5e1')
-      };
-      palette.mma = _themeCache.chart1;
-      palette.mma_wait = _themeCache.warning;
-      palette.tma = _themeCache.success;
-      palette.tma_wait = _themeCache.error;
-      palette.life = _themeCache.unmarked;
-      colors[0] = _themeCache.chart1; colors[1] = _themeCache.chart2; colors[2] = _themeCache.chart3;
-      colors[3] = _themeCache.chart4; colors[4] = _themeCache.chart5; colors[5] = _themeCache.success;
-      return _themeCache;
-    }
-    function hexAlpha(col, alpha) {
-      if (!col) return `rgba(37,99,235,${alpha})`;
-      const s = col.trim();
-      if (s.startsWith('#')) {
-        let h = s.slice(1);
-        if (h.length === 3) h = h[0]+h[0]+h[1]+h[1]+h[2]+h[2];
-        if (h.length >= 6) {
-          const r = parseInt(h.slice(0,2),16), g = parseInt(h.slice(2,4),16), b = parseInt(h.slice(4,6),16);
-          return `rgba(${r},${g},${b},${alpha})`;
-        }
-      }
-      const m = /^rgb\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)\s*\)$/.exec(s);
-      if (m) return `rgba(${m[1]},${m[2]},${m[3]},${alpha})`;
-      const hm = /^hsl\((.+)\)$/.exec(s);
-      if (hm) return `hsla(${hm[1]} / ${alpha})`;
-      return s;
-    }
     function applyTheme(mode, redraw = true) {
       const next = mode === 'dark' ? 'dark' : 'light';
       document.documentElement.dataset.theme = next;
@@ -736,122 +683,6 @@
     } catch { applyTheme('light', false); }
     if (ui.themeToggle) ui.themeToggle.onclick = () => applyTheme(T().mode === 'dark' ? 'light' : 'dark');
 
-    function formatPhaseLabel(raw, opts = {}) {
-      if (raw == null || raw === '') return { short: '—', display: '—', loopTag: '', raw: '' };
-      const str = String(raw);
-      let loopTag = '', rest = str;
-      const lm = /^L(\d+)_(.+)$/.exec(str);
-      const lpm = /^loop(\d+)_(.+)$/i.exec(str);
-      const bm = /^body_(.+)$/i.exec(str);
-      if (lm) { loopTag = 'Loop' + lm[1]; rest = lm[2]; }
-      else if (lpm) { loopTag = 'Loop' + (Number(lpm[1]) + 1); rest = lpm[2]; }
-      else if (bm) { rest = bm[1]; }
-      const prettyToken = (tok, longForm) => {
-        let m;
-        if ((m = /^mbar_(\d+)$/i.exec(tok))) return (longForm ? 'mbarrier #' : 'mbar #') + m[1];
-        if ((m = /^bar_(\d+)$/i.exec(tok))) return (longForm ? 'barrier #' : 'bar #') + m[1];
-        if ((m = /^mma_(\d+)$/i.exec(tok))) return (longForm ? 'WGMMA #' : 'MMA #') + m[1];
-        if ((m = /^wait_(\d+)$/i.exec(tok))) return (longForm ? 'WG wait #' : 'wait #') + m[1];
-        if ((m = /^tma_(\d+)$/i.exec(tok))) return 'TMA #' + m[1];
-        if ((m = /^sfu_(\d+)$/i.exec(tok))) return 'SFU #' + m[1];
-        if ((m = /^arith_(\d+)$/i.exec(tok))) return (longForm ? 'FP math #' : 'math #') + m[1];
-        if ((m = /^mem_(\d+)$/i.exec(tok))) return (longForm ? 'memory #' : 'mem #') + m[1];
-        if ((m = /^wgmma_wait_(\d+)$/i.exec(tok))) return (longForm ? 'WGMMA wait #' : 'WG wait #') + m[1];
-        if ((m = /^wgmma_commit_(\d+)$/i.exec(tok))) return 'MMA commit #' + m[1];
-        if ((m = /^wgmma_first_(\d+)$/i.exec(tok))) return 'MMA issue #' + m[1];
-        return lm || lpm || bm ? tok.replace(/_/g, ' ') : tok;
-      };
-      const shortCore = prettyToken(rest, false);
-      const longCore = prettyToken(rest, true);
-      const short = (opts.withLoop && loopTag) ? loopTag + ' ' + shortCore : shortCore;
-      const display = loopTag ? loopTag + ' · ' + longCore : longCore;
-      return { short, display, loopTag, raw: str };
-    }
-    function semanticStyle(kind, rawName = '', customShade = null) {
-      const th = T(), lower = String(rawName || '').toLowerCase();
-      const isMbar = kind === 'tma_wait' || /(?:^|_)mbar(?:_|$)|mbarrier/.test(lower);
-      const isWait = kind === 'mma_wait' || /(?:^|_)wait(?:_|$)|depbar/.test(lower);
-      const isSync = kind === 'sync' || /(?:^|_)(?:bar|sync|arrive|scale.*ready)(?:_|$)/.test(lower);
-      if (isMbar) return { color: th.error, fillOp: 0.24, sw: 1.4, dash: [4, 2], bold: true, kind: 'wait', styleType: 'dashed' };
-      if (isWait) return { color: th.warning, fillOp: 0.24, sw: 1.4, dash: [4, 2], bold: true, kind: 'wait', styleType: 'dashed' };
-      if (isSync) return { color: th.muted, fillOp: 0.16, sw: 1.1, dash: [3, 2], bold: false, kind: 'sync', styleType: 'dashed' };
-      if (kind === 'tma' || /(?:^|_)tma(?:_|$)/.test(lower))
-        return { color: th.success, fillOp: 0.24, sw: 1.25, dash: null, bold: false, kind: 'tma', styleType: 'solid' };
-      if (kind === 'mma' || /(?:^|_)mma(?:_|$)|wgmma|gemm/.test(lower))
-        return { color: th.chart1, fillOp: 0.24, sw: 1.25, dash: null, bold: false, kind: 'mma', styleType: 'solid' };
-      if (kind === 'sfu' || kind === 'reduce' || /ex2|sfu|softmax/.test(lower))
-        return { color: th.chart3, fillOp: 0.22, sw: 1.15, dash: null, bold: false, kind: 'sfu', styleType: 'solid' };
-      if (kind === 'memory' || /(?:^|_)mem(?:_|$)|ld|st/.test(lower))
-        return { color: th.chart2, fillOp: 0.22, sw: 1.15, dash: null, bold: false, kind: 'memory', styleType: 'solid' };
-      if (kind === 'math' || /(?:^|_)arith(?:_|$)/.test(lower))
-        return { color: th.chart4, fillOp: 0.22, sw: 1.15, dash: null, bold: false, kind: 'math', styleType: 'solid' };
-      if (kind === 'control')
-        return { color: th.chart4, fillOp: 0.15, sw: 1.0, dash: [2, 2], bold: false, kind: 'control', styleType: 'dashed' };
-      if (kind === 'unknown')
-        return { color: th.muted, fillOp: 0.12, sw: 0.9, dash: null, bold: false, kind: 'unknown', styleType: 'solid' };
-      return { color: customShade || th.chart1, fillOp: 0.22, sw: 1.15, dash: null, bold: false, kind: 'range', styleType: 'solid' };
-    }
-    function roundedBox(ctx, x, y, w, h, r) {
-      const rad = Math.min(r, w / 2, h / 2);
-      if (typeof ctx.roundRect === 'function') {
-        ctx.beginPath();
-        ctx.roundRect(x, y, w, h, rad);
-        return;
-      }
-      ctx.beginPath();
-      ctx.moveTo(x + rad, y);
-      ctx.lineTo(x + w - rad, y);
-      ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
-      ctx.lineTo(x + w, y + h - rad);
-      ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
-      ctx.lineTo(x + rad, y + h);
-      ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
-      ctx.lineTo(x, y + rad);
-      ctx.quadraticCurveTo(x, y, x + rad, y);
-      ctx.closePath();
-    }
-    function drawSemanticBar(ctx, x, y, w, h, st, label, pill = false) {
-      if (w <= 0) return;
-      const th = T();
-      const fill = hexAlpha(st.color, st.fillOp ?? 0.24);
-      if (w < 2.5) {
-        ctx.fillStyle = st.color;
-        ctx.fillRect(x, y, Math.max(1, w), h);
-        return;
-      }
-      ctx.save();
-      roundedBox(ctx, x + 0.5, y + 0.5, Math.max(1, w - 1), Math.max(1, h - 1), pill ? Math.min(h / 2, 11) : 3);
-      ctx.fillStyle = fill;
-      ctx.fill();
-      ctx.strokeStyle = st.color;
-      ctx.lineWidth = st.sw || 1.15;
-      if (st.dash) ctx.setLineDash(st.dash);
-      ctx.stroke();
-      ctx.restore();
-      if (!label || w < 30 || h < 14) return;
-      ctx.save();
-      ctx.font = (st.bold ? '600 ' : '400 ') + '12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-      const maxW = w - 10;
-      let text = label;
-      if (ctx.measureText(text).width > maxW) {
-        const short = text.split(' · ')[0].split(': ')[0];
-        if (ctx.measureText(short).width <= maxW) text = short;
-        else text = '';
-      }
-      if (text) {
-        ctx.fillStyle = st.kind === 'sync' ? th.muted : th.fg;
-        ctx.textAlign = 'center';
-        ctx.fillText(text, x + w / 2, y + h / 2 + 4, maxW);
-      }
-      ctx.restore();
-    }
-    function formatBarText(rawName, cycles, width) {
-      const f = formatPhaseLabel(rawName);
-      const cyc = cycles != null && cycles > 0 ? Math.round(cycles) + 'c' : '';
-      if (cyc && width >= 92) return f.short + ': ' + cyc;
-      if (width >= 44) return f.short;
-      return cyc && width >= 30 ? cyc : '';
-    }
     function setDetailBar(mainHtml, badgeText = '') {
       if (!ui.detailText) return;
       ui.detailText.innerHTML = mainHtml;
@@ -1049,15 +880,6 @@
         until = start + (!cycles && tma ? 2 : 1);
       }
       if (until > from) ctx.fillRect(from,top,until-from,height);
-    }
-    function keyItem(parent, name, shade, styleType = 'solid') {
-      const item = document.createElement('span'), swatch = document.createElement('i');
-      swatch.style.background = typeof hexAlpha === 'function' ? hexAlpha(shade, 0.28) : shade;
-      swatch.style.borderColor = shade;
-      if (styleType === 'dashed') swatch.className = 'dashed';
-      else if (styleType === 'pill') swatch.className = 'pill';
-      item.append(swatch, name);
-      parent.append(item);
     }
     function timeTicks(ctx, width, start, end, height) {
       const th = typeof T === 'function' ? T() : {muted:'#475569', grid:'rgba(15,23,42,0.08)'};

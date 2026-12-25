@@ -149,7 +149,7 @@ class ReportTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'), 'Node required to exercise the HTML canvas')
     def test_lifetime_report_draws_staggered_clipped_warp_bars(self) -> None:
         html = (Path(__file__).parents[2] / 'aiket' / 'views' / 'report.html').read_text()
-        draw = (html[html.index('function plotSurface('):html.index('function keyItem(')] +
+        draw = (html[html.index('function plotSurface('):html.index('function timeTicks(')] +
                 html[html.index('function timeTicks('):html.index('function metricTracks(')] +
                 html[html.index('function draw()'):html.index('function drawAsync()')])
         script = """
@@ -268,8 +268,8 @@ assert.equal(cycleLimit, 225);
             combined = '\n'.join(scripts)
             subprocess.run(['node', '--check'], input=combined, text=True, check=True)
 
-        html = (Path(__file__).parents[2] / 'aiket' / 'views' / 'report.html').read_text()
-        helpers = (html[html.index('function T()'):html.index('function applyTheme(')] +
+        html = (Path(__file__).parents[2] / 'aiket' / 'views' / 'style.html').read_text()
+        helpers = (html[html.index('function T()'):html.index('function formatPhaseLabel(')] +
                    html[html.index('function formatPhaseLabel('):html.index('function roundedBox(')])
         subprocess.run(['node', '-e', 'let _themeCache = null; const colors = [], palette = {};\n' + helpers + """
 const assert = require('node:assert/strict');

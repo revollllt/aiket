@@ -362,8 +362,8 @@ def viewer_page(*, interactive: bool) -> str:
     """Both viewers use the same timeline and the same block reader."""
     views = Path(__file__).parent
     template = (views / 'report.html').read_text()
-    for part, filename in (('tasks', 'tasks.html'), ('hierarchy', 'hierarchy.html'),
-                           ('compare', 'compare_view.html'), ('workspace', 'workspace.html')):
+    for part, filename in (('style', 'style.html'), ('tasks', 'tasks.html'), ('hierarchy', 'hierarchy.html'),
+                           ('figure', 'figure.html'), ('compare', 'compare_view.html'), ('workspace', 'workspace.html')):
         include = interactive or part != 'workspace'
         fragment = (views / filename).read_text() if include else ''
         template = template.replace(f'<!--{part.upper()}-->', fragment)

@@ -1,0 +1,95 @@
+# One tree, findings first
+
+The viewer opens on a single tree of the launch. Its first rows say where to
+look. A details panel below explains the selected interval. This replaces the
+Timeline, SM tree, SM distribution and Phase timing pages.
+
+## Decisions
+
+| Topic | Decision |
+| --- | --- |
+| User | The engineer who profiles, edits and profiles again all day. Figures for talks and papers are exported, never a second mode of the page. |
+| First screen | What to look at first, then what each warp is doing. |
+| Layout | One tree on one time axis, with a fixed details panel below. Selecting an interval never scrolls, zooms or resizes the tree. |
+| Findings | The top rows of the tree, drawn on the same axis. Ranked by observed time. A finding never promises a saving. |
+| On load | Every SM listed and collapsed. |
+| Color | Six kinds of work, the same in every view. Phase names are text. |
+| Trust | Every interval is measured, bounded or unknown. Texture shows the grade. |
+| Test | Someone who has not seen a capture finds a known problem and its evidence within 60 seconds, without help. |
+
+## Page
+
+```text
+┌ trace tabs ─────────────────────────── + Folder  + File  Compare  Passes  ? ┐
+│ AIKET  capture name   pass  rank   Trust: caution      Theme  Export figure │
+├──────────────────┬──────────────────────────────────────────────────────────┤
+│ ▾ Findings       │ 0            100            200 µs                       │
+│   1 Late CTA     │                              ▐███                        │
+│   2 Compute gap  │        ▐█▌                                               │
+│ ▾ GPU 0          │ all SMs, one thin line each                              │
+│   ▸ SM 0         │ ████████████████████████████████                         │
+│   ▾ SM 124       │ ████████████████████████████████                         │
+│     ▾ CTA 0,0,0  │                                                          │
+│         W4       │ ████▒▒███████░░░▒                                        │
+├──────────────────┴──────────────────────────────────────────────────────────┤
+│ Clocks  SASS  Dependencies          │  CTA timeline  GPU map  CTAs  Phases  │
+│ details of the selected interval                                            │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+The page fills the window and does not scroll. The tree and the details panel
+scroll inside themselves, with a draggable divider between them. All ranks and
+Compare remain separate views. The trust chip opens the capture notes.
+
+## Data contract
+
+The exporter adds these fields to each launch in `capture-data`. They are
+additive. A reader that does not find one says so and never guesses a value.
+
+`findings` answers "where should I look first?".
+
+```json
+{"version": 1,
+ "items": [{"kind": "late_cta", "title": "Late CTA", "detail": "…",
+            "observed_ns": 7456, "typical_ns": 0, "excess_ns": 7456,
+            "range": [216000, 223456], "sm": 128, "cta": [0, 0, 0], "warps": [4],
+            "event": [4, 120, 121], "grade": "measured", "reason": null}],
+ "skipped": [{"kind": "compute_gap", "title": "Compute gap", "reason": "…"}]}
+```
+
+`kind` is `late_cta`, `compute_gap`, `long_wait` or `uneven_sm`. `observed_ns`
+is the recorded duration. `typical_ns` is the median of comparable
+observations in this launch, and `excess_ns` is their difference. Items are
+sorted by `excess_ns`, so a wait that every CTA performs by design does not
+outrank an unusual one. `range` is in launch-relative ns. `event` is
+`[warp, start order, end order]` in the event array of the CTA, or null.
+`skipped` lists the kinds that could not be evaluated and why.
+
+`site_trust` maps a site ID to `[[grade, reason], [grade, reason]]`. The first
+pair applies when the site opens an interval and the second when it closes
+one. An interval takes the weaker of its two grades. See `analysis/trust.py`.
+
+`tasks[pair].work_kind` and `phase_kinds[name]` hold one of `compute`, `move`,
+`wait`, `control`, `other` or `unknown`. They come from the SASS between the
+two probes and the resolved async actions. Names and labels never decide them.
+
+## Shared browser functions
+
+Every view uses the same functions from `views/style.html`.
+
+| Function | Returns |
+| --- | --- |
+| `workKind(taskOrPhaseName, launch)` | One of the six kinds |
+| `intervalGrade(row, startOrder, endOrder, launch)` | `{grade, reason}`. `grade` is null for a file without `site_trust` |
+| `barStyle(kind, grade)` | The style passed to `drawSemanticBar`. Color depends on the kind alone and texture on the grade alone |
+| `drawSemanticBar(ctx, x, y, w, h, style, label)` | Draws one interval |
+
+The tree and the details panel call each other through a small surface.
+
+| Function | Owner | Effect |
+| --- | --- | --- |
+| `openOccurrence(block, warp, start, end, region)` | `tasks.html` | Select a recorded interval and fill the details panel. The tree keeps its scroll position and time window |
+| `showDetails(tab)` | `report.html` | Show a details tab: `clocks`, `sass`, `deps`, `cta`, `map`, `ctas` or `phases` |
+| `showFinding(item)` | `report.html` | Explain a finding in the details panel and select its event when it has one |
+| `treeView.reveal(block, {warp, range})` | `hierarchy.html` | Expand and scroll to a track. `range` also zooms to it. Used for explicit navigation only |
+| `exportFigure()` | `figure.html` | Open the figure dialog for the current selection |
