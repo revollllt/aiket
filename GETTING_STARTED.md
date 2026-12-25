@@ -693,7 +693,7 @@ and its evidence. A cost that every CTA pays never appears here, so use
 | --- | --- | --- |
 | Late CTA | Exits well after the median CTA | Warp lifetimes |
 | Idle SM | Holds no CTA while the median SM still has work | Warp lifetimes |
-| Long wait | A wait far longer than the median CTA's longest one | Adjacent probes that hold only a wait, such as `--auto async` or `--sync` |
+| Long wait, or Long wait or TMA | A wait far longer than the median CTA's longest one. The second name means that the code also issues transfers | Adjacent probes around a wait, such as `--auto async` or `--sync` |
 | WGMMA gap | No WGMMA window on the CTA for unusually long. Other math can run in the gap | `--auto async` |
 
 **Color** is the kind of work: compute, data movement, wait / sync, control,

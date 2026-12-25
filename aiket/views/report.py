@@ -33,7 +33,6 @@ from ..timeline.capture import Capture, captures_from_dir
 from ..timeline.scan import StandaloneScan
 from ..analysis.diagnostics import TraceWork, WarpLifetime, summarize_launch_tail
 from ..analysis.tensor import TensorLayout, analyze_execution
-from ..analysis.trust import site_trust
 from ..analysis.work_kind import WorkKind, WorkKinds
 from ..isa.common import split_instruction_guard
 from ..isa.opcodes import (
@@ -145,7 +144,7 @@ def task_windows(report: Mapping[str, object], table: Mapping[str, object] | Non
                  transitions: set[tuple[int, int]], labels: Mapping[tuple[int, int], str],
                  kinds: WorkKinds | None = None) -> dict[str, dict[str, object]]:
     """Describe the static contents of observed adjacent samples, never an opcode latency."""
-    kinds = kinds or WorkKinds(report, table, {})
+    kinds = kinds or WorkKinds(report, table, set())
     sites = {s['site_id']: s for s in cast(list[dict[str, int]], report['sites'])}
     instructions = {int(pc): split_instruction_guard(text)
                     for pc, text in cast(Mapping[int | str, str], table['instructions']).items()
@@ -353,14 +352,13 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
         work.partial_reasons(scan.missing_headers), windows=work.exit_windows(scan),
     ) if cta is None else None
     diagnostics, peaks = work.diagnostics(scan, filtered=cta is not None)
-    site_kinds = timeline_sites(plan) if plan else {}
-    kinds = WorkKinds(scan.report, table, site_kinds)
+    kinds = findings.kinds
     return dict(
         kernel=scan.kernel, arch=scan.report.get('arch'), backend=scan.backend, origin=str(origin), grid=scan.grid,
         missing_headers=scan.missing_headers, warps_per_cta=scan.warps_per_cta,
         block=scan.block, cluster=scan.cluster,
         markers={i: s.name for i, s in scan.sites.items() if s.phase in ('mark', 'point') and s.has_payload},
-        site_kinds=site_kinds, site_trust=site_trust({**scan.report, 'sass': table}),
+        site_kinds=timeline_sites(plan) if plan else {}, site_trust=findings.trust,
         phase_kinds={name: kinds.named(range_sites[name]) for name in phases},
         taskKey=dict(sites=task_sites, ends=end_sites, index=task_index) if task_sites else None,
         tasks=task_windows(scan.report, table, transitions, labels or {}, kinds),

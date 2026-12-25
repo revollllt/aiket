@@ -69,6 +69,11 @@ outrank an unusual one. `range` is in launch-relative ns. `event` is
 exits. A value near zero means that the CTA still finished with the others.
 `skipped` lists every kind without an item. `checked` is true when the launch
 was compared and nothing stood out, and false when the capture cannot answer.
+`reason` counts the waits and probe pairs that could not be compared.
+
+`long_wait` compares the intervals whose `work_kind` is `wait`, and the moves
+that hold both a wait and a TMA. Colors and findings share this rule, which is
+`Work.only_waits` in `analysis/work_kind.py`.
 
 `site_trust` maps a site ID to `[[grade, reason], [grade, reason]]`. The first
 pair applies when the site opens an interval and the second when it closes
@@ -77,6 +82,8 @@ one. An interval takes the weaker of its two grades. See `analysis/trust.py`.
 `tasks[pair].work_kind` and `phase_kinds[name]` hold one of `compute`, `move`,
 `wait`, `control`, `other` or `unknown`. They come from the SASS between the
 two probes and the resolved async actions. Names and labels never decide them.
+One test of a barrier phase is not a wait. A deferred CTA barrier belongs to the
+interval in which the code can no longer pass it.
 
 ## Shared browser functions
 
