@@ -22,6 +22,7 @@ class Node {
   addEventListener(type,handler) { this.listeners[type] = handler; }
   querySelector(name) { return this.parts[name] ??= new Node(); }
   querySelectorAll() { return []; }
+  contains() { return false; }
   setPointerCapture() {}
   setCustomValidity(text) { this.problem = text; }
   reportValidity() {}
@@ -127,7 +128,7 @@ click(ui.treeViewport,700,4*24+12);
 assert.deepEqual(calls,[['interval','b',4,200,201]]);
 assert.deepEqual(place(),before);
 click(ui.treeViewport,700,12);
-assert.deepEqual(calls[1],['cta','a']);
+assert.deepEqual([calls[1],treeView.save().matched],[['cta','a'],'sm:3']);
 assert.deepEqual(place(),before);
 names()[4].onclick();
 assert.equal(labels(ui.treeViewport).length,9);

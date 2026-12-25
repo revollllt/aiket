@@ -189,7 +189,7 @@
           return track;
         });
         const laneHeight = (height-6)/lanes.length;
-        return {sm:group.sm, placements, lanes, laneHeight, ranks:items.flatMap((item,i) => item.sm===group.sm ? i+1 : [])};
+        return {sm:group.sm, placements, lanes, laneHeight, lives:lanes.map(lane => lane.map(t => [t.block.entry,t.stop])), ranks:items.flatMap((item,i) => item.sm===group.sm ? i+1 : [])};
       });
       const bySM = new Map(groups.map(group => [group.sm,group]));
       for (const item of saved?.pinned ?? []) {
@@ -427,7 +427,7 @@
         const {group,block,wg,warp} = track, key = trackKey(track);
         const node = button('',() => {
           if (s === pins) return group ? revealSM(group) : reveal(block,{warp:wg != null ? wg*4 : warp});
-          if (warp != null) return openBlock(block);
+          if (warp != null) return openBlock(block,track);
           toggle(track);
         });
         const label = document.createElement('span'), extra = document.createElement('small');
@@ -483,12 +483,15 @@
       }
 
       function renderLabels(s) {
+        const held = s.names.contains(document.activeElement) ? document.activeElement.title : null;
         s.names.replaceChildren(...s.visible.map(track => {
           const line = document.createElement('div');
           if (s === findings) findingLabel(line,track);
           else trackLabel(s,line,track);
           return line;
         }));
+        // Rows are rebuilt on every toggle. Keep the keyboard where it was.
+        if (held) [...s.names.querySelectorAll('button')].find(node => node.title === held)?.focus({preventScroll:true});
       }
 
       const sans = '12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
@@ -717,7 +720,7 @@
         for (const [i,group] of groups.entries()) {
           const y = overviewPad+i*lineHeight, h = lineHeight > 1 ? lineHeight-.5 : lineHeight;
           ctx.fillStyle = hexAlpha(th.muted,.2);
-          for (const lane of group.lanes) paintWindows(ctx,lane.map(t => [t.block.entry,t.stop]),y,h);
+          for (const lives of group.lives) paintWindows(ctx,lives,y,h);
           for (const {block,stop} of group.placements) {
             if (stop < start || block.entry > end) continue;
             ctx.fillStyle = block.mma?.length ? compute : hexAlpha(th.muted,.3);
@@ -764,13 +767,13 @@
         for (const {rank,at,y} of chips) {
           ctx.fillStyle = th.fg;
           ctx.beginPath();
-          ctx.roundRect(width-right+2,y+.5,13,size-1,4);
+          ctx.roundRect(width-right+1,y+.5,13,size-1,4);
           ctx.fill();
           ctx.fillStyle = th.panel;
-          ctx.fillText(rank,width-right+8.5,y+11);
+          ctx.fillText(rank,width-right+7.5,y+11);
           ctx.beginPath();
           ctx.moveTo(width-right-3,at);
-          ctx.lineTo(width-right+2,y+size/2);
+          ctx.lineTo(width-right+1,y+size/2);
           ctx.stroke();
         }
         ctx.textAlign = 'left';
@@ -876,8 +879,13 @@
         else if (highlight) reveal(currentCTA,{warp:highlight.first,range:[highlight.begin,highlight.end]});
       }
 
-      function openBlock(block) {
+      // A whole CTA has no selected interval, so its row carries the mark instead.
+      function openBlock(block, row) {
         openCTA(block);
+        priorSelection = highlight = selection;
+        range = visited = null;
+        matched = trackKey(row);
+        for (const s of surfaces) s.first = -1;
         paint();
       }
 
@@ -903,7 +911,7 @@
           const lane = group?.lanes[Math.min(group.lanes.length-1,Math.max(0,Math.floor((y-2.5)/group.laneHeight)))] ?? [track];
           const target = lane[timeIndex(lane,t,'stop')];
           if (!target || target.block.entry > t) return;
-          if (click) return openBlock(target.block);
+          if (click) return openBlock(target.block,track);
           return blockTip(event,target,t);
         }
         const lead = wg != null ? wg*4 : warp, value = warpData(block,lead);
