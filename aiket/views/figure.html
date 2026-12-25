@@ -1,0 +1,635 @@
+  <style>
+    #figureDialog { width:min(1240px,96vw); height:min(860px,94vh); padding:0; border-radius:10px; overflow:hidden;
+      background:var(--panel); color:var(--foreground); border:1px solid var(--border); }
+    #figureDialog::backdrop { background:rgba(15,23,42,.55); }
+    #figureForm { display:grid; grid-template-columns:minmax(0,1fr) 312px; grid-template-rows:minmax(0,1fr); height:100%; margin:0; }
+    #figureStage { min-width:0; overflow:auto; padding:22px; display:grid; place-items:safe center; background:var(--card); }
+    #figurePreview { display:block; box-shadow:0 1px 8px rgba(0,0,0,.22); }
+    #figureOptions { display:flex; flex-direction:column; gap:11px; padding:16px; overflow:auto; border-left:1px solid var(--line); }
+    #figureOptions > label { display:grid; gap:4px; }
+    #figureOptions :is(label,legend) { font-size:12px; color:var(--muted-foreground); }
+    #figureOptions :is(select,textarea,input:not([type=checkbox])) { width:100%; font:12.5px/1.45 inherit; font-family:inherit; }
+    #figureOptions textarea { min-height:112px; resize:vertical; background:var(--control-bg); color:var(--foreground);
+      border:1px solid var(--border); border-radius:6px; padding:6px 9px; }
+    #figureOptions fieldset { border:0; margin:0; padding:0; min-width:0; }
+    #figureOptions legend { padding:0 0 4px; }
+    #figureOptions .check { display:flex; gap:7px; color:var(--foreground); }
+    #figureWindow, #figureRows { display:flex; flex-wrap:wrap; gap:5px; align-items:center; }
+    #figureWindow input { flex:1; min-width:0; font-family:var(--mono); }
+    #figureRows button { padding:2px 6px; font:12px var(--mono); }
+    #figureSave { display:flex; flex-wrap:wrap; gap:8px; margin-top:auto; padding-top:8px; }
+    #figureSave p { flex-basis:100%; margin:0; font-size:12px; }
+    @media (max-width:800px) {
+      #figureForm { grid-template-columns:1fr; grid-template-rows:42% minmax(0,1fr); }
+      #figureOptions { border-left:0; border-top:1px solid var(--line); }
+    }
+  </style>
+  <dialog id="figureDialog" aria-labelledby="figureHeading">
+    <div id="figureForm">
+      <div id="figureStage"><img id="figurePreview" alt="Preview of the exported figure" /></div>
+      <div id="figureOptions">
+        <h2 id="figureHeading">Export figure</h2>
+        <label>Show <select id="figureSource"></select></label>
+        <fieldset><legend>Time after launch start (µs)</legend>
+          <div id="figureWindow"><input id="figureBegin" type="number" step="any" aria-label="From" /> to
+            <input id="figureEnd" type="number" step="any" aria-label="To" /></div></fieldset>
+        <fieldset><legend>Warps</legend>
+          <div class="switch"><button type="button" id="figureGroups">One per warpgroup</button><button type="button" id="figureAll">All</button></div>
+          <div id="figureRows" style="margin-top:6px"></div></fieldset>
+        <label>Size <select id="figureSize"></select></label>
+        <label>Background <select id="figureTheme"><option value="light">Light</option><option value="dark">Dark</option></select></label>
+        <div>
+          <label class="check"><input id="figureOverview" type="checkbox" checked />GPU overview above the warps</label>
+          <label class="check"><input id="figureMark" type="checkbox" checked /><span id="figureMarkName"></span></label>
+          <label class="check"><input id="figureZero" type="checkbox" />Start the time axis at 0</label>
+          <label class="check"><input id="figureCaptioned" type="checkbox" checked />Caption inside the figure</label>
+        </div>
+        <label>Title <input id="figureTitle" /></label>
+        <label>Caption <textarea id="figureCaption"></textarea></label>
+        <button type="button" id="figureReset" class="link" style="align-self:start">Restore the automatic caption</button>
+        <div id="figureSave"><p id="figureNote" class="muted"></p>
+          <button type="button" id="figureSVG" class="primary">Download SVG</button><button type="button" id="figurePNG">Download PNG</button>
+          <button type="button" id="figureClose" class="push">Close</button></div>
+      </div>
+    </div>
+  </dialog>
+  <script>
+    'use strict';
+    // Lengths are points, so type has its nominal size once the figure is placed at 100%.
+    const FIGURE_SIZES = {
+      single:{name:'Single column · 3.33 in', width:240, margin:3, type:7, title:8.5, bar:13, pitch:17, band:24},
+      double:{name:'Double column · 7 in', width:504, margin:4, type:8, title:10, bar:16, pitch:22, band:30},
+      slide:{name:'Slide 16:9 · 13.33 × 7.5 in', width:960, height:540, margin:34, type:15, caption:12, title:26, bar:34, pitch:50, band:52},
+    };
+    const FIGURE_FONT = 'Arial, Helvetica, sans-serif';
+    // A block thinner than this cannot be told apart in print.
+    const NARROW_PT = .8;
+    let figureState = null;
+
+    // One warp stands for its warpgroup. Different recorded roles in one group each keep a warp.
+    // A kernel with less than two warpgroups keeps every warp that recorded an interval.
+    function representativeWarps(launch, rows, preferred = []) {
+      const chosen = new Map();
+      for (const {warp,events} of rows) {
+        if (events.length < 2) continue;
+        const key = launch.warps_per_cta < 8 ? warp : Math.floor(warp/4)+'/'+(launch.roles[warp] ?? '');
+        if (!chosen.has(key) || preferred.includes(warp) && !preferred.includes(chosen.get(key))) chosen.set(key,warp);
+      }
+      return [...chosen.values()].sort((a,b) => a-b);
+    }
+
+    // Generic descriptions such as "Between probes" say nothing on a bar.
+    function regionName({name,info}) {
+      return info.annotated || info.linear && info.kind !== 'other' ? name : '';
+    }
+
+    // The function name in an Itanium symbol, without template arguments. For display only.
+    function kernelName(symbol) {
+      const names = [];
+      let rest = symbol.replace(/^_ZN?/,''), length;
+      while (rest !== symbol && (length = /^L?([1-9]\d*)/.exec(rest))) {
+        const end = length[0].length+Number(length[1]);
+        names.push(rest.slice(length[0].length,end));
+        rest = rest.slice(end);
+      }
+      return names.join('::') || symbol;
+    }
+
+    function mixColor(shade, base, part) {
+      const channels = hex => [1,3,5].map(i => parseInt(hex.slice(i,i+2),16));
+      const from = channels(base), to = channels(shade);
+      return '#'+from.map((v,i) => Math.round(v+(to[i]-v)*part).toString(16).padStart(2,'0')).join('');
+    }
+    function readableInk(shade) {
+      const [r,g,b] = [1,3,5].map(i => (parseInt(shade.slice(i,i+2),16)/255)**2.2);
+      const light = .2126*r+.7152*g+.0722*b;
+      return 1.05/(light+.05) > (light+.05)/.055 ? '#ffffff' : '#0a101c';
+    }
+
+    // Reads the colors of either theme from the page variables, then restores the page.
+    function figureColors(mode) {
+      const root = document.documentElement, page = root.dataset.theme;
+      root.dataset.theme = mode;
+      _themeCache = null;
+      const {panel,lane,fg,muted,border} = T();
+      const kinds = Object.fromEntries(WORK_KINDS.map(([kind]) => [kind,barStyle(kind).color]));
+      root.dataset.theme = page;
+      _themeCache = null;
+      return {panel,lane,fg,muted,border,kinds};
+    }
+
+    // Splits the visible part of one warp into blocks. Neighbors too narrow to print are merged.
+    // A merged block shows the kind and grade that fill most of it.
+    function figureBlocks(row, launch, begin, end, scale) {
+      const blocks = [];
+      let pending = [];
+      const add = block => {
+        const last = blocks.at(-1);
+        if (last?.fine && block.fine && last.kind === block.kind && last.grade === block.grade && last.to === block.from) {
+          last.to = block.to;
+          last.merged += block.merged;
+        } else blocks.push(block);
+      };
+      const flush = () => {
+        if (!pending.length) return;
+        const fine = pending.length > 1 || (pending[0].to-pending[0].from)*scale < NARROW_PT;
+        if (pending.length === 1) add({...pending[0],fine,merged:0});
+        else {
+          const shares = new Map();
+          for (const part of pending) {
+            const key = part.kind+'/'+part.grade;
+            shares.set(key,{...part,time:(shares.get(key)?.time ?? 0)+part.to-part.from});
+          }
+          const {kind,grade} = [...shares.values()].reduce((a,b) => b.time > a.time ? b : a);
+          add({from:pending[0].from,to:pending.at(-1).to,kind,grade,fine,merged:pending.length});
+        }
+        pending = [];
+      };
+      for (const task of row.tasks) {
+        const from = Math.max(begin,task.begin), to = Math.min(end,task.end);
+        if (to <= from) continue;
+        const wide = (to-from)*scale >= NARROW_PT;
+        if (wide) flush();
+        pending.push({from,to,kind:workKind(task,launch),grade:intervalGrade(row,task.startOrder,task.endOrder,launch).grade});
+        if ((to-pending[0].from)*scale >= NARROW_PT) flush();
+      }
+      flush();
+      return blocks;
+    }
+
+    // Names for one warp. Recorded ranges and annotated regions come first. Repeated visits that
+    // are too narrow for a name each share one with their count.
+    function figureNames(row, launch, begin, end, scale) {
+      const visible = (name, from, to, rank) => ({name, rank, count:1, ns:to-from, whole:from >= begin && to <= end,
+        from:Math.max(begin,from), to:Math.min(end,to)});
+      const named = row.intervals.map(([start,stop]) => {
+        const [from,site] = row.events[start];
+        return visible(taskLabels[launch.site_kinds[site]] ?? formatPhaseLabel(launch.sites[site][2]).short,from,row.events[stop][0],0);
+      });
+      const inside = task => named.some(range => range.from <= task.begin && task.end <= range.to);
+      for (const task of row.tasks) {
+        const name = regionName(task), {annotated} = task.info;
+        if (annotated && !named.some(range => range.name === name && inside(task))) named.push(visible(name,task.begin,task.end,0));
+        else if (name && !inside(task)) named.push(visible(name,task.begin,task.end,1));
+      }
+      const shown = named.filter(item => item.to > item.from).sort((a,b) => a.from-b.from);
+      const groups = [];
+      for (const item of shown) {
+        const group = groups.findLast(other => other.name === item.name);
+        if (group && item.from >= group.to && (item.from-group.to)*scale < 2*NARROW_PT) {
+          group.to = item.to;
+          group.ns += item.ns;
+          group.count++;
+        } else groups.push({...item});
+      }
+      return [...shown,...groups.filter(group => group.count > 1 && group.ns > .9*(group.to-group.from)).map(group => ({...group,rank:2}))]
+        .sort((a,b) => a.rank-b.rank || (b.to-b.from)-(a.to-a.from));
+    }
+
+    function figureTicks(begin, end, count) {
+      const raw = (end-begin)/count, power = 10**Math.floor(Math.log10(raw));
+      const step = [1,2,5,10].find(n => n*power >= raw)*power, ticks = [];
+      for (let i=Math.ceil(begin/step-1e-6); i*step <= end+step*1e-6; i++) ticks.push(i*step);
+      return {ticks, digits:Math.max(0,-Math.floor(Math.log10(step)+1e-9))};
+    }
+    const figureTime = ns => ns < 1000 ? Math.round(ns)+' ns' : (ns/1000).toLocaleString('en-US',{maximumSignificantDigits:3})+' µs';
+
+    const figurePen = document.createElement('canvas').getContext('2d');
+    function textWidth(text, size, weight = 'normal') {
+      figurePen.font = weight+' '+size+'px '+FIGURE_FONT;
+      return figurePen.measureText(text).width;
+    }
+    function clipText(text, size, space, weight) {
+      if (textWidth(text,size,weight) <= space+.01) return text;
+      while (text && textWidth(text+'…',size,weight) > space) text = text.slice(0,-1);
+      return text && text.trimEnd()+'…';
+    }
+    function wrapText(text, size, space) {
+      const lines = [];
+      for (const paragraph of text.split('\n')) {
+        let line = '';
+        for (const word of paragraph.split(/\s+/)) {
+          const next = line ? line+' '+word : word;
+          if (line && textWidth(next,size) > space) {
+            lines.push(line);
+            line = word;
+          } else line = next;
+        }
+        lines.push(line);
+      }
+      return lines;
+    }
+
+    // Plain shapes and presentation attributes only. Illustrator and PowerPoint drop CSS variables,
+    // and a hatch made of a pattern loses its lines when it is converted to shapes.
+    class FigurePainter {
+      parts = [];
+      add(tag, attributes, body = '') {
+        const text = Object.entries(attributes).filter(([,value]) => value != null)
+          .map(([key,value]) => ` ${key}="${typeof value === 'number' ? +value.toFixed(2) : value}"`).join('');
+        this.parts.push(`<${tag}${text}${body ? `>${body}</${tag}>` : '/>'}`);
+      }
+      rect(x, y, width, height, fill, more = {}) { this.add('rect',{x,y,width,height,fill,...more}); }
+      line(x1, y1, x2, y2, stroke, width = .5, more = {}) { this.add('line',{x1,y1,x2,y2,stroke,'stroke-width':width,...more}); }
+      text(value, x, y, size, fill, more = {}) { this.add('text',{x,y,'font-size':size,fill,...more},escapeHtml(value)); }
+      paragraph(lines, x, y, size, leading, fill) {
+        this.add('text',{x,y,'font-size':size,fill},lines.map((line,i) =>
+          `<tspan x="${+x.toFixed(2)}" y="${+(y+i*leading).toFixed(2)}">${escapeHtml(line)}</tspan>`).join(''));
+      }
+      group(draw) {
+        const outer = this.parts;
+        this.parts = [];
+        draw();
+        const body = this.parts.join('');
+        this.parts = outer;
+        this.add('g',{},body);
+      }
+    }
+
+    // The textures of drawSemanticBar, scaled to the type size. A bar too narrow for its texture gets a lighter tone.
+    function paintBar(out, x, y, width, height, shade, grade, lane, unit) {
+      const doubtful = grade === 'bounded' || grade === 'unknown';
+      if (!doubtful) return out.rect(x,y,width,height,shade);
+      if (width < 5*unit) return out.rect(x,y,width,height,mixColor(shade,lane,grade === 'bounded' ? .55 : .28));
+      if (grade === 'unknown') {
+        const edge = 1.2*unit;
+        return out.rect(x+edge/2,y+edge/2,width-edge,height-edge,mixColor(shade,lane,.12),
+          {stroke:shade,'stroke-width':edge,'stroke-dasharray':+(4*unit).toFixed(2)+' '+(3*unit).toFixed(2)});
+      }
+      out.rect(x,y,width,height,mixColor(shade,lane,.26));
+      // Filled stripes, cut at the edges of the bar.
+      const step = 6*unit, thick = 1.9*unit*Math.SQRT2, bottom = y+height;
+      const cut = (points, edge, side) => points.flatMap((to,i) => {
+        const from = points.at(i-1), inside = side*(to[0]-edge) >= 0;
+        if (inside === side*(from[0]-edge) >= 0) return inside ? [to] : [];
+        const cross = [edge,from[1]+(to[1]-from[1])*(edge-from[0])/(to[0]-from[0])];
+        return inside ? [cross,to] : [cross];
+      });
+      let path = '';
+      for (let foot=Math.floor((x-height-thick)/step)*step; foot<x+width; foot+=step) {
+        const stripe = cut(cut([[foot,bottom],[foot+thick,bottom],[foot+thick+height,y],[foot+height,y]],x,1),x+width,-1);
+        if (stripe.length) path += 'M'+stripe.map(point => point.map(v => v.toFixed(2)).join(' ')).join('L')+'z';
+      }
+      out.add('path',{fill:shade,d:path});
+    }
+
+    // Lays the figure out from its own data. Nothing is read back from the live page.
+    function drawFigure(spec) {
+      const {launch,block,rows,begin,end,mark,title,caption,overview,zero,theme} = spec;
+      const size = FIGURE_SIZES[spec.size], {width,margin,type} = size, slide = !!size.height;
+      const unit = type/12, leading = type*1.32, small = type*.94, ink = theme.fg, soft = theme.muted;
+      const out = new FigurePainter(), sms = [...new Set(launch.blocks.map(b => b.sm))].sort((a,b) => (a ?? Infinity)-(b ?? Infinity));
+      const launchEnd = Math.max(...launch.blocks.map(b => b.exit ?? b.entry));
+      const roles = rows.map(row => launch.roles[row.warp] ?? '');
+      const names = rows.map((row,i) => roles[i] || (launch.warps_per_cta < 8 ? '' : 'WG'+Math.floor(row.warp/4)));
+      const gutter = Math.min(width*.3, 1.1*type+Math.max(...rows.map((row,i) =>
+        textWidth(names[i],type,'bold')+textWidth((names[i] && '  ')+'W'+row.warp,type)), overview ? textWidth(sms.length+' SMs',type,'bold') : 0));
+      const x0 = margin+gutter, x1 = width-margin-(slide ? 6 : 2), scale = (x1-x0)/(end-begin), x = ns => x0+(ns-begin)*scale;
+      const tracks = rows.map((row,i) => ({row, name:names[i], blocks:figureBlocks(row,launch,begin,end,scale),
+        alive:[Math.max(begin,row.entry),Math.min(end,row.exit ?? end)]}));
+
+      // The legend lists what the figure shows. Solid bars need no entry of their own.
+      const blocks = tracks.flatMap(track => track.blocks), keys = [];
+      const legible = blocks.filter(b => (b.to-b.from)*scale >= NARROW_PT);
+      const kinds = new Set(legible.map(b => b.kind)), grades = new Set(legible.map(b => b.grade));
+      for (const [kind,name] of WORK_KINDS) if (kinds.has(kind)) keys.push({name,shade:theme.kinds[kind],grade:'measured'});
+      for (const [grade,name] of GRADES) if (grade !== 'measured' && grades.has(grade)) keys.push({name,shade:soft,grade});
+      // Without probes only the warp lifetimes are known.
+      const lifetimes = !rows.some(row => row.events.length > 1), alone = lifetimes ? mixColor(soft,theme.panel,.6) : theme.lane;
+      const idle = tracks.reduce((sum,{alive,blocks}) => sum+Math.max(0,alive[1]-alive[0])-blocks.reduce((n,b) => n+b.to-b.from,0),0);
+      if (idle*scale > 2) keys.push({name:lifetimes ? 'Warp lifetime' : 'No probe',shade:alone,grade:'measured',edge:lifetimes ? null : theme.border});
+
+      let y = margin;
+      if (title) {
+        y += size.title;
+        out.text(clipText(title,size.title,width-2*margin,'bold'),margin,y-size.title*.14,size.title,ink,{'font-weight':'bold'});
+        y += type*(slide ? .9 : .55);
+      }
+      const swatch = 1.5*type;
+      let at = margin;
+      y += type;
+      for (const key of keys) {
+        const space = swatch+.45*type+textWidth(key.name,type);
+        if (at > margin && at+space > width-margin) {
+          at = margin;
+          y += leading;
+        }
+        paintBar(out,at,y-.84*type,swatch,type,key.shade,key.grade,theme.lane,unit);
+        if (key.edge) out.rect(at+.25,y-.84*type+.25,swatch-.5,type-.5,'none',{stroke:key.edge,'stroke-width':.5});
+        out.text(key.name,at+swatch+.45*type,y,type,ink);
+        at += space+1.3*type;
+      }
+      y += .75*type;
+
+      const note = size.caption ?? type, leaded = note*1.32, lines = caption ? wrapText(caption,note,width-2*margin) : [];
+      const axisHeight = 2.95*type, captionHeight = lines.length ? .5*type+lines.length*leaded : 0;
+      const markHeight = mark ? 1.75*type : .4*type, bandAxis = 1.35*type, lens = overview ? (slide ? 1.5 : 1.2)*type : 0;
+      const count = Math.max(1,tracks.length), breaks = tracks.filter((track,i) => i && track.row.warp>>2 !== tracks[i-1].row.warp>>2).length;
+      const grouped = launch.warps_per_cta >= 8 && breaks+1 < count ? breaks*.3 : 0;
+      let {pitch,bar,band} = size;
+      if (slide) {
+        const fixed = y+markHeight+axisHeight+captionHeight+margin+(overview ? bandAxis+lens : 0);
+        const free = size.height-fixed-(overview ? band : 0);
+        pitch = Math.min(pitch,free/(count+grouped));
+        bar = pitch*.7;
+        if (overview) band = Math.min(2*band,size.height-fixed-pitch*(count+grouped));
+      }
+
+      if (overview) {
+        const place = ns => x0+ns/launchEnd*(x1-x0), row = band/sms.length;
+        const {ticks,digits} = figureTicks(0,launchEnd/1000,slide ? 6 : 4);
+        ticks.forEach(tick => out.text(tick.toFixed(digits)+(tick === ticks.at(-1) ? ' µs' : ''),place(tick*1000),y+small*.8,small,soft,
+          {'text-anchor':tick ? place(tick*1000)+textWidth('000',small) > x1 ? 'end' : 'middle' : 'start'}));
+        y += bandAxis;
+        // One path for every lifetime, with a slight overlap. Separate shapes leave seams between SMs.
+        const spans = new Map(sms.map(sm => [sm,[]]));
+        for (const {sm,entry,exit} of launch.blocks.toSorted((a,b) => a.entry-b.entry)) {
+          const lane = spans.get(sm), last = lane.at(-1), stop = exit ?? entry;
+          if (last && (entry-last[1])/launchEnd*(x1-x0) < .3) last[1] = Math.max(last[1],stop);
+          else lane.push([entry,stop]);
+        }
+        out.rect(x0,y,x1-x0,band,theme.lane);
+        out.add('path',{fill:mixColor(soft,theme.panel,.45),d:sms.map((sm,i) => spans.get(sm).map(([a,b]) =>
+          `M${place(a).toFixed(2)} ${(y+i*row).toFixed(3)}H${place(b).toFixed(2)}v${(i+1 < sms.length ? row+.06 : row).toFixed(3)}H${place(a).toFixed(2)}z`).join('')).join('')});
+        out.text(sms.length+(sms.length === 1 ? ' SM' : ' SMs'),margin,y+type*.86,type,ink,{'font-weight':'bold'});
+        const line = y+(sms.indexOf(block.sm)+.5)*row, from = place(begin), to = place(end), low = y+band;
+        out.line(x0,line,x1,line,ink,.9*unit);
+        if (band > 2.2*type) out.text(smName(block.sm),margin,Math.min(low-.1*type,Math.max(y+2.05*type,line+.35*type)),type,soft);
+        if (end-begin < .97*launchEnd) {
+          out.rect(from,y-.8*unit,Math.max(to-from,.8),band+1.6*unit,'none',{stroke:ink,'stroke-width':1.3*unit});
+          out.add('path',{d:`M${from.toFixed(2)} ${low.toFixed(2)}L${x0.toFixed(2)} ${(low+lens).toFixed(2)}M${Math.max(to,from+.8).toFixed(2)} ${low.toFixed(2)}L${x1.toFixed(2)} ${(low+lens).toFixed(2)}`,
+            stroke:soft,'stroke-width':.7*unit,fill:'none','stroke-dasharray':`${(3*unit).toFixed(2)} ${(2*unit).toFixed(2)}`});
+        }
+        y = low+lens;
+      }
+
+      const plotTop = y+markHeight, offset = zero ? begin : 0;
+      let rowTop = plotTop, previous;
+      for (const track of tracks) {
+        if (grouped && previous && previous.row.warp>>2 !== track.row.warp>>2) rowTop += .3*pitch;
+        track.y = rowTop+(pitch-bar)/2;
+        rowTop += pitch;
+        previous = track;
+      }
+      const plotEnd = rowTop+.15*type;
+      const span = end-begin, unitName = span < 2000 ? 'ns' : 'µs', unitNs = span < 2000 ? 1 : 1000;
+      const {ticks,digits} = [8,6,5,4,3,2].map(count => figureTicks((begin-offset)/unitNs,(end-offset)/unitNs,count))
+        .find(({ticks,digits},i) => i === 5 || ticks.length*(textWidth(ticks.at(-1)?.toFixed(digits) ?? '',type)+1.6*type) < x1-x0);
+      const places = ticks.map(tick => x(tick*unitNs+offset));
+      for (const place of places) out.line(place,plotTop,place,plotEnd,mixColor(theme.border,theme.panel,.7));
+
+      const edges = mark ? [Math.max(x0,x(mark.begin)),Math.min(x1,x(mark.end))] : [];
+      for (const edge of edges) out.line(edge,plotTop-.35*type,edge,plotEnd,ink,.8*unit,{'stroke-dasharray':`${(2.5*unit).toFixed(2)} ${(2*unit).toFixed(2)}`});
+
+      let merged = 0;
+      for (const {row,name,blocks,alive,y:top} of tracks) out.group(() => {
+        // Twelve warps on a slide leave less room than the nominal type size.
+        const letter = Math.min(type,.8*pitch), base = top+bar/2+.36*type, warpText = 'W'+row.warp;
+        const label = clipText(name,letter,gutter-1.1*type-textWidth((name && '  ')+warpText,letter),'bold');
+        if (label) out.text(label,margin,top+bar/2+.36*letter,letter,ink,{'font-weight':'bold'});
+        out.text(warpText,x0-.7*type,top+bar/2+.36*letter,letter,label ? soft : ink,{'text-anchor':'end'});
+        if (alive[1] > alive[0]) out.rect(x(alive[0]),top,(alive[1]-alive[0])*scale,bar,alone);
+        const slivers = new Map();
+        for (const part of blocks) {
+          merged += part.merged;
+          const from = x(part.from), full = (part.to-part.from)*scale, shade = theme.kinds[part.kind];
+          // A hairline of the background separates bars that can spare it. Others overlap, which hides the seam.
+          const seen = full > 2.5 ? full-Math.min(.6*unit+.1,full*.2) : full+.1;
+          if (seen >= 2) {
+            paintBar(out,from,top,seen,bar,shade,part.grade,theme.lane,unit);
+            continue;
+          }
+          const tone = part.grade === 'bounded' ? mixColor(shade,theme.lane,.55) : part.grade === 'unknown' ? mixColor(shade,theme.lane,.28) : shade;
+          slivers.set(tone,(slivers.get(tone) ?? '')+`M${from.toFixed(2)} ${top.toFixed(2)}h${seen.toFixed(2)}v${bar.toFixed(2)}h-${seen.toFixed(2)}z`);
+        }
+        for (const [fill,d] of slivers) out.add('path',{fill,d});
+        if (bar < 1.15*type || !blocks.length) return;
+        const taken = [];
+        for (const item of figureNames(row,launch,begin,end,scale)) {
+          const from = x(item.from), full = (item.to-item.from)*scale, pad = .28*type;
+          const plain = item.count > 1 ? item.count+'× '+item.name : item.name;
+          // A name that just misses its bar may shrink a little.
+          const [text,letters] = [...(item.whole && item.count === 1 ? [[plain+'  '+figureTime(item.ns),type]] : []),[plain,type],[plain,.9*type]]
+            .find(([value,size]) => textWidth(value,size)+2*pad <= full) ?? [];
+          if (!text) continue;
+          const half = textWidth(text,letters)/2, middle = from+full/2, lo = middle-half-.3*type, hi = middle+half+.3*type;
+          if (taken.some(([a,b]) => a < hi && lo < b)) continue;
+          taken.push([lo,hi]);
+          const under = blocks.filter(part => x(part.to) > lo && x(part.from) < hi);
+          const [{kind}] = under, solid = under.every(part => part.kind === kind && part.grade !== 'bounded' && part.grade !== 'unknown');
+          const shade = solid ? theme.kinds[kind] : theme.panel;
+          if (under.length > 1 || !solid) out.rect(lo,top+(solid ? 0 : bar/2-.62*type),hi-lo,solid ? bar : 1.24*type,shade,{rx:solid ? null : .25*type});
+          out.text(text,middle,base,letters,solid ? readableInk(shade) : ink,{'text-anchor':'middle'});
+        }
+      });
+
+      if (mark) {
+        const [from,to] = edges, line = plotTop-.35*type;
+        out.add('path',{d:`M${from.toFixed(2)} ${(line-.3*type).toFixed(2)}V${line.toFixed(2)}H${to.toFixed(2)}V${(line-.3*type).toFixed(2)}`,
+          fill:'none',stroke:ink,'stroke-width':1.1*unit});
+        for (const track of tracks) {
+          if (!mark.warps.includes(track.row.warp)) continue;
+          out.rect(from,track.y-.6*unit,Math.max(1,to-from),bar+1.2*unit,'none',{stroke:theme.panel,'stroke-width':3.4*unit});
+          out.rect(from,track.y-.6*unit,Math.max(1,to-from),bar+1.2*unit,'none',{stroke:ink,'stroke-width':1.7*unit});
+        }
+        const text = mark.name+'  '+figureTime(mark.ns), half = textWidth(text,type,'bold')/2;
+        out.text(text,Math.max(x0+half,Math.min(x1-half,(from+to)/2)),line-.55*type,type,ink,{'text-anchor':'middle','font-weight':'bold'});
+      }
+
+      out.line(x0,plotEnd,x1,plotEnd,soft,.75*unit);
+      ticks.forEach((tick,i) => {
+        const place = places[i], half = textWidth(tick.toFixed(digits),type)/2;
+        out.line(place,plotEnd,place,plotEnd+.3*type,soft,.75*unit);
+        out.text(tick.toFixed(digits),Math.min(width-margin-half,place),plotEnd+1.3*type,type,ink,{'text-anchor':'middle'});
+      });
+      y = plotEnd+2.55*type;
+      out.text(zero ? `Time (${unitName}), starting ${figureTime(begin)} after launch start` : `Time after launch start (${unitName})`,
+        (x0+x1)/2,y,type,soft,{'text-anchor':'middle'});
+      y += .4*type;
+      if (lines.length) {
+        const top = slide ? size.height-margin-captionHeight+.5*type : y+.5*type;
+        out.paragraph(lines,margin,top+note,note,leaded,ink);
+        y = top+lines.length*leaded;
+      }
+      const height = size.height ?? y+margin, inches = points => +(points/72).toFixed(4)+'in';
+      return {width, height, merged, grades, lifetimes,
+        svg:`<svg xmlns="http://www.w3.org/2000/svg" width="${inches(width)}" height="${inches(height)}" viewBox="0 0 ${width} ${+height.toFixed(2)}" font-family="${FIGURE_FONT}">`+
+          `<title>${escapeHtml(title || launch.title || kernelName(launch.kernel))}</title><desc>${escapeHtml(spec.evidence)}</desc>`+
+          `<rect width="${width}" height="${+height.toFixed(2)}" fill="${theme.panel}"/>${out.parts.join('\n')}</svg>`};
+    }
+
+    const launchTitle = launch => (launch.title || kernelName(launch.kernel));
+    function figureCaption(spec, {merged,grades,lifetimes}) {
+      const {launch,block,rows,begin,end,overview} = spec, {status,issues} = launch.fidelity;
+      const time = ns => (ns/1000).toLocaleString('en-US',{maximumFractionDigits:end-begin < 2000 ? 3 : 1});
+      return [
+        `${launchTitle(launch)} on ${launch.arch ? 'SM'+launch.arch : 'an unrecorded GPU architecture'}, ${smName(block.sm)}, CTA (${block.cta.join(', ')}), ${time(begin)}–${time(end)} µs after launch start.`,
+        rows.length === spec.recorded.length ? '' : spec.represents ? 'Each row is one representative warp.' : 'Selected warps only.',
+        lifetimes ? 'Bars are warp lifetimes. No probe recorded the work inside them.' : 'Color is the kind of work between two probes.',
+        grades.has('bounded') ? 'Hatched time is a bound, because a probe moved a wait or a boundary.' : '',
+        grades.has('unknown') ? 'Dashed time cannot be attributed to the code between its probes.' : '',
+        grades.has(null) ? 'This file has no evidence grade per interval.' : '',
+        merged ? 'Intervals too narrow to print are merged and show their main kind.' : '',
+        overview ? 'Gray marks CTAs resident on each SM.' : '',
+        `Capture trust: ${status}.`, ...issues.map(issue => issue.replace(/\.?$/,'.')),
+      ].filter(Boolean).join(' ');
+    }
+
+    // What the figure can show. A finding brings its own CTA and time.
+    function figureSources(focus) {
+      const sources = [], items = capture.findings?.items ?? [], tree = treeView?.save();
+      const crop = (from,to) => [Math.max(0,from),Math.min(limit,to)];
+      if (selection) {
+        const {first,last,begin,end,label} = selection, pad = Math.max(50,(end-begin)*.6);
+        const warps = Array.from({length:last-first+1},(_,i) => first+i);
+        const mark = end > begin ? {name:label ? formatPhaseLabel(label).short : 'Selected',begin,end,ns:end-begin,warps} : null;
+        if (tree) sources.push({name:'Selection in the tree window',block:currentCTA,range:crop(tree.start,tree.end),mark});
+        sources.push({name:'Selection, close up',block:currentCTA,range:crop(begin-pad,end+pad),mark});
+      }
+      items.forEach((item,i) => {
+        const block = item.cta ? capture.blocks.find(b => b.cta.join() === item.cta.join()) :
+          capture.blocks.find(b => b.sm === item.sm && b.events);
+        if (!block) return;
+        const [begin,end] = item.range, pad = Math.max(50,(end-begin)*.6);
+        sources.push({name:`Finding ${i+1} · ${item.title}`,item,block,range:crop(begin-pad,end+pad),
+          mark:{name:item.title,begin,end,ns:item.observed_ns,warps:item.warps ?? []}});
+      });
+      const block = currentCTA ?? sources[0]?.block ?? capture.blocks.find(b => b.events) ?? capture.blocks[0];
+      if (!selection && tree && (tree.start > 0 || tree.end < limit))
+        sources.unshift({name:'Tree window',block,range:crop(tree.start,tree.end),mark:null});
+      sources.push({name:'Whole CTA',block,range:[block.entry < .01*limit ? 0 : block.entry,Math.max(block.entry+1,block.exit ?? limit)],mark:null});
+      return {sources, first:Math.max(0,focus ? sources.findIndex(source => source.item === focus) : 0)};
+    }
+
+    function figureSpec() {
+      const {launch,source:{block,mark},rows,recorded,warps,represents,range:[begin,end]} = figureState;
+      const marked = ui.figureMark.checked && mark && mark.begin < end && mark.end > begin;
+      return {launch, block, recorded, represents, size:ui.figureSize.value, rows:rows.filter(row => warps.has(row.warp)),
+        begin, end, mark:marked ? mark : null,
+        overview:ui.figureOverview.checked, zero:ui.figureZero.checked, title:ui.figureTitle.value.trim(),
+        theme:figureColors(ui.figureTheme.value)};
+    }
+    function renderFigure() {
+      const spec = figureSpec();
+      // The caption depends on the drawing, and the height of the drawing depends on the caption.
+      const evidence = figureCaption(spec,drawFigure({...spec,caption:'',evidence:''}));
+      if (!figureState.edited) ui.figureCaption.value = evidence;
+      ui.figureReset.hidden = !figureState.edited;
+      const drawing = drawFigure({...spec,evidence,caption:ui.figureCaptioned.checked ? ui.figureCaption.value.trim() : ''});
+      figureState.drawing = drawing;
+      const css = drawing.width*4/3, fit = Math.min(2,(ui.figureStage.clientWidth-44)/css);
+      ui.figurePreview.style.width = css*fit+'px';
+      ui.figurePreview.src = 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(drawing.svg);
+      ui.figureNote.textContent = `${(drawing.width/72).toFixed(2)} × ${(drawing.height/72).toFixed(2)} in · SVG ${Math.ceil(drawing.svg.length/1024)} KB · PNG ${Math.round(css*3)} × ${Math.round(drawing.height*4)} px`;
+      for (const chip of ui.figureRows.children) chip.setAttribute('aria-pressed',figureState.warps.has(+chip.value));
+      ui.figureGroups.setAttribute('aria-pressed',figureState.represents);
+      ui.figureAll.setAttribute('aria-pressed',figureState.warps.size === figureState.recorded.length);
+    }
+    function chooseWarps(warps, represents) {
+      Object.assign(figureState,{warps:new Set(warps),represents});
+      renderFigure();
+    }
+    function chooseSource(index) {
+      const source = figureState.sources[index], launch = figureState.launch;
+      if (figureState.source?.block !== source.block) {
+        const rows = readRows(source.block);
+        for (const row of rows) row.tasks = taskSegments(row,launch);
+        const probed = rows.filter(row => row.events.length > 1), recorded = (probed.length ? probed : rows).map(row => row.warp);
+        Object.assign(figureState,{rows,recorded});
+        ui.figureRows.replaceChildren(...recorded.map(warp => {
+          const chip = button('W'+warp,() => {
+            const next = new Set(figureState.warps);
+            if (!next.delete(warp)) next.add(warp);
+            if (next.size) chooseWarps(next,false);
+          });
+          chip.type = 'button';
+          chip.value = warp;
+          chip.title = launch.roles[warp] ?? '';
+          return chip;
+        }));
+      }
+      Object.assign(figureState,{source,range:source.range});
+      ui.figureBegin.value = +(source.range[0]/1000).toFixed(3);
+      ui.figureEnd.value = +(source.range[1]/1000).toFixed(3);
+      ui.figureMark.disabled = !source.mark;
+      ui.figureMarkName.textContent = source.mark ? 'Mark '+source.mark.name : 'Mark the selected interval';
+      representWarps();
+    }
+    // Warps that recorded nothing in the window would be empty rows.
+    function representWarps() {
+      const {launch,rows,source,range:[begin,end]} = figureState;
+      const visible = rows.filter(({events}) => events.length > 1 && events[0][0] < end && events.at(-1)[0] > begin);
+      const chosen = representativeWarps(launch,visible,source.mark?.warps);
+      if (chosen.length) chooseWarps(chosen,true);
+      else chooseWarps(figureState.recorded,false);
+    }
+
+    function saveFigure(blob, extension) {
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = (ui.figureTitle.value.trim() || 'aiket').replace(/[^\w.-]+/g,'-').slice(0,60)+'-CTA-'+
+        figureState.source.block.cta.join('-')+'.'+extension;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href),10000);
+    }
+    async function figureImage({svg,width,height}) {
+      const image = new Image(), canvas = document.createElement('canvas');
+      image.src = 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg);
+      await image.decode();
+      // Three pixels for every CSS pixel, which is 288 dpi at the nominal size.
+      canvas.width = Math.round(width*4);
+      canvas.height = Math.round(height*4);
+      canvas.getContext('2d').drawImage(image,0,0,canvas.width,canvas.height);
+      return new Promise(resolve => canvas.toBlob(resolve,'image/png'));
+    }
+
+    // Opens on the selection, else on the given finding, else on the first one.
+    function exportFigure(focus = null) {
+      const {sources,first} = figureSources(focus);
+      figureState = {launch:capture,sources,edited:false};
+      ui.figureSource.replaceChildren(...sources.map((source,i) => option(source.name,i)));
+      ui.figureSource.value = first;
+      if (!ui.figureSize.options.length) {
+        ui.figureSize.replaceChildren(...Object.entries(FIGURE_SIZES).map(([id,{name}]) => option(name,id)));
+        ui.figureSize.value = 'double';
+        bindFigure();
+      }
+      ui.figureTheme.value = document.documentElement.dataset.theme;
+      ui.figureTitle.value = launchTitle(capture);
+      ui.figureDialog.showModal();
+      chooseSource(first);
+    }
+    function bindFigure() {
+      ui.figureSource.onchange = () => chooseSource(+ui.figureSource.value);
+      ui.figureBegin.onchange = ui.figureEnd.onchange = () => {
+        const range = [ui.figureBegin,ui.figureEnd].map(input => input.valueAsNumber*1000);
+        const valid = range[0] >= 0 && range[1] > range[0];
+        ui.figureEnd.setCustomValidity(valid ? '' : 'The end must follow the start');
+        if (!ui.figureEnd.reportValidity()) return;
+        figureState.range = range;
+        if (figureState.represents) representWarps();
+        else renderFigure();
+      };
+      ui.figureGroups.onclick = representWarps;
+      ui.figureAll.onclick = () => chooseWarps(figureState.recorded,false);
+      for (const input of [ui.figureSize,ui.figureTheme,ui.figureOverview,ui.figureMark,ui.figureZero,ui.figureCaptioned]) input.onchange = renderFigure;
+      ui.figureTitle.oninput = renderFigure;
+      ui.figureCaption.oninput = () => {
+        figureState.edited = true;
+        renderFigure();
+      };
+      ui.figureReset.onclick = () => {
+        figureState.edited = false;
+        renderFigure();
+      };
+      ui.figureSVG.onclick = () => saveFigure(new Blob([figureState.drawing.svg],{type:'image/svg+xml'}),'svg');
+      ui.figurePNG.onclick = async () => saveFigure(await figureImage(figureState.drawing),'png');
+      ui.figureClose.onclick = () => ui.figureDialog.close();
+      // The event arrives after the dialog closed. It can be open again by then.
+      ui.figureDialog.onclose = () => {
+        if (ui.figureDialog.open) return;
+        figureState = null;
+        ui.figurePreview.removeAttribute('src');
+      };
+    }
+  </script>

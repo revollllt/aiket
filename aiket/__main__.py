@@ -473,6 +473,8 @@ def main(argv: list[str] | None = None) -> None:
     p_compare.add_argument('--label-b', default='candidate')
     p_compare.add_argument('--rank', type=int, default=None,
                            help='Select a specific rank index on multi-GPU captures (default: slowest rank)')
+    p_compare.add_argument('--same-kernel', action='store_true',
+                           help='State that both captures are versions of one kernel and show deltas although the symbols differ')
     p_compare.add_argument('--json', action='store_true', help='Print structured comparison JSON')
 
     p_show = sub.add_parser('show', help='Render terminal latency summary for a decoded or raw trace')
@@ -660,6 +662,7 @@ def main(argv: list[str] | None = None) -> None:
             resolved_a, rank_a, dev_a, multi_a = resolve_rank_summary(summary_a, options.label_a, rank=options.rank)
             resolved_b, rank_b, dev_b, multi_b = resolve_rank_summary(summary_b, options.label_b, rank=options.rank)
             pc_stalls_a = pc_stalls_b = None
+            reports: dict[str, Mapping[str, object] | None] = dict(a=None, b=None)
             for side_path, resolved, sel_rank, sel_dev, is_multi, slot in (
                 (options.baseline, resolved_a, rank_a, dev_a, multi_a, 'a'),
                 (options.candidate, resolved_b, rank_b, dev_b, multi_b, 'b'),
@@ -667,6 +670,7 @@ def main(argv: list[str] | None = None) -> None:
                 if side_path.is_dir():
                     patched_meta = side_path / 'patched.json'
                     report = json.loads(patched_meta.read_text()) if patched_meta.is_file() else {}
+                    reports[slot] = report if isinstance(report, dict) else None
                     stalls = summarize_pc_stalls(
                         side_path,
                         report if isinstance(report, dict) else {},
@@ -684,6 +688,7 @@ def main(argv: list[str] | None = None) -> None:
             diff = compare_traces(
                 resolved_a, resolved_b, options.label_a, options.label_b,
                 selected_ranks=sel_ranks, pc_stalls_a=pc_stalls_a, pc_stalls_b=pc_stalls_b,
+                report_a=reports['a'], report_b=reports['b'], same_kernel=options.same_kernel,
             )
         except (OSError, ValueError) as error:
             parser.error(str(error))

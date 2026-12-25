@@ -6,24 +6,31 @@
     #cmpSummary .cmpStat { display: inline-flex; align-items: baseline; gap: 6px; padding: 4px 10px; border-radius: 6px; background: var(--card); border: 1px solid var(--card-border); }
     #cmpSummary .cmpStat b { font: 600 13px var(--mono); color: var(--foreground); }
     #cmpSummary .cmpDelta { font: 600 12px var(--mono); }
-    #cmpSummary .cmpDelta.win { color: var(--success); }
-    #cmpSummary .cmpDelta.loss { color: var(--error); }
+    #compareView .shorter { color: var(--success); font-weight: 600; }
+    #compareView .longer { color: var(--error); font-weight: 600; }
+    #cmpVerdict { display: grid; gap: 6px; }
+    #cmpVerdict p { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 10px 0 0; padding: 8px 12px; border-radius: 7px;
+      font-size: 13px; color: var(--foreground); background: var(--card); border: 1px solid var(--card-border); }
+    #cmpVerdict p.warn { background: var(--warn-bg); border-color: var(--warning); }
+    #cmpVerdict span { flex: 1; min-width: 260px; }
     #cmpLegend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--muted-foreground); padding: 4px 0 8px; }
     #cmpLegend span { display: inline-flex; align-items: center; gap: 6px; }
     #cmpLegend i { display: inline-block; width: 13px; height: 10px; border-radius: 3px; border: 1.4px solid transparent; }
     #cmpLegend i.dashed { border-style: dashed; }
-    #cmpLegend i.pill { border-radius: 99px; }
+    #cmpLegend i.strip { height: 3px; border: 0; border-radius: 0; }
     #cmpPlotWrap { position: relative; overflow-x: auto; border: 1px solid var(--card-border); border-radius: 8px; background: var(--panel); padding: 4px 0; }
     #cmpCanvas { display: block; width: 100%; min-width: 680px; touch-action: none; cursor: crosshair; }
     #cmpTableWrap { margin-top: 14px; max-height: 36vh; overflow: auto; }
     #cmpPhaseRows tr { cursor: pointer; }
     #cmpPhaseRows tr:hover { background: var(--row-hover); }
-    #cmpPhaseRows .win { color: var(--success); font-weight: 600; }
-    #cmpPhaseRows .loss { color: var(--error); font-weight: 600; }
+    #compareView.withheld .delta { display: none; }
+    #cmpPhaseRows .flag { color: var(--foreground); font-weight: 600; }
+    #cmpPhaseRows .flag small { display: block; font: 12px var(--mono); font-weight: 400; }
+    #cmpUnmatched { margin: 10px 0 0; font-size: 12.5px; }
   </style>
   <section id="compareView" hidden>
     <div class="tools" id="cmpControls">
-      <h1>Aligned A/B compare</h1>
+      <h1>Compare two captures</h1>
       <label>Baseline A <select id="cmpSelectA" aria-label="Baseline capture"></select></label>
       <label>Candidate B <select id="cmpSelectB" aria-label="Candidate capture"></select></label>
       <button id="cmpSwap" title="Swap baseline and candidate">A ↔ B</button>
@@ -43,37 +50,45 @@
         <button id="cmpReset">Reset</button>
       </div>
     </div>
+    <div id="cmpVerdict" role="status"></div>
     <div id="cmpSummary"></div>
     <div id="cmpLegend"></div>
     <div id="cmpPlotWrap">
       <canvas id="cmpCanvas" aria-label="Aligned baseline and candidate kernel timeline"></canvas>
     </div>
     <div id="cmpDetailBar" class="detailBar">
-      <span id="cmpDetailText" class="detailMain">Hover any bar to compare baseline vs candidate · Drag to pan · Scroll to zoom · Click a phase row below to align on it</span>
+      <span id="cmpDetailText" class="detailMain">Hover a bar to read it in both captures · Drag to pan · Scroll to zoom · Click a phase below to align on it</span>
       <span id="cmpDetailBadge" class="detailBadge"></span>
     </div>
     <div id="cmpTableWrap" class="scroll">
       <table>
         <thead>
           <tr>
-            <th>Matched phase</th><th>A p50 cyc</th><th>B p50 cyc</th>
-            <th>Δ cyc</th><th>Δ %</th><th>A p95 cyc</th><th>B p95 cyc</th><th>Visits (A / B)</th>
+            <th>Phase in both</th><th>A p50 cyc</th><th>B p50 cyc</th>
+            <th class="delta">B − A cyc</th><th class="delta">B vs A</th><th>A p95 cyc</th><th>B p95 cyc</th><th>Visits (A / B)</th>
+            <th class="left">Instructions</th><th class="left">Attribution (A / B)</th>
           </tr>
         </thead>
         <tbody id="cmpPhaseRows"></tbody>
       </table>
     </div>
+    <p id="cmpUnmatched"></p>
   </section>
   <script>
     'use strict';
-    let cmpState = null;
+    let cmpState = null, cmpEmbedded;
+    // Symbol pairs that the user declared to be versions of one kernel, and code tables by launch.
+    const cmpAccepted = new Set(), cmpCode = new WeakMap();
+    const compareHint = 'Hover a bar to read it in both captures · Drag to pan · Scroll to zoom · Click a phase below to align on it';
 
     function embeddedCompareIndex() {
-      if (reader) {
-        try { return reader.block('compare-data'); } catch { return null; }
+      if (reader) return reader.block('compare-data');
+      // Keep one copy, because launches are also cache keys.
+      if (cmpEmbedded === undefined) {
+        const el = document.getElementById('compare-data');
+        cmpEmbedded = el && JSON.parse(el.textContent);
       }
-      const el = document.getElementById('compare-data');
-      return el ? JSON.parse(el.textContent) : null;
+      return cmpEmbedded;
     }
 
     function compareSources() {
@@ -126,14 +141,75 @@
       }
     }
 
+    function compareCode(source) {
+      if (!cmpCode.has(source.launch)) cmpCode.set(source.launch,source.readBlock(source.launch.codeId));
+      return cmpCode.get(source.launch);
+    }
+
+    // The rules of comparability() in compare.py. A name is never evidence for the same kernel.
+    function compareIdentity(srcA, srcB) {
+      const a = srcA.launch, b = srcB.launch, names = [kernelName(a.kernel),kernelName(b.kernel)];
+      const same = a.kernel === b.kernel, sameCode = a.image && b.image ? a.image === b.image : null;
+      const probes = source => {
+        const {sites,schedule} = compareCode(source);
+        return JSON.stringify([Object.values(sites).map(s => [s.original_pc,s.name,s.phase]).sort(),schedule]);
+      };
+      return {same, sameCode, sameProbes:sameCode && probes(srcA) === probes(srcB), sameName:names[0] === names[1],
+        reason:same ? '' : names[0] === names[1] ?
+          `The kernel symbols differ. Both name ${names[0]}, with other template arguments or parameters.` :
+          `These are different kernels. A ran ${names[0]} and B ran ${names[1]}.`,
+        shape:['arch','grid','block','cluster'].filter(field => a[field] != null && b[field] != null && String(a[field]) !== String(b[field]))
+          .map(field => field+' '+[a,b].map(launch => [launch[field]].flat().join('×')).join(' vs '))};
+    }
+
+    // One opening and one closing probe give a range one place in the code. Anything else stays unknown.
+    function compareRange(launch, name) {
+      const ids = phase => Object.keys(launch.sites).filter(id => launch.sites[id][2] === name && launch.sites[id][1] === phase);
+      const starts = ids('start'), ends = ids('end');
+      return starts.length === 1 && ends.length === 1 ? [starts[0],ends[0]] : null;
+    }
+    function compareGrade(launch, name) {
+      const range = compareRange(launch,name);
+      if (!launch.site_trust) return null;
+      if (!range) return 'unknown';
+      const grades = [launch.site_trust[range[0]][0][0],launch.site_trust[range[1]][1][0]];
+      return GRADES.map(([grade]) => grade).findLast(grade => grades.includes(grade));
+    }
+    function rangeInstructions(source, name) {
+      const range = compareRange(source.launch,name), {sites,sass} = compareCode(source), counts = new Map();
+      if (!range || sass?.version !== 1) return null;
+      const [start,end] = range.map(id => sites[id].original_pc);
+      if (start == null || end == null || end <= start) return null;
+      for (let pc=start; pc<end; pc+=16) {
+        const text = sass.instructions[pc];
+        if (!text) return null;
+        const opcode = text.replace(/^@\S+\s+/,'').split(/\s/)[0];
+        counts.set(opcode,(counts.get(opcode) ?? 0)+1);
+      }
+      return counts;
+    }
+    // Null when the recorded SASS cannot answer. An empty list means the same instruction mix.
+    function instructionChanges(srcA, srcB, name) {
+      const a = rangeInstructions(srcA,name), b = rangeInstructions(srcB,name);
+      return a && b && [...new Set([...a.keys(),...b.keys()])].map(opcode => [opcode,(b.get(opcode) ?? 0)-(a.get(opcode) ?? 0)])
+        .filter(([,change]) => change).sort((x,y) => Math.abs(y[1])-Math.abs(x[1]));
+    }
+
+    const compareSigned = value => (value > 0 ? '+' : value < 0 ? '−' : '')+fmt(Math.abs(value));
+    const compareWords = pct => pct === 0 ? 'no change' : Math.abs(pct).toFixed(1)+'% '+(pct < 0 ? 'shorter' : 'longer');
+    // Color needs a time that belongs to the phase on both sides.
+    const compareTone = d => d.gradeA === 'unknown' || d.gradeB === 'unknown' || !d.delta ? '' : d.delta < 0 ? 'shorter' : 'longer';
+
     function pickRepresentativeCTA(launch) {
       return launch.blocks.find(b => b.events > 0 && !b.partial) ?? launch.blocks.find(b => b.events > 0) ?? launch.blocks[0];
     }
 
+    const lifetimeOnly = launch => !Object.keys(launch.sites).length;
+
     function extractCompareRows(source, useCycles) {
       const launch = source.launch;
       const block = pickRepresentativeCTA(launch);
-      if (!block) return { launch, block: null, rows: [], origin: 0, span: 1, asyncVisits: [] };
+      if (!block) return { launch, block: null, rows: [], origin: 0, span: 1 };
       const detail = source.readBlock(block.id);
       const byWarp = new Map(detail.rows.map(r => [r.warp, r]));
       let origin = Infinity, finish = -Infinity;
@@ -141,87 +217,57 @@
       for (let w = 0; w < launch.warps_per_cta; w++) {
         const raw = byWarp.get(w);
         if (!raw) continue;
-        const events = raw.events || [];
-        const intervals = [];
-        for (const [si, ei] of (raw.intervals || [])) {
-          const a = events[si], b = events[ei];
-          if (!a || !b) continue;
-          const t0 = useCycles ? a[2] : a[0];
-          const t1 = useCycles ? b[2] : b[0];
-          const cyc = b[2] - a[2];
-          if (t1 < t0) continue;
+        const {events} = raw, intervals = [];
+        const add = (start, end, rawName, kind, label = rawName) => {
+          const a = events[start], b = events[end], t0 = useCycles ? a[2] : a[0], t1 = useCycles ? b[2] : b[0];
+          if (t1 < t0) return;
           origin = Math.min(origin, t0);
           finish = Math.max(finish, t1);
-          const siteId = a[1];
-          const siteInfo = launch.sites[siteId];
-          intervals.push({
-            t0, t1, cycles: cyc, ns: b[0] - a[0],
-            siteId, rawName: siteInfo?.[2] ?? siteInfo?.[0] ?? ('site_' + siteId),
-            kind: launch.site_kinds?.[siteId] ?? null,
-          });
+          intervals.push({ t0, t1, cycles: b[2] - a[2], ns: b[0] - a[0], rawName, kind, label, ...intervalGrade(raw, start, end, launch) });
+        };
+        const covered = new Set();
+        for (const [start, end] of raw.intervals) {
+          const name = launch.sites[events[start][1]][2];
+          add(start, end, name, workKind(name, launch));
+          for (let i = start; i < end; i++) covered.add(i);
         }
-        // If no explicit intervals exist, fall back to adjacent probe pairs
-        if (!intervals.length && events.length >= 2) {
-          for (let i = 0; i < events.length - 1; i++) {
-            const a = events[i], b = events[i + 1];
-            const t0 = useCycles ? a[2] : a[0], t1 = useCycles ? b[2] : b[0];
-            if (t1 <= t0) continue;
-            origin = Math.min(origin, t0);
-            finish = Math.max(finish, t1);
-            const info = launch.tasks?.[a[1] + ':' + b[1]];
-            intervals.push({
-              t0, t1, cycles: b[2] - a[2], ns: b[0] - a[0],
-              siteId: a[1], rawName: info?.name ?? launch.sites[a[1]]?.[0] ?? 'region',
-              kind: info?.kind ?? launch.site_kinds?.[a[1]] ?? null,
-            });
-          }
+        // Time outside every named range is work too. Leaving it blank would read as idle.
+        for (const task of taskSegments(raw, launch)) if (!covered.has(task.startOrder))
+          add(task.startOrder, task.endOrder, task.name, workKind(task, launch), regionName(task));
+        // Without probes only the lifetime is known, and only on the launch clock.
+        if (lifetimeOnly(launch) && raw.exit != null) {
+          origin = Math.min(origin, raw.entry);
+          finish = Math.max(finish, raw.exit);
+          intervals.push({ t0: raw.entry, t1: raw.exit, cycles: null, ns: raw.exit - raw.entry, rawName: 'Warp lifetime', label: 'Warp lifetime', kind: 'other' });
         }
-        out.push({ warp: w, role: launch.roles?.[w] || '', intervals, events });
+        // Paint outer ranges first.
+        intervals.sort((a, b) => a.t0 - b.t0 || b.t1 - a.t1);
+        out.push({ warp: w, role: launch.roles[w] ?? '', intervals, events });
       }
       if (!Number.isFinite(origin)) { origin = block.entry ?? 0; finish = (block.exit ?? origin) + 1; }
-      return { launch, block, rows: out, origin, span: Math.max(1, finish - origin), asyncVisits: detail.async?.visits ?? [] };
+      return { launch, block, rows: out, origin, span: Math.max(1, finish - origin) };
     }
 
-    function computePhaseDeltas(launchA, launchB) {
-      const map = new Map();
-      const rows = [];
-      const pA = launchA.phases || {}, pB = launchB.phases || {};
+    function computePhaseDeltas(srcA, srcB) {
+      const map = new Map(), rows = [], pA = srcA.launch.phases, pB = srcB.launch.phases;
       for (const name of Object.keys(pA)) {
         if (!(name in pB)) continue;
-        const [cntA, p50A, p95A] = pA[name];
-        const [cntB, p50B, p95B] = pB[name];
-        const delta = p50B - p50A;
-        const pct = p50A > 0 ? (100 * delta / p50A) : null;
-        const entry = { name, cntA, cntB, p50A, p50B, p95A, p95B, delta, pct };
+        const [cntA, p50A, p95A] = pA[name], [cntB, p50B, p95B] = pB[name], delta = p50B - p50A;
+        const entry = { name, cntA, cntB, p50A, p50B, p95A, p95B, delta, pct: p50A > 0 ? 100 * delta / p50A : null,
+          gradeA: compareGrade(srcA.launch, name), gradeB: compareGrade(srcB.launch, name), changes: instructionChanges(srcA, srcB, name) };
         map.set(name, entry);
         rows.push(entry);
       }
       rows.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
-      return { map, rows };
+      return { map, rows, onlyA: Object.keys(pA).filter(name => !(name in pB)), onlyB: Object.keys(pB).filter(name => !(name in pA)) };
     }
 
     function selectCompareLanes(data, wgMode) {
-      if (!wgMode || data.launch.warps_per_cta < 8) {
-        return data.rows.map(r => ({
-          label: (data.launch.warps_per_cta >= 8 ? 'WG' + Math.floor(r.warp / 4) + ' · ' : '') + 'W' + r.warp + (r.role ? ' ' + r.role : ''),
-          warp: r.warp,
-          intervals: r.intervals,
-        }));
-      }
-      const wgCount = Math.ceil(data.launch.warps_per_cta / 4);
-      const lanes = [];
-      for (let wg = 0; wg < wgCount; wg++) {
-        const members = data.rows.filter(r => r.warp >= wg * 4 && r.warp < (wg + 1) * 4);
-        const lead = members.find(r => r.intervals.length > 0) ?? members[0];
-        if (!lead) continue;
-        const w0 = wg * 4, w1 = Math.min(data.launch.warps_per_cta - 1, w0 + 3);
-        lanes.push({
-          label: 'WG' + wg + ' (W' + w0 + '–W' + w1 + ')' + (lead.role ? ' · ' + lead.role : ''),
-          warp: lead.warp,
-          intervals: lead.intervals,
-        });
-      }
-      return lanes;
+      const {launch, rows} = data, chosen = wgMode ? representativeWarps(launch, rows) : [];
+      return rows.filter(row => !chosen.length || chosen.includes(row.warp)).map(({warp, role, intervals}) => ({
+        label: [role || (launch.warps_per_cta >= 8 ? 'WG' + Math.floor(warp / 4) : ''), 'W' + warp].filter(Boolean).join(' · '),
+        warp, intervals,
+      }));
     }
 
     function findAnchorTimes(data, anchorName) {
@@ -247,7 +293,8 @@
       const sources = compareSources();
       if (sources.length < 2) return;
       const curA = preferA ?? cmpState?.idA ?? sources[0].id;
-      const curB = preferB ?? cmpState?.idB ?? (sources.find(s => s.id !== curA) ?? sources[1]).id;
+      const kernel = sources.find(s => s.id === curA)?.launch.kernel, others = sources.filter(s => s.id !== curA);
+      const curB = preferB ?? cmpState?.idB ?? (others.find(s => s.launch.kernel === kernel) ?? others[0]).id;
       ui.cmpSelectA.replaceChildren(...sources.map(s => option(s.name, s.id)));
       ui.cmpSelectB.replaceChildren(...sources.map(s => option(s.name, s.id)));
       ui.cmpSelectA.value = sources.some(s => s.id === curA) ? curA : sources[0].id;
@@ -260,18 +307,23 @@
       const srcA = sources.find(s => s.id === ui.cmpSelectA.value) ?? sources[0];
       const srcB = sources.find(s => s.id === ui.cmpSelectB.value) ?? sources[1];
       if (!srcA || !srcB) return;
-      const useCycles = ui.cmpAxisCyc.getAttribute('aria-pressed') === 'true';
+      const withoutCycles = lifetimeOnly(srcA.launch) || lifetimeOnly(srcB.launch);
+      const useCycles = !withoutCycles && ui.cmpAxisCyc.getAttribute('aria-pressed') === 'true';
+      ui.cmpAxisCyc.disabled = withoutCycles;
+      ui.cmpAxisCyc.setAttribute('aria-pressed', useCycles);
+      ui.cmpAxisNs.setAttribute('aria-pressed', !useCycles);
       const wgMode = ui.cmpLaneWG.getAttribute('aria-pressed') === 'true';
       const dataA = extractCompareRows(srcA, useCycles);
       const dataB = extractCompareRows(srcB, useCycles);
-      const deltas = computePhaseDeltas(srcA.launch, srcB.launch);
+      const deltas = computePhaseDeltas(srcA, srcB), identity = compareIdentity(srcA, srcB);
+      const pair = [srcA.launch.kernel, srcB.launch.kernel].sort().join('\n'), comparable = identity.same || cmpAccepted.has(pair);
 
       const prevAnchor = (resetWindow && !keepAnchor) ? '' : ui.cmpAnchor.value;
       ui.cmpAnchor.replaceChildren(option('CTA start (t = 0)', ''));
       for (const d of deltas.rows) {
         const f = formatPhaseLabel(d.name);
         ui.cmpAnchor.add(option((f.raw !== f.display ? f.display + ' [' + f.raw + ']' : f.display) +
-          ' (' + (d.delta > 0 ? '+' : '') + fmt(d.delta) + 'c)', d.name));
+          (comparable ? ' (' + compareSigned(d.delta) + 'c)' : ''), d.name));
       }
       if (prevAnchor && deltas.map.has(prevAnchor)) ui.cmpAnchor.value = prevAnchor;
 
@@ -310,84 +362,121 @@
         idA: srcA.id, idB: srcB.id, srcA, srcB, dataA, dataB,
         lanesA: selectCompareLanes(dataA, wgMode),
         lanesB: selectCompareLanes(dataB, wgMode),
-        deltas, useCycles, wgMode, anchor, zeroA, zeroB,
+        deltas, identity, pair, comparable, useCycles, wgMode, anchor, zeroA, zeroB,
         viewMin, viewMax, fullMin: -maxSpan, fullMax: maxSpan * 1.15,
         hitBoxes: [],
       };
+      ui.compareView.classList.toggle('withheld', !comparable);
+      renderCompareVerdict();
       renderCompareSummary();
       renderCompareTable();
       drawCompare();
     }
 
-    function renderCompareSummary() {
-      const { srcA, srcB, deltas } = cmpState;
-      const spanA = srcA.launch.launch_tail?.kernel_span_ns ?? srcA.launch.blocks.reduce((m, b) => Math.max(m, b.exit ?? 0), 0);
-      const spanB = srcB.launch.launch_tail?.kernel_span_ns ?? srcB.launch.blocks.reduce((m, b) => Math.max(m, b.exit ?? 0), 0);
-      const spanDelta = spanB - spanA;
-      const spanPct = spanA > 0 ? 100 * spanDelta / spanA : null;
-      const stat = (label, val, deltaTxt = '', cls = '') => {
-        const s = document.createElement('span');
-        s.className = 'cmpStat';
-        s.innerHTML = `${escapeHtml(label)} <b>${escapeHtml(val)}</b>` +
-          (deltaTxt ? ` <span class="cmpDelta ${cls}">${escapeHtml(deltaTxt)}</span>` : '');
-        return s;
+    // What the recorded identity allows. Only the user can state that two symbols are one kernel.
+    function renderCompareVerdict() {
+      const {identity, pair, comparable} = cmpState;
+      const note = (text, warn, action = null) => {
+        const line = document.createElement('p'), words = document.createElement('span');
+        words.textContent = text;
+        line.append(words, ...(action ? [action] : []));
+        line.classList.toggle('warn', warn);
+        ui.cmpVerdict.append(line);
       };
+      const accept = accepted => () => {
+        if (accepted) cmpAccepted.add(pair);
+        else cmpAccepted.delete(pair);
+        rebuildCompare(false);
+      };
+      ui.cmpVerdict.replaceChildren();
+      if (!comparable) note(identity.reason + (identity.sameName ? ' They may not be versions of one kernel, so no differences are shown.' :
+        ' Differences between them mean nothing, so none are shown.'), true, button('Compare anyway', accept(true)));
+      else if (!identity.same) note(identity.reason + ' Compared because you asked for it.', true, button('Hide differences', accept(false)));
+      if (identity.shape.length) note('Different launch shape: ' + identity.shape.join(', ') + '. Whole-kernel times cover different work.', true);
+      if (identity.sameCode) note('Both captures ran the same code' + (identity.sameProbes ?
+        '. A difference is run-to-run variation or a different input.' :
+        ' with different probes. A difference can be probe cost, run-to-run variation or a different input.'), false);
+    }
+
+    function renderCompareSummary() {
+      const {srcA, srcB, dataA, dataB, deltas, comparable} = cmpState;
+      const stat = (label, a, b, tone = '', change = '') => {
+        const box = document.createElement('span');
+        box.className = 'cmpStat';
+        box.innerHTML = `${escapeHtml(label)} A <b>${escapeHtml(a)}</b> B <b>${escapeHtml(b)}</b>` +
+          (comparable && change ? ` <span class="cmpDelta ${tone}">${escapeHtml(change)}</span>` : '');
+        ui.cmpSummary.append(box);
+      };
+      const times = (label, a, b) => {
+        const pct = 100 * (b - a) / a;
+        stat(label, durationText(a), durationText(b), b < a ? 'shorter' : b > a ? 'longer' : '', a > 0 ? (pct ? 'B ' : '') + compareWords(pct) : '');
+      };
+      const spanOf = launch => launch.launch_tail?.kernel_span_ns ?? launch.blocks.reduce((m, b) => Math.max(m, b.exit ?? 0), 0);
       ui.cmpSummary.replaceChildren();
-      ui.cmpSummary.append(stat('Kernel span', durationText(spanA) + ' → ' + durationText(spanB),
-        spanPct != null ? `${spanDelta > 0 ? '+' : ''}${spanPct.toFixed(2)}%` : '', spanDelta < 0 ? 'win' : spanDelta > 0 ? 'loss' : ''));
-      const tailA = srcA.launch.launch_tail?.median_to_last_exit_ns;
-      const tailB = srcB.launch.launch_tail?.median_to_last_exit_ns;
-      if (tailA != null && tailB != null) {
-        const td = tailB - tailA, tp = tailA > 0 ? 100 * td / tailA : null;
-        ui.cmpSummary.append(stat('Tail (med→last)', durationText(tailA) + ' → ' + durationText(tailB),
-          tp != null ? `${td > 0 ? '+' : ''}${tp.toFixed(1)}%` : '', td < 0 ? 'win' : td > 0 ? 'loss' : ''));
-      }
-      const bestWin = deltas.rows.filter(r => r.delta < 0).sort((a, b) => a.delta - b.delta)[0];
-      if (bestWin) {
-        ui.cmpSummary.append(stat('Top win · ' + formatPhaseLabel(bestWin.name).short,
-          `${fmt(bestWin.p50A)} → ${fmt(bestWin.p50B)}c`,
-          `${fmt(bestWin.delta)}c (${bestWin.pct?.toFixed(1)}%)`, 'win'));
-      }
-      const worstReg = deltas.rows.filter(r => r.delta > 0).sort((a, b) => b.delta - a.delta)[0];
-      if (worstReg) {
-        ui.cmpSummary.append(stat('Tradeoff · ' + formatPhaseLabel(worstReg.name).short,
-          `${fmt(worstReg.p50A)} → ${fmt(worstReg.p50B)}c`,
-          `+${fmt(worstReg.delta)}c (+${worstReg.pct?.toFixed(1)}%)`, 'loss'));
-      }
-      const th = T();
+      times('Kernel span', spanOf(srcA.launch), spanOf(srcB.launch));
+      const tails = [srcA, srcB].map(source => source.launch.launch_tail?.median_to_last_exit_ns);
+      if (tails.every(tail => tail != null)) times('Median to last CTA exit', ...tails);
+      if (comparable) for (const [label, d] of [['Largest drop', deltas.rows.find(d => compareTone(d) === 'shorter')],
+        ['Largest rise', deltas.rows.find(d => compareTone(d) === 'longer')]])
+        if (d) stat(label + ' · ' + formatPhaseLabel(d.name).short, fmt(d.p50A) + 'c', fmt(d.p50B) + 'c', compareTone(d), compareSigned(d.delta) + 'c');
+      const shown = [...cmpState.lanesA, ...cmpState.lanesB].flatMap(lane => lane.intervals);
+      const kinds = new Set(shown.filter(iv => iv.cycles != null).map(iv => iv.kind)), grades = new Set(shown.map(iv => iv.grade));
       ui.cmpLegend.replaceChildren();
-      for (const [label, col, styleType] of [
-        ['Compute / WGMMA', th.chart1, 'solid'],
-        ['TMA / Faster (Δ < 0)', th.success, 'solid'],
-        ['mbarrier / Slower (Δ > 0)', th.error, 'dashed'],
-        ['WG wait / Sync', th.warning, 'dashed'],
-      ]) keyItem(ui.cmpLegend, label, col, styleType);
+      for (const [kind, name] of WORK_KINDS) if (kinds.has(kind)) keyItem(ui.cmpLegend, name, barStyle(kind).color);
+      if (shown.some(iv => iv.cycles == null)) keyItem(ui.cmpLegend, 'Warp lifetime', barStyle('other').color);
+      for (const [grade, name] of GRADES) if (grade !== 'measured' && grades.has(grade))
+        keyItem(ui.cmpLegend, name, T().muted, barStyle('other', grade).styleType);
+      if (comparable && deltas.rows.length) for (const [name, shade] of [['B shorter by 5% or more', T().success], ['B longer by 5% or more', T().error]]) {
+        const item = document.createElement('span'), strip = document.createElement('i');
+        strip.className = 'strip';
+        strip.style.background = shade;
+        item.append(strip, name + ' (p50)');
+        ui.cmpLegend.append(item);
+      }
     }
 
     function renderCompareTable() {
+      const {rows, onlyA, onlyB} = cmpState.deltas;
+      const list = names => names.slice(0, 8).map(name => formatPhaseLabel(name).display).join(', ') + (names.length > 8 ? ` and ${names.length - 8} more` : '');
+      ui.cmpTableWrap.hidden = !rows.length;
+      ui.cmpUnmatched.textContent = [
+        rows.length ? '' : onlyA.length || onlyB.length ? 'No phases match. A phase needs the same name in both captures.' :
+          'Neither capture has a named phase.',
+        onlyA.length ? 'Only in A: ' + list(onlyA) + '.' : '', onlyB.length ? 'Only in B: ' + list(onlyB) + '.' : ''].filter(Boolean).join(' ');
       ui.cmpPhaseRows.replaceChildren();
-      for (const d of cmpState.deltas.rows) {
-        const f = formatPhaseLabel(d.name);
-        const tr = ui.cmpPhaseRows.insertRow();
-        const nameCell = tr.insertCell();
-        nameCell.textContent = f.display;
+      for (const d of rows) {
+        const f = formatPhaseLabel(d.name), tr = ui.cmpPhaseRows.insertRow(), tone = compareTone(d);
+        const cell = (text, className = '') => {
+          const td = tr.insertCell();
+          td.textContent = text;
+          td.className = className;
+          return td;
+        };
+        const name = cell(f.display);
         if (f.raw !== f.display) {
           const raw = document.createElement('span');
           raw.className = 'rawTag';
           raw.textContent = '[' + f.raw + ']';
-          nameCell.append(raw);
+          name.append(raw);
         }
-        tr.insertCell().textContent = fmt(d.p50A);
-        tr.insertCell().textContent = fmt(d.p50B);
-        const dc = tr.insertCell();
-        dc.textContent = (d.delta > 0 ? '+' : '') + fmt(d.delta);
-        dc.className = d.delta < 0 ? 'win' : d.delta > 0 ? 'loss' : '';
-        const pc = tr.insertCell();
-        pc.textContent = d.pct == null ? '—' : (d.pct > 0 ? '+' : '') + d.pct.toFixed(2) + '%';
-        pc.className = dc.className;
-        tr.insertCell().textContent = fmt(d.p95A);
-        tr.insertCell().textContent = fmt(d.p95B);
-        tr.insertCell().textContent = fmt(d.cntA) + ' / ' + fmt(d.cntB);
+        cell(fmt(d.p50A));
+        cell(fmt(d.p50B));
+        cell(compareSigned(d.delta), 'delta ' + tone);
+        cell(d.pct == null ? '—' : compareWords(d.pct), 'delta ' + tone);
+        cell(fmt(d.p95A));
+        cell(fmt(d.p95B));
+        cell(fmt(d.cntA) + ' / ' + fmt(d.cntB));
+        const code = cell(!d.changes ? 'unknown' : d.changes.length ? 'different' : 'same', 'left ' + (d.changes?.length ? 'flag' : 'muted'));
+        if (d.changes?.length) {
+          const detail = document.createElement('small');
+          detail.textContent = d.changes.slice(0, 3).map(([opcode, change]) => compareSigned(change) + ' ' + opcode).join(', ') +
+            (d.changes.length > 3 ? ', …' : '');
+          code.title = 'Static instructions between the two probes, B − A: ' +
+            d.changes.map(([opcode, change]) => compareSigned(change) + ' ' + opcode).join(', ');
+          code.append(detail);
+        }
+        const grade = value => value ?? 'not graded', doubtful = [d.gradeA, d.gradeB].some(value => value !== 'measured');
+        cell(grade(d.gradeA) + ' / ' + grade(d.gradeB), 'left ' + (doubtful ? 'flag' : 'muted'));
         tr.onclick = () => {
           ui.cmpAnchor.value = d.name;
           rebuildCompare(true, true);
@@ -398,7 +487,7 @@
     function drawCompare() {
       if (!cmpState || ui.compareView.hidden) return;
       const th = T();
-      const { srcA, srcB, dataA, dataB, lanesA, lanesB, deltas, useCycles, zeroA, zeroB, viewMin, viewMax, anchor } = cmpState;
+      const {srcA, srcB, dataA, dataB, lanesA, lanesB, deltas, comparable, useCycles, zeroA, zeroB, viewMin, viewMax, anchor} = cmpState;
       const canvas = ui.cmpCanvas, width = Math.max(680, canvas.clientWidth);
       const gutter = 156, rPad = 18, laneH = 26, titleH = 22, dividerH = 20, axisH = 26;
       const topY = 8;
@@ -430,7 +519,7 @@
       ctx.textAlign = 'left';
 
       const drawSide = (y0, title, isCand, data, lanes, zero) => {
-        ctx.fillStyle = isCand ? th.primary : th.fg;
+        ctx.fillStyle = th.fg;
         ctx.font = '600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
         ctx.fillText(title, 8, y0 + 15, width - 16);
         lanes.forEach((lane, li) => {
@@ -447,26 +536,21 @@
             if (r1 < viewMin || r0 > viewMax) continue;
             const bx = Math.max(gutter, x(r0)), bx2 = Math.min(width - rPad, x(r1));
             const bw = Math.max(1.5, bx2 - bx);
-            let st = semanticStyle(iv.kind, iv.rawName);
             const delta = deltas.map.get(iv.rawName);
-            let label = formatBarText(iv.rawName, iv.cycles, bw);
-            if (isCand && delta && delta.pct != null) {
-              if (delta.pct <= -5) {
-                st = { ...st, color: th.success, sw: 1.5, fillOp: 0.22, bold: true };
-                if (bw >= 110) label = formatPhaseLabel(iv.rawName).short + ': ' + Math.round(iv.cycles) + 'c (' + Math.round(delta.delta) + 'c)';
-              } else if (delta.pct >= 5) {
-                st = { ...st, color: th.error, sw: 1.5, fillOp: 0.25, bold: true };
-                if (bw >= 110) label = formatPhaseLabel(iv.rawName).short + ': ' + Math.round(iv.cycles) + 'c (+' + Math.round(delta.delta) + 'c)';
-              }
+            drawSemanticBar(ctx, bx, ly + 1, bw, laneH - 10, barStyle(iv.kind, iv.grade), iv.label && formatBarText(iv.label, iv.cycles, bw));
+            // The bar keeps the color of its kind. A strip below it carries the change of the phase.
+            const tone = isCand && comparable && delta && Math.abs(delta.pct ?? 0) >= 5 ? compareTone(delta) : '';
+            if (tone) {
+              ctx.fillStyle = tone === 'shorter' ? th.success : th.error;
+              ctx.fillRect(bx, ly + laneH - 8, bw, 3);
             }
-            drawSemanticBar(ctx, bx, ly + 1.5, bw, laneH - 7, st, label, false);
             cmpState.hitBoxes.push({ x1: bx, x2: bx + bw, y1: ly, y2: ly + laneH - 4, side: isCand ? 'B' : 'A', lane: lane.label, iv, delta });
           }
         });
       };
 
-      const titleA = `Baseline (A) · ${srcA.name}` + (dataA.block ? ` · ${smName(dataA.block.sm)} · CTA (${dataA.block.cta})` : '');
-      const titleB = `Candidate (B) · ${srcB.name}` + (dataB.block ? ` · ${smName(dataB.block.sm)} · CTA (${dataB.block.cta})` : '');
+      const titleA = `A · ${srcA.name}` + (dataA.block ? ` · ${smName(dataA.block.sm)} · CTA (${dataA.block.cta})` : '');
+      const titleB = `B · ${srcB.name}` + (dataB.block ? ` · ${smName(dataB.block.sm)} · CTA (${dataB.block.cta})` : '');
       drawSide(topY, titleA, false, dataA, lanesA, zeroA);
 
       // Middle dashed divider
@@ -490,14 +574,19 @@
         ctx.lineWidth = 1.25;
         ctx.setLineDash([3, 3]);
         ctx.beginPath();
-        ctx.moveTo(ax, topY + titleH);
-        ctx.lineTo(ax, panelBY + panelBH);
+        for (const [top, end] of [[topY + titleH, divY], [panelBY + titleH, panelBY + panelBH]]) {
+          ctx.moveTo(ax, top);
+          ctx.lineTo(ax, end);
+        }
         ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.fillStyle = th.primary;
+        const label = anchor ? 'Align: ' + formatPhaseLabel(anchor).short : 't = 0';
         ctx.font = '600 12px Menlo, Consolas, monospace';
         ctx.textAlign = 'center';
-        ctx.fillText(anchor ? 'Align: ' + formatPhaseLabel(anchor).short : 't = 0', ax, divY + dividerH / 2 + 4);
+        const half = ctx.measureText(label).width / 2 + 5;
+        ctx.fillStyle = th.panel;
+        ctx.fillRect(ax - half, divY + 2, 2 * half, dividerH - 4);
+        ctx.fillStyle = th.primary;
+        ctx.fillText(label, ax, divY + dividerH / 2 + 4);
         ctx.restore();
       }
 
@@ -552,7 +641,7 @@
       };
       ui.cmpCanvas.onpointerup = ui.cmpCanvas.onpointercancel = () => { cmpDrag = null; ui.cmpCanvas.style.cursor = 'crosshair'; };
       ui.cmpCanvas.onpointerleave = () => {
-        ui.cmpDetailText.textContent = 'Hover any bar to compare baseline vs candidate · Drag to pan · Scroll to zoom · Click a phase row below to align on it';
+        ui.cmpDetailText.textContent = compareHint;
         ui.cmpDetailBadge.textContent = '';
       };
       ui.cmpCanvas.onpointermove = e => {
@@ -567,21 +656,20 @@
           return;
         }
         const px = e.clientX - rect.left, py = e.clientY - rect.top;
-        const hit = cmpState.hitBoxes.find(b => px >= b.x1 && px <= b.x2 && py >= b.y1 && py <= b.y2);
+        const hit = cmpState.hitBoxes.findLast(b => px >= b.x1 && px <= b.x2 && py >= b.y1 && py <= b.y2);
         if (!hit) {
-          ui.cmpDetailText.textContent = 'Hover any bar to compare baseline vs candidate · Drag to pan · Scroll to zoom · Click a phase row below to align on it';
+          ui.cmpDetailText.textContent = compareHint;
           ui.cmpDetailBadge.textContent = '';
           return;
         }
         const f = formatPhaseLabel(hit.iv.rawName);
-        const sideLabel = hit.side === 'A' ? 'Baseline A' : 'Candidate B';
-        const d = hit.delta;
-        ui.cmpDetailText.innerHTML = `<b>${escapeHtml(sideLabel)} · ${escapeHtml(f.display)}</b>` +
+        const {iv, delta: d} = hit, grade = GRADES.find(([id]) => id === iv.grade);
+        ui.cmpDetailText.innerHTML = `<b>${hit.side} · ${escapeHtml(f.display)}</b>` +
           (f.raw !== f.display ? ` <code>[${escapeHtml(f.raw)}]</code>` : '') +
-          ` · ${escapeHtml(hit.lane)} · this visit ${fmt(hit.iv.cycles)}c (${durationText(hit.iv.ns)})`;
-        ui.cmpDetailBadge.textContent = d
-          ? `p50: ${fmt(d.p50A)} → ${fmt(d.p50B)}c (${d.delta > 0 ? '+' : ''}${fmt(d.delta)}c / ${d.pct != null ? (d.pct > 0 ? '+' : '') + d.pct.toFixed(1) + '%' : '—'})`
-          : `${fmt(hit.iv.cycles)}c`;
+          ` · ${escapeHtml(hit.lane)} · ${iv.cycles == null ? durationText(iv.ns) : `this visit ${fmt(iv.cycles)}c (${durationText(iv.ns)})`}` +
+          (grade && iv.grade !== 'measured' ? ` · ${escapeHtml(grade[1])}: ${escapeHtml(iv.reason)}` : '');
+        ui.cmpDetailBadge.textContent = d ? `p50 A ${fmt(d.p50A)}c · B ${fmt(d.p50B)}c` +
+          (cmpState.comparable ? ` · ${compareSigned(d.delta)}c` + (d.pct == null ? '' : `, ${compareWords(d.pct)}`) : '') : iv.cycles == null ? '' : fmt(iv.cycles) + 'c';
       };
       ui.cmpCanvas.addEventListener('wheel', e => {
         if (!cmpState) return;
