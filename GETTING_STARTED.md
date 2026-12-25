@@ -699,10 +699,11 @@ and its evidence. A cost that every CTA pays never appears here, so use
 **Color** is the kind of work: compute, data movement, wait / sync, control,
 other or unknown. It comes from the SASS between two probes and never from a
 phase name. **Texture** is how far to trust the interval. Solid is measured.
-Hatched is bounded: a probe sits a few instructions away, or a barrier wait
-moved slightly. A dashed outline means that the time cannot be attributed to
-the code between the probes. The grade does not say how much the probes
-slowed the kernel. **Not graded** means an older file. Export it again.
+Hatched is bounded: a probe sits a few instructions away, or a barrier or
+scoreboard wait moved slightly. A dashed outline means that the time cannot
+be attributed to the code between the probes. The grade does not say how much
+the probes slowed the kernel. **Not graded** means an older file. Export it
+again.
 
 Use **W** and **S** to zoom, **A** and **D** to pan, **F** to frame the
 selection, and **0** or **Home** to reset. Drag to measure a time window, or

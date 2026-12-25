@@ -77,7 +77,9 @@ that hold both a wait and a TMA. Colors and findings share this rule, which is
 
 `site_trust` maps a site ID to `[[grade, reason], [grade, reason]]`. The first
 pair applies when the site opens an interval and the second when it closes
-one. An interval takes the weaker of its two grades. See `analysis/trust.py`.
+one. An interval takes the weaker of its two grades. A probe that may share a
+scoreboard with the original code is bounded, and so is a later interval that
+may have lost that wait. See `analysis/trust.py`.
 
 `tasks[pair].work_kind` and `phase_kinds[name]` hold one of `compute`, `move`,
 `wait`, `control`, `other` or `unknown`. They come from the SASS between the
