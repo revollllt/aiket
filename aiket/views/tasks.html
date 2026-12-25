@@ -16,9 +16,10 @@
         #workSequence button[aria-pressed=true] { color:var(--primary); border-color:var(--primary); background:var(--active-bg); }
         #workSequence button + button { margin-left:2px; }
         #taskTotals, #passTitle, #taskEvidence { font-size:12px; color:var(--muted-foreground); }
+        #taskEvidence { margin:2px 0 0; overflow-wrap:anywhere; }
         #taskTotals b, #passTitle b { color:var(--foreground); font-weight:600; }
         #taskTotals b { border-left:4px solid var(--bar); padding-left:7px; }
-        #taskEvidence { padding:7px 11px; background:var(--card); border:1px solid var(--card-border); border-radius:6px; color:var(--foreground); overflow-wrap:anywhere; }
+        #taskEvidence.orphan { padding:6px 11px; background:var(--error-bg); border:1px solid var(--error); border-radius:6px; color:var(--error); }
         #taskShare, .passBar { display:flex; overflow:hidden; border-radius:4px; gap:1px; }
         #taskShare { height:12px; margin:7px 0; background:var(--card); padding:1px; border:1px solid var(--card-border); }
         #taskShare button, .passBar button { padding:0; border:1px solid var(--bar); border-radius:3px; min-width:0;
@@ -47,7 +48,6 @@
         @container (max-width:46px) { .passBar button b { display:none; } }
         .passBar span { font-size:12px; color:var(--warning); align-self:center; padding-inline:8px; }
         #passNote { margin-bottom:0; }
-        .presenting #tasks { display:none; }
         @media (max-width:740px) {
           #passRows > div { grid-template-columns:100px minmax(0,1fr) 68px; gap:5px; }
           #passRows small { font-size:12px; }
@@ -228,7 +228,7 @@
           }
           ui.workId.setCustomValidity('');
           const block = capture.blocks[epoch[0]];
-          if (currentCTA !== block) openCTA(block);
+          openCTA(block);
           if (!rows[warp].tasks.length) {
             ui.workId.setCustomValidity('No reliable clock interval for this task');
             ui.workId.reportValidity();
@@ -237,16 +237,22 @@
           ui.taskWarp.value = warp;
           taskBreakdown(rows[warp],epoch);
           focusTasks(epoch);
-          ui.timeline.scrollIntoView({block:'start'});
         }
 
+        // The span between two recorded events: one task, a named range, or all the probes they enclose.
+        function spanBetween(row, start, end) {
+          if (end === start+1 && row.tasks.length) return taskSpan(row.tasks[start]);
+          const [begin,site,clock] = row.events[start], [stop,,until] = row.events[end];
+          return row.intervals.find(s => s[4] === start && s[5] === end) ??
+            [begin,stop,until-clock,site,start,end,'Enclosing probes'];
+        }
+
+        // Selecting evidence only fills the details panel. The region sets the CTA timeline, never the tree.
         function openOccurrence(block, warp, start, end, region) {
-          if (block !== currentCTA || ui.detail.hidden) openCTA(block,region);
-          else focusRegion(region);
+          loadCTA(block);
+          focusRegion(region);
           const row = rows[warp];
-          if (start !== end && row.tasks.length && row.paint === row.intervals) setTaskMode(true);
-          inspect(row,start === end ? start : taskSpan(row.tasks[start]));
-          revealClocks();
+          inspect(row,start === end ? start : spanBetween(row,start,end));
         }
 
         function taskBreakdown(row, epoch = null) {
@@ -447,11 +453,7 @@
               ' · '+fmt(t.cycles)+' source cycles\nClick to inspect measured boundaries');
             return true;
           }
-          const width = Math.max(20,t.end-t.begin);
-          const region = [t.begin-width*2,t.end+width*2];
-          ui.alignedTab.setAttribute('aria-pressed',false);
-          displayCapture(part.source,{cta:part.cta.join(','),region});
-          openOccurrence(currentCTA,row.warp,t.startOrder,t.endOrder,region);
+          inspectPeer(part.source,part.cta.join(','),row.warp,t.startOrder,t.endOrder,span);
           return true;
         }
 
@@ -542,10 +544,11 @@
             }
             for (const t of run.tasks.slice(first,last)) {
               const part = button('',() => {
-                const width = Math.max(10,run.row.events[last][0]-run.row.events[first][0]);
-                const region = [run.row.events[first][0]-width*.5,run.row.events[last][0]+width*.5];
-                if (!isActive) displayCapture(run.index,{cta:run.block.cta.join(','),region});
-                openOccurrence(currentCTA,row.warp,t.startOrder,t.endOrder,region);
+                const width = Math.max(10,row.events[b.order][0]-row.events[a.order][0]);
+                if (isActive) openOccurrence(currentCTA,row.warp,t.startOrder,t.endOrder,
+                  [row.events[a.order][0]-width*.5,row.events[b.order][0]+width*.5]);
+                else inspectPeer(run.index,run.block.cta.join(','),row.warp,t.startOrder,t.endOrder,
+                  spanBetween(row,a.order,b.order));
               });
               const name = document.createElement('b');
               const disp = typeof formatPhaseLabel === 'function' ? formatPhaseLabel(t.name) : {short:t.name, display:t.name, raw:t.name};
@@ -568,23 +571,26 @@
             'No occurrence alignment. Summaries pool all visits between the same adjacent shared PCs within each run.';
         }
 
+        // Opening another pass or rank is explicit navigation. Keep the same work selected when it matches.
         function followPass(index) {
-          const run = passRows?.runs.find(candidate => candidate.index === index);
-          if (!run || !passRows.span || ui.tasks.hidden || !ui.hierarchy.hidden) {
+          const run = passRows?.runs.find(candidate => candidate.index === index), selected = !!selection;
+          if (!run || !passRows.span) {
             displayCapture(index, currentCTA && {cta:currentCTA.cta.join(',')});
-            if (!ui.tasks.hidden && ui.probesTab.getAttribute('aria-pressed') !== 'true') focusTasks();
+            if (selected && currentCTA) revealInTree(currentCTA,null,...bounds);
             return;
           }
           const [lower,upper] = passRows.span;
           const first = run.anchors[lower].order, last = run.anchors[upper].order;
           const begin = run.row.events[first][0], end = run.row.events[last][0], span = Math.max(8,end-begin);
-          const epoch = ui.workPicker.value ? run.epoch : null;
-          displayCapture(index,{cta:run.block.cta.join(','),region:[begin-span,end+span]});
+          const epoch = ui.workPicker.value ? run.epoch : null, region = [begin-span,end+span];
+          displayCapture(index,{cta:run.block.cta.join(','),region});
           ui.taskWarp.value = run.row.warp;
           const row = rows[run.row.warp];
           taskBreakdown(row,epoch);
-          comparePasses(row,first,last);
-          draw();
+          if (selected) {
+            inspect(row,spanBetween(row,first,last));
+            revealInTree(currentCTA,row.warp,...region);
+          } else comparePasses(row,first,last);
         }
 
         function inspectTask(row,start,end) {
@@ -610,10 +616,12 @@
             taskBreakdown(row,within ? epoch : null);
           }
           comparePasses(row,start,end);
-          if (end !== start+1) return;
-          const task = row.tasks[start], info = task.info;
-          const evidence = [task.evidence === task.name ? task.name : task.evidence+' · '+task.name];
-          if (task.work != null) evidence.unshift(task.work);
+          if (end === start+1) describeTask(row.tasks[start]);
+        }
+
+        function describeTask(task) {
+          const {info} = task, evidence = task.work == null ? [] : [task.work];
+          if (!info.linear) evidence.push(task.evidence);
           if (info.linear) {
             evidence.push('Static SASS  '+Object.entries(info.counts).map(([op,n]) => n+'× '+op).join('  '));
             if (info.guarded) evidence.push(info.guarded+' predicated');
@@ -621,12 +629,5 @@
           evidence.push('Elapsed cycles include probes and waits.');
           ui.taskEvidence.textContent = evidence.join('  ·  ');
           ui.taskEvidence.hidden = false;
-        }
-
-        function revealClocks() {
-          if (document.body.classList.contains('presenting')) return;
-          ui.backToWarp.hidden = false;
-          const box = ui.clockPanel.getBoundingClientRect();
-          if (box.top < 0 || box.top > innerHeight-240) ui.selected.scrollIntoView({block:'start'});
         }
       </script>
