@@ -24,6 +24,8 @@ from ..timeline.capture import Capture, captures_from_dir
 from ..timeline.scan import StandaloneScan
 from ..analysis.diagnostics import TraceWork, WarpLifetime, summarize_launch_tail
 from ..analysis.tensor import TensorLayout, analyze_execution
+from ..analysis.trust import site_trust
+from ..analysis.work_kind import WorkKinds
 from ..isa.common import split_instruction_guard
 from ..isa.opcodes import (
     CALL_RET_CONTROL_FAMILIES, FALLTHROUGH_FAMILIES, MMA_FAMILIES, ORDINARY_CONTROL_FAMILIES,
@@ -128,8 +130,10 @@ def merged_windows(spans: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
 
 
 def task_windows(report: Mapping[str, object], table: Mapping[str, object] | None,
-                 transitions: set[tuple[int, int]], labels: Mapping[tuple[int, int], str]) -> dict[str, dict[str, object]]:
+                 transitions: set[tuple[int, int]], labels: Mapping[tuple[int, int], str],
+                 kinds: WorkKinds | None = None) -> dict[str, dict[str, object]]:
     """Describe the static contents of observed adjacent samples, never an opcode latency."""
+    kinds = kinds or WorkKinds(report, table, {})
     sites = {s['site_id']: s for s in cast(list[dict[str, int]], report['sites'])}
     instructions = {int(pc): split_instruction_guard(text)
                     for pc, text in cast(Mapping[int | str, str], table['instructions']).items()
@@ -150,7 +154,7 @@ def task_windows(report: Mapping[str, object], table: Mapping[str, object] | Non
         begin, end = sites[start].get('original_pc'), sites[stop].get('original_pc')
         key = f'{start}:{stop}'
         if begin is None or end is None:
-            windows[key] = dict(kind='unknown', name='Between probes')
+            windows[key] = dict(kind='unknown', name='Between probes', work_kind=kinds.adjacent(start, stop))
             continue
         label = labels.get((begin, end))
         region = [instructions[pc] for pc in range(begin, end, 16) if pc in instructions] if (
@@ -174,7 +178,7 @@ def task_windows(report: Mapping[str, object], table: Mapping[str, object] | Non
                 op.startswith('SYNCS.PHASECHK') for op in opcodes) else 'Control flow'
         else:
             kind, name = 'unknown', 'Between probes'
-        windows[key] = dict(kind=kind, name=label or name, annotated=bool(label),
+        windows[key] = dict(kind=kind, name=label or name, annotated=bool(label), work_kind=kinds.adjacent(start, stop),
                             linear=linear, counts=dict(counts.most_common()) if linear else {},
                             guarded=sum(guard is not None for guard, body in region) if linear else 0)
     return windows
@@ -204,6 +208,7 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
     match_pm = (cta is None and pm is not None and not pm.get('replayed') and
                 any(metric_alias(name) == 'tensor_active_pct' for name in cast(list[str], pm.get('names', []))))
     transitions: set[tuple[int, int]] = set()
+    range_sites: dict[str, set[tuple[int, int]]] = defaultdict(set)
     task_sites: dict[int, str] = {}
     end_sites = {s['site_id']: s['original_pc'] for s in cast(list[dict[str, int]], scan.report['sites'])
                  if s.get('original_pc') in task_ends}
@@ -243,6 +248,7 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
                 intervals.append((start - 1, stop - 1))
                 measured.append((span.start - origin, span.end - origin))
                 durations[span.name][span.cycles] += 1
+                range_sites[span.name].add((warp.events[start - 1].site_id, warp.events[stop - 1].site_id))
                 key = span.name, warp.local
                 if key in longest and longest[key][0] >= span.cycles:
                     continue
@@ -330,14 +336,17 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
         work.partial_reasons(scan.missing_headers), windows=work.exit_windows(scan),
     ) if cta is None else None
     diagnostics, peaks = work.diagnostics(scan, filtered=cta is not None)
+    site_kinds = timeline_sites(plan) if plan else {}
+    kinds = WorkKinds(scan.report, table, site_kinds)
     return dict(
         kernel=scan.kernel, arch=scan.report.get('arch'), backend=scan.backend, origin=str(origin), grid=scan.grid,
         missing_headers=scan.missing_headers, warps_per_cta=scan.warps_per_cta,
         block=scan.block, cluster=scan.cluster,
         markers={i: s.name for i, s in scan.sites.items() if s.phase in ('mark', 'point') and s.has_payload},
-        site_kinds=timeline_sites(plan) if plan else {},
+        site_kinds=site_kinds, site_trust=site_trust({**scan.report, 'sass': table}),
+        phase_kinds={name: kinds.named(range_sites[name]) for name in phases},
         taskKey=dict(sites=task_sites, ends=end_sites, index=task_index) if task_sites else None,
-        tasks=task_windows(scan.report, table, transitions, labels or {}),
+        tasks=task_windows(scan.report, table, transitions, labels or {}, kinds),
         sites={n: [s.name, s.phase, s.range_name] for n, s in scan.sites.items()},
         blocks=blocks, phases=phases, longest=[(*key, *best) for key, best in longest.items()],
         launch_tail=tail, peaks=peaks, **diagnostics,

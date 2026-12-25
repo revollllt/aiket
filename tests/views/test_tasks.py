@@ -38,16 +38,45 @@ def save_work_queue(folder: Path, tiles: tuple[int, int], *, detailed: bool) -> 
 
 class TaskWindowTests(unittest.TestCase):
     def test_only_straight_line_sass_has_static_counts(self) -> None:
-        report = dict(sites=[dict(site_id=i, original_pc=16*i) for i in range(1, 6)])
+        report = dict(sites=[dict(site_id=i, original_pc=16*i) for i in (1, 3, 5)])
         table = dict(version=1, instructions={16: '@P0 MUFU.EX2 R2, R1', 32: 'FMUL R3, R2, R4',
                                               48: 'BRA 0x80', 64: 'MUFU.EX2 R2, R3', 80: 'NOP'})
         windows = task_windows(report, table, {(1, 3), (3, 5), (5, 1), (1, 1)}, {})
-        self.assertEqual(windows['1:3'], dict(kind='sfu', name='EX2 + math', annotated=False, linear=True,
-                                               counts={'MUFU.EX2': 1, 'FMUL': 1}, guarded=1))
+        self.assertEqual(windows['1:3'], dict(kind='sfu', name='EX2 + math', annotated=False, work_kind='compute',
+                                               linear=True, counts={'MUFU.EX2': 1, 'FMUL': 1}, guarded=1))
+        # This table has no encodings, so the target of the branch is not recorded.
+        self.assertEqual(windows['3:5']['work_kind'], 'unknown')
         self.assertEqual([windows[k]['kind'] for k in ['3:5', '5:1', '1:1']], ['control', 'control', 'unknown'])
         self.assertEqual(windows['3:5']['counts'], {})
-        unsupported = dict(version=1, instructions={16: 'UNKNOWN R2', 32: 'NOP'})
-        self.assertEqual(task_windows(report, unsupported, {(1, 2)}, {})['1:2']['kind'], 'unknown')
+        unsupported = dict(version=1, instructions={16: 'UNKNOWN R2', 32: 'NOP', 48: 'NOP'})
+        window = task_windows(report, unsupported, {(1, 3)}, {})['1:3']
+        self.assertEqual((window['kind'], window['work_kind']), ('unknown', 'unknown'))
+
+    def test_kinds_and_grades_reach_both_sides_of_a_comparison(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ('base', 'candidate'):
+                save_work_queue(root/name, (80, 90), detailed=True)
+                path = root/name/'patched.json'
+                report = json.loads(path.read_text())
+                # The names suggest a wait. The code between the sites is math.
+                report['sites'] = [dict(site_id=1, original_pc=16, name='tma_wait', phase='start', has_payload=True),
+                                   dict(site_id=2, original_pc=48, name='scale', phase='mark'),
+                                   dict(site_id=3, original_pc=64, name='tma_wait', phase='end')]
+                path.write_text(json.dumps(report))
+            page = root/'report.html'
+            cli('report', root/'base', '--compare', root/'candidate', '--task', 'Barrier wait=0x10-0x30', '-o', page)
+            for block in ('capture-data', 'compare-data'):
+                with self.subTest(block=block):
+                    launch, = json.loads(report_json(page.read_text(), block))
+                    self.assertEqual({key: task['work_kind'] for key, task in launch['tasks'].items()},
+                                     {'1:2': 'compute', '2:3': 'compute'})
+                    self.assertEqual(launch['phase_kinds'], {'tma_wait': 'compute'})
+                    self.assertEqual(set(launch['site_trust']), {'1', '2', '3'})
+                    (opens, reason), closes = launch['site_trust']['1']
+                    self.assertEqual((opens, closes), ('unknown', [opens, reason]))
+                    self.assertIn('No barrier audit', reason)
+            self.assertEqual(launch['tasks']['1:2']['kind'], 'sfu')
 
     def test_pass_local_sites_and_cross_cta_work_ids(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
