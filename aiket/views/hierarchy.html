@@ -19,7 +19,7 @@
     #hierarchy #treeStack { flex:1 1 0; display:flex; flex-direction:column; position:relative; min-height:0; overflow:hidden; background:var(--panel); }
     #treeStack > * { flex:none; }
     .treePane { overflow:auto; position:relative; overflow-anchor:none; overscroll-behavior:contain; }
-    #treeStack > #treeFindings { flex:0 1 auto; min-height:var(--row); max-height:calc(7*var(--row)); border-bottom:1px solid var(--border); }
+    #treeStack > #treeFindings { flex:0 1 auto; min-height:var(--row); max-height:calc(7*var(--row) + 1px); border-bottom:1px solid var(--border); }
     #treeFindings canvas { cursor:pointer; }
     #treeOverview { position:relative; border-bottom:1px solid var(--border); }
     #hierarchy #treeSMs { cursor:pointer; }
@@ -146,7 +146,7 @@
   <script>
     'use strict';
     let treeView;
-    const findingTitles = {late_cta:'Late CTA', compute_gap:'Compute gap', long_wait:'Long wait', uneven_sm:'Uneven SM'};
+    const findingTitles = {late_cta:'Late CTA', compute_gap:'Compute gap', long_wait:'Long wait', uneven_sm:'Idle SM'};
     function drawHierarchy(reset = false, saved = null) {
       if (!reset && !saved && treeView?.launch === capture) {
         treeView.paint();
@@ -498,8 +498,12 @@
       function clipText(ctx, text, space) {
         const size = ctx.measureText(text).width;
         if (size <= space) return text;
-        const count = Math.floor(text.length*space/size)-2;
-        return count > 5 ? text.slice(0,count).trimEnd()+'…' : '';
+        // The average width gives the length to start from. Digits and capitals can still be wider.
+        for (let count=Math.floor(text.length*space/size); count > 5; count--) {
+          const short = text.slice(0,count).trimEnd()+'…';
+          if (ctx.measureText(short).width <= space) return short;
+        }
+        return '';
       }
 
       // The excess stays readable next to a bar that is too short to hold it.
