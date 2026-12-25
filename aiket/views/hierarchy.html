@@ -146,7 +146,6 @@
   <script>
     'use strict';
     let treeView;
-    const findingTitles = {late_cta:'Late CTA', compute_gap:'Compute gap', long_wait:'Long wait', uneven_sm:'Idle SM'};
     function drawHierarchy(reset = false, saved = null) {
       if (!reset && !saved && treeView?.launch === capture) {
         treeView.paint();
@@ -224,11 +223,10 @@
         if (!launch.findings) return [{note:'Not in this file',text:'This file predates findings. Export the capture again to see where to look first.'}];
         const {skipped} = launch.findings, reasons = skipped.map(s => ({note:s.title,text:s.reason}));
         if (!items.length) {
-          const checked = Object.keys(findingTitles).filter(kind => !skipped.some(s => s.kind===kind));
-          return [{note:'Nothing unusual found',text:checked.length ? 'Checked: '+checked.map(kind => findingTitles[kind]).join(', ') : ''},...reasons];
+          return [{note:skipped.some(s => s.checked) ? 'Nothing unusual found' : 'Not checked',text:''},...reasons];
         }
         const tracks = items.map((item,i) => ({item,rank:i+1}));
-        if (reasons.length) tracks.push({note:'No finding',text:reasons.map(r => r.note+' · '+r.text).join('  |  '),
+        if (reasons.length) tracks.push({note:skipped.every(s => s.checked) ? 'No finding' : 'No finding / not checked',text:reasons.map(r => r.note+' · '+r.text).join('  |  '),
           full:reasons.map(r => r.note+': '+r.text).join('\n')});
         return tracks;
       }

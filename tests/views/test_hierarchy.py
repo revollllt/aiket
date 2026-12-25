@@ -35,10 +35,13 @@ class Node {
 const painted = [], clips = [];
 const paper = new Proxy({}, {get: (target,name) => name in target ? target[name] :
   name === 'measureText' ? text => ({width:6*text.length}) :
+  name === 'createPattern' ? () => ({setTransform() {}}) :
   name === 'clip' ? path => { clips.push(path.rects); } : () => {}, set: (target,name,value) => { target[name] = value; return true; }});
 class Path2D { rects = []; rect(...box) { this.rects.push(box); } }
+class DOMMatrix { scale() { return this; } }
 class ResizeObserver { observe() {} disconnect() {} }
-const document = {createElement: () => new Node(), createDocumentFragment: () => new Node()};
+const getComputedStyle = () => ({getPropertyValue:() => ''});
+const document = {documentElement:{dataset:{}},createElement: () => new Node(), createDocumentFragment: () => new Node()};
 const ui = new Proxy({}, {get: (page,id) => page[id] ??= new Node()});
 ui.treeGPU.children = [new Node(),new Node(),new Node()];
 const innerHeight = 900, left = 128, right = 16, topPad = 26, sampleTracks = [], workNames = {};
@@ -92,8 +95,8 @@ def run(script: str) -> None:
     segments = tasks[tasks.index('function taskSegments('):tasks.index('const taskSpan')]
     lookup = report[report.index('function timeIndex('):report.index('const spanIndices')]
     subprocess.run(['node', '-e', '\n'.join([
-        PAGE, LAUNCH, 'const namedTasks = new Map(), namedShades = [], taskColors = {}, taskLabels = {};',
-        style.replace("'use strict';", '').replace('const colors', 'var colors'), segments, lookup,
+        PAGE, LAUNCH, 'const taskLabels = {};',
+        style.replace("'use strict';", ''), segments, lookup,
         tree.replace("'use strict';", ''), script])], check=True)
 
 
@@ -104,12 +107,15 @@ class HierarchyTest(unittest.TestCase):
 drawHierarchy();
 assert.deepEqual(labels(ui.treeViewport),['SM 3 CTA 0','SM 7 CTA 1']);
 assert.deepEqual(labels(ui.treeFindings),['Findings','Not in this file']);
-capture.findings = {version:1,items:[],skipped:[{kind:'compute_gap',title:'Compute gap',reason:'No async bindings'}]};
+capture.findings = {version:1,items:[],skipped:[{kind:'compute_gap',title:'Compute gap',checked:false,reason:'Not checked: no async bindings.'}]};
 drawHierarchy(true);
-assert.deepEqual(labels(ui.treeFindings),['Findings','Nothing unusual found','Compute gap']);
+assert.deepEqual(labels(ui.treeFindings),['Findings','Not checked','Compute gap']);
+capture.findings.skipped.push({kind:'late_cta',title:'Late CTA',checked:true,reason:'Checked 2 CTAs.'});
+drawHierarchy(true);
+assert.deepEqual(labels(ui.treeFindings),['Findings','Nothing unusual found','Compute gap','Late CTA']);
 capture.findings.items = [finding];
 drawHierarchy(true);
-assert.deepEqual(labels(ui.treeFindings),['Findings 1 ‹ ›','1 Long wait SM 7 · W5','No finding']);
+assert.deepEqual(labels(ui.treeFindings),['Findings 1 ‹ ›','1 Long wait SM 7 · W5','No finding / not checked']);
 assert.deepEqual(labels(ui.treeViewport),['SM 3 CTA 0','SM 7 1 CTA 1']);
 assert.match(ui.treeGPU.children[0].text,/GPU 0 · 2 SMs/);
 """)

@@ -89,6 +89,8 @@ class FindingsTests(unittest.TestCase):
             found = summarize_findings(scan)
         self.assertEqual(found['version'], 1)
         items = cast(list[Item], found['items'])
+        for row in cast(list[dict[str, object]], found['skipped']):
+            self.assertEqual(row['checked'], not str(row['reason']).startswith('Not checked: '))
         skipped = {row['kind']: row['reason'] for row in cast(list[dict[str, str]], found['skipped'])}
         self.assertEqual({item['kind'] for item in items} | skipped.keys(),
                          {'late_cta', 'compute_gap', 'long_wait', 'uneven_sm'})

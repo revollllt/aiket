@@ -54,7 +54,8 @@ additive. A reader that does not find one says so and never guesses a value.
             "observed_ns": 7456, "typical_ns": 0, "excess_ns": 7456,
             "range": [216000, 223456], "sm": 128, "cta": [0, 0, 0], "warps": [4],
             "event": [4, 120, 121], "grade": "measured", "reason": null}],
- "skipped": [{"kind": "compute_gap", "title": "Compute gap", "reason": "…"}]}
+ "skipped": [{"kind": "compute_gap", "title": "Compute gap", "checked": false,
+              "reason": "…"}]}
 ```
 
 `kind` is `late_cta`, `compute_gap`, `long_wait` or `uneven_sm`. `observed_ns`
@@ -63,7 +64,8 @@ observations in this launch, and `excess_ns` is their difference. Items are
 sorted by `excess_ns`, so a wait that every CTA performs by design does not
 outrank an unusual one. `range` is in launch-relative ns. `event` is
 `[warp, start order, end order]` in the event array of the CTA, or null.
-`skipped` lists the kinds that could not be evaluated and why.
+`skipped` lists every kind without an item. `checked` is true when the launch
+was compared and nothing stood out, and false when the capture cannot answer.
 
 `site_trust` maps a site ID to `[[grade, reason], [grade, reason]]`. The first
 pair applies when the site opens an interval and the second when it closes

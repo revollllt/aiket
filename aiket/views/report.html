@@ -31,23 +31,28 @@
       --tip-bg: rgba(15, 23, 42, 0.94);
       --tip-fg: #f8fafc;
       --tip-border: #334155;
-      --chart-1: #2563eb;
-      --chart-2: #0d9488;
-      --chart-3: #7c3aed;
-      --chart-4: #d97706;
-      --chart-5: #db2777;
-      --success: #059669;
-      --warning: #d97706;
-      --error: #dc2626;
-      --unmarked: #cbd5e1;
+      --kind-compute: #4b90e1; --kind-compute-ink: #0a101c;
+      --kind-move: #1f8c75; --kind-move-ink: #0a101c;
+      --kind-wait: #e06000; --kind-wait-ink: #0a101c;
+      --kind-control: #8c5daa; --kind-control-ink: #ffffff;
+      --kind-other: #515964; --kind-other-ink: #ffffff;
+      --kind-unknown: #a3aab3; --kind-unknown-ink: #0a101c;
+      --chart-1: var(--kind-compute);
+      --chart-2: var(--kind-move);
+      --chart-3: var(--kind-control);
+      --chart-4: var(--kind-wait);
+      --success: #3a7a0c;
+      --warning: #866200;
+      --error: #c4123f;
+      --unmarked: #d5dde7;
       --grid-line: rgba(15, 23, 42, 0.08);
       --clock-a: #2563eb;
       --clock-a-bg: rgba(37, 99, 235, 0.11);
-      --clock-b: #d97706;
-      --clock-b-bg: rgba(217, 119, 6, 0.12);
-      --warn-bg: rgba(217, 119, 6, 0.1);
-      --error-bg: rgba(220, 38, 38, 0.1);
-      --good-bg: rgba(5, 150, 105, 0.1);
+      --clock-b: #475569;
+      --clock-b-bg: rgba(71, 85, 105, 0.12);
+      --warn-bg: rgba(134, 98, 0, 0.1);
+      --error-bg: rgba(196, 18, 63, 0.09);
+      --good-bg: rgba(58, 122, 12, 0.1);
       --mono: "SFMono-Regular", Menlo, Consolas, monospace;
       font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       color: var(--foreground);
@@ -82,23 +87,24 @@
       --tip-bg: rgba(7, 16, 30, 0.96);
       --tip-fg: #f2f7ff;
       --tip-border: #445570;
-      --chart-1: #60a5fa;
-      --chart-2: #2dd4bf;
-      --chart-3: #a78bfa;
-      --chart-4: #fbbf24;
-      --chart-5: #f472b6;
-      --success: #34d399;
-      --warning: #f59e0b;
-      --error: #f87171;
-      --unmarked: #334155;
+      --kind-compute: #5b8ce9; --kind-compute-ink: #0a101c;
+      --kind-move: #1fb3ac; --kind-move-ink: #0a101c;
+      --kind-wait: #f07322; --kind-wait-ink: #0a101c;
+      --kind-control: #9452a8; --kind-control-ink: #ffffff;
+      --kind-other: #77808e; --kind-other-ink: #0a101c;
+      --kind-unknown: #465160; --kind-unknown-ink: #ffffff;
+      --success: #97dc55;
+      --warning: #f6d743;
+      --error: #ff7391;
+      --unmarked: #2a3950;
       --grid-line: rgba(148, 163, 184, 0.14);
       --clock-a: #60a5fa;
       --clock-a-bg: rgba(96, 165, 250, 0.18);
-      --clock-b: #fbbf24;
-      --clock-b-bg: rgba(251, 191, 36, 0.18);
-      --warn-bg: rgba(245, 158, 11, 0.16);
-      --error-bg: rgba(248, 113, 113, 0.16);
-      --good-bg: rgba(52, 211, 153, 0.15);
+      --clock-b: #cbd5e1;
+      --clock-b-bg: rgba(203, 213, 225, 0.14);
+      --warn-bg: rgba(246, 215, 67, 0.13);
+      --error-bg: rgba(255, 115, 145, 0.16);
+      --good-bg: rgba(151, 220, 85, 0.14);
     }
     * { box-sizing: border-box; }
     [hidden] { display: none !important; }
@@ -228,8 +234,6 @@
     #plot:focus-visible, #pipeline:focus-visible, #map:focus-visible { outline-width: 1.5px; outline-offset: -1px; }
     .legend { gap: 6px 14px; font-size: 12px; max-height: 68px; overflow: auto; margin-top: 8px; color: var(--muted-foreground); }
     .legend span { display: inline-flex; align-items: center; gap: 5px; }
-    .legend span:before { content: ''; display: inline-block; width: 11px; height: 11px; border-radius: 3px;
-      background: color-mix(in srgb, var(--ink) 26%, transparent); border: 1.3px solid var(--ink); }
     .token { margin-top: 8px; }
     .token input { flex: 1; min-width: 120px; font: 12px var(--mono); }
     #cycleForm input { width: 9em; }
@@ -324,9 +328,7 @@
     #tensorReading { color: var(--ink); font: 12px/1.6 var(--mono); }
     .hatch { display: inline-block; width: 15px; height: 11px; vertical-align: middle; margin-right: 4px; border-radius: 2px;
       border: 1px solid var(--chart-1);
-      background: repeating-linear-gradient(-45deg, color-mix(in srgb, var(--chart-1) 15%, transparent) 0 3px, color-mix(in srgb, var(--chart-1) 50%, transparent) 3px 4px); }
-    #markers { display: inline-flex; gap: 12px; margin-left: 8px; }
-    #markers span { padding-left: 5px; border-left: 3px solid; }
+      background: repeating-linear-gradient(-45deg, var(--chart-1) 0 1.9px, color-mix(in srgb, var(--chart-1) 26%, var(--lane-bg)) 1.9px 4.24px); }
     #links .first { border-bottom: 3px solid var(--success); }
     #links .group { color: var(--ink); font-weight: 600; }
     .switch { display:inline-flex; gap:0; align-items:center; }
@@ -352,9 +354,7 @@
     #mapKey, #warpKey { display:flex; flex-wrap:wrap; gap:6px 14px; align-items:center; }
     #warpKey { max-height:68px; overflow-y:auto; margin-top: 6px; }
     #mapKey span, #warpKey span { display:inline-flex; align-items:center; gap:6px; white-space:nowrap; }
-    #mapKey i, #warpKey i { display:inline-block; width:14px; height:10px; border-radius:3px; border: 1.3px solid transparent; }
-    #mapKey i.dashed, #warpKey i.dashed { border-style: dashed; }
-    #mapKey i.pill, #warpKey i.pill { border-radius: 99px; }
+    #mapKey i, #warpKey i, .legend i { display:inline-block; width:16px; height:11px; border-radius:2px; }
     #atlas .tools, #localTools { gap:6px 12px; }
     #mapKey, #warpKey, #interaction { font-size:12px; color:var(--muted-foreground); }
     #interaction { display:flex; gap:4px 18px; align-items:center; flex-wrap:wrap; margin-top:4px; }
@@ -562,9 +562,7 @@
               <label class="push" id="tensorPicker">Group <select id="tensorGroup"></select></label>
               <button id="tensorFocus">Focus group</button>
             </div>
-            <p class="muted"><span id="tensorNote"></span><span id="markers" hidden>
-              <span style="border-color:#5ee5ce">Before first MMA</span><span style="border-color:#ffb466">After commit</span>
-              <span style="border-color:#82b5ff">Wait return</span></span></p>
+            <p class="muted"><span id="tensorNote"></span></p>
             <canvas id="tensorPlot" aria-label="Possible WGMMA service ends by warpgroup"></canvas>
           </div>
           <div id="cycles" hidden>
@@ -589,7 +587,6 @@
             <span id="detailBadge" class="detailBadge"></span>
           </div>
           <!--TASKS-->
-          <div id="legend" class="legend"></div>
           <p id="where"></p>
         </section>
         <section id="asyncSection" hidden>
@@ -801,10 +798,6 @@
     const durationText = ns => ns >= 1000 ? (ns / 1000).toFixed(3) + ' µs' : Math.round(ns) + ' ns';
     const activeRows = () => rows;
     const phaseName = span => span[6] ?? capture.sites[span[3]][2];
-    function color(name) {
-      const i = names.indexOf(name);
-      return colors[i] ?? 'hsl(' + ((i * 137.508) % 360) + ' 62% 48%)';
-    }
     function button(label, action) {
       const node = document.createElement('button');
       node.textContent = label;
@@ -848,8 +841,10 @@
       if (!capture.findings) line('This file predates findings. Export the capture again with ',
         node('code', 'aiket report CAPTURE -o NAME.aiket.jsonl.gz'), ' to rank them.');
       else {
-        if (!capture.findings.items.length) line('No unusual interval was found in this launch.');
-        for (const {title,reason} of capture.findings.skipped) line(title+' was not checked · '+reason);
+        const {items,skipped} = capture.findings;
+        if (!items.length) line(skipped.some(s => s.checked) ? 'Nothing unusual was found in this launch.' :
+          'This capture cannot show unusual intervals.');
+        for (const {title,reason} of skipped) line(node('strong', title), ' · '+reason);
       }
       line(node('kbd', 'W'), ' ', node('kbd', 'S'), ' zoom · ', node('kbd', 'A'), ' ', node('kbd', 'D'), ' pan · ',
         node('kbd', 'F'), ' fit the selection · ', node('kbd', '0'), ' whole launch · ', node('kbd', '/'), ' find a track');
@@ -900,55 +895,67 @@
       }
       return [timeIndex(index.ends,begin), timeIndex(index.starts,end,null,true)];
     }
-    function drawTaskBand(ctx, spans, begin, end, x, width, y, height, cycles, refined) {
+    // Overlays from displayAsync() carry the kind of their resolved action. Every other span
+    // follows its task or its phase.
+    function spanStyle(row, span) {
+      return barStyle(span[8] ?? workKind(span[7] ?? phaseName(span)),intervalGrade(row,span[4],span[5]).grade);
+    }
+    // A sub-pixel sliver has no room for texture. A lighter tone stands in for a weaker grade.
+    const SLIVER = {bounded:.55, unknown:.28};
+    function sliverFill(st) {
+      return SLIVER[st.grade] ? hexAlpha(st.color,SLIVER[st.grade]) : st.color;
+    }
+    function drawTaskBand(ctx, row, spans, begin, end, x, width, y, height, cycles) {
       // At whole-CTA scale, cache disjoint task colors at six samples per
       // CSS pixel. Text, selections and hit tests always use the original times.
-      const index = spanIndices.get(spans);
+      const index = spanIndices.get(spans), refined = row.refined, theme = T();
       const start = index.starts[0], finish = index.ends.at(-1);
       const pixels = Math.min(16384, Math.ceil(width*6));
       if (finish <= start || x(finish)-x(start) > pixels/2) return false;
-      if (index.band?.width !== pixels) {
+      if (index.band?.width !== pixels || index.theme !== theme) {
         const band = document.createElement('canvas');
         band.width = pixels;
         band.height = refined?.size ? 8 : 1;
         const paint = band.getContext('2d'), scale = pixels/(finish-start);
+        const fill = (st, from, to, top) => {
+          paint.fillStyle = theme.lane;
+          paint.fillRect(from,top,to-from,band.height-top);
+          paint.fillStyle = sliverFill(st);
+          paint.fillRect(from,top,to-from,band.height-top);
+        };
         for (const span of spans) {
           const interval = cycles ? span.interval : span;
           const a = cycles ? span.clock : interval[0], b = cycles ? a+interval[2] : interval[1];
           const from = Math.round((a-start)*scale), to = Math.round((b-start)*scale);
           if (to <= from) continue;
-          paint.fillStyle = interval[7].shade;
-          paint.fillRect(from,0,to-from,band.height);
-          const parts = refined?.get(interval[4]);
-          if (!parts) continue;
-          // Keep the measured color on top. The lower stripe carries the
+          fill(spanStyle(row,interval),from,to,0);
+          // Keep the measured color on top. The lower part carries the
           // projection even when several boundaries land on one screen pixel.
-          for (const part of parts) {
-            const lo = from+Math.round((to-from)*part.begin), hi = from+Math.round((to-from)*part.end);
-            paint.fillStyle = part.task.shade;
-            paint.fillRect(lo,2,hi-lo,6);
-          }
-          paint.fillStyle = '#06132266';
-          paint.fillRect(from,2,to-from,1);
+          for (const part of refined?.get(interval[4]) ?? [])
+            fill(barStyle(part.kind,part.grade),from+Math.round((to-from)*part.begin),from+Math.round((to-from)*part.end),2);
         }
         index.band = band;
+        index.theme = theme;
       }
       const a = Math.max(start,begin), b = Math.min(finish,end);
       const scale = pixels/(finish-start);
       if (b > a) ctx.drawImage(index.band,(a-start)*scale,0,(b-a)*scale,index.band.height,x(a),y,x(b)-x(a),height);
       return true;
     }
-    function drawMarkers(ctx, row, begin, end, x, top, cycles, visible) {
-      const column = cycles ? 2 : 0, offset = cycles ? cycleOrigin : 0;
+    // Point events are ticks, not work. Only an issued transfer or WGMMA keeps the color of its kind.
+    // Between tasks every event is already a bar edge, so only issues get a tick there.
+    const ISSUE_KINDS = {mma:'compute', tma:'move'};
+    function drawMarkers(ctx, row, begin, end, x, top, cycles) {
+      const th = T(), column = cycles ? 2 : 0, offset = cycles ? cycleOrigin : 0;
       const last = timeIndex(row.events,end+offset,column,true);
-      const height = row.paint !== row.intervals && row.tasks?.length ? 4 : rowHeight-5;
+      const tasks = row.paint !== row.intervals, height = tasks ? 4 : rowHeight-5;
       let from = 0, until = 0, shade;
       for (let order=timeIndex(row.events,begin+offset,column); order<last; order++) {
         const event = row.events[order], site = event[1], phase = capture.sites[site][1];
         if (phase !== 'point' && phase !== 'mark' && (cycles || phase !== 'sync')) continue;
-        const kind = capture.site_kinds[site], tma = kind === 'tma';
-        if (tma) visible?.add('TMA issue');
-        const color = cycles ? palette[kind] ?? '#bad3fe' : tma ? palette.tma : '#b7d9fe';
+        const kind = ISSUE_KINDS[capture.site_kinds[site]];
+        if (tasks && kind !== 'move') continue;
+        const color = kind ? th.kinds[kind].color : th.fg;
         const start = x(event[column]-offset);
         // Overlapping ticks of the same color form a single run at low zoom.
         if (color !== shade || start > until) {
@@ -956,12 +963,48 @@
           ctx.fillStyle = shade = color;
           from = start;
         }
-        until = start + (!cycles && tma ? 2 : 1);
+        until = start + (kind === 'move' ? 2 : 1);
       }
       if (until > from) ctx.fillRect(from,top,until-from,height);
     }
+    // The warpgroup is named once per group of four, so the role always has its own column.
+    function drawWarpLabel(ctx, row, y, grouped) {
+      const th = T(), base = y+Math.round(rowHeight*.62), group = 'WG'+Math.floor(row.warp/4);
+      const at = grouped ? 36 : 4;
+      ctx.font = '12px Menlo, Consolas, monospace';
+      ctx.fillStyle = th.muted;
+      if (grouped && row.warp%4 === 0) ctx.fillText(group,4,base);
+      ctx.fillStyle = th.fg;
+      ctx.fillText('W'+row.warp,at,base);
+      if (row.role && row.role !== group) {
+        ctx.font = '12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        ctx.fillStyle = th.muted;
+        let role = row.role;
+        const space = left-at-42;
+        if (ctx.measureText(role).width > space) {
+          while (ctx.measureText(role+'…').width > space) role = role.slice(0,-1);
+          role = role.trimEnd()+'…';
+        }
+        ctx.fillText(role,at+30,base);
+        ctx.font = '12px Menlo, Consolas, monospace';
+      }
+      if (row.tasks?.length && row.warp === +ui.taskWarp.value) {
+        ctx.fillStyle = th.primary;
+        ctx.fillRect(left-7,y+2,3,rowHeight-7);
+      }
+    }
+    // A double ring stays visible on every kind of bar in both themes.
+    function drawSelection(ctx, x, y, w, h) {
+      const th = T();
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = th.panel;
+      ctx.strokeRect(x,y,w,h);
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = th.fg;
+      ctx.strokeRect(x,y,w,h);
+    }
     function timeTicks(ctx, width, start, end, height) {
-      const th = typeof T === 'function' ? T() : {muted:'#475569', grid:'rgba(15,23,42,0.08)'};
+      const th = T();
       const span = end - start, plotWidth = width - left - right;
       const spacing = span / Math.max(1, Math.floor(plotWidth / 106));
       const power = 10 ** Math.floor(Math.log10(spacing));
@@ -984,40 +1027,42 @@
     function metricTracks(pm) {
       if (!pm?.windows) return [];
       const metricLabels = {
-        sm__pipe_tensor_cycles_active: ['Tensor active', '#55a8ff'],
-        sm__pipe_tensor_cycles_active_realtime: ['Tensor active', '#55a8ff'],
-        sm__cycles_active: ['SM active', '#8fbbdf'], sm__cycles_elapsed: ['SM elapsed', '#acb9ce'],
-        sm__inst_executed_realtime: ['Inst exec', '#71c6ff'], smsp__issue_active: ['Issue active', '#71c6ff'],
-        sm__inst_executed_pipe_fma_realtime: ['FMA pipe', '#64b2ff'], sm__pipe_fma_cycles_active: ['FMA pipe', '#64b2ff'],
-        sm__inst_executed_pipe_alu_realtime: ['ALU pipe', '#82a7ff'], sm__pipe_alu_cycles_active: ['ALU pipe', '#82a7ff'],
-        sm__inst_executed_pipe_xu_realtime: ['SFU/XU pipe', '#ffb86c'],
-        sm__inst_executed_pipe_uniform_realtime: ['Uniform pipe', '#b4c9e4'],
-        sm__pipe_fp64_cycles_active_realtime: ['FP64 pipe', '#9ec5ff'], sm__pipe_fp64_cycles_active: ['FP64 pipe', '#9ec5ff'],
-        dram__throughput: ['DRAM', '#40d5bb'], dramc__throughput: ['DRAM', '#40d5bb'], dram__bytes: ['DRAM', '#40d5bb'],
-        dram__bytes_read: ['DRAM read', '#72d9be'], dramc__read_throughput: ['DRAM read', '#72d9be'],
-        dram__bytes_write: ['DRAM write', '#38c9bb'], dramc__write_throughput: ['DRAM write', '#38c9bb'],
-        lts__throughput: ['L2', '#ad95ff'], lts__t_sectors: ['L2 sectors', '#ad95ff'],
-        lts__t_sector_hit_rate: ['L2 hit rate', '#d0b4ff'], lts__average_t_sector_hit_rate_realtime: ['L2 hit rate', '#d0b4ff'],
-        l1tex__throughput: ['L1TEX', '#97b4ff'], l1tex__t_sector_hit_rate: ['L1 hit rate', '#bfd3ff'],
-        l1tex__data_pipe_lsu_wavefronts_mem_shared: ['SMEM wave', '#59d2e6'],
-        l1tex__data_pipe_lsu_wavefronts_mem_lgds: ['LGDS wave', '#7cc7dc'],
-        l1tex__m_l1tex2xbar_req_cycles_active_realtime: ['L1→XBAR/TMA', '#56d19e'],
-        l1tex__m_l1tex2xbar_req_cycles_active_mem_dshared: ['DSMEM req', '#70e0b0'],
-        l1tex__data_bank_conflicts_pipe_lsu_mem_shared: ['SMEM confl', '#ff7b7b'],
-        l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_gmma: ['GMMA confl', '#ff9478'],
-        tpc__warps_active_shader_cs_realtime: ['Warps active', '#89dc9a'],
-        sm__ctas_active: ['CTAs active', '#9fe6a0'],
-        tpc__sm_rf_registers_allocated_shader_cs_realtime: ['Regs alloc', '#d4d07c'],
-        tpc__l1tex_sram_bytes_mem_untagged_data_shared_allocated_compute_realtime: ['SMEM alloc', '#e5c07b'],
-        smsp__warps_issue_stalled_long_scoreboard: ['Stall long SB', '#ff8e72'],
-        smsp__warps_issue_stalled_short_scoreboard: ['Stall short SB', '#f6b26b'],
-        nvltx__bytes: ['NVLink TX', '#f28cce'], nvltx__bytes_packet_request_data_user: ['NVLink TX', '#f28cce'],
-        nvlrx__bytes: ['NVLink RX', '#faad6e'], nvlrx__bytes_packet_request_data_user: ['NVLink RX', '#faad6e']
+        sm__pipe_tensor_cycles_active: 'Tensor active',
+        sm__pipe_tensor_cycles_active_realtime: 'Tensor active',
+        sm__cycles_active: 'SM active', sm__cycles_elapsed: 'SM elapsed',
+        sm__inst_executed_realtime: 'Inst exec', smsp__issue_active: 'Issue active',
+        sm__inst_executed_pipe_fma_realtime: 'FMA pipe', sm__pipe_fma_cycles_active: 'FMA pipe',
+        sm__inst_executed_pipe_alu_realtime: 'ALU pipe', sm__pipe_alu_cycles_active: 'ALU pipe',
+        sm__inst_executed_pipe_xu_realtime: 'SFU/XU pipe',
+        sm__inst_executed_pipe_uniform_realtime: 'Uniform pipe',
+        sm__pipe_fp64_cycles_active_realtime: 'FP64 pipe', sm__pipe_fp64_cycles_active: 'FP64 pipe',
+        dram__throughput: 'DRAM', dramc__throughput: 'DRAM', dram__bytes: 'DRAM',
+        dram__bytes_read: 'DRAM read', dramc__read_throughput: 'DRAM read',
+        dram__bytes_write: 'DRAM write', dramc__write_throughput: 'DRAM write',
+        lts__throughput: 'L2', lts__t_sectors: 'L2 sectors',
+        lts__t_sector_hit_rate: 'L2 hit rate', lts__average_t_sector_hit_rate_realtime: 'L2 hit rate',
+        l1tex__throughput: 'L1TEX', l1tex__t_sector_hit_rate: 'L1 hit rate',
+        l1tex__data_pipe_lsu_wavefronts_mem_shared: 'SMEM wave',
+        l1tex__data_pipe_lsu_wavefronts_mem_lgds: 'LGDS wave',
+        l1tex__m_l1tex2xbar_req_cycles_active_realtime: 'L1→XBAR/TMA',
+        l1tex__m_l1tex2xbar_req_cycles_active_mem_dshared: 'DSMEM req',
+        l1tex__data_bank_conflicts_pipe_lsu_mem_shared: 'SMEM confl',
+        l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_gmma: 'GMMA confl',
+        tpc__warps_active_shader_cs_realtime: 'Warps active',
+        sm__ctas_active: 'CTAs active',
+        tpc__sm_rf_registers_allocated_shader_cs_realtime: 'Regs alloc',
+        tpc__l1tex_sram_bytes_mem_untagged_data_shared_allocated_compute_realtime: 'SMEM alloc',
+        smsp__warps_issue_stalled_long_scoreboard: 'Stall long SB',
+        smsp__warps_issue_stalled_short_scoreboard: 'Stall short SB',
+        nvltx__bytes: 'NVLink TX', nvltx__bytes_packet_request_data_user: 'NVLink TX',
+        nvlrx__bytes: 'NVLink RX', nvlrx__bytes_packet_request_data_user: 'NVLink RX'
       };
+      // Counters describe the device, not one kind of work, so they share a neutral ink.
+      const shade = '#707d91';
       const tracks = pm.names.map((name, index) => {
         const canonical = name.replace(/^(?:[A-Za-z0-9_]+\.)?TriageCompute\./, '');
         const base = canonical.split('.')[0];
-        const [title, shade] = metricLabels[base] ?? [base, '#a8bdce'];
+        const title = metricLabels[base] ?? base;
         const percent = canonical.endsWith('.pct') || canonical.includes('.pct_of_');
         const rate = base.includes('bytes') && canonical.endsWith('.per_second');
         const perCycle = canonical.includes('.per_cycle');
@@ -1032,7 +1077,7 @@
         const rates = pm.wgmma.map((m,i) => 1000*m.operations/(pm.windows[i][1]-pm.windows[i][0]));
         const tensorIndex = tracks.findIndex(t => t.tensor);
         tracks.splice(1+tensorIndex,0,{
-          label:'WGMMA / µs',name:'WGMMA per µs · grouped by first probe',shade:'#ffc26c',rates,
+          label:'WGMMA / µs',name:'WGMMA per µs · grouped by first probe',shade,rates,
           tensorIndex,divisor:1,unit:'',ceiling:rates.reduce((max,value) => Math.max(max,value),1)
         });
       }
@@ -1049,7 +1094,7 @@
         ctx.fillRect(left, top, width-left-right, 28);
         ctx.strokeStyle = th.cardBorder;
         ctx.strokeRect(left+0.5, top+0.5, width-left-right-1, 27);
-        ctx.fillStyle = track.shade;
+        ctx.fillStyle = th.fg;
         ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
         ctx.fillText(track.label, 4, top+12, left-10);
         ctx.fillStyle = th.muted;
@@ -1142,18 +1187,17 @@
     ui.sampleClose.onclick = () => { ui.samplePanel.hidden = ui.sampleBand.hidden = true; };
     let mapRender;
     function mapTrack(block, inspect = false) {
-      if (!block.events) return [];
       const {tracks,warp} = mapTasks;
       if (tracks.has(block.id)) return tracks.get(block.id);
-      const row = block === currentCTA ? rows[warp] : readRow(block,warp);
-      const tasks = !row || row.ambiguous_clock ? [] : row.tasks ?? taskSegments(row);
+      const row = !block.events ? null : block === currentCTA ? rows[warp] : readRow(block,warp);
+      const track = {row, tasks:!row || row.ambiguous_clock ? [] : row.tasks ?? taskSegments(row)};
       // A launch can contain millions of events. Keep the exact task list of
       // the hovered CTA only; the other rows live as pixels on the map.
       if (inspect) {
         tracks.clear();
-        tracks.set(block.id,tasks);
+        tracks.set(block.id,track);
       }
-      return tasks;
+      return track;
     }
     function drawMap() {
       const canvas = ui.map, width = canvas.clientWidth;
@@ -1175,14 +1219,16 @@
       const render = mapRender = {groups:mapRows,mode,warp,width,ratio,metrics:sampleTracks,theme:th.mode};
       ui.mapWarp.hidden = !byTask;
       ui.mapKey.replaceChildren();
-      const names = new Map();
+      const kinds = new Set(), grades = new Set(), running = barStyle('compute','measured');
+      const pending = barStyle('compute','bounded'), occupied = hexAlpha(th.muted, 0.42);
+      const early = mma && capture.blocks.some(b => b.before_end?.length);
       if (byTask) mapTasks = {warp,tracks:new Map()};
-      else keyItem(ui.mapKey, mma ? 'First MMA marker → wait return' :
-        mode === 'ranges' ? 'Union of recorded warp ranges' : 'CTA lifetime', mma ? th.chart1 : th.primary);
-      if (mma && capture.blocks.some(b => b.before_end?.length)) {
-        keyItem(ui.mapKey, 'Before earliest completion', th.chart2);
-        ui.mapKey.title = 'Bounded at the H100 dense BF16 peak. Windows do not measure Tensor Core utilization.';
-      } else ui.mapKey.title = '';
+      else if (mma) {
+        if (early) keyItem(ui.mapKey,'WGMMA before its earliest completion',kindColor('compute'));
+        keyItem(ui.mapKey,early ? 'Until the wait returned' : 'First WGMMA → wait return',kindColor('compute'),'hatched');
+      } else keyItem(ui.mapKey,mode === 'ranges' ? 'Any warp inside a recorded range' : 'CTA lifetime',
+        'color-mix(in srgb,var(--muted-foreground) 42%,var(--lane-bg))');
+      ui.mapKey.title = early ? 'Bounded at the H100 dense BF16 peak. Windows do not measure Tensor Core utilization.' : '';
       mapHeight = rowsHeight;
       mapTop = topPad + 34 * sampleTracks.length + 43;
       const height = Math.ceil(mapTop + mapHeight) + 6;
@@ -1195,28 +1241,33 @@
       ctx.strokeStyle = th.cardBorder;
       ctx.strokeRect(left+0.5, mapTop+0.5, spanWidth-1, mapHeight-1);
       let groupIndex = 0, blockIndex = 0, partial = false;
+      const partialTile = barTile(th.muted,'dashed');
+      // Rows of one or two pixels cannot show a texture.
+      const fill = (st, h) => h < 6 ? sliverFill(st) : st.grade === 'bounded' ? barTile(st.color,'hatched') :
+        st.grade === 'unknown' ? barTile(st.color,'dashed') : st.color;
       function paintBlock(block, i) {
         const y = mapTop + i * smHeight, h = smHeight > 3 ? smHeight - 1 : smHeight;
         if (!blockIndex && i % Math.ceil(24 / smHeight) === 0) {
           ctx.fillStyle = th.muted;
           ctx.fillText(smName(mapRows[i].sm), 4, Math.min(height-3, y+6), left-12);
         }
-        const spans = byTask ? mapTrack(block) :
+        const track = byTask && mapTrack(block);
+        const spans = byTask ? track.tasks :
           mode === 'life' ? (block.exit != null ? [[block.entry, block.exit]] : []) : block[mode];
         if (block.partial || !spans?.length) partial = true;
         if (!spans?.length || block.partial && mma) {
-          ctx.fillStyle = hexAlpha(th.muted, 0.35);
+          ctx.fillStyle = partialTile;
           ctx.fillRect(x(block.entry), y, Math.max(1,x(block.exit ?? limit)-x(block.entry)), h);
           return;
         }
-        ctx.fillStyle = block.partial ? hexAlpha(th.muted, 0.38) : mma ? hexAlpha(th.chart1, 0.45) : hexAlpha(th.primary, 0.48);
+        ctx.fillStyle = block.partial ? partialTile : mma ? fill(pending,h) : occupied;
         for (const span of spans) {
           const begin = byTask ? span.begin : span[0], end = byTask ? span.end : span[1];
-          if (byTask) {
-            if (!block.partial) ctx.fillStyle = hexAlpha(span.shade, 0.58);
-            const name = taskLegend(span);
-            if (!names.has(name)) names.set(name,{name,shade:span.shade,span:0});
-            names.get(name).span += end-begin;
+          if (byTask && !block.partial) {
+            const st = barStyle(workKind(span),intervalGrade(track.row,span.startOrder,span.endOrder).grade);
+            ctx.fillStyle = fill(st,h);
+            kinds.add(st.kind);
+            grades.add(st.grade);
           }
           const a = Math.max(0, begin / limit * counts.length), b = Math.min(counts.length, end / limit * counts.length);
           ctx.fillRect(x(begin), y, x(end)-x(begin), h);
@@ -1224,7 +1275,7 @@
           for (let j = Math.floor(a); j < b; j++) counts[j] += Math.min(j+1, b) - Math.max(j, a);
         }
         if (mma) {
-          ctx.fillStyle = hexAlpha(th.chart2, 0.65);
+          ctx.fillStyle = running.color;
           for (const [a,b] of block.before_end) ctx.fillRect(x(a), y, x(b)-x(a), h);
         }
       }
@@ -1243,11 +1294,10 @@
           }
         }
         if (byTask) {
-          ui.mapKey.textContent = 'W'+warp+(names.size ? ' · top by warp time' : ' · no measured intervals');
-          for (const task of [...names.values()].sort((a,b) => b.span-a.span).slice(0,4))
-            keyItem(ui.mapKey,task.name,task.shade);
+          drawWorkLegend(ui.mapKey,kinds,grades);
+          ui.mapKey.prepend('W'+warp+(kinds.size ? '' : ' · no measured intervals'));
         }
-        if (partial) keyItem(ui.mapKey,'Partial or unavailable',th.muted);
+        if (partial) keyItem(ui.mapKey,'Partial or unavailable','var(--muted-foreground)','dashed');
         ctx.fillStyle = th.muted;
         ctx.fillText(mode === 'life' ? 'Live CTAs' : 'CTAs in span', 4, coverageTop+14, left-10);
         ctx.fillText('0–' + fmt(blocks.size), 4, coverageTop+29);
@@ -1256,12 +1306,12 @@
           const y = coverageTop + 36 - 33 * counts[j] / blocks.size;
           ctx.lineTo(left + j, y);
         }
-        ctx.strokeStyle = th.primary;
+        ctx.strokeStyle = th.muted;
         ctx.lineWidth = 1.5;
         ctx.stroke();
         ctx.lineTo(width-right, coverageTop+36);
         ctx.lineTo(left, coverageTop+36);
-        ctx.fillStyle = hexAlpha(th.primary, 0.16);
+        ctx.fillStyle = hexAlpha(th.muted, 0.16);
         ctx.fill();
         timeTicks(ctx,width,0,limit,height-6);
         canvas.removeAttribute('aria-busy');
@@ -1312,7 +1362,7 @@
         ctx.fillRect(left,top,width-left-right,61);
         for (const block of rank.blocks) {
           if (block.exit === null || block.exit < start) continue;
-          ctx.fillStyle = block.partial ? hexAlpha(th.warning, 0.55) : hexAlpha(th.primary, 0.52);
+          ctx.fillStyle = block.partial ? hexAlpha(th.warning, 0.55) : hexAlpha(th.muted, 0.42);
           const entry = x(Math.max(start,block.entry));
           ctx.fillRect(entry, top + 61*bands.get(block.sm)/bands.size, x(block.exit)-entry, 59/bands.size);
         }
@@ -1399,7 +1449,7 @@
       const block = group?.blocks.reduce((best,b) => distance(b) <= distance(best) ? b : best);
       let task;
       if (!mapDrag && ui.mapMode.value === 'tasks' && block) {
-        const spans = mapTrack(block,true);
+        const spans = mapTrack(block,true).tasks;
         const candidate = spans[timeIndex(spans,time,'end',true)];
         if (candidate?.begin <= time) task = candidate;
       }
@@ -1605,12 +1655,8 @@
         return option(f.raw !== f.display ? f.display + ' [' + f.raw + ']' : f.display, n);
       }));
       ui.stats.replaceChildren();
-      ui.legend.replaceChildren();
-      const boundRanges = new Set(Object.entries(capture.sites)
-        .filter(([id]) => capture.site_kinds[id]).map(([,site]) => site[2]));
       for (const name of names) {
         const f = formatPhaseLabel(name);
-        const st = semanticStyle(null, name, color(name));
         const tr = ui.stats.insertRow();
         const nameCell = tr.insertCell();
         nameCell.textContent = f.display;
@@ -1621,12 +1667,6 @@
           nameCell.append(raw);
         }
         for (const value of capture.phases[name]) tr.insertCell().textContent = fmt(value);
-        if (boundRanges.has(name)) continue;
-        const swatch = document.createElement('span');
-        swatch.textContent = f.display;
-        swatch.title = f.raw;
-        swatch.style.setProperty('--ink', st.color);
-        ui.legend.append(swatch);
       }
       const health = capture.fidelity, tail = capture.launch_tail;
       ui.status.textContent = 'Trust: ' + health.status + (capture.timings?.ranking_reversed ? ' · ranking reversed' : '');
@@ -2522,23 +2562,9 @@
       const [begin, finish] = block ? [0,limit] : cycles ? [cycleBegin,cycleEnd] : view;
       const start = block ? 0 : left, width = canvas.clientWidth, stop = width - (block ? 0 : right);
       const x = t => start + (t - begin) * (stop-start) / (finish-begin);
-      if (!tensorTracks.has(groups)) {
-        const th = T();
-        const tracks = [...new Set(groups.map(g => g.issuer))].sort()
-          .map(issuer => groups.filter(g => g.issuer === issuer));
-        const tile = document.createElement('canvas');
-        tile.width = tile.height = 6;
-        const stripe = tile.getContext('2d');
-        stripe.fillStyle = hexAlpha(th.chart1, 0.14);
-        stripe.fillRect(0,0,6,6);
-        stripe.strokeStyle = hexAlpha(th.chart1, 0.65);
-        stripe.moveTo(0,6);
-        stripe.lineTo(6,0);
-        stripe.stroke();
-        tensorTracks.set(groups,{tracks,hatch:canvas.getContext('2d').createPattern(tile,'repeat')});
-      }
-      const th = T();
-      const {tracks,hatch} = tensorTracks.get(groups);
+      if (!tensorTracks.has(groups)) tensorTracks.set(groups,
+        [...new Set(groups.map(g => g.issuer))].sort().map(issuer => groups.filter(g => g.issuer === issuer)));
+      const th = T(), tracks = tensorTracks.get(groups), possible = barStyle('compute','bounded');
       const ctx = plotSurface(canvas,rowHeight*tracks.length);
       const hits = [];
       for (const [i,track] of tracks.entries()) {
@@ -2558,7 +2584,7 @@
             const release = cycles ? g.firstCycle-cycleOrigin : g.firstNs;
             if (release < finish && a > begin) {
               const startX = x(Math.max(release,begin)), endX = x(Math.min(a,finish));
-              ctx.fillStyle = th.chart1;
+              ctx.fillStyle = possible.color;
               ctx.fillRect(startX, y+rowHeight/2-2, endX-startX, 2);
               ctx.fillRect(startX, y+4, 1.5, rowHeight-11);
             }
@@ -2566,14 +2592,8 @@
           if (a>finish) continue;
           const l = x(Math.max(a,begin)), r = x(Math.min(b,finish));
           const w = Math.max(2,r-l);
-          ctx.save();
-          roundedBox(ctx, l, y+2, w, rowHeight-7, Math.min((rowHeight-7)/2, 9));
-          ctx.fillStyle = hatch;
-          ctx.fill();
-          ctx.strokeStyle = !block && selection?.groups.includes(g) ? th.fg : th.chart1;
-          ctx.lineWidth = !block && selection?.groups.includes(g) ? 2 : 1.1;
-          ctx.stroke();
-          ctx.restore();
+          drawSemanticBar(ctx,l,y+2,w,rowHeight-7,possible);
+          if (!block && selection?.groups.includes(g)) drawSelection(ctx,l,y+2,w,rowHeight-7);
           hits.push({g,i,l,r,a,b});
         }
       }
@@ -2640,7 +2660,7 @@
         // Explicit plans can bind two standalone marks even when there is no named range.
         if (['mark','point'].includes(capture.sites[begin.site][1])) {
           rows[begin.warp].intervals.push([begin.ns, end.ns, end.cycle - begin.cycle,
-            begin.site, begin.order, end.order, 'Async wait']);
+            begin.site, begin.order, end.order, 'Async wait', undefined, 'wait']);
         }
         return {begin, end, cycles: end.cycle - begin.cycle, entry_depth};
       }
@@ -2661,7 +2681,7 @@
           for (const first of edge.first) {
             const commit = edge.sources.find(p => p.warp === first.warp);
             rows[first.warp].intervals.push([first.ns,commit.ns,commit.cycle-first.cycle,
-              first.site,first.order,commit.order,'MMA → commit']);
+              first.site,first.order,commit.order,'MMA → commit', undefined, 'compute']);
           }
         }
         for (const w of v.waits) bind(w.end, index);
@@ -2678,7 +2698,7 @@
           g.firstNs = Math.min(...edge.first.map(p => p.ns));
           g.firstCycle = Math.min(...edge.first.map(p => p.cycle));
         }
-        ui.tensorPicker.hidden = ui.tensorFocus.hidden = ui.tensorPlot.hidden = ui.markers.hidden = !a.groups.length;
+        ui.tensorPicker.hidden = ui.tensorFocus.hidden = ui.tensorPlot.hidden = !a.groups.length;
         ui.tensorCount.textContent = currentCTA.tensor.map(fmt).join(' / ') + ' matched groups bounded';
         ui.tensorGroup.replaceChildren(...a.groups.map(g => option(groupName(g), g.id)));
         ui.tensorNote.replaceChildren();
@@ -2933,17 +2953,19 @@
     }
     function drawRelated(ctx, x, start, end, cycles) {
       const th = T();
-      for (const {event, kind} of selection.related) {
+      for (const {event} of selection.related) {
         const time = cycles ? event.cycle - cycleOrigin : event.ns;
         if (time < start || time > end) continue;
         const y = (!cycles && timelineLayout?.rowY.get(event.warp)) ?? (topPad + event.warp * rowHeight);
         ctx.fillStyle = th.panel;
         ctx.fillRect(x(time) - 3, y, 6, rowHeight - 3);
-        ctx.fillStyle = kind === 'first' ? th.success : kind === 'source' ? th.warning : th.primary;
-        ctx.fillRect(x(time) - 2, y, 4, rowHeight - 3);
+        ctx.fillStyle = th.fg;
+        ctx.fillRect(x(time) - 1.5, y, 3, rowHeight - 3);
       }
     }
+    // Positions and labels depend on the CTA and the row height only, never on the visible window.
     function buildTimelineLayout(rowsList) {
+      if (timelineLayout?.rows === rowsList && timelineLayout.rowHeight === rowHeight) return timelineLayout;
       const hasTma = !!capture.async?.visits?.some(v => v.keep === null && v.dependencies.some(e => !e.reuse && e.sources.length && e.targets.length));
       const hasWgmma = !!capture.async?.groups?.length;
       const wgGrouped = rowsList.length >= 8;
@@ -2957,9 +2979,14 @@
         y += rowHeight;
       }
       const asyncLanes = [];
+      const addLane = (label, kind) => {
+        const lane = {label, kind, y:y+4, h:rowHeight, pills:[]};
+        asyncLanes.push(lane);
+        y += rowHeight+4;
+        return lane;
+      };
       if (hasTma) {
-        y += 4;
-        const lane = {type: 'tma_pipe', label: 'TMA pipe', y, h: rowHeight, pills: []};
+        const lane = addLane('TMA','move');
         for (const [vi, v] of capture.async.visits.entries()) {
           if (v.keep !== null) continue;
           for (const edge of v.dependencies) {
@@ -2967,68 +2994,67 @@
             const s = edge.sources.reduce((a, b) => a.ns <= b.ns ? a : b);
             const t = edge.targets.reduce((a, b) => a.ns >= b.ns ? a : b);
             if (t.ns <= s.ns) continue;
-            lane.pills.push({kind: 'tma', begin: s.ns, end: t.ns, cycles: t.cycle - s.cycle,
+            // The transfer ended somewhere before the recorded wait return.
+            lane.pills.push({kind: 'tma', begin: s.ns, earlyEnd: s.ns, end: t.ns, cycles: t.cycle - s.cycle,
               source: s, target: t, visitIndex: vi, visit: v,
-              label: 'TMA ' + formatPhaseLabel(capture.sites[s.site][0]).short + ' (' + fmt(t.cycle - s.cycle) + 'c)'});
+              label: 'TMA ' + formatPhaseLabel(capture.sites[s.site][0]).short + ' · ' + fmt(t.cycle - s.cycle) + 'c'});
           }
         }
-        asyncLanes.push(lane);
-        y += rowHeight;
       }
       if (hasWgmma) {
-        y += 4;
-        const lane = {type: 'wgmma_pipe', label: 'WGMMA pipe', y, h: rowHeight, pills: []};
+        // Warpgroups issue concurrently, so each one has its own lane.
+        const lanesByIssuer = new Map([...new Set(capture.async.groups.map(g => g.issuer))].sort()
+          .map(issuer => [issuer,addLane('WGMMA '+issuer.split(' · ')[1],'compute')]));
         for (const g of capture.async.groups) {
           const edge = capture.async.visits[g.visit].dependencies[g.edge];
           const s = edge.first[0] ?? edge.sources[0];
           const t = edge.targets[0];
           if (!s || !t || g.end <= g.firstNs) continue;
-          lane.pills.push({kind: 'wgmma', begin: g.firstNs, end: g.end, earlyEnd: g.ns, cycles: g.hi - g.firstCycle,
-            source: s, target: t, group: g,
-            label: 'WGMMA #' + g.ordinal + ' (' + g.count + '× · ' + fmt(g.work) + 'c)'});
+          lanesByIssuer.get(g.issuer).pills.push({kind: 'wgmma', begin: g.firstNs, earlyEnd: g.ns, end: g.end,
+            cycles: g.hi - g.firstCycle, source: s, target: t, group: g,
+            label: 'WGMMA #' + g.ordinal + ' · ' + g.count + '× · ' + fmt(g.work) + 'c'});
         }
-        asyncLanes.push(lane);
-        y += rowHeight;
       }
-      return {lanes, asyncLanes, rowY, wgGrouped, height: y + 16};
+      for (const lane of asyncLanes) lane.pills.sort((a,b) => a.begin-b.begin);
+      return timelineLayout = {rows:rowsList, rowHeight, lanes, asyncLanes, rowY, wgGrouped, height: y + 16};
     }
     function drawAsyncAndSyncOverlays(ctx, layout, x, begin, end, width) {
       const th = T();
       const plotWidth = width - left - right;
-      // 1. Dedicated async hardware engine pill lanes + vertical dashed connectors to producer/consumer warps
+      // 1. Async operations in their own lanes. Solid until the earliest possible end, hatched up to the latest.
       for (const lane of layout.asyncLanes) {
         const y = lane.y;
         ctx.fillStyle = th.laneAlt;
         ctx.fillRect(left, y, plotWidth, rowHeight - 3);
         ctx.strokeStyle = th.cardBorder;
+        ctx.lineWidth = 1;
         ctx.strokeRect(left + 0.5, y + 0.5, plotWidth - 1, rowHeight - 4);
-        ctx.fillStyle = lane.type === 'tma_pipe' ? th.success : th.chart1;
-        ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-        ctx.fillText(lane.label, 6, y + rowHeight / 2 + 3, left - 12);
-        const col = lane.type === 'tma_pipe' ? th.success : th.chart1;
-        for (const pill of lane.pills) {
-          if (pill.end < begin || pill.begin > end) continue;
+        ctx.fillStyle = th.fg;
+        ctx.font = '12px Menlo, Consolas, monospace';
+        ctx.fillText(lane.label, 4, y + Math.round(rowHeight * .62), left - 12);
+        const sure = barStyle(lane.kind,'measured'), possible = barStyle(lane.kind,'bounded');
+        let covered = left;
+        for (const [i,pill] of lane.pills.entries()) {
+          if (pill.end <= begin || pill.begin >= end) continue;
           const x1 = Math.max(left, x(pill.begin)), x2 = Math.min(width - right, x(pill.end));
-          if (x2 <= x1) continue;
-          // Dashed vertical issue & arrival connectors linking async engine to producer/consumer warp
-          ctx.save();
-          ctx.strokeStyle = col;
-          ctx.lineWidth = 1.25;
-          ctx.setLineDash([2, 2]);
-          if (pill.begin >= begin && pill.begin <= end && layout.rowY.has(pill.source.warp)) {
-            const sy = layout.rowY.get(pill.source.warp) + rowHeight - 4;
-            const px = x(pill.begin);
-            ctx.beginPath(); ctx.moveTo(px, sy); ctx.lineTo(px, y + 2); ctx.stroke();
+          const split = Math.max(x1, Math.min(x2, x(pill.earlyEnd)));
+          // Link the selected operation to the warps that issued it and waited for it.
+          if (selection?.related.some(({event}) => event === pill.source || event === pill.target)) {
+            ctx.fillStyle = th.fg;
+            for (const [event,time] of [[pill.source,pill.begin],[pill.target,pill.end]]) {
+              if (time < begin || time > end || !layout.rowY.has(event.warp)) continue;
+              const from = layout.rowY.get(event.warp) + rowHeight - 4;
+              ctx.fillRect(x(time), from, 1, y + 2 - from);
+            }
           }
-          if (pill.end >= begin && pill.end <= end && layout.rowY.has(pill.target.warp)) {
-            const ty = layout.rowY.get(pill.target.warp) + rowHeight - 4;
-            const px = x(pill.end);
-            ctx.beginPath(); ctx.moveTo(px, y + 2); ctx.lineTo(px, ty); ctx.stroke();
-          }
-          ctx.restore();
-          drawSemanticBar(ctx, x1, y + 2, x2 - x1, rowHeight - 7,
-            {color: col, fillOp: 0.22, sw: 1.3, dash: null, bold: false, kind: pill.kind},
-            pill.label, true);
+          if (split > x1) ctx.fillStyle = sure.color, ctx.fillRect(x1, y + 2, split - x1, rowHeight - 7);
+          drawSemanticBar(ctx, split, y + 2, x2 - split, rowHeight - 7, possible);
+          if (covered > x1) ctx.fillStyle = th.laneAlt, ctx.fillRect(x1 - 1, y + 2, 1.5, rowHeight - 7);
+          // Operations can overlap in one warpgroup. The label stays in the part that belongs to one of them.
+          const next = lane.pills[i+1], from = Math.max(x1, covered);
+          const free = Math.min(x2, next ? x(next.begin) : x2) - from;
+          covered = Math.max(covered, x2);
+          if (free >= 30) drawBarLabel(ctx, from, y + 2, free, rowHeight - 7, from + free <= split ? sure : possible, pill.label);
         }
       }
       // 2. Cross-warp / warpgroup sync alignment lines
@@ -3040,8 +3066,7 @@
         for (let idx = lo; idx < hi; idx++) {
           const [t, siteId] = row.events[idx];
           const [name, phase] = capture.sites[siteId];
-          const isBarrier = phase === 'sync' || (phase === 'end' && /(?:^|_)(?:bar|sync|ready|arrive)(?:_|$)/i.test(name));
-          if (!isBarrier) continue;
+          if (phase !== 'sync') continue;
           if (!bySite.has(siteId)) bySite.set(siteId, []);
           bySite.get(siteId).push({t, warp: row.warp, name});
         }
@@ -3109,7 +3134,6 @@
         return;
       }
       let first = Infinity, last = -Infinity;
-      const phases = new Set();
       cycleRows = rows.map(row => {
         if (tensor && row.events.length) {
           first = Math.min(first,row.events[0][2]);
@@ -3119,7 +3143,6 @@
           const clock = row.events[interval[4]][2], endSite = row.events[interval[5]][1];
           first = Math.min(first, clock);
           last = Math.max(last, clock + interval[2]);
-          phases.add(phaseName(interval));
           return {clock, endSite, interval};
         });
         ranges.sort((a, b) => a.clock - b.clock || b.interval[2] - a.interval[2]);
@@ -3132,7 +3155,6 @@
       ui.cycleInfo.textContent = cycleLimit.toLocaleString() + (tensor ? ' cycles from first to last event' : ' cycles from first start to last end');
       ui.cycleNote.textContent = tensor ? 'Zero is the first event in this CTA. Blank space is unmarked.' :
         'Zero is the first range start in this CTA. Blank space is unmarked. Switch to ns for point events.';
-      ui.cycleLegend.replaceChildren(...[...ui.legend.children].filter(s => phases.has(s.textContent)).map(s => s.cloneNode(true)));
       ui.cycleStart.max = cycleLimit - 1;
       ui.cycleEnd.max = cycleLimit;
       setCycles(0, cycleLimit);
@@ -3180,16 +3202,10 @@
         const y = topPad + i * rowHeight;
         ctx.fillStyle = th.lane;
         ctx.fillRect(left, y, plotWidth, rowHeight - 3);
+        ctx.lineWidth = 1;
         ctx.strokeStyle = th.cardBorder;
         ctx.strokeRect(left + 0.5, y + 0.5, plotWidth - 1, rowHeight - 4);
-        ctx.fillStyle = th.fg;
-        ctx.font = '500 12px Menlo, Consolas, monospace';
-        const wgPrefix = wgGrouped ? 'WG' + Math.floor(row.warp / 4) + ' · ' : '';
-        ctx.fillText(wgPrefix + 'W' + row.warp, 6, y + rowHeight / 2 + 3, left - 16);
-        if (!ui.tasks.hidden && row.warp === +ui.taskWarp.value) {
-          ctx.fillStyle = th.primary;
-          ctx.fillRect(left-7,y+2,3,rowHeight-7);
-        }
+        drawWarpLabel(ctx,rows[row.warp],y,wgGrouped);
         if (row.missing || row.anchorsOnly) {
           ctx.fillStyle = th.muted;
           ctx.fillText(row.missing ? 'Missing record' : 'Lifetime only', left + 6, y + rowHeight / 2 + 3);
@@ -3197,25 +3213,20 @@
         const source = rows[row.warp];
         const [first,last] = visibleSpans(row.ranges,cycleBegin,cycleEnd,true);
         const band = last-first>plotWidth && source.paint !== source.intervals &&
-          drawTaskBand(ctx,row.ranges,cycleBegin,cycleEnd,x,plotWidth,y+2,rowHeight-7,true,source.refined);
+          drawTaskBand(ctx,source,row.ranges,cycleBegin,cycleEnd,x,plotWidth,y+2,rowHeight-7,true);
         for (let order=first; order<last; order++) {
           const {clock, interval} = row.ranges[order];
           const begin = Math.max(cycleBegin, clock), end = Math.min(cycleEnd, clock + interval[2]);
           if (end <= begin) continue;
           const rawName = phaseName(interval), length = x(end) - x(begin);
-          const kind = interval[7]?.kind ?? capture.site_kinds[interval[3]];
-          const st = semanticStyle(kind, rawName, interval[7]?.shade ?? palette[kind] ?? color(rawName));
           const parts = source.refined?.get(interval[4]);
           if (!band) {
             const label = parts ? '' : formatBarText(rawName, interval[2], length);
-            drawSemanticBar(ctx, x(begin), y + 2, length, rowHeight - 7, st, label, false);
+            drawSemanticBar(ctx, x(begin), y + 2, length, rowHeight - 7, spanStyle(source,interval), label);
           }
           if (parts && (!band || length >= 6)) paintRefinement(ctx,parts,x(clock),x(clock+interval[2]),y+2,rowHeight-7,width);
-          if (selection?.first === row.warp && selection.startOrder === interval[4]) {
-            ctx.strokeStyle = th.fg;
-            ctx.lineWidth = 2;
-            ctx.strokeRect(x(begin), y + 1, Math.max(2, length), rowHeight - 5);
-          }
+          if (selection?.first === row.warp && selection.startOrder === interval[4])
+            drawSelection(ctx, x(begin), y + 2, Math.max(2, length), rowHeight - 7);
         }
       });
       if (capture.async?.groups.length) for (const row of rows)
@@ -3294,10 +3305,7 @@
     function draw() {
       drawLens();
       if (ui.nsPanel.hidden || !ui.plot.clientWidth) return;
-      const th = typeof T === 'function' ? T() : {
-        lane:'#f1f5f9', cardBorder:'#e2e8f0', fg:'#0f172a', muted:'#475569',
-        primary:'#2563eb', unmarked:'#cbd5e1', error:'#dc2626', warning:'#d97706'
-      };
+      const th = T();
       ui.gapSummary.hidden = !gap || gap.end <= view[0] || gap.start >= view[1];
       if (capture.async?.groups.length) drawTensor(ui.tensorPlot,capture.async.groups);
       ui.timeScale.textContent = durationText(view[1]-view[0]);
@@ -3313,41 +3321,29 @@
       ui.zoomIn.disabled = view[1] - view[0] <= 1;
       ui.zoomOut.disabled = view[1] - view[0] >= bounds[1] - bounds[0];
       const canvas = ui.plot, rows = activeRows(), width = canvas.clientWidth;
-      const useLayout = typeof buildTimelineLayout === 'function';
-      const layout = useLayout ? buildTimelineLayout(rows) : null;
-      if (useLayout) timelineLayout = layout;
-      const height = layout ? layout.height : (topPad + Math.max(1, rows.length) * rowHeight + 4);
+      const layout = buildTimelineLayout(rows), height = layout.height;
       const ctx = plotSurface(canvas,height);
       const plotWidth = width - left - right;
       const x = (t) => left + ((t - view[0]) * plotWidth) / (view[1] - view[0]);
       timeTicks(ctx,width,view[0],view[1],height);
       const lifetimeOnly = Object.keys(capture.sites).length === 0;
-      const visible = new Set(['Unmarked']);
       const highlight = dragStart?.box ?? selection;
-      rows.forEach((row, i) => {
-        const y = layout ? layout.rowY.get(row.warp) : (topPad + i * rowHeight);
+      for (const row of rows) {
+        const y = layout.rowY.get(row.warp);
         ctx.fillStyle = th.lane;
         ctx.fillRect(left, y, plotWidth, rowHeight - 3);
-        if (typeof ctx.strokeRect === 'function') {
-          ctx.strokeStyle = th.cardBorder;
-          ctx.strokeRect(left + 0.5, y + 0.5, plotWidth - 1, rowHeight - 4);
-        }
-        ctx.fillStyle = th.fg;
-        const wgTag = layout?.wgGrouped ? 'WG' + Math.floor(row.warp / 4) + ' · ' : '';
-        ctx.fillText(wgTag + 'W' + row.warp, 4, y + Math.round(rowHeight * 0.62));
-        ctx.fillStyle = th.muted;
-        if (row.role) ctx.fillText(row.role, layout?.wgGrouped ? 64 : 38, y + Math.round(rowHeight * 0.62), left - (layout?.wgGrouped ? 72 : 44));
-        if (row.tasks?.length && row.warp === +ui.taskWarp.value) {
-          ctx.fillStyle = th.primary;
-          ctx.fillRect(left-7,y+2,3,rowHeight-7);
-        }
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = th.cardBorder;
+        ctx.strokeRect(left + 0.5, y + 0.5, plotWidth - 1, rowHeight - 4);
+        drawWarpLabel(ctx,row,y,layout.wgGrouped);
         if (row.missing) {
+          ctx.fillStyle = th.muted;
           ctx.fillText('Missing record', left + 6, y + Math.round(rowHeight * 0.62));
-          return;
+          continue;
         }
         if (row.exit != null) {
           const begin = Math.max(left, x(row.entry)), end = Math.min(width - right, x(row.exit));
-          ctx.fillStyle = lifetimeOnly ? colors[0] : th.unmarked;
+          ctx.fillStyle = lifetimeOnly ? hexAlpha(th.muted,.42) : th.unmarked;
           if (end > begin) ctx.fillRect(begin, y + 3, Math.max(1, end - begin), rowHeight - 9);
         }
         const spans = row.paint ?? row.intervals;
@@ -3358,60 +3354,37 @@
             row.entry >= view[1] ? 'Not yet entered' : 'Lifetime only', left + 6, y + Math.round(rowHeight * 0.62));
         }
         const band = last-first>plotWidth && spans !== row.intervals &&
-          drawTaskBand(ctx,spans,view[0],view[1],x,plotWidth,y+2,rowHeight-7,false,row.refined);
+          drawTaskBand(ctx,row,spans,view[0],view[1],x,plotWidth,y+2,rowHeight-7,false);
         for (let order=first; order<last; order++) {
           const span = spans[order];
           if (span[1] < view[0] || span[0] > view[1]) continue;
           const begin = Math.max(left, x(span[0])),
             end = Math.min(width - right, x(span[1]));
-          const kind = span[7]?.kind ?? capture.site_kinds[span[3]];
-          const rawName = kind === 'tma_wait' ? 'TMA wait' : kind === 'mma_wait' ? 'WGMMA wait' : phaseName(span);
           const parts = row.refined?.get(span[4]);
-          if (!band) {
-            if (typeof drawSemanticBar === 'function') {
-              const st = semanticStyle(kind, rawName, span[7]?.shade ?? palette[kind] ?? color(rawName));
-              const barText = parts ? '' : formatBarText(rawName, span[2], end - begin);
-              drawSemanticBar(ctx, begin, y + 2, span[7] ? end-begin : Math.max(1.5,end-begin), rowHeight - 7, st, barText, false);
-            } else {
-              ctx.fillStyle = span[7]?.shade ?? palette[kind] ?? color(rawName);
-              ctx.fillRect(begin, y + 1, span[7] ? end-begin : Math.max(1,end-begin), rowHeight - 5);
-            }
-          }
-          if (parts && band && end-begin < 6) {
-            for (const part of parts) visible.add(taskLegend(part.task));
-          } else if (parts) paintRefinement(ctx,parts,x(span[0]),x(span[1]),y+2,rowHeight-7,width,visible);
-          else if (span[7]) visible.add(taskLegend(span[7]));
+          if (!band) drawSemanticBar(ctx, begin, y + 2, span[7] ? end-begin : Math.max(1.5,end-begin), rowHeight - 7,
+            spanStyle(row,span), parts ? '' : formatBarText(phaseName(span), span[2], end - begin));
+          if (parts && (!band || end-begin >= 6)) paintRefinement(ctx,parts,x(span[0]),x(span[1]),y+2,rowHeight-7,width);
         }
-        drawMarkers(ctx,row,view[0],view[1],x,y+2,false,visible);
+        drawMarkers(ctx,row,view[0],view[1],x,y+2,false);
         for (const order of row.orphans ?? []) {
           const time = row.events[order][0];
           if (time < view[0] || time > view[1]) continue;
           ctx.fillStyle = th.error;
           ctx.fillRect(x(time)-2,y,4,rowHeight-3);
         }
-        if (!highlight || row.warp < highlight.first || row.warp > highlight.last) return;
+        if (!highlight || row.warp < highlight.first || row.warp > highlight.last) continue;
         const begin = Math.max(left, x(highlight.begin));
         const end = Math.min(width - right, x(highlight.end));
-        if (end < begin) return;
-        ctx.fillStyle = typeof hexAlpha === 'function' ? hexAlpha(th.warning, 0.22) : 'rgba(217,119,6,.22)';
-        ctx.fillRect(begin, y, Math.max(2, end - begin), rowHeight - 3);
-        if (typeof ctx.strokeRect === 'function') {
-          ctx.strokeStyle = th.primary;
-          ctx.lineWidth = 1.8;
-          ctx.strokeRect(begin, y + 1, Math.max(2, end - begin), rowHeight - 5);
-        }
-      });
-      if (ui.legend.hidden) for (const item of ui.warpKey.children) item.hidden = !visible.has(item.textContent);
+        if (end >= begin) drawSelection(ctx, begin, y + 2, Math.max(2, end - begin), rowHeight - 7);
+      }
       if (gap && gap.start < view[1] && gap.end > view[0]) {
         const a = Math.max(left,x(gap.start)), b = Math.min(width-right,x(gap.end));
-        ctx.fillStyle = typeof hexAlpha === 'function' ? hexAlpha(th.primary, 0.08) : 'rgba(37,99,235,0.08)';
+        ctx.fillStyle = hexAlpha(th.primary, 0.08);
         ctx.fillRect(a,topPad,b-a,height-topPad);
-        ctx.fillStyle = typeof hexAlpha === 'function' ? hexAlpha(th.primary, 0.45) : 'rgba(37,99,235,0.45)';
+        ctx.fillStyle = hexAlpha(th.primary, 0.45);
         for (const t of [gap.start,gap.end]) if (view[0] <= t && t <= view[1]) ctx.fillRect(x(t),topPad,1,height-topPad);
       }
-      if (layout && typeof drawAsyncAndSyncOverlays === 'function') {
-        drawAsyncAndSyncOverlays(ctx, layout, x, view[0], view[1], width);
-      }
+      drawAsyncAndSyncOverlays(ctx, layout, x, view[0], view[1], width);
       if (selection) drawRelated(ctx, x, view[0], view[1], false);
       if (capture.async) drawAsync();
     }
@@ -3428,7 +3401,7 @@
         ctx.fillText(curve.track, 6, y-6, left-10);
         ctx.fillStyle = th.lane;
         ctx.fillRect(left, y-26, width-left-right, 26);
-        ctx.fillStyle = hexAlpha(th.chart2, 0.55);
+        ctx.fillStyle = hexAlpha(th.muted, 0.55);
         const last = Math.min(curve.samples.length-1,timeIndex(curve.samples,view[1],0));
         for (let j=Math.max(0,timeIndex(curve.samples,view[0],0)-1); j<last; j++) {
           const [start, depth] = curve.samples[j], end = curve.samples[j+1][0];
@@ -3452,7 +3425,7 @@
       if (ui.relation.textContent !== description) ui.relation.textContent = description;
       const points = [...confirmed.flat(), ...visit.waits.flatMap(w => [w.begin, w.end])];
       const end = Math.max(...visit.waits.map(w => w.end.ns));
-      ctx.fillStyle = '#517ca5';
+      ctx.fillStyle = th.primary;
       for (const group of confirmed) {
         const start = Math.max(...group.map(p => p.ns));
         ctx.fillRect(x(start), height-10, x(end)-x(start), 6);

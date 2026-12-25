@@ -32,7 +32,7 @@ FLAG_LOADS = ('LD.E.STRONG', 'LDG.E.STRONG')
 WORK_KINDS = {'wgmma', 'mma', 'sfu', 'fp_math', 'memory', 'sys_mem'}
 UNRESOLVED_FLOW = CALL_RET_CONTROL_FAMILIES | UNSUPPORTED_LINE_CONTROL_FAMILIES
 
-NO_TIMELINE = 'Not checked: this capture has no event timeline. Capture with --auto async.'
+NO_TIMELINE = 'this capture has no event timeline. Capture with --auto async.'
 
 
 class Occurrence(NamedTuple):
@@ -90,6 +90,12 @@ class Check(NamedTuple):
 
     candidates: list[Candidate]
     note: str = 'Checked. The unusual ones rank below the findings listed or repeat the same time.'
+    checked: bool = True
+
+
+def unchecked(note: str) -> Check:
+    """A kind that this capture cannot answer. Never read it as nothing unusual."""
+    return Check([], 'Not checked: ' + note, checked=False)
 
 
 def fences(values: Sequence[float]) -> tuple[float, float]:
@@ -111,7 +117,7 @@ def counted(number: int, noun: str) -> str:
 
 
 def too_few(number: int, noun: str, condition: str) -> Check:
-    return Check([], f'Not checked: {counted(number, noun)} {condition}, and a comparison needs {MIN_PEERS}.')
+    return unchecked(f'{counted(number, noun)} {condition}, and a comparison needs {MIN_PEERS}.')
 
 
 def bound_waits(plan: Plan) -> set[tuple[int, int]]:
@@ -269,7 +275,7 @@ class LaunchFindings:
 
     def summarize(self, work: TraceWork, *, filtered: bool = False) -> dict[str, object]:
         if filtered:
-            partial = Check([], 'Not checked: only one CTA was exported. Export the whole launch to compare CTAs.')
+            partial = unchecked('only one CTA was exported. Export the whole launch to compare CTAs.')
             checks = dict.fromkeys(TITLES, partial)
         else:
             # Global timer values exceed the integer range of a float. Subtract before any median.
@@ -286,7 +292,7 @@ class LaunchFindings:
                 chosen.append(row)
         shown = {row.kind for row in chosen}
         return dict(version=1, items=[row.item() for row in chosen],
-                    skipped=[dict(kind=kind, title=TITLES[kind], reason=check.note)
+                    skipped=[dict(kind=kind, title=TITLES[kind], checked=check.checked, reason=check.note)
                              for kind, check in checks.items() if kind not in shown])
 
     def edge_warps(self, cta: Dimensions, *, entry: bool) -> tuple[int, ...]:
@@ -344,7 +350,7 @@ class LaunchFindings:
         """
         missing = self.missing_ctas(windows)
         if missing:
-            return Check([], f'Not checked: the lifetimes of {counted(missing, "CTA")} are incomplete, '
+            return unchecked(f'the lifetimes of {counted(missing, "CTA")} are incomplete, '
                              'so an SM can look idle when it is not.')
         by_sm: dict[int, list[tuple[int, int, Dimensions]]] = defaultdict(list)
         for cta, (start, end, sm) in windows.items():
@@ -383,28 +389,28 @@ class LaunchFindings:
 
     def compute_gap(self, work: TraceWork) -> Check:
         if self.scan.record_mode != 'timeline' or not self.scan.capacity:
-            return Check([], NO_TIMELINE)
+            return unchecked(NO_TIMELINE)
         if self.plan is None:
-            return Check([], 'Not checked: no async bindings. Capture with --auto async.')
+            return unchecked('no async bindings. Capture with --auto async.')
         if not self.plan.actions:
             hint = self.plan.unknown[:1] if self.plan.automatic else [
                 'Add them to the async plan, or capture with --auto async.']
-            return Check([], ' '.join(['Not checked: no WGMMA waits are bound.', *hint]))
+            return unchecked(' '.join(['no WGMMA waits are bound.', *hint]))
         if not any(('start', 0) in actions for actions in self.plan.actions.values()):
-            return Check([], 'Not checked: the first MMA of each group was not recorded. Capture with --auto async.')
+            return unchecked('the first MMA of each group was not recorded. Capture with --auto async.')
         if self.unresolved_ctas == self.ctas:
-            return Check([], f'Not checked: none of {self.ctas} CTAs has a complete WGMMA history. Try a larger --capacity.')
+            return unchecked(f'none of {self.ctas} CTAs has a complete WGMMA history. Try a larger --capacity.')
         partial = (f'Incomplete WGMMA histories from {self.unresolved_ctas} of {self.ctas} CTAs were not compared'
                    if self.unresolved_ctas else None)
         return self.longest('compute_gap', list(self.gaps.values()), work, partial)
 
     def long_wait(self, work: TraceWork) -> Check:
         if self.scan.record_mode != 'timeline' or not self.scan.capacity:
-            return Check([], NO_TIMELINE)
+            return unchecked(NO_TIMELINE)
         if not self.waits:
-            return Check([], 'Not checked: no two adjacent probes hold only a wait. Capture with --auto async or --sync.')
+            return unchecked('no two adjacent probes hold only a wait. Capture with --auto async or --sync.')
         if self.incomplete_warps == self.warps:
-            return Check([], f'Not checked: all {self.warps} warps have incomplete records. Try a larger --capacity.')
+            return unchecked(f'all {self.warps} warps have incomplete records. Try a larger --capacity.')
         partial = (f'Incomplete records from {self.incomplete_warps} of {self.warps} warps were not compared'
                    if self.incomplete_warps else None)
         return self.longest('long_wait', [rows for warps in self.waits.values() for rows in warps.values()], work, partial)

@@ -4,8 +4,8 @@
         #taskHead { gap:8px 14px; }
         #alignedNote { color:var(--foreground); font-size:12px; margin-block:6px 0; }
         #alignedNote::before { content:''; display:inline-block; width:18px; height:9px; margin-right:6px; border-radius:2px;
-          border:1px solid var(--primary);
-          background:repeating-linear-gradient(-55deg,color-mix(in srgb,var(--primary) 16%,transparent) 0 3px,color-mix(in srgb,var(--primary) 50%,transparent) 3px 4px); }
+          border:1px solid var(--muted-foreground);
+          background:repeating-linear-gradient(-45deg,var(--muted-foreground) 0 1.9px,var(--lane-bg) 1.9px 4.24px); }
         #workSearch { gap:6px; }
         #workId { width:13ch; height:28px; }
         #workPicker { max-width:180px; }
@@ -18,18 +18,17 @@
         #taskTotals, #passTitle, #taskEvidence { font-size:12px; color:var(--muted-foreground); }
         #taskEvidence { margin:2px 0 0; overflow-wrap:anywhere; }
         #taskTotals b, #passTitle b { color:var(--foreground); font-weight:600; }
-        #taskTotals b { border-left:4px solid var(--bar); padding-left:7px; }
+        #taskTotals i { display:inline-block; width:12px; height:11px; margin-right:7px; vertical-align:-1px; border-radius:2px; }
         #taskEvidence.orphan { padding:6px 11px; background:var(--error-bg); border:1px solid var(--error); border-radius:6px; color:var(--error); }
         #taskShare, .passBar { display:flex; overflow:hidden; border-radius:4px; gap:1px; }
-        #taskShare { height:12px; margin:7px 0; background:var(--card); padding:1px; border:1px solid var(--card-border); }
-        #taskShare button, .passBar button { padding:0; border:1px solid var(--bar); border-radius:3px; min-width:0;
-          overflow:hidden; white-space:nowrap; color:var(--foreground); text-overflow:ellipsis;
-          background:color-mix(in srgb, var(--bar) 24%, transparent); font:550 12px var(--mono); }
+        #taskShare { height:14px; margin:7px 0; }
+        #taskShare button { display:flex; gap:0; background:none; border:0; }
+        #taskShare button, .passBar button { padding:0; border-radius:2px; min-width:0;
+          overflow:hidden; white-space:nowrap; font:550 12px var(--mono); }
         #taskShare button:hover, .passBar button:hover, .passBar button[aria-current] {
-          background:color-mix(in srgb, var(--bar) 40%, transparent); box-shadow:inset 0 0 0 1px var(--bar); }
+          outline:2px solid var(--foreground); outline-offset:-2px; }
         #taskRows button { text-align:left; background:transparent; border:0; padding:0; color:var(--ink); font-weight:500; }
-        #taskRows button::before { content:''; display:inline-block; width:11px; height:11px; vertical-align:-1px;
-          margin-right:8px; background:color-mix(in srgb, var(--bar) 26%, transparent); border:1.3px solid var(--bar); border-radius:3px; }
+        #taskRows i { display:inline-block; width:12px; height:11px; vertical-align:-1px; margin-right:8px; border-radius:2px; }
         #taskRows tr:hover { background:var(--row-hover); }
         #taskRows td { font:12px var(--mono); padding-block:5px; }
         #taskBreakdown .scroll { max-height:310px; }
@@ -44,7 +43,8 @@
         #passRows small { font:12px var(--mono); text-align:right; color:var(--foreground); }
         .passBar { background:var(--card); border:1px solid var(--card-border); min-height:26px; padding:1px; }
         .passBar button { container-type:inline-size; }
-        .passBar button b { display:block; overflow:hidden; text-overflow:ellipsis; padding-inline:4px; }
+        .passBar button b { display:inline-block; max-width:100%; overflow:hidden; text-overflow:ellipsis; padding-inline:4px; vertical-align:bottom; }
+        .passBar button b.plate { background:var(--lane-bg); }
         @container (max-width:46px) { .passBar button b { display:none; } }
         .passBar span { font-size:12px; color:var(--warning); align-self:center; padding-inline:8px; }
         #passNote { margin-bottom:0; }
@@ -90,16 +90,9 @@
       </div>
       <script>
         'use strict';
-        const taskColors = {
-          sfu:'#7c3aed', reduce:'#6366f1', math:'#059669', memory:'#0d9488', sync:'#d97706',
-          control:'#ca8a04', other:'#64748b', unknown:'#64748b'
-        };
         const taskLabels = {mma:'MMA region', mma_wait:'WGMMA wait', tma:'TMA + setup', tma_wait:'TMA wait',
           sfu:'SFU / EX2', reduce:'Shuffle / reduce', math:'FP math', memory:'Data movement', sync:'Sync',
           control:'Control flow', other:'Other', unknown:'Between probes'};
-        const namedShades = ['#2563eb','#059669','#7c3aed','#d97706','#0d9488','#db2777','#4f46e5','#0891b2',
-          '#dc2626','#65a30d','#9333ea','#ea580c','#0284c7','#16a34a','#c026d3','#ca8a04'];
-        const namedTasks = new Map();
         let passRows, passAnchors;
         // Each segment owns exactly one interval, even when explicit ranges nest.
         function taskSegments(row, launch = capture) {
@@ -116,76 +109,52 @@
             while (active.length && active.at(-1).stop <= i) active.pop();
             if (starts.has(i)) active.push({stop:starts.get(i), site});
             const info = launch.tasks[site+':'+stop];
-            let {kind,name} = info;
+            let {kind,name} = info, phase = '';
             let evidence = info.annotated ? 'Annotation' : info.linear ? 'Static SASS' :
               kind === 'control' ? 'Control flow' : 'Unresolved';
             if (!info.annotated && active.length) {
               const boundary = active.at(-1).site;
               kind = launch.site_kinds[boundary] ?? 'range';
-              name = taskLabels[kind] ?? launch.sites[boundary][2];
+              phase = launch.sites[boundary][2];
+              name = taskLabels[kind] ?? phase;
               evidence = 'Probe range';
             }
-            let shade = palette[kind] ?? taskColors[kind];
-            if (info.annotated || kind === 'range') {
-              if (!namedTasks.has(name)) namedTasks.set(name,namedShades[namedTasks.size] ??
-                'hsl('+Math.round(namedTasks.size*137.508%360)+' 61% 71%)');
-              shade = namedTasks.get(name);
-            }
-            tasks.push({begin,end,cycles:until-clock,site,startOrder:i,endOrder:i+1,kind,name,shade,evidence,info,
+            // A declared range decides the kind of every interval inside it. See workKind().
+            tasks.push({begin,end,cycles:until-clock,site,startOrder:i,endOrder:i+1,kind,name,phase,evidence,info,
               work:launch.taskKey?.sites[stop] || launch.taskKey?.ends[stop] != null ? undefined : work});
           }
           return tasks;
         }
         const taskSpan = t => [t.begin,t.end,t.cycles,t.site,t.startOrder,t.endOrder,t.name,t];
         const taskLegend = t => t.info.annotated || t.kind === 'range' ? t.name : taskLabels[t.kind];
-        function fitTaskLabel(ctx,name,space) {
-          if (space < 32) return '';
-          if (ctx.measureText(name).width < space) return name;
-          const brief = name.split(' + ')[0]+'…';
-          return ctx.measureText(brief).width < space ? brief : '';
-        }
 
         function setTaskMode(enabled, aligned = false) {
           ui.tasksTab.setAttribute('aria-pressed', enabled && !aligned);
           ui.probesTab.setAttribute('aria-pressed', !enabled);
           ui.alignedTab.setAttribute('aria-pressed', aligned);
           ui.alignedNote.hidden = !aligned;
-          ui.legend.hidden = enabled;
-          ui.warpKey.replaceChildren();
-          const swatches = new Map();
-          const decoded = new Map();
+          const decoded = new Map(), kinds = new Set(), grades = new Set();
           let refined = 0;
           for (const row of rows) {
             row.paint = enabled && row.tasks.length ? row.tasks.map(taskSpan) : row.intervals;
-            row.refined = null;
-            if (!enabled) continue;
-            for (const t of row.tasks) swatches.set(taskLegend(t),t.shade);
-            if (!aligned || !row.tasks.length) continue;
-            row.refined = refineTasks(row,decoded);
-            refined += row.refined.size;
-            for (const parts of row.refined.values()) for (const {task} of parts)
-              swatches.set(taskLegend(task),task.shade);
+            row.refined = aligned && row.tasks.length ? refineTasks(row,decoded) : null;
+            refined += row.refined?.size ?? 0;
+            // The legend covers the whole CTA, so it does not change while the reader zooms.
+            for (const st of [...row.paint.map(span => spanStyle(row,span)),...[...row.refined?.values() ?? []].flat()]) {
+              kinds.add(st.kind);
+              grades.add(st.grade);
+            }
+          }
+          for (const lane of buildTimelineLayout(rows).asyncLanes) {
+            kinds.add(lane.kind);
+            grades.add('bounded');
           }
           ui.alignedNote.textContent = refined ? fmt(refined)+' intervals with extra probes in another pass. '+
-            'Striped positions use relative cycle fractions. Click a stripe to open its measured source. Totals use this pass only.' :
+            'Hatched positions are estimated from relative cycles. Click one to open its measured source. Totals use this pass only.' :
             'No finer matched intervals in this CTA. Showing this pass only.';
-          const kinds = new Set(Object.values(capture.site_kinds));
-          if (!enabled) for (const [kind,label] of [['mma','MMA → commit'],['mma_wait','WGMMA wait'],['tma_wait','TMA wait']])
-            if (kinds.has(kind)) swatches.set(label,palette[kind]);
-          if (kinds.has('tma')) swatches.set('TMA issue',palette.tma);
-          if (swatches.size) swatches.set('Unmarked',palette.life);
-          for (const [name,shade] of swatches) {
-            const label = typeof formatPhaseLabel === 'function' ? formatPhaseLabel(name).display : name;
-            const st = typeof semanticStyle === 'function' ? semanticStyle(null, name, shade) : {color: shade, styleType: 'solid'};
-            keyItem(ui.warpKey, label, st.color, st.styleType);
-          }
+          drawWorkLegend(ui.warpKey,kinds,grades);
+          drawWorkLegend(ui.cycleLegend,kinds,grades);
           displayPipeline(rows, capture.async?.groups.length);
-          if (enabled) ui.cycleLegend.replaceChildren(...[...swatches].map(([name,shade]) => {
-            const item = document.createElement('span');
-            item.style.setProperty('--ink',shade);
-            item.textContent = name;
-            return item;
-          }));
         }
 
         function configureTasks() {
@@ -255,6 +224,12 @@
           inspect(row,start === end ? start : spanBetween(row,start,end));
         }
 
+        function workSwatch(kind) {
+          const swatch = document.createElement('i');
+          dressBar(swatch,kindColor(kind));
+          return swatch;
+        }
+
         function taskBreakdown(row, epoch = null) {
           ui.workSearch.hidden = !capture.taskKey;
           ui.workSequence.hidden = true;
@@ -284,9 +259,10 @@
           const groups = new Map();
           let cycles = 0;
           for (const t of tasks) {
-            const id = t.evidence + '/' + t.name;
-            if (!groups.has(id)) groups.set(id,{cycles:0,time:0,visits:[]});
-            const bucket = groups.get(id);
+            const kind = workKind(t), id = t.evidence+'/'+kind+'/'+t.name;
+            if (!groups.has(id)) groups.set(id,{kind,grades:new Map(),cycles:0,time:0,visits:[]});
+            const bucket = groups.get(id), {grade} = intervalGrade(row,t.startOrder,t.endOrder);
+            bucket.grades.set(grade,(bucket.grades.get(grade) ?? 0)+t.cycles);
             bucket.cycles += t.cycles;
             bucket.time += t.end-t.begin;
             bucket.visits.push(t);
@@ -300,20 +276,26 @@
             const t = bucket.visits.at(-1), share = cycles ? (100*bucket.cycles/cycles).toFixed(1)+'%' : '—';
             const width = Math.max(20,t.end-t.begin);
             const jump = () => openOccurrence(currentCTA,row.warp,t.startOrder,t.endOrder,[t.begin-width,t.end+width]);
-            const disp = typeof formatPhaseLabel === 'function' ? formatPhaseLabel(t.name) : {display:t.name, raw:t.name};
-            const st = typeof semanticStyle === 'function' ? semanticStyle(t.kind, t.name, t.shade) : {color:t.shade};
-            const bar = button('',jump);
-            bar.style.setProperty('--bar',st.color);
+            const disp = formatPhaseLabel(t.name), bar = button('',jump);
             bar.style.flex = bucket.cycles+' 0 0';
+            // Each grade takes its share of the task, so one doubtful interval cannot taint the rest.
+            const graded = [...GRADES.map(([grade]) => grade),null].filter(grade => bucket.grades.get(grade));
+            for (const grade of graded) {
+              const part = document.createElement('i');
+              part.style.flex = bucket.grades.get(grade)+' 0 0';
+              dressBar(part,kindColor(bucket.kind),TEXTURES[grade]);
+              bar.append(part);
+            }
+            const doubt = graded.filter(grade => grade && grade !== 'measured').map(grade =>
+              ' · '+(100*bucket.grades.get(grade)/bucket.cycles).toFixed(0)+'% '+grade).join('');
             bar.title = disp.display+(disp.raw !== disp.display ? ' ['+disp.raw+']' : '')+' · '+share+' · '+fmt(bucket.cycles)+' cycles · '+fmt(bucket.visits.length)+' intervals';
             bar.setAttribute('aria-label',bar.title);
             ui.taskShare.append(bar);
             const tr = ui.taskRows.insertRow();
             const link = button(disp.display,jump);
             link.title = disp.raw;
-            link.style.setProperty('--bar',st.color);
             const nameCell = tr.insertCell();
-            nameCell.append(link);
+            nameCell.append(workSwatch(bucket.kind),link);
             if (disp.raw !== disp.display) {
               const raw = document.createElement('span');
               raw.className = 'rawTag';
@@ -321,15 +303,12 @@
               nameCell.append(raw);
             }
             for (const value of [share,fmt(bucket.cycles),durationText(bucket.time),fmt(bucket.visits.length),
-              fmt(bucket.visits[Math.floor(bucket.visits.length/2)].cycles),fmt(t.cycles),t.evidence])
+              fmt(bucket.visits[Math.floor(bucket.visits.length/2)].cycles),fmt(t.cycles),t.evidence+doubt])
               tr.insertCell().textContent = value;
           }
           const top = ranked[0], task = top.visits[0], lead = document.createElement('b');
-          const topDisp = typeof formatPhaseLabel === 'function' ? formatPhaseLabel(task.name).display : task.name;
-          const topSt = typeof semanticStyle === 'function' ? semanticStyle(task.kind, task.name, task.shade) : {color: task.shade};
-          lead.textContent = cycles ? topDisp+' · '+(100*top.cycles/cycles).toFixed(1)+'%' : 'Coincident clocks';
-          lead.style.setProperty('--bar',topSt.color);
-          ui.taskTotals.replaceChildren(lead,'   /   '+fmt(cycles)+' cycles between probes'+
+          lead.textContent = cycles ? formatPhaseLabel(task.name).display+' · '+(100*top.cycles/cycles).toFixed(1)+'%' : 'Coincident clocks';
+          ui.taskTotals.replaceChildren(workSwatch(top.kind),lead,'   /   '+fmt(cycles)+' cycles between probes'+
             (epoch ? ' · selected work' : ' · whole warp')+
             (currentCTA.partial ? ' · partial trace' : ''));
           const middle = tasks[Math.floor(tasks.length/2)];
@@ -412,8 +391,10 @@
                 if (anchors[i].order !== order+1 || last-first <= (refined.get(order)?.length ?? 1)) continue;
                 const origin = peer.row.events[first][2], cycles = peer.row.events[last][2]-origin;
                 if (cycles <= 0 || row.tasks[order].cycles <= 0) continue;
+                // The position is an estimate, so a projected interval is bounded at best.
                 refined.set(order,peer.tasks.slice(first,last).map(task => ({
-                  task, source:peer.index, cta:peer.block.cta, launch:peer.launch.passName,
+                  task, kind:workKind(task,peer.launch),
+                  grade:weakerGrade('bounded',intervalGrade(peer.row,task.startOrder,task.endOrder,peer.launch).grade), source:peer.index, cta:peer.block.cta, launch:peer.launch.passName,
                   begin:(peer.row.events[task.startOrder][2]-origin)/cycles,
                   end:(peer.row.events[task.endOrder][2]-origin)/cycles
                 })));
@@ -423,24 +404,12 @@
           return refined;
         }
 
-        function paintRefinement(ctx,parts,begin,end,top,height,width,visible) {
+        // A strip of the measured interval stays on top. Its projected parts fill the rest.
+        function paintRefinement(ctx,parts,begin,end,top,height,width) {
           for (const part of parts) {
             const from = Math.max(left,begin+(end-begin)*part.begin);
             const to = Math.min(width-right,begin+(end-begin)*part.end);
-            if (to <= from) continue;
-            visible?.add(taskLegend(part.task));
-            ctx.fillStyle = part.task.shade;
-            ctx.fillRect(from,top+3,to-from,height-3);
-            ctx.fillStyle = '#06132266';
-            for (let p=from; p<to-3; p+=6) {
-              ctx.fillRect(p,top+3,2,1);
-              ctx.fillRect(p+1,top+4,2,1);
-              ctx.fillRect(p+2,top+5,2,1);
-            }
-            const name = fitTaskLabel(ctx,part.task.name,to-from-8);
-            if (!name) continue;
-            ctx.fillStyle = '#05121f';
-            ctx.fillText(name,from+4,top+height-1);
+            drawSemanticBar(ctx,from,top+4,to-from,height-4,barStyle(part.kind,part.grade),formatPhaseLabel(part.task.name).short);
           }
         }
 
@@ -551,11 +520,14 @@
                   spanBetween(row,a.order,b.order));
               });
               const name = document.createElement('b');
-              const disp = typeof formatPhaseLabel === 'function' ? formatPhaseLabel(t.name) : {short:t.name, display:t.name, raw:t.name};
-              const st = typeof semanticStyle === 'function' ? semanticStyle(t.kind, t.name, t.shade) : {color:t.shade};
+              const disp = formatPhaseLabel(t.name), kind = workKind(t,run.launch);
+              const {grade} = intervalGrade(run.row,t.startOrder,t.endOrder,run.launch);
               name.textContent = disp.short;
               part.append(name);
-              part.style.setProperty('--bar',st.color);
+              Object.assign(part.dataset,{kind,grade});
+              dressBar(part,kindColor(kind),TEXTURES[grade]);
+              part.style.color = grade === 'bounded' || grade === 'unknown' ? 'var(--foreground)' : 'var(--kind-'+kind+'-ink)';
+              name.classList.toggle('plate',grade === 'bounded');
               part.style.width = (100*t.cycles/longest)+'%';
               part.title = disp.display+' ['+disp.raw+'] · '+fmt(t.cycles)+' cycles · events '+t.startOrder+'–'+t.endOrder;
               part.setAttribute('aria-label',part.title);
