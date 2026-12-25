@@ -71,13 +71,18 @@ class Capture:
                     with mmap(stream.fileno(), 0, access=ACCESS_READ) as raw:
                         yield raw
 
-    @contextmanager
-    def scan(self, sm_clock_mhz: float = DEFAULT_SM_CLOCK_MHZ) -> Iterator[StandaloneScan]:
+    def shape(self) -> tuple[Dimensions, Dimensions]:
+        """Return the CTA grid and the thread block of the launch."""
         if not self.launch.get('grid') or not self.launch.get('block'):
             raise ValueError('Raw trace decoding requires launch grid and block dimensions')
+        return (dimensions(cast(Sequence[int], self.launch['grid'])),
+                dimensions(cast(Sequence[int], self.launch['block'])))
+
+    @contextmanager
+    def scan(self, sm_clock_mhz: float = DEFAULT_SM_CLOCK_MHZ) -> Iterator[StandaloneScan]:
+        grid, block = self.shape()
         with self.buffer() as raw:
-            yield StandaloneScan(raw, self.report, dimensions(cast(Sequence[int], self.launch['grid'])),
-                                 dimensions(cast(Sequence[int], self.launch['block'])), sm_clock_mhz,
+            yield StandaloneScan(raw, self.report, grid, block, sm_clock_mhz,
                                  cluster=self.cluster_override, launch_cluster=cast(Sequence[int] | None, self.launch.get('cluster')))
 
 

@@ -141,6 +141,22 @@ class EventsTests(unittest.TestCase):
         self.assertEqual(warp.event_count, 2)
         self.assertEqual([(row.start, row.end, row.cycles) for row in warp.ranges], [(1020, 1050, 30)])
 
+    def test_ring_longer_than_one_read_keeps_the_recorded_order(self) -> None:
+        capacity, head = 1200, 700
+        report = dict(kernel='ring', capacity_per_warp=capacity, warp_slab_bytes=32 + 8 * capacity,
+                      warp_header_bytes=32, warp_record_bytes=8, overflow_mode='ring',
+                      sites=[dict(site_id=1, phase='mark', name='tick', has_payload=True)])
+        # Slots from the head onward are the oldest. One of them was never written.
+        order = [slot for slot in (*range(head, capacity), *range(head)) if slot != 900]
+        records = [(0, 0, 0)] * capacity
+        for number, slot in enumerate(order):
+            records[slot] = 1, 110 + number, number
+        raw = warp_slab(capacity, 0, (1000, 100), (3000, 2100), records, head=32 + 8 * head)
+        warp, = StandaloneScan(raw, report, (1, 1, 1), (32, 1, 1)).warps(include_events=True)
+        self.assertTrue(warp.wrapped)
+        self.assertEqual([event.payload for event in warp.events], list(range(len(order))))
+        self.assertEqual([event.timestamp for event in warp.events], [1010 + n for n in range(len(order))])
+
     def test_sparse_mmap_warp_is_zero_copy_and_releases_view_before_yield(self) -> None:
         slab = 16 * 1024 * 1024
         report = dict(kernel='sparse', capacity_per_warp=(slab - 32) // 8, warp_slab_bytes=slab,

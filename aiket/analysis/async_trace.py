@@ -637,8 +637,10 @@ def analyze_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions, *, records: I
         covered = 0
         previous = waits[0].begin.cycle
         for wait in waits:
-            covered += max(0, wait.end.cycle - max(previous, wait.begin.cycle))
-            previous = max(previous, wait.end.cycle)
+            begin, end = wait.begin.cycle, wait.end.cycle
+            if end > previous:
+                covered += end - max(begin, previous)
+                previous = end
         roles[warp].wait_cycles[name] = covered
         if name == 'all' and covered < sum(w.cycles for w in waits):
             result.findings.append(f'W{warp}: overlapping waits. Use the union, check crossed boundaries.')
