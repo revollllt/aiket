@@ -156,6 +156,8 @@
         treeView.paint();
         return;
       }
+      // Pins name a CTA or an SM, so they still mean something in another pass or rank of this trace.
+      const kept = saved?.pinned ?? treeView?.save().pinned ?? [];
       treeView?.dispose();
       const controller = new AbortController();
       const listen = (element,type,handler) => element.addEventListener(type,handler,{signal:controller.signal});
@@ -196,9 +198,11 @@
         return {sm:group.sm, placements, lanes, laneHeight, lives:lanes.map(lane => lane.map(t => [t.block.entry,t.stop])), ranks:items.flatMap((item,i) => item.sm===group.sm ? i+1 : [])};
       });
       const bySM = new Map(groups.map(group => [group.sm,group]));
-      for (const item of saved?.pinned ?? []) {
-        const group = bySM.get(item.sm);
-        const track = item.cta ? group.placements.find(t => t.block.cta.join(',')===item.cta) : {group};
+      for (const item of kept) {
+        // Another pass can place the CTA on another SM, and another rank may not have it at all.
+        const block = item.cta && blocks.get(item.cta), group = bySM.get(item.cta ? block?.sm : item.sm);
+        if (!group) continue;
+        const track = block ? group.placements.find(t => t.block === block) : {group};
         const pin = item.wg != null ? {block:track.block, wg:item.wg} : item.warp == null ? track : {block:track.block,warp:item.warp};
         pinned.set(trackKey(pin),pin);
       }
