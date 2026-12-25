@@ -447,7 +447,7 @@
             if (r1 < viewMin || r0 > viewMax) continue;
             const bx = Math.max(gutter, x(r0)), bx2 = Math.min(width - rPad, x(r1));
             const bw = Math.max(1.5, bx2 - bx);
-            let st = semanticStyle(iv.kind, iv.rawName);
+            let st = barStyle(workKind(iv.rawName,isCand ? srcB.launch : srcA.launch));
             const delta = deltas.map.get(iv.rawName);
             let label = formatBarText(iv.rawName, iv.cycles, bw);
             if (isCand && delta && delta.pct != null) {

@@ -283,8 +283,6 @@
         const {row} = value;
         value.tasks = row.tasks ?? taskSegments(row,launch);
         value.marks = [];
-        value.shades = new Map();
-        for (const task of value.tasks) value.shades.set(taskLegend(task),task.shade);
         for (let order=0; order<row.events.length; order++) {
           const [time,id] = row.events[order];
           if (['mark','point','sync'].includes(launch.sites[id][1])) value.marks.push({time,id,order});
@@ -476,7 +474,7 @@
                 const from = timeIndex(tasks, start, 'end'), until = timeIndex(tasks, end, 'begin', true);
                 for (let j = from; j < until; j++) {
                   const task = tasks[j];
-                  const st = semanticStyle(task.kind, task.name, task.shade);
+                  const st = barStyle(workKind(task),intervalGrade(row,task.startOrder,task.endOrder).grade);
                   const l = x(Math.max(task.begin, start)), r = x(Math.min(task.end, end));
                   drawSemanticBar(ctx, l, y + 4, r - l, height - 9, st, formatBarText(task.name, task.cycles, r - l), false);
                 }
@@ -515,7 +513,7 @@
             const from = timeIndex(tasks,start,'end'), until = timeIndex(tasks,end,'begin',true);
             for (let j=from; j<until; j++) {
               const task = tasks[j];
-              const st = semanticStyle(task.kind, task.name, task.shade);
+              const st = barStyle(workKind(task),intervalGrade(row,task.startOrder,task.endOrder).grade);
               const legName = formatPhaseLabel(taskLegend(task)).display;
               swatches.set(legName, {shade: st.color, styleType: st.styleType});
               const l = x(Math.max(task.begin, start)), r = x(Math.min(task.end, end));
