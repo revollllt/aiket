@@ -2,6 +2,13 @@
 
 Every item is one recorded occurrence next to the median of comparable ones. Waits
 overlap across warps, so nothing here is a sum, a cause or a recoverable time.
+
+An interval between two probes is measured in SM cycles. Its ns use the average rate
+between the nearest global timer readings, which only warp entries, exits and --sync
+probes take. The rate can change in between: one H100 launch ran at 1,988 MHz up to
+its first exits and at 1,688 MHz on average over the next 430 us without a reading.
+CTAs share nearly the same average, so a comparison of them is one of cycles. The ns
+of one interval can still be 15% off there. An item therefore also gives its cycles.
 """
 from __future__ import annotations
 
@@ -29,13 +36,14 @@ NO_TIMELINE = 'this capture has no event timeline. Capture with --auto async.'
 
 
 class Occurrence(NamedTuple):
-    """One interval in launch-relative ns. Sites and event are known only between two probes."""
+    """One interval in launch-relative ns. Sites, event and cycles are known only between two probes."""
 
     ns: int
     start: int
     warps: tuple[int, ...]
     sites: tuple[int, int] | None = None
     event: tuple[int, int, int] | None = None
+    cycles: int | None = None
 
     def overlaps(self, other: Occurrence) -> bool:
         return self.start < other.start + other.ns and other.start < self.start + self.ns
@@ -76,7 +84,8 @@ class Candidate(NamedTuple):
                if self.peers and self.cta in windows else None)
         title = 'Long wait or TMA' if self.transfers else TITLES[self.kind]
         return dict(kind=self.kind, title=title, detail=self.detail, check=f'{self.check}{shared}.',
-                    observed_ns=self.row.ns, typical_ns=self.typical, excess_ns=self.excess, exit_lag_ns=lag,
+                    observed_ns=self.row.ns, observed_cycles=self.row.cycles, typical_ns=self.typical,
+                    excess_ns=self.excess, exit_lag_ns=lag,
                     range=[self.row.start, self.row.start + self.row.ns], sm=self.sm, cta=list(self.cta),
                     warps=list(self.row.warps), event=list(self.row.event) if self.row.event else None,
                     grade=self.grade.grade, reason=self.grade.reason)
@@ -166,8 +175,10 @@ class LaunchFindings:
             if pair not in self.work:
                 self.work[pair] = self.kinds.work(*pair)
             if self.work[pair].only_waits:
+                begin, end = warp.events[order], warp.events[order + 1]
                 self.waits[pair, warp.local][warp.cta] = Occurrence(
-                    ns, warp.events[order].timestamp - self.origin, (warp.local,), pair, (warp.local, order, order + 1))
+                    ns, begin.timestamp - self.origin, (warp.local,), pair, (warp.local, order, order + 1),
+                    end.clock - begin.clock)
 
     def observe_async(self, analysis: Analysis) -> None:
         """Measure the gaps between merged WGMMA windows, each from a first MMA to its confirming return."""
@@ -190,7 +201,8 @@ class LaunchFindings:
                 if analysis.cta not in longest or ns > longest[analysis.cta].ns:
                     longest[analysis.cta] = Occurrence(
                         ns, closing.ns, tuple(sorted({closing.warp, opening.warp})), (closing.site, opening.site),
-                        (closing.warp, closing.order, opening.order) if closing.warp == opening.warp else None)
+                        (closing.warp, closing.order, opening.order) if closing.warp == opening.warp else None,
+                        opening.cycle - closing.cycle)
             if closing is None or end.ns > closing.ns:
                 closing = end
 
@@ -370,7 +382,7 @@ class LaunchFindings:
                 else:
                     verb = 'waits or issues transfers for' if self.work[sites].transfers else 'waits'
                     detail, check = f'{who} of {cta_name(cta)} {verb}', 'Check what ends this wait'
-                detail += (f' {duration(row.ns)} {self.place(sites)}, '
+                detail += (f' {duration(row.ns)} ({row.cycles:,} cycles) {self.place(sites)}, '
                            f'and the longest such {noun} in the median CTA is {duration(typical)}.')
                 candidates.append(Candidate(kind, cta, work.windows[cta][2], typical, row, grade, detail, check, unusual,
                                             kind == 'long_wait' and self.work[sites].transfers))

@@ -72,13 +72,13 @@ class FindingsTests(unittest.TestCase):
         self.root = Path(directory.name)
 
     def save(self, ctas: Sequence[Cta], report: Mapping[str, object], *, sms: Sequence[int] | None = None,
-             tag: str = '', capacity: int = CAPACITY) -> None:
-        """Write a launch whose SM clocks advance one cycle per ns."""
+             tag: str = '', capacity: int = CAPACITY, rate: int = 1) -> None:
+        """Write a launch whose SM clocks advance ``rate`` cycles per ns."""
         width = len(ctas[0].warps)
         raw = b''.join(
             bytes(32 + 8 * capacity) if events is None else warp_slab(
-                capacity, sm, (EPOCH + cta.entry, 100 + cta.entry), (EPOCH + cta.exit, 100 + cta.exit),
-                [(site, 100 + ns, 0) for site, ns in events])
+                capacity, sm, (EPOCH + cta.entry, 100 + rate * cta.entry), (EPOCH + cta.exit, 100 + rate * cta.exit),
+                [(site, 100 + rate * ns, 0) for site, ns in events])
             for sm, cta in zip(sms or range(len(ctas)), ctas) for events in cta.warps)
         launch = dict(grid=[len(ctas), 1, 1], block=[32 * width, 1, 1], **({'rank': int(tag)} if tag else {}))
         folder = self.root / 'ranks' if tag else self.root
@@ -90,8 +90,8 @@ class FindingsTests(unittest.TestCase):
         (folder / f'launch{"_" * bool(tag)}{tag}.json').write_text(json.dumps(launch))
 
     def findings(self, ctas: Sequence[Cta], report: Mapping[str, object], *, sms: Sequence[int] | None = None,
-                 capacity: int = CAPACITY) -> tuple[list[Item], dict[str, str]]:
-        self.save(ctas, report, sms=sms, capacity=capacity)
+                 capacity: int = CAPACITY, rate: int = 1) -> tuple[list[Item], dict[str, str]]:
+        self.save(ctas, report, sms=sms, capacity=capacity, rate=rate)
         with captures_from_dir(self.root)[0].scan() as scan:
             found = summarize_findings(scan)
         self.assertEqual(found['version'], 1)
@@ -133,9 +133,10 @@ class FindingsTests(unittest.TestCase):
         items, skipped = self.findings(ctas, pair_report('dispatch', 'ready'))
         item, = items
         self.assertEqual({key: item[key] for key in item if key not in ('detail', 'check', 'reason', 'grade')}, dict(
-            kind='long_wait', title='Long wait', observed_ns=3000, typical_ns=200, excess_ns=2800, exit_lag_ns=0,
+            kind='long_wait', title='Long wait', observed_ns=3000, observed_cycles=3000, typical_ns=200, excess_ns=2800,
+            exit_lag_ns=0,
             range=[70_000, 73_000], sm=5, cta=[5, 0, 0], warps=[1], event=[1, 2, 3]))
-        self.assertIn('W1 of CTA 5,0,0 waits 3.00 µs in ready', item['detail'])
+        self.assertIn('W1 of CTA 5,0,0 waits 3.00 µs (3,000 cycles) in ready', item['detail'])
         self.assertIn('the median CTA is 200 ns', item['detail'])
         self.assertEqual(skipped['late_cta'], 'Checked 8 CTAs. The last exit is within their usual spread.')
         self.assertIn('no async bindings', skipped['compute_gap'])
@@ -160,8 +161,8 @@ class FindingsTests(unittest.TestCase):
         items, _ = self.findings(ctas, pair_report('ready', 'drain'))
         late, idle = items
         self.assertEqual((late['kind'], late['cta'], late['sm'], late['range'], late['observed_ns'], late['typical_ns'],
-                          late['event']),
-                         ('late_cta', [3, 0, 0], 3, [100_000, 107_008], 7008, 0, [0, 2, 3]))
+                          late['observed_cycles'], late['event']),
+                         ('late_cta', [3, 0, 0], 3, [100_000, 107_008], 7008, 0, None, [0, 2, 3]))
         self.assertIn('W0 spends 5.50 µs of that time in drain', late['check'])
         self.assertEqual((idle['kind'], idle['cta'], idle['sm'], idle['range'], idle['observed_ns'], idle['event']),
                          ('uneven_sm', [6, 0, 0], 6, [96_000, 100_000], 4000, None))
@@ -282,6 +283,13 @@ class FindingsTests(unittest.TestCase):
         report = dict(pair_report('ready'), sass=None)
         self.assertIn('Not checked: the code between 2 pairs of adjacent probes is not known',
                       self.findings(ctas, report)[1]['long_wait'])
+
+    def test_an_interval_gives_its_cycles_beside_the_converted_time(self) -> None:
+        ctas = [Cta([[(1, 1000), (2, 1200)]]) for _ in range(8)]
+        ctas[5] = Cta([[(1, 1000), (2, 4000)]])
+        item, = self.findings(ctas, pair_report('ready'), rate=2)[0]
+        self.assertEqual((item['observed_ns'], item['observed_cycles']), (3000, 6000))
+        self.assertIn('3.00 µs (6,000 cycles)', item['detail'])
 
     def test_a_late_cta_is_no_better_than_the_interval_it_names(self) -> None:
         ctas = [Cta([[(1, 1000), (2, 1200)]]) for _ in range(8)]

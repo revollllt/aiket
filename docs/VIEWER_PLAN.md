@@ -52,7 +52,8 @@ additive. A reader that does not find one says so and never guesses a value.
 {"version": 1,
  "items": [{"kind": "late_cta", "title": "Late CTA",
             "detail": "What was measured.", "check": "What to look at next.",
-            "observed_ns": 7456, "typical_ns": 0, "excess_ns": 7456, "exit_lag_ns": null,
+            "observed_ns": 7456, "observed_cycles": null, "typical_ns": 0,
+            "excess_ns": 7456, "exit_lag_ns": null,
             "range": [216000, 223456], "sm": 128, "cta": [0, 0, 0], "warps": [4],
             "event": [4, 120, 121], "grade": "measured", "reason": null}],
  "skipped": [{"kind": "compute_gap", "title": "WGMMA gap", "checked": false,
@@ -60,7 +61,11 @@ additive. A reader that does not find one says so and never guesses a value.
 ```
 
 `kind` is `late_cta`, `compute_gap`, `long_wait` or `uneven_sm`. `observed_ns`
-is the recorded duration. `typical_ns` is the median of comparable
+is the recorded duration. `observed_cycles` is the same duration in SM cycles for
+an interval between two probes, and null for a duration read from the global
+timer. The cycles are the measurement. Their ns use the average clock rate
+between the nearest timer readings and can be off by the change of that rate.
+In one H100 launch it was 15%. `typical_ns` is the median of comparable
 observations in this launch, and `excess_ns` is their difference. Items are
 sorted by `excess_ns`, so a wait that every CTA performs by design does not
 outrank an unusual one. `range` is in launch-relative ns. `event` is
