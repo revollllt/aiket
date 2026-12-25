@@ -37,7 +37,7 @@ def patched(kernel: str, code: str, instructions: list[str], **fields: object) -
 class CompareTests(unittest.TestCase):
     def test_lifetime_only_omits_activity_even_for_legacy_zero_counts(self) -> None:
         launch = dict(kernel_span_ns=500, time_weighted_active_sm_pct=80, drain_tail_ns=30, median_to_last_exit_ns=60)
-        first = dict(fidelity=dict(status='ok', backend='standalone_sm_clock'), capacity_per_warp=0,
+        first = dict(kernel='example', fidelity=dict(status='ok', backend='standalone_sm_clock'), capacity_per_warp=0,
                      cta_work=dict(launched_ctas=4, active_ctas=0, idle_ctas=4, active_sms=0),
                      phase_stats={}, launch_tail=launch)
         second = dict(first, capacity_per_warp=16, cta_work=dict(launched_ctas=6, active_ctas=5, idle_ctas=1, active_sms=2),
@@ -83,9 +83,9 @@ class CompareTests(unittest.TestCase):
             self.assertIn(label, report)
 
     def test_warnings_zero_and_unknown(self) -> None:
-        first = dict(fidelity=dict(status='incomplete', issues=['overflow'], backend='standalone_sm_clock'),
+        first = dict(kernel='example', fidelity=dict(status='incomplete', issues=['overflow'], backend='standalone_sm_clock'),
                      candidate_register_count=16, phase_stats=dict(load=dict(count=3, median_sm_cycles=0)))
-        second = dict(fidelity=dict(status='caution', issues=['recompiled'], backend='source_sm_clock'),
+        second = dict(kernel='example', fidelity=dict(status='caution', issues=['recompiled'], backend='source_sm_clock'),
                       candidate_register_count=24, phase_stats=dict(load=dict(count=5, p50_cycles=10)))
         diff = compare_traces(first, second)
         warnings = ' '.join(diff['fidelity_warnings'])
@@ -101,7 +101,7 @@ class CompareTests(unittest.TestCase):
             compare_traces(dict(kind='merged_multi_gpu_trace'), second)
 
     def test_filtered_side_omits_launch_and_tail_but_keeps_phases(self) -> None:
-        full = dict(fidelity=dict(status='ok', backend='standalone_sm_clock'), grid=[4, 1, 1],
+        full = dict(kernel='example', fidelity=dict(status='ok', backend='standalone_sm_clock'), grid=[4, 1, 1],
                     clock_bounds=dict(kernel_span_ns=900), launch_tail=dict(kernel_span_ns=800, drain_tail_ns=40),
                     cta_work=dict(active_ctas=4, active_sms=2, equal_work_tail=[dict(duration_ns=100)]),
                     phase_stats=dict(move=dict(count=12, p50_cycles=18)))
@@ -239,8 +239,6 @@ class ComparabilityTests(unittest.TestCase):
                 diff = compare_traces(summary(MATMUL_A, fast), summary(other, slow), 'old', 'new')
                 self.assertEqual((diff['comparability']['comparable'], diff['comparability']['basis']), (False, 'none'))
                 self.assertIn(reason, diff['comparability']['reason'] or '')
-                # The JSON keeps its existing fields. Only the text withholds them.
-                self.assertEqual(diff['phases'][0]['delta_cycles_pct'], 50)
                 text = format_comparison(diff)
                 self.assertIn('NOT COMPARABLE', text)
                 self.assertIn('--same-kernel', text)
@@ -252,6 +250,38 @@ class ComparabilityTests(unittest.TestCase):
                 text = format_comparison(forced)
                 self.assertIn('+50.00%', text)
                 self.assertRegex(text, f'WARNING .*{reason}.*--same-kernel')
+
+    def test_json_and_text_withhold_every_delta_but_keep_both_sides(self) -> None:
+        def side(kernel: str, load: int, store: int, scale: float) -> dict[str, object]:
+            return summary(
+                kernel, dict(load=load, store=store), candidate_register_count=int(8 * scale),
+                cta_work=dict(launched_ctas=4, active_ctas=4, idle_ctas=0, active_sms=2, equal_work_tail=[dict(duration_ns=int(90 * scale))]),
+                hardware_utilization=dict(metrics=dict(tensor_active_pct=dict(mean=20 * scale)), hw_sol=dict(
+                    hw_headroom_us=10 * scale, timeline_us=dict(steady_active=30 * scale), loss_breakdown_us=dict(drain=2 * scale))))
+
+        def numbers(value: object, path: str = '') -> dict[str, object]:
+            if isinstance(value, dict):
+                return {name: item for key, child in value.items() for name, item in numbers(child, f'{path}/{key}').items()}
+            if isinstance(value, list):
+                return {name: item for i, child in enumerate(value) for name, item in numbers(child, f'{path}/{i}').items()}
+            return {path: value} if type(value) in (int, float) else {}
+
+        first, second = side(MATMUL_A, 100, 40, 1), side(SOFTMAX, 150, 400, 2)
+        reports = dict(report_a=patched(MATMUL_A, 'aa', ['LDG R0, [R2]', 'EXIT']),
+                       report_b=patched(SOFTMAX, 'bb', ['FADD R0, R0, R1', 'EXIT']))
+        withheld, shown = (compare_traces(first, second, 'old', 'new', same_kernel=same, **reports) for same in (False, True))
+        changed = {path for path in numbers(shown) if 'delta' in path.rsplit('/', 1)[1] or '/instruction_changes/' in path}
+        self.assertEqual({path.split('/')[1] for path in changed}, {'overview', 'phases', 'tail_comparison', 'hw_sol_delta'})
+        self.assertEqual({path for path in numbers(withheld) if 'delta' in path.rsplit('/', 1)[1] or 'changes' in path}, set())
+        # The order of the phases must not reveal the largest change either.
+        self.assertEqual([[row['name'] for row in diff['phases']] for diff in (shown, withheld)], [['store', 'load'], ['load', 'store']])
+        load, = (row for row in withheld['phases'] if row['name'] == 'load')
+        self.assertEqual((load['p50_cycles_a'], load['p50_cycles_b'], load['instructions'], load['instruction_changes']),
+                         (100, 150, 'different', None))
+        self.assertEqual(withheld['overview']['candidate_register_count'], dict(a=8, b=16, delta=None, delta_pct=None))
+        self.assertEqual(withheld['fidelity_warnings'], shown['fidelity_warnings'])
+        self.assertIn('B − A instructions', format_comparison(shown))
+        self.assertNotIn('B − A instructions', format_comparison(withheld))
 
     def test_kernel_name_reads_only_the_function_of_an_itanium_symbol(self) -> None:
         for symbol, name in ((MATMUL_A, 'demo::matmul'), ('_Z5scalePf', 'scale'), ('example', 'example'),
@@ -388,6 +418,8 @@ console.log(JSON.stringify(sides.map(side => {
                 self.assertEqual(bool(page['reason']), bool(verdict['reason']))
                 self.assertEqual([text.split()[0] for text in page['shape']], [item['field'] for item in verdict['launch_differences']])
                 self.assertEqual((page['onlyA'], page['onlyB']), (diff['only_in_a'], diff['only_in_b']))
+                # The page computes the rows of any pair and withholds the changes when it draws them.
+                diff = compare_traces(base[0], case[0], report_a=base[1], report_b=case[1], same_kernel=True)
                 self.assertEqual(page['rows'], [[
                     row['name'], row['delta_cycles'], row['delta_cycles_pct'],
                     None if row['instructions'] == 'unknown' else row.get('instruction_changes', {}),

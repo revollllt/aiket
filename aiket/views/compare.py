@@ -8,6 +8,7 @@ A delta only means something between two versions of one kernel. The recorded id
 - A different architecture, grid, block or cluster stays comparable and is flagged.
 - Equal code hashes mean that no edit explains a delta. It is run-to-run variation, input or
   probe cost.
+- Without a comparable pair every delta is null, in the JSON as in the text. Each side keeps its values.
 
 A phase name is no proof of the same computation. Each matched phase also compares the static
 SASS between its two probes. compare_view.html applies the same rules in the browser.
@@ -15,6 +16,7 @@ SASS between its two probes. compare_view.html applies the same rules in the bro
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from functools import partial
 from math import isfinite, prod
 import re
 from typing import Literal, TypedDict, cast
@@ -65,8 +67,8 @@ class Comparison(TypedDict, total=False):
     pc_stalls: dict[str, dict[str, object] | None]
 
 
-def metric(a: Number | None, b: Number | None) -> Metric:
-    delta = b - a if a is not None and b is not None else None
+def metric(a: Number | None, b: Number | None, *, comparable: bool) -> Metric:
+    delta = b - a if comparable and a is not None and b is not None else None
     return dict(a=a, b=b, delta=delta, delta_pct=100 * delta / a if a and delta is not None else None)
 
 
@@ -135,11 +137,14 @@ def phase_instructions(report: Mapping[str, object] | None, name: str) -> Counte
     return Counter(split_instruction_guard(code[pc])[1].split()[0] for pc in range(start, end, 16))
 
 
-def compare_instructions(a: Counter[str] | None, b: Counter[str] | None) -> dict[str, str | dict[str, int]]:
+def compare_instructions(a: Counter[str] | None, b: Counter[str] | None, *,
+                         comparable: bool) -> dict[str, str | dict[str, int] | None]:
     if a is None or b is None:
         return dict(instructions='unknown')
     changes = {opcode: b[opcode] - a[opcode] for opcode in sorted(a.keys() | b.keys()) if a[opcode] != b[opcode]}
-    return dict(instructions='different', instruction_changes=changes) if changes else dict(instructions='same')
+    if not changes:
+        return dict(instructions='same')
+    return dict(instructions='different', instruction_changes=changes if comparable else None)
 
 
 def phase_grade(report: Mapping[str, object] | None, trust: Mapping[int, SiteTrust], name: str) -> str | None:
@@ -299,31 +304,34 @@ def compare_traces(
                         'Interior activity deltas are unavailable.')
     if backends[0] != backends[1]:
         warnings.append(f'Backends differ — {backends[0]} vs {backends[1]}')
-    overview = {key: metric(overviews[0][key], overviews[1][key]) for key in overviews[0]}
+    first, second = tables
+    verdict = comparability(resolved_a, resolved_b, label_a, label_b, report_a=report_a, report_b=report_b,
+                            matched_phases=len(first.keys() & second.keys()), same_kernel=same_kernel)
+    change = partial(metric, comparable=verdict['comparable'])
+    overview = {key: change(overviews[0][key], overviews[1][key]) for key in overviews[0]}
     registers = overview['candidate_register_count']
-    if registers['delta']:
+    if None not in (registers['a'], registers['b']) and registers['a'] != registers['b']:
         warnings.append(f"Candidate register counts differ — {registers['a']} vs {registers['b']}")
     phases: list[dict[str, str | Number | dict[str, int] | None]] = []
-    first, second = tables
     trust_a, trust_b = (site_trust(report) if report else {} for report in (report_a, report_b))
     for name in sorted(first.keys() & second.keys()):
         a, b = first[name], second[name]
-        cycles = metric(a.get('p50_cycles', a.get('median_sm_cycles')), b.get('p50_cycles', b.get('median_sm_cycles')))
+        cycles = change(a.get('p50_cycles', a.get('median_sm_cycles')), b.get('p50_cycles', b.get('median_sm_cycles')))
         phases.append(dict(name=name, count_a=a['count'], count_b=b['count'],
                            p50_cycles_a=cycles['a'], p50_cycles_b=cycles['b'],
                            delta_cycles=cycles['delta'], delta_cycles_pct=cycles['delta_pct'],
                            p50_ns_a=a.get('p50_ns', a.get('median_ns')), p50_ns_b=b.get('p50_ns', b.get('median_ns')),
                            p95_ns_a=a.get('p95_ns'), p95_ns_b=b.get('p95_ns'),
                            grade_a=phase_grade(report_a, trust_a, name), grade_b=phase_grade(report_b, trust_b, name),
-                           **compare_instructions(phase_instructions(report_a, name), phase_instructions(report_b, name))))
+                           **compare_instructions(phase_instructions(report_a, name), phase_instructions(report_b, name),
+                                                  comparable=verdict['comparable'])))
+    # Withheld deltas are all null, which leaves the phases in order of name.
     phases.sort(key=lambda row: -abs(cast(Number, row['delta_cycles'] or 0)))
     comp: Comparison = dict(
-        label_a=label_a, label_b=label_b,
-        comparability=comparability(resolved_a, resolved_b, label_a, label_b, report_a=report_a, report_b=report_b,
-                                    matched_phases=len(phases), same_kernel=same_kernel),
+        label_a=label_a, label_b=label_b, comparability=verdict,
         fidelity_warnings=warnings, overview=overview, phases=phases,
         only_in_a=sorted(first.keys() - second.keys()), only_in_b=sorted(second.keys() - first.keys()),
-        tail_comparison={key: metric(tails[0].get(key), tails[1].get(key))
+        tail_comparison={key: change(tails[0].get(key), tails[1].get(key))
                          for key in ('duration_ns', 'duration_vs_peer_p50_ns')},
     )
     if multi_a or multi_b or rank is not None:
@@ -338,28 +346,28 @@ def compare_traces(
             va = ma[pipe].get('mean') if pipe in ma and isinstance(ma[pipe], Mapping) else None
             vb = mb[pipe].get('mean') if pipe in mb and isinstance(mb[pipe], Mapping) else None
             if va is not None or vb is not None:
-                hw_delta[pipe] = metric(va, vb)
+                hw_delta[pipe] = change(va, vb)
         sa = cast(Mapping[str, object], hw_a.get('hw_sol', {}))
         sb = cast(Mapping[str, object], hw_b.get('hw_sol', {}))
         if sa or sb:
             ha = cast(Number | None, sa.get('hw_headroom_us'))
             hb = cast(Number | None, sb.get('hw_headroom_us'))
             if ha is not None or hb is not None:
-                hw_delta['hw_headroom_us'] = metric(ha, hb)
+                hw_delta['hw_headroom_us'] = change(ha, hb)
             ta = cast(Mapping[str, Number], sa.get('timeline_us', {}))
             tb = cast(Mapping[str, Number], sb.get('timeline_us', {}))
             for seg in ('prologue_ramp', 'steady_active', 'mid_dips', 'epilogue_drain'):
                 va = ta.get(seg) if isinstance(ta, Mapping) else None
                 vb = tb.get(seg) if isinstance(tb, Mapping) else None
                 if va is not None or vb is not None:
-                    hw_delta[f'{seg}_us'] = metric(va, vb)
+                    hw_delta[f'{seg}_us'] = change(va, vb)
             la = cast(Mapping[str, Number], sa.get('loss_breakdown_us', {}))
             lb = cast(Mapping[str, Number], sb.get('loss_breakdown_us', {}))
             for seg in ('ramp', 'steady_underutil', 'mid_dips', 'drain'):
                 va = la.get(seg) if isinstance(la, Mapping) else None
                 vb = lb.get(seg) if isinstance(lb, Mapping) else None
                 if va is not None or vb is not None:
-                    hw_delta[f'loss_{seg}_us'] = metric(va, vb)
+                    hw_delta[f'loss_{seg}_us'] = change(va, vb)
         if hw_delta:
             comp['hw_sol_delta'] = hw_delta
     if pc_stalls_a is not None or pc_stalls_b is not None:
@@ -425,15 +433,14 @@ def format_comparison(diff: Comparison) -> str:
                       'Phases with the same name. They may be different computations',
                       f'{"Phase":<{width}} {"Count A/B":>15} {"p50 cyc A/B":>15}{deltas} '
                       f'{"p50 ns A/B":>13} {"p95 ns A/B":>13}  {"Code":<9}  Attribution A/B'])
-    for phase in diff['phases'] if comparable else sorted(diff['phases'], key=lambda row: cast(str, row['name'])):
+    for phase in diff['phases']:
         pairs = [number(cast(Number | None, phase[key + '_a'])) + '/' + number(cast(Number | None, phase[key + '_b']))
                  for key in ('count', 'p50_cycles', 'p50_ns', 'p95_ns')]
         deltas = (f" {number(cast(Number | None, phase['delta_cycles']), True):>9} "
                   f"{percent(cast(float | None, phase['delta_cycles_pct'])):>10}") if comparable else ''
         lines.append(f"{phase['name']:<{width}} {pairs[0]:>15} {pairs[1]:>15}{deltas} {pairs[2]:>13} {pairs[3]:>13}  "
                      f"{phase['instructions']:<9}  {phase['grade_a'] or '—'}/{phase['grade_b'] or '—'}")
-        if phase['instructions'] == 'different':
-            changes = cast(dict[str, int], phase['instruction_changes'])
+        if changes := cast(dict[str, int] | None, phase.get('instruction_changes')):
             largest = sorted(changes, key=lambda opcode: -abs(changes[opcode]))
             lines.append('  B − A instructions: ' + ', '.join(f'{changes[opcode]:+d} {opcode}' for opcode in largest[:6]) +
                          (f', {len(changes) - 6} more' if len(changes) > 6 else ''))
