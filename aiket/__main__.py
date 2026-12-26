@@ -15,7 +15,12 @@ from .analysis.async_trace import Plan, select_cta, summarize_async_waits
 from .timeline.calibration import DEFAULT_SM_CLOCK_MHZ
 from .views.compare import compare_traces, format_comparison, resolve_rank_summary
 from .analysis.decode import collect_trace, summarize_captures, write_json
-from .analysis.agent_summary import build_agent_summary, format_agent_summary, select_target_capture, summarize_pc_stalls
+from .analysis.agent_summary import (
+    build_agent_summary, build_phases_query, build_pm_window_query, build_stalls_query, build_tail_query,
+    format_agent_summary, format_phases_query, format_pm_window_query, format_stalls_query, format_tail_query,
+    select_target_capture, summarize_pc_stalls,
+)
+from .analysis.overview import format_overview_agent, format_overview_table, summarize_overview
 from .analysis.fidelity import describe_probe_schedule, observation_filters, paired_timings
 from .analysis.selection import read_selection
 from .timeline.capture import Capture, captures_from_dir, read_capture
@@ -23,7 +28,9 @@ from .timeline.scan import dimensions
 from .timeline.trace_format import Dimensions
 from .views.pipeline import build_pipeline_view
 from .isa.lineinfo import parse_source_rows
-from .placement.inspect import INSPECT_KINDS, format_inspect_table, inspect_target
+from .placement.inspect import (
+    INSPECT_KINDS, format_inspect_table, format_pc_window, inspect_pc_window, inspect_target, parse_pc_range_spec,
+)
 from .placement.plan import (
     extract_site_plan, implicit_sites, infer_sites_default_capacity, resolve_sites, resolve_sites_path,
     validate_sources,
@@ -31,7 +38,9 @@ from .placement.plan import (
 from .placement.ranges import RangeAudit, audit_site_ranges, format_line_site_preview
 from .placement.match import match_cubin_files
 from .views.pftrace import TrackWriter, packet_stream, write_aligned_captures
-from .runtime.profile import PM_PRESETS, execute_runtime_splice, run_runtime_trace, run_standalone_profile
+from .runtime.profile import (
+    PM_PRESETS, execute_runtime_splice, run_overview_pass, run_runtime_trace, run_standalone_profile,
+)
 from .views.report import export_report
 from .views.ui_export import export_ui_trace
 from .views.show import brief_summary, format_merged_summary, format_pipeline_ascii, format_trace_summary, load_decoded_or_raw
@@ -231,6 +240,26 @@ def instrument(options: argparse.Namespace) -> None:
         }))
         return
 
+    if options.overview:
+        if options.cubin is not None or options.backend == 'source':
+            raise SystemExit('--overview requires runtime mode (omit --cubin and --backend source)')
+        if not options.target_cmd:
+            raise SystemExit('Provide a target command after --')
+        ov_path = run_overview_pass(
+            options.target_cmd,
+            out_dir=options.out_dir,
+            cache_dir=options.cache_dir,
+            redirect_stdout_to_stderr=bool(options.agent),
+        )
+        raw_ov = json.loads(ov_path.read_text())
+        ov_summary = summarize_overview(raw_ov)
+        write_json(options.out_dir / 'overview_summary.json', ov_summary)
+        if options.agent:
+            print(format_overview_agent(ov_summary))
+        elif not quiet:
+            print(format_overview_table(ov_summary))
+        return
+
     config.update(SpliceConfig(auto_mode=auto_mode, sources=[str(path) for path in options.sources],
                                ranges=options.ranges, marks=options.marks, syncs=options.syncs, payloads=options.payloads))
     validate_sources(config, marked=options.marked, source_backend=options.backend == 'source')
@@ -309,7 +338,23 @@ def instrument(options: argparse.Namespace) -> None:
                 pm_kwargs['skip_launches'] = options.skip_launches
             if options.agent:
                 pm_kwargs['redirect_stdout_to_stderr'] = True
-            run_runtime_trace(options.kernel, options.target_cmd, splice_config=config, out_dir=options.out_dir,
+            target_kernel = options.kernel
+            if target_kernel == 'auto':
+                ov_path = run_overview_pass(
+                    options.target_cmd,
+                    out_dir=options.out_dir,
+                    cache_dir=options.cache_dir,
+                    redirect_stdout_to_stderr=bool(options.agent),
+                )
+                ov_summary = summarize_overview(json.loads(ov_path.read_text()))
+                write_json(options.out_dir / 'overview_summary.json', ov_summary)
+                picked = ov_summary.get('top_kernel')
+                if not isinstance(picked, str) or not picked:
+                    raise SystemExit('CUPTI Activity overview found no CUDA kernels to target for --kernel auto')
+                target_kernel = picked
+                if not quiet:
+                    print(f'Auto-selected top kernel from overview: {target_kernel}', file=sys.stderr)
+            run_runtime_trace(target_kernel, options.target_cmd, splice_config=config, out_dir=options.out_dir,
                               cache_dir=options.cache_dir, **pm_kwargs)  # type: ignore[arg-type]
             out_kwargs: dict[str, bool] = {'emit_pftrace': options.pftrace}
             if options.agent:
@@ -474,6 +519,16 @@ def main(argv: list[str] | None = None) -> None:
     p_show.add_argument('--brief', action='store_true', help='Print compact JSON for the selected launch or async CTA')
     p_show.add_argument('--agent', action='store_true',
                         help='Print compact ~1.5-2.5 KB Agent bottleneck summary with PM dips, bubbles, async depth and source snippets')
+    p_show.add_argument('--stalls', action='store_true',
+                        help='Print aggregated pcsamp.json stall-reason histogram and Top-N stalled PCs')
+    p_show.add_argument('--phases', action='store_true',
+                        help='Print full phase_stats latency table sorted by total_ns')
+    p_show.add_argument('--tail', action='store_true',
+                        help='Print full launch_tail, work_groups tail/last_exit_ctas, and straggler info')
+    p_show.add_argument('--pm-window', metavar='START_US:END_US|tail', default=None,
+                        help='Slice aligned pm.json samples over START_US:END_US relative to kernel start, or tail')
+    p_show.add_argument('--json', action='store_true',
+                        help='Print structured JSON for --stalls, --phases, --tail, or --pm-window')
     p_show.add_argument('--rank', type=int, default=None,
                         help='Select a specific rank index for --agent, --pipeline or --async on multi-GPU captures (default: slowest rank)')
     p_show.add_argument('--work-sites', metavar='IDS', help='Group CTAs by hits at these comma-separated ordinary site IDs')
@@ -525,7 +580,9 @@ def main(argv: list[str] | None = None) -> None:
     build.add_argument('--nvcc-command', help='Original nvcc command for the source backend, passed as one string')
     build.add_argument('--compile-commands', type=Path, help='Path to compile_commands.json for the source backend')
     p_trace.add_argument('--kernel', type=str, default=None,
-                         help='Kernel name (exact or substring in runtime auto-splice mode; auto-detected if single in --cubin)')
+                         help='Kernel name (exact/substring in runtime auto-splice mode, or auto to pick top kernel via overview)')
+    p_trace.add_argument('--overview', action='store_true',
+                         help='Run a zero-patching CUPTI Activity API pass to break down all kernels and inter-kernel gaps')
     p_trace.add_argument('--auto', nargs='?', choices=('cta', 'skeleton', 'async', 'pcsamp'), const='skeleton', default=None,
                          help='Force SASS discovery (cta lifetimes, skeleton ranges, pcsamp-guided ranges, or async boundaries). '
                               'Default: discover AIKET markers, otherwise select safe skeleton sites')
@@ -602,6 +659,12 @@ def main(argv: list[str] | None = None) -> None:
     p_inspect.add_argument('--gap-lines', type=int, default=3, help='Max source line gap merged into one block (default 3)')
     p_inspect.add_argument('--top', type=int, default=20, help='Maximum number of source blocks to show (0 = all)')
     p_inspect.add_argument('--by-sass', action='store_true', help='Group by contiguous SASS semantic blocks instead of source lines (automatic when no -lineinfo is present)')
+    p_inspect.add_argument('--pc', metavar='START-END', default=None,
+                           help='Inspect SASS instructions inside a PC range (e.g. 0x21500-0x21910)')
+    p_inspect.add_argument('--around', metavar='PC', default=None,
+                           help='Inspect SASS instructions around a single PC (e.g. 0x21600)')
+    p_inspect.add_argument('--window', type=int, default=20, metavar='N',
+                           help='Number of instructions before/after --around PC (default 20)')
     p_inspect.add_argument('--json', action='store_true', help='Print structured JSON output')
 
     p_rt = sub.add_parser('_runtime_splice')
@@ -632,6 +695,13 @@ def main(argv: list[str] | None = None) -> None:
     if options.command == 'show':
         if options.top < 0:
             parser.error('--top cannot be negative')
+        postmortem_flags = [options.stalls, options.phases, options.tail, options.pm_window is not None]
+        if sum(bool(f) for f in postmortem_flags) > 1:
+            parser.error('Use only one of --stalls, --phases, --tail, or --pm-window at a time')
+        if any(postmortem_flags) and (options.agent or options.brief or options.pipeline or options.select
+                                      or options.visit is not None or options.peers is not None
+                                      or options.infer_async or options.async_plan or options.work_sites is not None):
+            parser.error('Use --stalls, --phases, --tail, or --pm-window as a standalone show query')
         if options.agent and (options.brief or options.pipeline or options.select or options.visit is not None
                               or options.peers is not None or options.infer_async or options.async_plan
                               or options.work_sites is not None):
@@ -686,6 +756,34 @@ def main(argv: list[str] | None = None) -> None:
             print(format_agent_summary(build_agent_summary(options.trace, rank=options.rank, top=options.top)))
         except (OSError, ValueError) as error:
             parser.error(str(error))
+        return
+    if options.command == 'show' and options.stalls:
+        try:
+            stalls_data = build_stalls_query(options.trace, rank=options.rank, top=options.top if options.top != 5 else 15)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(stalls_data, indent=2) if options.json else format_stalls_query(stalls_data))
+        return
+    if options.command == 'show' and options.phases:
+        try:
+            phases_data = build_phases_query(options.trace, rank=options.rank, top=0 if options.top == 5 else options.top)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(phases_data, indent=2) if options.json else format_phases_query(phases_data))
+        return
+    if options.command == 'show' and options.tail:
+        try:
+            tail_data = build_tail_query(options.trace, rank=options.rank, top=10 if options.top == 5 else options.top)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(tail_data, indent=2) if options.json else format_tail_query(tail_data))
+        return
+    if options.command == 'show' and options.pm_window is not None:
+        try:
+            pm_win_data = build_pm_window_query(options.trace, options.pm_window, rank=options.rank)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(pm_win_data, indent=2) if options.json else format_pm_window_query(pm_win_data))
         return
     if options.command == 'show' and options.pipeline:
         if options.select or options.peers is not None or options.async_plan or options.infer_async or options.visit is not None:
@@ -881,6 +979,23 @@ def main(argv: list[str] | None = None) -> None:
             prof_out_kwargs['quiet'] = True
         collect_and_write_outputs(options.out_dir, **prof_out_kwargs)
     elif options.command == 'inspect':
+        if options.pc is not None or options.around is not None:
+            if options.pc is not None and options.around is not None:
+                parser.error('Use only one of --pc or --around')
+            try:
+                pc_range = parse_pc_range_spec(options.pc) if options.pc is not None else None
+                around_pc = int(options.around, 0) if options.around is not None else None
+                win = inspect_pc_window(
+                    options.target,
+                    pc_range=pc_range,
+                    around_pc=around_pc,
+                    window=options.window,
+                    kernel=options.kernel,
+                )
+            except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                parser.error(str(error))
+            print(json.dumps(win, indent=2) if options.json else format_pc_window(win))
+            return
         kind_filter: set[str] | None = None
         if options.kind:
             raw_kinds = {k.strip() for k in options.kind.split(',') if k.strip()}

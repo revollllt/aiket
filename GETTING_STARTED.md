@@ -1,8 +1,12 @@
 # Getting Started
 
-> Quick CLI & workflow reference. For a chapter-by-chapter tutorial on how AIKET
-> works under the hood (ELF/`-lineinfo`, SASS liveness & hazards, SM-clock
-> splicing, CUPTI injection, `.pftrace`, and Coding Agent loops), see the
+> Quick CLI & workflow reference. For the structured 11-chapter specification
+> (goals, profiling workflow, timing and overhead model, diagnostics, probe
+> site contracts, buffering, patching, schemas, CLI, troubleshooting, and
+> verified benchmarks), see the [AIKET Reference Manual](docs/manual/index.md).
+> For a chapter-by-chapter tutorial on how AIKET works under the hood
+> (ELF/`-lineinfo`, SASS liveness & hazards, SM-clock splicing, CUPTI injection,
+> `.pftrace`, and Coding Agent loops), see the
 > [AIKET Technical Handbook (English)](docs/wiki/README.md) or
 > [中文技术手册](docs/wiki/README.zh.md).
 

@@ -7,10 +7,11 @@
 </p>
 
 <h3 align="center">
-  Zero-Intrusion In-Kernel GPU Timeline Profiler
+  Agent-Native In-Kernel GPU Timeline Profiler
 </h3>
 
 <p align="center">
+  <a href="docs/manual/index.md"><b>Reference Manual</b></a> ·
   <a href="GETTING_STARTED.md"><b>Getting Started</b></a> ·
   <a href="docs/ARCHITECTURE.md"><b>Architecture</b></a> ·
   <a href="docs/wiki/00-execution-model.zh.md"><b>执行模型图解</b></a> ·
@@ -24,7 +25,7 @@
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat"></a>
 </p>
 
-**AIKET** is an in-kernel GPU timeline profiler for coding agents and kernel engineers on NVIDIA GPUs. It splices per-warp SM-cycle probes directly into compiled cubins without recompiling the kernel, aligns local SM clocks onto a GPU-wide timeline, and emits compact diagnostics (`summary.json`, ASCII pipelines, interactive HTML reports, and binary `.pftrace`).
+**AIKET** is an in-kernel GPU timeline profiler built to help coding agents and kernel engineers analyze and optimize NVIDIA Hopper (SM90) and Blackwell (SM120) kernels in fewer iterations. It combines zero-patching CUPTI Activity overviews (`trace --overview`), single-pass PC Sampling (`--pcsamp`), Periodic PM Sampling (`--pm`), and Load-Time Binary Patching into unmodified compiled cubins, aligning per-warp SM-cycle probes onto a GPU-wide timeline with compact diagnostics (`show --agent`, offline Post-Mortem Queries, ASCII pipelines, interactive HTML reports, and binary `.pftrace`).
 
 <p align="center">
   <img alt="H100 FlashAttention-3 warp timeline" src="docs/images/trace_fa3_fwd_h100.png" width="100%">
@@ -35,10 +36,10 @@
 
 ## Highlights
 
-- **Zero compiler intrusion by default:** Splices SASS probes into compiled cubins at `+0` extra GPRs, verified against liveness, scoreboards, async `WGMMA`/`HGMMA` hazards, and `USETMAXREG` quotas.
-- **Single-SM-cycle resolution:** Records per-SM `SR_CLOCKLO` cycles (`~0.57 ns` on H100) and calibrates against GPU-wide `SR_GLOBALTIMER` entry, exit, and sync anchors.
-- **Zero launcher or source edits:** A zero-trampoline CUPTI injector (`libaiket_inject.so`) swaps spliced cubins transparently at `cuLaunchKernel`—working across CUDA C++, CUTLASS, Triton, CuTe DSL, prebuilt cubins, and CUDA Graphs.
-- **Agent-native diagnostics:** Compact `summary.json`, terminal `aiket show --pipeline`, side-by-side `aiket compare`, interactive HTML reports, and binary [Perfetto](https://ui.perfetto.dev) `.pftrace` export.
+- **Agent-native diagnostics and Post-Mortem Queries:** Compact `show --agent` summaries (under 4 KB), built-in offline queries (`show --stalls`, `--phases`, `--tail`, `--pm-window`, `inspect --pc`, `--around`), side-by-side `aiket compare`, interactive HTML reports, and binary [Perfetto](https://ui.perfetto.dev) `.pftrace` export.
+- **Occupancy-preserving binary patching by default:** Splices SASS probes into compiled cubins while preserving Occupancy and avoiding Register Spill—verified against liveness, scoreboards, async WGMMA/HGMMA hazards, and USETMAXREG quotas, with compact 2-UR / 0-UP slabs and In-Register Aggregation (`reg-sum` / `reg-last`).
+- **Single-SM-cycle resolution with co-observed telemetry:** Records per-SM clock cycles calibrated against GPU global timer anchors alongside single-pass PC Sampling (`--pcsamp`) and Periodic PM Sampling (`--pm`).
+- **Zero launcher or source edits:** CUPTI injection swaps spliced cubins transparently at launch and provides zero-patching multi-kernel overviews (`trace --overview` / `--kernel auto`) across CUDA C++, CUTLASS, Triton, CuTe DSL, prebuilt cubins, and CUDA Graphs.
 - **Optional source recorder:** Opt into `--backend source` when arbitrary 32-bit C++ payload expressions are needed, using the same launcher and capture format.
 - **Standard-library Python core:** Zero third-party Python dependencies.
 

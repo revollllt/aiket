@@ -428,6 +428,58 @@ def run_pcsamp_prepass(
     return None
 
 
+def run_overview_pass(
+    command: Sequence[str],
+    *,
+    out_dir: Path,
+    cache_dir: Path | None = None,
+    redirect_stdout_to_stderr: bool = False,
+) -> Path:
+    """Run a zero-patching CUPTI Activity API multi-kernel overview pass."""
+    if not command:
+        raise ValueError('A target command is required after --')
+    lib_path = build_injector_library(cache_dir=cache_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir_resolved = out_dir.resolve()
+    overview_path = out_dir_resolved / 'overview.json'
+    if overview_path.is_symlink() or overview_path.exists():
+        overview_path.unlink()
+    ranks_dir = out_dir_resolved / 'ranks'
+    ranks_dir.mkdir(parents=True, exist_ok=True)
+    for stale in ranks_dir.glob('overview_*.json'):
+        if stale.is_symlink() or stale.is_file():
+            stale.unlink()
+    env = dict(os.environ)
+    for key in (
+        'AIKET_PM_ENABLE', 'AIKET_PM_INTERVAL_NS', 'AIKET_PM_METRICS', 'AIKET_PM_OUT',
+        'AIKET_PM_PRESET', 'AIKET_PM_ADAPTIVE', 'AIKET_PM_MAX_PASSES',
+        'AIKET_AUTO_SPLICE', 'AIKET_PCSAMP_ONLY', 'AIKET_PCSAMP_OUT',
+        'AIKET_PATCHED_CUBIN', 'AIKET_TRACE_OUT', 'AIKET_LAUNCH_META_OUT',
+        'AIKET_SOURCE_RECORDER',
+    ):
+        env.pop(key, None)
+    env.update(
+        CUDA_INJECTION64_PATH=str(lib_path.resolve()),
+        AIKET_OVERVIEW_ONLY='1',
+        AIKET_OVERVIEW_OUT=str(overview_path),
+        AIKET_TRACE_DIR=str(ranks_dir),
+    )
+    _prepend_cupti_preload(env)
+    run_kwargs: dict[str, object] = {'env': env, 'check': True}
+    if redirect_stdout_to_stderr:
+        run_kwargs['stdout'] = sys.stderr
+    subprocess.run(list(command), **run_kwargs)  # type: ignore[arg-type]
+    if not overview_path.is_file():
+        rank_files = sorted(ranks_dir.glob('overview_*.json'))
+        if rank_files:
+            return rank_files[0]
+        raise RuntimeError(
+            f'CUPTI Activity overview produced no output under {out_dir}. '
+            'Verify the command executes CUDA kernels and CUPTI is accessible.'
+        )
+    return overview_path
+
+
 def run_runtime_trace(
     kernel: str,
     command: Sequence[str],

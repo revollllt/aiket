@@ -14,6 +14,7 @@
  */
 #include "sha256.h"
 #include <cuda.h>
+#include "activity_overview.h"
 #include "kernel_identity.h"
 #include "pc_sampler.h"
 #include "pm_sampler.h"
@@ -219,6 +220,7 @@ std::string g_target_kernel;
 bool g_match_substr = false;
 bool g_auto_splice = false;
 bool g_pcsamp_only = false;
+bool g_overview_only = false;
 bool g_source_recorder = false;
 std::string g_locked_kernel;
 std::string g_splice_python;
@@ -1442,6 +1444,10 @@ void record_load(CUpti_CallbackId cbid, const CUpti_CallbackData& cb) {
 
 void record_resource(CUpti_CallbackId cbid, const CUpti_ResourceData& res) {
     if (cbid == CUPTI_CBID_RESOURCE_CONTEXT_DESTROY_STARTING) {
+        if (g_overview_only) {
+            aiket::ActivityOverview::instance().flush();
+            return;
+        }
         // Covers explicit destroy and actual primary-context release/reset, even from another current context.
         std::unique_ptr<aiket::PmSampler> pm;
         std::shared_ptr<aiket::PcSampler> pc;
@@ -2177,8 +2183,29 @@ extern "C" int InitializeInjection(void) {
     if (initialized) return 1;
     const char* auto_splice = std::getenv("AIKET_AUTO_SPLICE");
     const bool auto_splice_enabled = auto_splice != nullptr && std::strcmp(auto_splice, "1") == 0;
+    const char* overview_only_env = std::getenv("AIKET_OVERVIEW_ONLY");
+    const bool overview_only_enabled = overview_only_env != nullptr && std::strcmp(overview_only_env, "1") == 0;
     const char* pcsamp_only_env = std::getenv("AIKET_PCSAMP_ONLY");
     const bool pcsamp_only_enabled = pcsamp_only_env != nullptr && std::strcmp(pcsamp_only_env, "1") == 0;
+    g_overview_only = overview_only_enabled;
+    if (g_overview_only) {
+        const char* ov_out = std::getenv("AIKET_OVERVIEW_OUT");
+        const char* ov_dir = std::getenv("AIKET_TRACE_DIR");
+        int rank_val = -1;
+        const bool has_rank = detect_rank_from_env(rank_val);
+        if (!aiket::ActivityOverview::instance().init(ov_out ? ov_out : "", ov_dir ? ov_dir : "",
+                                                      has_rank, rank_val)) {
+            return 0;
+        }
+        CUptiResult st_ov = cuptiSubscribe(&g_subscriber, cupti_callback, nullptr);
+        if (st_ov != CUPTI_SUCCESS) {
+            std::fprintf(stderr, "[aiket_overview] cuptiSubscribe failed (%d)\n", static_cast<int>(st_ov));
+            return 0;
+        }
+        cuptiEnableCallback(1, g_subscriber, CUPTI_CB_DOMAIN_RESOURCE, CUPTI_CBID_RESOURCE_CONTEXT_DESTROY_STARTING);
+        initialized = true;
+        return 1;
+    }
     const char* source_recorder = std::getenv("AIKET_SOURCE_RECORDER");
     g_source_recorder = !auto_splice_enabled && !pcsamp_only_enabled && source_recorder && std::strcmp(source_recorder, "1") == 0;
     size_t slab_bytes = 0;

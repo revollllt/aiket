@@ -1,0 +1,157 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 214" width="1080" height="428"
+     font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="a-grey" viewBox="0 0 8 6" refX="7" refY="3" markerWidth="5.2" markerHeight="4" orient="auto">
+      <path d="M0,0.5 L7,3 L0,5.5 Z" fill="#64748b"/>
+    </marker>
+    <marker id="a-amber" viewBox="0 0 8 6" refX="7" refY="3" markerWidth="5.2" markerHeight="4" orient="auto">
+      <path d="M0,0.5 L7,3 L0,5.5 Z" fill="#b45309"/>
+    </marker>
+    <marker id="a-blue" viewBox="0 0 8 6" refX="7" refY="3" markerWidth="5.2" markerHeight="4" orient="auto">
+      <path d="M0,0.5 L7,3 L0,5.5 Z" fill="#2b6cb0"/>
+    </marker>
+  </defs>
+
+  <!-- White page canvas -->
+  <rect x="0" y="0" width="540" height="214" fill="#ffffff"/>
+
+  <!-- Column headers -->
+  <text x="12" y="15" font-size="6.8" font-weight="700" fill="#334155" text-anchor="start">Approach</text>
+  <text x="275" y="15" font-size="6.8" font-weight="700" fill="#334155" text-anchor="middle">GPU Compilation Stack &amp; Instrumentation Entry Point</text>
+  <text x="466" y="15" font-size="6.4" font-weight="700" fill="#334155" text-anchor="middle">Recompiles</text>
+  <text x="513" y="15" font-size="6.4" font-weight="700" fill="#334155" text-anchor="middle">Closed BIN</text>
+
+  <!-- Top compilation stack bar -->
+  <g id="c:stack">
+    <rect x="116" y="22" width="66" height="28" rx="3" fill="#f1f5f9" stroke="#64748b" stroke-width="0.7"/>
+    <text x="149" y="34" font-size="6.5" font-weight="700" fill="#1f2937" text-anchor="middle">Source / DSL</text>
+    <text x="149" y="43" font-size="5.3" fill="#475569" text-anchor="middle">CUDA · Triton · CuTe</text>
+
+    <line x1="182" y1="36" x2="193.5" y2="36" stroke="#64748b" stroke-width="0.8" marker-end="url(#a-grey)"/>
+
+    <rect x="195" y="22" width="64" height="28" rx="3" fill="#f1f5f9" stroke="#64748b" stroke-width="0.7"/>
+    <text x="227" y="34" font-size="6.5" font-weight="700" fill="#1f2937" text-anchor="middle">IR / PTX</text>
+    <text x="227" y="43" font-size="5.3" fill="#475569" text-anchor="middle">Frontend lowering</text>
+
+    <line x1="259" y1="36" x2="270.5" y2="36" stroke="#64748b" stroke-width="0.8" marker-end="url(#a-grey)"/>
+
+    <rect x="272" y="22" width="76" height="28" rx="3" fill="#e2e8f0" stroke="#334155" stroke-width="0.9"/>
+    <text x="310" y="34" font-size="6.5" font-weight="700" fill="#1f2937" text-anchor="middle">ptxas Backend</text>
+    <text x="310" y="43" font-size="5.3" fill="#334155" text-anchor="middle">Regalloc &amp; scheduling</text>
+
+    <line x1="348" y1="36" x2="359.5" y2="36" stroke="#64748b" stroke-width="0.8" marker-end="url(#a-grey)"/>
+
+    <rect x="361" y="22" width="76" height="28" rx="3" fill="#f1f5f9" stroke="#64748b" stroke-width="0.7"/>
+    <text x="399" y="34" font-size="6.5" font-weight="700" fill="#1f2937" text-anchor="middle">CUBIN / SASS</text>
+    <text x="399" y="43" font-size="5.3" fill="#475569" text-anchor="middle">Executable binary</text>
+  </g>
+
+  <!-- Vertical dashed boundary separating pre- and post-compilation -->
+  <line x1="354" y1="18" x2="354" y2="186" stroke="#94a3b8" stroke-width="0.75" stroke-dasharray="3,2"/>
+  <text x="348" y="59" font-size="5.3" fill="#64748b" text-anchor="end">enters ptxas</text>
+  <text x="360" y="59" font-size="5.3" fill="#334155" text-anchor="start">post-compile</text>
+
+  <!-- Horizontal subtle separators for the 4 rows -->
+  <line x1="8" y1="63" x2="532" y2="63" stroke="#e2e8f0" stroke-width="0.6"/>
+  <line x1="8" y1="94" x2="532" y2="94" stroke="#e2e8f0" stroke-width="0.6"/>
+  <line x1="8" y1="125" x2="532" y2="125" stroke="#e2e8f0" stroke-width="0.6"/>
+  <line x1="8" y1="156" x2="532" y2="156" stroke="#e2e8f0" stroke-width="0.6"/>
+  <line x1="8" y1="186" x2="532" y2="186" stroke="#cbd5e1" stroke-width="0.7"/>
+
+  <!-- Row (a): Source / IR Probes -->
+  <g id="n:row-a">
+    <text x="12" y="76" font-size="6.6" font-weight="700" fill="#1f2937">(a) Source / IR Probes</text>
+    <text x="12" y="85" font-size="5.5" fill="#64748b">Macros, Proton, Neutrino</text>
+
+    <rect x="116" y="68" width="66" height="21" rx="2.5" fill="#fdf2e6" stroke="#b45309" stroke-width="0.75"/>
+    <text x="149" y="77.5" font-size="5.9" font-weight="700" fill="#92400e" text-anchor="middle">Insert probes</text>
+    <text x="149" y="85" font-size="5.2" fill="#92400e" text-anchor="middle">source or IR</text>
+
+    <line x1="182" y1="78.5" x2="270.5" y2="78.5" stroke="#b45309" stroke-width="0.85" marker-end="url(#a-amber)"/>
+    <text x="226" y="75.5" font-size="5.2" fill="#92400e" text-anchor="middle">recompiled</text>
+
+    <rect x="272" y="68" width="76" height="21" rx="2.5" fill="#fef3c7" stroke="#b45309" stroke-width="0.7"/>
+    <text x="310" y="77.5" font-size="5.7" font-weight="700" fill="#92400e" text-anchor="middle">Altered regalloc</text>
+    <text x="310" y="85" font-size="5.2" fill="#92400e" text-anchor="middle">&amp; scheduling</text>
+
+    <line x1="348" y1="78.5" x2="359.5" y2="78.5" stroke="#b45309" stroke-width="0.85" marker-end="url(#a-amber)"/>
+
+    <rect x="361" y="68" width="76" height="21" rx="2.5" fill="#f8fafc" stroke="#94a3b8" stroke-width="0.6"/>
+    <text x="399" y="80.5" font-size="5.7" fill="#334155" text-anchor="middle">Modified SASS</text>
+
+    <text x="466" y="80.5" font-size="6.4" font-weight="700" fill="#b45309" text-anchor="middle">Yes</text>
+    <text x="513" y="80.5" font-size="6.4" fill="#64748b" text-anchor="middle">No</text>
+  </g>
+
+  <!-- Row (b): Placeholder + Runtime Patch (NVIDIA IKET) -->
+  <g id="n:row-b">
+    <text x="12" y="107" font-size="6.6" font-weight="700" fill="#1f2937">(b) Placeholder Patch</text>
+    <text x="12" y="116" font-size="5.5" fill="#64748b">NVIDIA IKET</text>
+
+    <rect x="116" y="99" width="66" height="21" rx="2.5" fill="#fdf2e6" stroke="#b45309" stroke-width="0.75"/>
+    <text x="149" y="108.5" font-size="5.9" font-weight="700" fill="#92400e" text-anchor="middle">Placeholders</text>
+    <text x="149" y="116" font-size="5.2" fill="#92400e" text-anchor="middle">reserve regs/slots</text>
+
+    <line x1="182" y1="109.5" x2="270.5" y2="109.5" stroke="#b45309" stroke-width="0.85" marker-end="url(#a-amber)"/>
+    <text x="226" y="106.5" font-size="5.2" fill="#92400e" text-anchor="middle">enters ptxas</text>
+
+    <rect x="272" y="99" width="76" height="21" rx="2.5" fill="#fef3c7" stroke="#b45309" stroke-width="0.7"/>
+    <text x="310" y="108.5" font-size="5.7" font-weight="700" fill="#92400e" text-anchor="middle">Schedule barriers</text>
+    <text x="310" y="116" font-size="5.2" fill="#92400e" text-anchor="middle">across regions</text>
+
+    <line x1="348" y1="109.5" x2="359.5" y2="109.5" stroke="#b45309" stroke-width="0.85" marker-end="url(#a-amber)"/>
+
+    <rect x="361" y="99" width="76" height="21" rx="2.5" fill="#f8fafc" stroke="#94a3b8" stroke-width="0.6"/>
+    <text x="399" y="108.5" font-size="5.6" fill="#334155" text-anchor="middle">Replace slots at</text>
+    <text x="399" y="116" font-size="5.4" fill="#334155" text-anchor="middle">load/trace time</text>
+
+    <text x="466" y="111.5" font-size="6.4" font-weight="700" fill="#b45309" text-anchor="middle">Yes</text>
+    <text x="513" y="111.5" font-size="6.4" fill="#64748b" text-anchor="middle">No</text>
+  </g>
+
+  <!-- Row (c): Binary Call-Out Hooks (NVBit) -->
+  <g id="n:row-c">
+    <text x="12" y="138" font-size="6.6" font-weight="700" fill="#1f2937">(c) Binary Call-Out</text>
+    <text x="12" y="147" font-size="5.5" fill="#64748b">NVBit-style hooks</text>
+
+    <line x1="149" y1="140.5" x2="359.5" y2="140.5" stroke="#94a3b8" stroke-width="0.7" stroke-dasharray="2.5,2" marker-end="url(#a-grey)"/>
+    <text x="254" y="137" font-size="5.3" fill="#64748b" text-anchor="middle">unmodified compilation</text>
+
+    <rect x="361" y="130" width="76" height="21" rx="2.5" fill="#f1f5f9" stroke="#64748b" stroke-width="0.75"/>
+    <text x="399" y="139.5" font-size="5.7" font-weight="700" fill="#1f2937" text-anchor="middle">Call probe func</text>
+    <text x="399" y="147" font-size="5.1" fill="#475569" text-anchor="middle">save/restore context</text>
+
+    <text x="466" y="142.5" font-size="6.4" font-weight="700" fill="#1e3a5f" text-anchor="middle">No</text>
+    <text x="513" y="142.5" font-size="6.4" font-weight="700" fill="#1e3a5f" text-anchor="middle">Yes</text>
+  </g>
+
+  <!-- Row (d): Post-Compile Binary Splicing (AIKET) -->
+  <g id="n:row-d">
+    <rect x="8" y="157.5" width="524" height="27" rx="2" fill="#f0f7ff" stroke="none"/>
+    <text x="12" y="169" font-size="6.6" font-weight="700" fill="#1e3a5f">(d) Binary Splicing</text>
+    <text x="12" y="178" font-size="5.5" fill="#1e40af">AIKET default</text>
+
+    <line x1="149" y1="171" x2="359.5" y2="171" stroke="#2b6cb0" stroke-width="0.95" stroke-dasharray="2.5,2" marker-end="url(#a-blue)"/>
+    <text x="254" y="167.5" font-size="5.3" fill="#1e40af" text-anchor="middle">original binary untouched by probes</text>
+
+    <rect x="361" y="160.5" width="76" height="21" rx="2.5" fill="#e7f0fb" stroke="#2b6cb0" stroke-width="1.0"/>
+    <text x="399" y="170" font-size="5.7" font-weight="700" fill="#1e3a5f" text-anchor="middle">Inline SASS splice</text>
+    <text x="399" y="177.5" font-size="5.1" fill="#1e40af" text-anchor="middle">liveness &amp; hazard proof</text>
+
+    <text x="466" y="173" font-size="6.4" font-weight="700" fill="#1e3a5f" text-anchor="middle">No</text>
+    <text x="513" y="173" font-size="6.4" font-weight="700" fill="#1e3a5f" text-anchor="middle">Yes</text>
+  </g>
+
+  <!-- Compact legend -->
+  <g id="legend">
+    <rect x="12" y="194" width="10" height="7" rx="1.2" fill="#fdf2e6" stroke="#b45309" stroke-width="0.65"/>
+    <text x="26" y="200" font-size="5.6" fill="#475569">Enters ptxas (compile-time interference)</text>
+
+    <rect x="164" y="194" width="10" height="7" rx="1.2" fill="#f1f5f9" stroke="#64748b" stroke-width="0.65"/>
+    <text x="178" y="200" font-size="5.6" fill="#475569">Non-inlined call-out hook (high per-probe cost)</text>
+
+    <rect x="336" y="194" width="10" height="7" rx="1.2" fill="#e7f0fb" stroke="#2b6cb0" stroke-width="0.8"/>
+    <text x="350" y="200" font-size="5.6" fill="#1e3a5f">Inlined post-compile splice (AIKET default)</text>
+  </g>
+</svg>

@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 212" width="1080" height="424"
+     font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arr-grey" viewBox="0 0 8 6" refX="7" refY="3" markerWidth="5.5" markerHeight="4.2" orient="auto">
+      <path d="M0,0.5 L7,3 L0,5.5 Z" fill="#475569"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 8 6" refX="7" refY="3" markerWidth="5.5" markerHeight="4.2" orient="auto">
+      <path d="M0,0.5 L7,3 L0,5.5 Z" fill="#2b6cb0"/>
+    </marker>
+  </defs>
+
+  <!-- White page canvas -->
+  <rect x="0" y="0" width="540" height="212" fill="#ffffff"/>
+
+  <!-- Left panel: Profiling Hierarchy -->
+  <g id="c:hierarchy">
+    <rect x="8" y="10" width="218" height="192" rx="4" fill="#fafbfc" stroke="#cbd5e1" stroke-width="0.8"/>
+    <text x="117" y="23.5" font-size="8" font-weight="700" fill="#1f2937" text-anchor="middle">(a) GPU Profiling Observation Hierarchy</text>
+
+    <!-- Tier 1: Workload -->
+    <g id="n:tier1">
+      <rect x="18" y="34" width="198" height="36" rx="3" fill="#f1f5f9" stroke="#64748b" stroke-width="0.7"/>
+      <text x="26" y="47" font-size="7.2" font-weight="700" fill="#1f2937">Workload Timeline</text>
+      <text x="26" y="56.5" font-size="6.2" fill="#475569">nsys · AIKET --overview</text>
+      <text x="26" y="64.5" font-size="5.8" fill="#64748b">Launch order, gaps, host-device overlap</text>
+      <rect x="155" y="40" width="55" height="13" rx="2" fill="#e2e8f0" stroke="#94a3b8" stroke-width="0.5"/>
+      <text x="182.5" y="48.5" font-size="5.8" fill="#334155" text-anchor="middle">opaque kernel</text>
+    </g>
+
+    <!-- Down arrow 1 -> 2 -->
+    <line x1="88" y1="70" x2="88" y2="83.5" stroke="#475569" stroke-width="0.8" marker-end="url(#arr-grey)"/>
+    <text x="94" y="79" font-size="5.8" fill="#475569">select dominant kernel</text>
+
+    <!-- Tier 2: Kernel Aggregate -->
+    <g id="n:tier2">
+      <rect x="18" y="85" width="198" height="38" rx="3" fill="#f1f5f9" stroke="#64748b" stroke-width="0.7"/>
+      <text x="26" y="98" font-size="7.2" font-weight="700" fill="#1f2937">Kernel Aggregates</text>
+      <text x="26" y="107.5" font-size="6.2" fill="#475569">ncu · Hardware counters &amp; PC sampling</text>
+      <text x="26" y="116" font-size="5.8" fill="#64748b">SOL roofline, Occupancy, spill, L2/HBM</text>
+      <rect x="155" y="91" width="55" height="13" rx="2" fill="#e2e8f0" stroke="#94a3b8" stroke-width="0.5"/>
+      <text x="182.5" y="99.5" font-size="5.8" fill="#334155" text-anchor="middle">whole-kernel avg</text>
+    </g>
+
+    <!-- Down arrow 2 -> 3 -->
+    <line x1="88" y1="123" x2="88" y2="136.5" stroke="#475569" stroke-width="0.8" marker-end="url(#arr-grey)"/>
+    <text x="94" y="132" font-size="5.8" fill="#475569">expose timing &amp; stalls</text>
+
+    <!-- Tier 3: Intra-Kernel Per-Warp -->
+    <g id="n:tier3">
+      <rect x="18" y="138" width="198" height="42" rx="3" fill="#e7f0fb" stroke="#2b6cb0" stroke-width="1.0"/>
+      <text x="26" y="151.5" font-size="7.2" font-weight="700" fill="#1e3a5f">Intra-Kernel Per-Warp Timeline</text>
+      <text x="26" y="161.5" font-size="6.2" fill="#1e40af">AIKET · NVIDIA IKET</text>
+      <text x="26" y="170.5" font-size="5.8" fill="#334155">Warp roles, async waits, dips, tail skew</text>
+      <rect x="155" y="144.5" width="55" height="13" rx="2" fill="#cfe2f9" stroke="#2b6cb0" stroke-width="0.5"/>
+      <text x="182.5" y="153" font-size="5.8" fill="#1e3a5f" text-anchor="middle">per-warp cycles</text>
+    </g>
+  </g>
+
+  <!-- Right panel: AIKET Single-Pass Flow -->
+  <g id="c:flow">
+    <rect x="238" y="10" width="294" height="192" rx="4" fill="#fafbfc" stroke="#cbd5e1" stroke-width="0.8"/>
+    <text x="385" y="23.5" font-size="8" font-weight="700" fill="#1f2937" text-anchor="middle">(b) AIKET Single-Pass Observation Flow</text>
+
+    <!-- Column 1: Inputs -->
+    <g id="n:cubin">
+      <rect x="246" y="34" width="80" height="38" rx="3" fill="#f1f5f9" stroke="#64748b" stroke-width="0.7"/>
+      <text x="286" y="48.5" font-size="6.8" font-weight="700" fill="#1f2937" text-anchor="middle">Compiled CUBIN</text>
+      <text x="286" y="58" font-size="5.8" fill="#475569" text-anchor="middle">CUDA / Triton /</text>
+      <text x="286" y="65.5" font-size="5.8" fill="#475569" text-anchor="middle">CuTe DSL (unmodified)</text>
+    </g>
+
+    <g id="n:sites">
+      <rect x="246" y="88" width="80" height="38" rx="3" fill="#ffffff" stroke="#475569" stroke-width="0.7"/>
+      <text x="286" y="103" font-size="6.8" font-weight="700" fill="#1f2937" text-anchor="middle">sites.json</text>
+      <text x="286" y="112.5" font-size="5.8" fill="#475569" text-anchor="middle">auto, PC-guided,</text>
+      <text x="286" y="120" font-size="5.8" fill="#475569" text-anchor="middle">markers, or --range</text>
+    </g>
+
+    <!-- Optional unpatched passes -->
+    <g id="n:unpatched">
+      <rect x="246" y="142" width="178" height="38" rx="3" fill="#f8fafc" stroke="#94a3b8" stroke-width="0.6" stroke-dasharray="3,2"/>
+      <text x="335" y="155" font-size="6.3" font-weight="700" fill="#334155" text-anchor="middle">Optional Unpatched Passes (No Splice)</text>
+      <text x="335" y="164.5" font-size="5.7" fill="#475569" text-anchor="middle">CUPTI Activity overview (--overview)</text>
+      <text x="335" y="172.5" font-size="5.7" fill="#475569" text-anchor="middle">PC Sampling pre-pass (--pcsamp)</text>
+    </g>
+
+    <!-- Column 2: Splicer & Injector -->
+    <g id="n:splicer">
+      <rect x="342" y="34" width="82" height="38" rx="3" fill="#e7f0fb" stroke="#2b6cb0" stroke-width="0.9"/>
+      <text x="383" y="48.5" font-size="6.8" font-weight="700" fill="#1e3a5f" text-anchor="middle">Binary Splicer</text>
+      <text x="383" y="58" font-size="5.7" fill="#334155" text-anchor="middle">CFG, liveness &amp;</text>
+      <text x="383" y="65.5" font-size="5.7" fill="#334155" text-anchor="middle">hazard verification</text>
+    </g>
+
+    <g id="n:injector">
+      <rect x="342" y="88" width="82" height="38" rx="3" fill="#e7f0fb" stroke="#2b6cb0" stroke-width="0.9"/>
+      <text x="383" y="102.5" font-size="6.8" font-weight="700" fill="#1e3a5f" text-anchor="middle">CUPTI Injector</text>
+      <text x="383" y="112" font-size="5.7" fill="#334155" text-anchor="middle">Launch swap +</text>
+      <text x="383" y="119.5" font-size="5.7" fill="#334155" text-anchor="middle">optional PM sampling</text>
+    </g>
+
+    <!-- Column 3: Outputs -->
+    <g id="n:capture">
+      <rect x="440" y="34" width="84" height="38" rx="3" fill="#ffffff" stroke="#475569" stroke-width="0.7"/>
+      <text x="482" y="48" font-size="6.8" font-weight="700" fill="#1f2937" text-anchor="middle">Capture Record</text>
+      <text x="482" y="57.5" font-size="5.6" fill="#475569" text-anchor="middle">trace.bin · launch.json</text>
+      <text x="482" y="65" font-size="5.6" fill="#475569" text-anchor="middle">pm.json · pcsamp.json</text>
+    </g>
+
+    <g id="n:summary">
+      <rect x="440" y="88" width="84" height="38" rx="3" fill="#e7f0fb" stroke="#2b6cb0" stroke-width="0.9"/>
+      <text x="482" y="102.5" font-size="6.6" font-weight="700" fill="#1e3a5f" text-anchor="middle">Structured Summary</text>
+      <text x="482" y="112" font-size="5.6" fill="#334155" text-anchor="middle">show --agent (&lt; 4 KB)</text>
+      <text x="482" y="119.5" font-size="5.6" fill="#334155" text-anchor="middle">Post-Mortem Queries</text>
+    </g>
+
+    <g id="n:agent">
+      <rect x="440" y="142" width="84" height="38" rx="3" fill="#f1f5f9" stroke="#334155" stroke-width="0.8"/>
+      <text x="482" y="157" font-size="6.8" font-weight="700" fill="#1f2937" text-anchor="middle">Agent / Engineer</text>
+      <text x="482" y="166.5" font-size="5.7" fill="#475569" text-anchor="middle">Edit kernel &amp; verify</text>
+      <text x="482" y="174" font-size="5.7" fill="#475569" text-anchor="middle">on uninstrumented bin</text>
+    </g>
+
+    <!-- Arrows -->
+    <!-- CUBIN -> Splicer -->
+    <line x1="326" y1="53" x2="340.5" y2="53" stroke="#2b6cb0" stroke-width="1.0" marker-end="url(#arr-blue)"/>
+    <!-- sites.json -> Splicer (orthogonal up-right) -->
+    <path d="M326,100 L334,100 L334,62 L340.5,62" fill="none" stroke="#475569" stroke-width="0.75" marker-end="url(#arr-grey)"/>
+    <!-- Splicer -> Injector -->
+    <line x1="383" y1="72" x2="383" y2="86.5" stroke="#2b6cb0" stroke-width="1.0" marker-end="url(#arr-blue)"/>
+    <!-- Injector -> Capture (orthogonal) -->
+    <path d="M424,102 L432,102 L432,53 L438.5,53" fill="none" stroke="#2b6cb0" stroke-width="1.0" marker-end="url(#arr-blue)"/>
+    <!-- Capture -> Summary -->
+    <line x1="482" y1="72" x2="482" y2="86.5" stroke="#2b6cb0" stroke-width="1.0" marker-end="url(#arr-blue)"/>
+    <!-- Summary -> Agent -->
+    <line x1="482" y1="126" x2="482" y2="140.5" stroke="#475569" stroke-width="0.8" marker-end="url(#arr-grey)"/>
+    <!-- Unpatched -> sites.json (stall weights / top kernel) -->
+    <line x1="286" y1="142" x2="286" y2="127.5" stroke="#64748b" stroke-width="0.7" stroke-dasharray="2.5,2" marker-end="url(#arr-grey)"/>
+    <!-- Agent feedback -> sites.json (dashed loop cleanly below bottom row) -->
+    <path d="M482,180 L482,193 L242,193 L242,107 L244.5,107" fill="none" stroke="#64748b" stroke-width="0.7" stroke-dasharray="2.5,2" marker-end="url(#arr-grey)"/>
+    <rect x="320" y="188.5" width="84" height="8.5" fill="#fafbfc"/>
+    <text x="362" y="195" font-size="5.4" fill="#475569" text-anchor="middle">iterative refinement (--sites)</text>
+  </g>
+</svg>

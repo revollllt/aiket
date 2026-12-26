@@ -2,9 +2,11 @@
 
 [中文执行模型](wiki/00-execution-model.zh.md) · [Module boundaries](#3-five-layer-unidirectional-module-architecture) · [Glossary](wiki/99-glossary.md)
 
-AIKET (Agentic In-Kernel Execution Toolkit) is an **Agent-native, zero-intrusion,
-in-kernel GPU timeline profiler** for NVIDIA Hopper (`SM90`) and Blackwell
-(`SM120`).
+AIKET (Agentic In-Kernel Execution Toolkit) is an **Agent-native in-kernel GPU
+timeline profiler** for NVIDIA Hopper (SM90) and Blackwell (SM120), built to
+help Coding Agents and kernel engineers analyze and optimize GPU kernels
+accurately and in fewer iterations. See the [Reference Manual](manual/index.md)
+for the complete specification.
 
 In the [interactive report](../GETTING_STARTED.md#interactive-report), select
 an SM in a GPU launch, open a CTA and follow each warp in time. A warp can
@@ -207,14 +209,13 @@ L2       ──► L1 binary and ISA core
   and [sm120.py](../aiket/isa/sm120.py). For example, range discovery counts
   both warp and warpgroup MMA, while only the latter uses the SM90 group
   scoreboard. See the [ISA layout](isa_notes/README.md#where-instruction-forms-live).
-- **Layer 2 (`placement/` — `sites.py`, `markers.py`, `lines.py`, `auto_sites.py`, `async_sites.py`, `match.py`, `payload.py`, `plan.py`, `ranges.py`)**
+- **Layer 2 (`placement/` — `sites.py`, `markers.py`, `lines.py`, `auto_sites.py`, `async_sites.py`, `match.py`, `payload.py`, `plan.py`, `ranges.py`, `inspect.py`)**
   Resolves automatic, marker, line and sentinel inputs into site plans.
-  Includes static SASS range audits and placement previews.
-- **Layer 3 (`instrumentation/` — `standalone.py`, `source.py`, `scratch.py`, `probes.py`, `schedule.py`, `relocation.py`, `occupancy.py`; `runtime/` — `profile.py`, `aiket_inject.cpp`, `pm_sampler.h`, …)**
-  Produces runnable instrumented binaries (`sass` zero-intrusion splicing or
-  explicit `source` nvcc recording) and captures traces via the zero-trampoline
-  CUPTI injector (`libaiket_inject.so`).
-- **Layer 4 (`timeline/` — `trace_format.py`, `calibration.py`, `scan.py`, `capture.py`; `analysis/` — `decode.py`, `diagnostics.py`, `fidelity.py`, `pm.py`, `async_trace.py`, `tensor.py`, `selection.py`, `agent_summary.py`)**
+  Includes static SASS range audits, placement previews, and read-only source/PC window inspection (`inspect.py`).
+- **Layer 3 (`instrumentation/` — `standalone.py`, `source.py`, `scratch.py`, `probes.py`, `schedule.py`, `relocation.py`, `occupancy.py`; `runtime/` — `profile.py`, `aiket_inject.cpp`, `activity_overview.h`, `pc_sampler.h`, `pm_sampler.h`, …)**
+  Produces runnable instrumented binaries (Load-Time Binary Patching or
+  explicit `source` nvcc recording) and captures traces, multi-kernel Activity overviews (`activity_overview.h`), PC Sampling (`pc_sampler.h`), and Periodic PM Sampling (`pm_sampler.h`) via the CUPTI injector (`libaiket_inject.so`).
+- **Layer 4 (`timeline/` — `trace_format.py`, `calibration.py`, `scan.py`, `capture.py`; `analysis/` — `decode.py`, `diagnostics.py`, `fidelity.py`, `pm.py`, `async_trace.py`, `tensor.py`, `selection.py`, `agent_summary.py`, `overview.py`)**
   Owns decoded records, clock calibration, launch tails, repeated visits,
   warp-peer comparison and async wait analysis. It combines optional
   `async_bindings` from `patched.json` with per-CTA evidence or uses an

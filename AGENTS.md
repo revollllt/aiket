@@ -1,15 +1,18 @@
 # Working on AIKET
 
-AIKET is an **Agent-native, zero-intrusion, in-kernel GPU timeline profiler**
-for NVIDIA SM90 (Hopper) and SM120 (Blackwell). It splices SM-cycle probes into
-unmodified compiled binaries (`+0` GPR, zero compiler intrusion), offers an
-explicit opt-in `nvcc` source recorder when arbitrary C++ payloads are needed,
-and produces compact, verifiable execution diagnostics for Coding Agents and
-kernel engineers.
+AIKET is an **Agent-native in-kernel GPU timeline profiler** for NVIDIA SM90
+(Hopper) and SM120 (Blackwell). Its goal is to help Coding Agents and kernel
+engineers analyze and optimize GPU kernels accurately, safely, and in fewer
+iterations—combining single-pass per-warp SM-cycle timelines, CUPTI Activity
+overviews, Periodic PM Sampling, PC Sampling, and compact verifiable diagnostics
+without multi-pass kernel replay. It splices probes into unmodified compiled
+binaries by default (preserving Occupancy and avoiding Register Spill) and also
+offers an explicit opt-in `nvcc` source recorder when arbitrary C++ payloads are
+needed.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
-[docs/ROADMAP.md](docs/ROADMAP.md) for the full 5-layer module boundaries and
-current milestones.
+See [docs/manual/index.md](docs/manual/index.md) for the Reference Manual,
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the 5-layer module boundaries,
+and [docs/ROADMAP.md](docs/ROADMAP.md) for current milestones.
 
 ## Product Scope & Non-Goals
 
@@ -33,10 +36,11 @@ current milestones.
 
 - AIKET owns the site interface (`sites.json`, `--auto`, `--source`, `--range`,
   `--mark`, `--sync`, `--marked`), the CUPTI injector (`aiket/runtime/`), the
-  capture record (`trace.bin`, `launch.json`, `patched.json`, optional `pm.json`),
-  the compact agent summary (`summary.json`, `show --agent`), and exported views
-  (`show`, `compare`, `report`, `.pftrace`). Treat them as product contracts and
-  change them deliberately.
+  capture record (`trace.bin`, `launch.json`, `patched.json`, optional `pm.json`,
+  `pcsamp.json`, and `overview.json`), the compact agent summary (`summary.json`,
+  `show --agent`), offline post-mortem queries (`show --stalls/--phases/--tail/--pm-window`,
+  `inspect --pc/--around`), and exported views (`show`, `compare`, `report`,
+  `.pftrace`). Treat them as product contracts and change them deliberately.
 - Capture record schema changes are additive and versioned; readers degrade
   explicitly (reporting `unknown` or a warning) rather than failing or guessing.
 - `sites.json` is the single contract between every frontend and the splicer.
