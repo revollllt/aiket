@@ -109,7 +109,8 @@ class RecordedCode:
                 self.rows[pc] = decode_predicate_instruction(pc, int(words[pc][0], 16), text)
                 continue
             flow = 'fallthrough' if family in FALLTHROUGH_FAMILIES and opcode != 'WARPSYNC.COLLECTIVE' else 'unresolved'
-            self.rows[pc] = PredicateInstruction(pc, 0, text, frozenset(), frozenset(), guard, None, flow, opcode)
+            word = int(words[pc][0], 16) if words else 0
+            self.rows[pc] = PredicateInstruction(pc, word, text, frozenset(), frozenset(), guard, None, flow, opcode)
         # The table does not record the targets of an indirect branch.
         resolved = all(row.flow != 'unresolved' and row.family != 'BRX' for row in self.rows.values())
         self.successors: Mapping[int, Set[int]] = {

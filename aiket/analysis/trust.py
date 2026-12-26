@@ -28,9 +28,10 @@ after the instruction that waits gave 72 cycles, and both clocks are measured. S
 docs/LOW_PERTURBATION_PLAN.md.
 
 A scoreboard can move a wait in the same way. The cursor update of a probe waits until its store
-has read its registers, so it waits for a scoreboard slot. The splicer picks a slot that holds no
-register. Some instructions, such as ``UTMACMDFLUSH`` and fences, hold a slot and name no register,
-so the probe can share theirs and then waits for them too. That wait is inside the interval that
+has read its registers, so it waits for a scoreboard slot. The splicer picks a slot that no original
+instruction can still hold. Earlier versions only avoided slots that hold a register. Some
+instructions, such as ``UTMACMDFLUSH`` and fences, hold a slot and name no register, so a probe in
+an older capture can share theirs and then waits for them too. That wait is inside the interval that
 the probe opens, so it is at most as long as that interval. This is why both this interval and a
 later one that may have lost the wait are bounded and not unknown.
 
@@ -44,7 +45,8 @@ import re
 from typing import Literal, NamedTuple, cast
 
 from .work_kind import RecordedCode
-from ..isa.common import Control, split_instruction_guard
+from ..isa.common import split_instruction_guard
+from ..isa.hazards import awaited_slots, held_slots, released_slots, started_slots
 
 Grade = Literal['measured', 'bounded', 'unknown']
 
@@ -96,17 +98,6 @@ def _moved_waits(code: RecordedCode, probes: Mapping[int, Mapping[str, object]])
     return moved
 
 
-def _awaits(code: RecordedCode, pc: int, slot: int) -> bool:
-    """The instruction waits until the slot is empty. DEPBAR names its slot outside the wait mask."""
-    return bool(Control.from_word(int(code.words[pc][0], 16)).wait_mask >> slot & 1
-                or re.search(rf'\bDEPBAR\.LE SB{slot}, 0x0\b', code.rows[pc].text))
-
-
-def _released(code: RecordedCode, pc: int, slot: int) -> bool:
-    """A guarded instruction can be skipped, so only an unguarded wait proves that the slot is empty."""
-    return code.rows[pc].predicate is None and _awaits(code, pc, slot)
-
-
 def _reach(code: RecordedCode, start: int, stops: Set[int]) -> set[int]:
     """PCs that the code can reach after start, up to and including the first stop on each path."""
     found: set[int] = set()
@@ -116,30 +107,6 @@ def _reach(code: RecordedCode, start: int, stops: Set[int]) -> set[int]:
         found |= fresh
         work.extend(fresh - stops)
     return found
-
-
-def _holders(code: RecordedCode, slots: Set[int]) -> dict[int, set[int]]:
-    """The given scoreboard slots that each instruction starts to hold."""
-    controls = {pc: Control.from_word(int(word, 16)) for pc, (word, _) in code.words.items()}
-    return {pc: held for pc, control in controls.items()
-            if (held := slots & {control.read_barrier, control.write_barrier})}
-
-
-def _held_slots(code: RecordedCode, holders: Mapping[int, Set[int]]) -> dict[int, set[tuple[int, int]]] | None:
-    """Slots that may still be held before each PC, with the PC that holds them. None without complete control flow."""
-    held: dict[int, set[tuple[int, int]]] = {}
-    work: list[tuple[int, set[tuple[int, int]]]] = [(min(code.rows), set())]
-    while work:
-        pc, incoming = work.pop()
-        if pc in held and incoming <= held[pc]:
-            continue
-        elif pc not in code.successors:
-            return None
-        held[pc] = held.get(pc, set()) | incoming
-        outgoing = {(slot, holder) for slot, holder in held[pc] if not _released(code, pc, slot)}
-        outgoing |= {(slot, pc) for slot in holders.get(pc, ())}
-        work.extend((target, outgoing) for target in code.successors[pc])
-    return held
 
 
 def _store_pcs(report: Mapping[str, object]) -> dict[int, int] | None:
@@ -161,29 +128,30 @@ def _shared_slots(report: Mapping[str, object], code: RecordedCode) -> dict[int,
              if 'scoreboard_slot' in site}
     slots = {site: cast(int, row['scoreboard_slot']) for site, row in sites.items()}
     pcs = {site: cast(int, row['original_pc']) for site, row in sites.items()}
-    holders = _holders(code, set(slots.values()))
-    if not holders:
+    if not code.words:
         return {}
-    held, stores = _held_slots(code, holders), _store_pcs(report)
-    if held is None or stores is None:
-        # The splicer avoided every slot that holds a register. Only the others stay in doubt.
-        unnamed = {slot: pc for pc, starts in holders.items() for slot in starts
-                   if not re.search(r'\bU?[RP][0-9]', split_instruction_guard(code.rows[pc].text)[1])}
+    complete, stores = code.successors.keys() == code.rows.keys(), _store_pcs(report)
+    if not complete or stores is None:
+        # Every version avoided the slots that hold a register. Only the others stay in doubt.
+        unnamed = {slot: pc for pc, row in code.rows.items() for slot in started_slots(row)
+                   if not re.search(r'\bU?[RP][0-9]', split_instruction_guard(row.text)[1])}
         return {site: _unknown(
-            f'The recorded {"control flow" if held is None else "probe layout"} is incomplete, so '
+            f'The recorded {"probe layout" if complete else "control flow"} is incomplete, so '
             f'{_name(code, unnamed[slot])} may still hold scoreboard {slot} here, and this probe would then wait for it')
             for site, slot in slots.items() if slot in unnamed}
+    held = held_slots(list(code.rows.values()), code.successors)
     # Several sites can share a PC. The interval after it belongs to the last one. Clock anchors are not events.
     last = {pcs[site]: site for site in sorted(sites) if sites[site]['phase'] != 'sync'}
     inside = {pc: {pc} | _reach(code, pc, last.keys()) - last.keys() for pc in last}
-    releases = {slot: {pc for pc in code.rows if _released(code, pc, slot)} for slot in set(slots.values())}
+    releases = {slot: {pc for pc, row in code.rows.items() if slot in released_slots(row)}
+                for slot in set(slots.values())}
     measured = EndpointGrade('measured', None)
     grades = dict.fromkeys(sites, SiteTrust(measured, measured))
     for site, slot in slots.items():
         store = stores.get(site, pcs[site])
-        sources = [pc for held_slot, pc in held.get(store, ()) if held_slot == slot]
+        sources = [pc for held_slot, pc in held[store] if held_slot == slot]
         # Nothing moves when the original instruction at the store waits for the slot itself.
-        if not sources or _released(code, store, slot):
+        if not sources or store in releases[slot]:
             continue
         reached = _reach(code, store, releases[slot])
         later = [other for other, pc in pcs.items() if pc in reached]
@@ -198,7 +166,7 @@ def _shared_slots(report: Mapping[str, object], code: RecordedCode) -> dict[int,
             effect = f'An earlier probe already waits for {wait}. That wait can be '
             opens, closes = grades[other]
             # The interval loses the wait only if some instruction in it would have waited.
-            if any(_awaits(code, pc, slot) for pc in inside.get(pcs[other], ())):
+            if any(slot in awaited_slots(code.rows[pc]) for pc in inside.get(pcs[other], ())):
                 opens = weakest(opens, EndpointGrade('bounded', effect + 'missing here'))
             # Only a named range can hold an earlier probe. Adjacent events have none between them.
             if sites[other]['phase'] in ('end', 'pop'):

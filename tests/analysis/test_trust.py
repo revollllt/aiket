@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from typing import cast
 
 from aiket.analysis.trust import EndpointGrade, SiteTrust, interval_grade, site_trust
 from aiket.instrumentation.standalone import StandaloneSite
@@ -26,10 +27,18 @@ BODY = [DEFERRED, ADD, PASSES, WAITS, ADD, EXIT]
 A, B = StandaloneSite(16, 'A'), StandaloneSite(32, 'B')
 
 
+def share_scoreboard_zero(report: dict[str, object]) -> None:
+    """Rebuild an older capture. That splicer gave every probe here the slot of the flush."""
+    for site in cast(list[dict[str, object]], report['sites']):
+        site['scoreboard_slot'] = 0
+
+
 class SiteTrustTests(SpliceTestCase):
     def grades(self, body: list[tuple[str, int]], sites: list[StandaloneSite], *, arch: int = 90,
-               schedule: str = 'immediate', shift: int = 0) -> dict[int, SiteTrust]:
+               schedule: str = 'immediate', shift: int = 0, shared: bool = False) -> dict[int, SiteTrust]:
         _, report = self.splice_kernel(arch, body, sites, probe_schedule=schedule, window_shift=shift)
+        if shared:
+            share_scoreboard_zero(report)
         # Captures reach the viewer through JSON, which turns every PC key into text.
         restored = json.loads(json.dumps(report))
         self.assertEqual(site_trust(report), site_trust(restored))
@@ -118,7 +127,7 @@ class SiteTrustTests(SpliceTestCase):
     def test_a_probe_that_shares_the_scoreboard_of_a_flush_is_bounded(self) -> None:
         body = [FLUSH, ADD, ADD, ADD, DEPBAR, ADD, EXIT]
         after = StandaloneSite(80, 'after')
-        trust = self.grades(body, [A, StandaloneSite(48, 'late'), after])
+        trust = self.grades(body, [A, StandaloneSite(48, 'late'), after], shared=True)
         self.assertEqual([side.grade for side in trust[1]], ['bounded', 'measured'])
         self.assertIn('scoreboard 0, which UTMACMDFLUSH at 0x0 can still hold', trust[1].opens.reason or '')
         self.assertIn('can belong to a later interval', trust[1].opens.reason or '')
@@ -126,9 +135,16 @@ class SiteTrustTests(SpliceTestCase):
         self.assertIn('can be missing here', trust[2].opens.reason or '')
         self.assertEqual(trust[3], SiteTrust(MEASURED, MEASURED))
         # The wait stays inside the interval when the original code waits before the next clock.
-        trust = self.grades(body, [A, after])
+        trust = self.grades(body, [A, after], shared=True)
         self.assertIn('no longer overlap', trust[1].opens.reason or '')
         self.assertEqual(trust[2], SiteTrust(MEASURED, MEASURED))
+
+    def test_a_probe_with_its_own_scoreboard_is_measured(self) -> None:
+        body = [FLUSH, ADD, ADD, ADD, DEPBAR, ADD, EXIT]
+        for schedule in ('immediate', 'deferred', 'sink'):
+            with self.subTest(schedule=schedule):
+                trust = self.grades(body, [A, B], schedule=schedule)
+                self.assertEqual(trust, {1: SiteTrust(MEASURED, MEASURED), 2: SiteTrust(MEASURED, MEASURED)})
 
     def test_a_probe_moves_no_scoreboard_wait_without_a_held_slot(self) -> None:
         for body, site in [([ADD, ADD, ADD, ADD, DEPBAR, ADD, EXIT], A),
@@ -136,11 +152,11 @@ class SiteTrustTests(SpliceTestCase):
                            ([FLUSH, ADD, ADD, ADD, DEPBAR, ADD, EXIT], StandaloneSite(64, 'depbar')),
                            ([FLUSH, DEPBAR, ADD, ADD, EXIT], StandaloneSite(48, 'after'))]:
             with self.subTest(site=site.original_pc):
-                self.assertEqual(self.grades(body, [site])[1], SiteTrust(MEASURED, MEASURED))
+                self.assertEqual(self.grades(body, [site], shared=True)[1], SiteTrust(MEASURED, MEASURED))
 
     def test_only_a_named_range_can_enclose_an_earlier_probe(self) -> None:
         sites = [StandaloneSite(16, 'inner'), StandaloneSite(32, 'range', phase='end'), StandaloneSite(0, 'range', phase='start')]
-        trust = self.grades([FLUSH, ADD, ADD, ADD, DEPBAR, ADD, EXIT], sites)
+        trust = self.grades([FLUSH, ADD, ADD, ADD, DEPBAR, ADD, EXIT], sites, shared=True)
         self.assertEqual(trust[2].closes.grade, 'bounded')
         self.assertIn('can be counted here', trust[2].closes.reason or '')
         self.assertEqual(trust[1].closes, MEASURED)
@@ -149,22 +165,24 @@ class SiteTrustTests(SpliceTestCase):
         # Both stores follow the second clock, so only the interval that B opens holds the wait.
         body = [ADD, FLUSH, ADD, ADD, ADD, DEPBAR, ADD, EXIT]
         sites = [StandaloneSite(32, 'A'), StandaloneSite(48, 'B')]
-        trust = self.grades(body, sites, schedule='deferred')
+        trust = self.grades(body, sites, schedule='deferred', shared=True)
         self.assertEqual([trust[1].opens.grade, trust[2].opens.grade], ['measured', 'bounded'])
         _, report = self.splice_kernel(90, body, sites, probe_schedule='deferred')
+        share_scoreboard_zero(report)
         del report['probe_layout']
         self.assertEqual(site_trust(report)[1].opens.grade, 'unknown')
         self.assertIn('probe layout is incomplete', site_trust(report)[1].opens.reason or '')
 
     def test_a_clock_anchor_weakens_the_interval_around_it(self) -> None:
         sites = [StandaloneSite(0, 'before'), StandaloneSite(48, 'anchor', phase='sync'), StandaloneSite(80, 'after')]
-        trust = self.grades([ADD, ADD, FLUSH, ADD, DEPBAR, ADD, EXIT], sites)
+        trust = self.grades([ADD, ADD, FLUSH, ADD, DEPBAR, ADD, EXIT], sites, shared=True)
         self.assertEqual([side.grade for side in trust[1]], ['bounded', 'measured'])
         self.assertEqual(trust[3], SiteTrust(MEASURED, MEASURED))
 
     def test_an_unproven_scoreboard_is_not_measured(self) -> None:
         for first, grade in [(FLUSH, 'unknown'), (ADD, 'measured')]:
             _, report = self.splice_kernel(90, [first, ADD, ADD, ADD, ADD, EXIT], [A])
+            share_scoreboard_zero(report)
             report['sass']['instructions'][64] = 'UNKNOWN R2'
             opens, closes = site_trust(report)[1]
             self.assertEqual((opens.grade, closes.grade), (grade, grade))
