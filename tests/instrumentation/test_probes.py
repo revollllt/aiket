@@ -464,29 +464,30 @@ class ProbesTests(SpliceTestCase):
                         self.assertEqual(probe[4:-2], [encode_stg_ur(clk, 0, 0, guard, 32, first_hold, arch=arch), *moves,
                                                       encode_stg_ur(clk if gpr is None else gpr, 0, 4, guard, 32, wait_hold, arch=arch)])
 
-    def test_zero_payload_elision_requires_whole_stop_plan(self) -> None:
+    def test_each_stop_probe_without_a_payload_stores_once(self) -> None:
         first = StandaloneSite(0, 'first')
         for arch in (90, 120):
-            for mode, second, elide in [
+            for mode, second, second_elided in [
                 ('stop', StandaloneSite(16, 'zero', payload_addend=7), True),
                 ('ring', StandaloneSite(16, 'zero'), False),
                 ('stop', StandaloneSite(16, 'sync', phase='sync'), False),
                 ('stop', StandaloneSite(16, 'gpr', payload_register=5), False),
                 ('stop', StandaloneSite(16, 'ur', payload_ur=12), False),
-                ('stop', StandaloneSite(16, 'explicit RZ', payload_register=255), False),
+                ('stop', StandaloneSite(16, 'explicit RZ', payload_register=255), True),
             ]:
+                elide = mode == 'stop'
                 with self.subTest(arch=arch, mode=mode, second=second.meaning):
                     nop = encode_nop(Control())
                     body = [('NOP', nop), ('NOP', nop), ('EXIT', encode_exit(7, False, Control()))]
                     words, report = self.splice_kernel(arch, body, [first, second], overflow_mode=mode)
-                    self.assertEqual(report['elided_zero_payload_sites'], 2 if elide else 0)
+                    self.assertEqual(report['elided_zero_payload_sites'], int(elide) + int(second_elided))
                     init_count, sites = report['init_instruction_count'], report['sites']
                     assert isinstance(init_count, int) and isinstance(sites, list)
                     start = init_count
                     for site in sites:
                         count = site['probe_instruction_count']
                         probe = words[start:start + count]
-                        if site['site_id'] == 1 or elide:
+                        if site['site_id'] == 1 or second_elided:
                             self.assertEqual(count, 9 if mode == 'ring' else 8 - int(elide))
                             stores = [word for word in probe if word & 0xFFF == 0x986]
                             hold = Control(stall=1, yield_flag=False, read_barrier=0)

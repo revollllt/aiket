@@ -89,7 +89,7 @@ Because `ur_base_pair` and `ur_cursor_pair` must survive the entire kernel witho
 
 ### 2. `RECORD` Hot-Path Event Probe
 
-The minimal Variant A schedule applies to a `stop` plan with all-zero payloads and no `SYNC` sites. [Record probe builder](../../aiket/instrumentation/probes.py#L214)
+The minimal Variant A schedule applies to every `stop` probe without a payload, whatever the other sites record. [Record probe builder](../../aiket/instrumentation/probes.py#L214)
 
 ```text
   ELECT p_guard                                          2N
@@ -101,7 +101,7 @@ The minimal Variant A schedule applies to a `stop` plan with all-zero payloads a
   @!UPtmp UIADD3.64 URcursor, URcursor, 8, URZ             6N
 ```
 
-The buffer starts zeroed, and the decoder only needs the tag word in the sink. This lets `elide_zero_payload` omit the payload store for the entire plan.
+The buffer starts zeroed, each retained slot is written once, and the decoder only needs the tag word in the sink. This lets `elide_zero_payload` omit the payload store of each such probe. A probe with a payload in the same plan still writes it. `ring` mode reuses slots, so every probe there writes both words. `elided_zero_payload_sites` in `patched.json` counts the probes that store once.
 
 Other record paths handle payloads and predicate preservation.
 
