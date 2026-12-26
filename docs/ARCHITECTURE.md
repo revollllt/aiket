@@ -231,7 +231,11 @@ L2       ──► L1 binary and ISA core
   from [SM90 WGMMA instructions](../aiket/isa/wgmma.py) and applies
   SM capacity constraints to confirmed WGMMA groups. These conditional
   completion bounds reuse the measured event references. They cannot add
-  dependency edges or identify actual arbitration order. At report export,
+  dependency edges or identify actual arbitration order.
+  [work_kind.py](../aiket/analysis/work_kind.py) names the kind of work on every
+  path between two probes, [trust.py](../aiket/analysis/trust.py) grades whether
+  their time belongs to that code, and [findings.py](../aiket/analysis/findings.py)
+  ranks intervals against the median CTA of the launch. At report export,
   [Capture.machine_fields](../aiket/timeline/capture.py) resolves saved words through
   [lineinfo.py](../aiket/isa/lineinfo.py) and the [generated SASS tables](DENVDIS_PLAN.md).
   The HTML stores these operand layouts separately from the original SASS.
@@ -240,7 +244,9 @@ L2       ──► L1 binary and ISA core
   the shared decode and diagnostic results. The offline report indexes
   placement and launch statistics up front. Each CTA block stores its events
   once. Intervals and confirmed dependencies reference the same zero-based
-  warp event positions. The SM tree reads the visible CTA rows on demand.
+  warp event positions. The tree reads the visible CTA rows on demand.
+  [VIEWER_PLAN.md](VIEWER_PLAN.md) defines the page layout and the fields that
+  the views share.
   The task view compares independent runs at shared original PC and phase
   boundaries. A named payload can identify work assigned to different CTAs.
   Estimated subdivisions never replace recorded timestamps. Optional

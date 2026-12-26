@@ -1,4 +1,4 @@
-// One worker at a time keeps large captures from competing for decode memory.
+// A few workers load side by side. Tabs still open in the order given.
 // The logical run owns its immutable packed records, even when several views share them.
 const sessions = [], decodeText = new TextDecoder();
 let active, importJob, nextId = 0;
@@ -63,17 +63,22 @@ function showTabs() {
   if (selected) ui.traceTabs.scrollLeft = selected.offsetLeft-ui.traceTabs.offsetLeft-ui.traceTabs.clientWidth/2;
   ui.combine.disabled = sessions.filter(s => s.index.every(c => !c.passIndex)).length < 2;
   ui.combine.title = ui.combine.disabled ? 'Open two or more individual profiling runs' : 'Align profiling runs';
-  if (typeof refreshCompareAvailability === 'function') refreshCompareAvailability();
+  refreshCompareAvailability();
 }
 
 function loadSession(next) {
-  if (active === next) return;
-  if (active && currentCTA) {
-    const {first,last,begin,end,label,groupId,item} = selection ?? {};
-    active.last = {capture:+ui.capture.value,cta:currentCTA.cta.join(','),region:view.slice(),
-      tree:!ui.hierarchy.hidden && treeView?.launch === capture ? treeView.save() : null,
-      tab:document.querySelector('nav [aria-current]')?.id,sm:currentSM,
-      hit:selection && {first,last,begin,end,label,groupId,item},costs:!ui.taskBreakdown.hidden,
+  if (active === next) {
+    if (next) ui.hierarchyTab.click();
+    return;
+  }
+  if (active) {
+    const ranks = !ui.rankOverview.hidden;
+    // A hidden tree has no scroll position to save.
+    showPage(ui.hierarchyTab);
+    const {first,last,begin,end,label,groupId,item,peer} = selection ?? {};
+    active.last = {capture:+ui.capture.value,tree:treeView.save(),ranks,tab:detailsTab,sm:currentSM,finding,
+      cta:currentCTA?.cta.join(','),region:currentCTA && view.slice(),
+      hit:selection && {first,last,begin,end,label,groupId,item,peer},costs:!ui.taskBreakdown.hidden,
       counters:ui.pmToggle.getAttribute('aria-pressed') === 'true',
       sample:ui.samplePanel.hidden ? null : {...ui.samplePanel.dataset,bins:ui.sampleBins.value},
       taskWarp:ui.taskWarp.value,work:ui.workPicker.value,cycles:ui.nsPanel.hidden ? [cycleBegin,cycleEnd] : null,
@@ -86,16 +91,11 @@ function loadSession(next) {
   ui.jointInfo.hidden = !next?.sources;
   ui.jointInfo.firstElementChild.textContent = next?.summary ?? '';
   clearClocks();
-  document.body.classList.remove('presenting');
-  rowHeight = 26;
-  ui.present.setAttribute('aria-pressed',false);
-  ui.present.textContent = 'Present';
-  ui.facts.hidden = ui.taskBreakdown.hidden = ui.cycleTip.hidden = true;
-  ui.status.setAttribute('aria-expanded',false);
+  ui.facts.hidePopover();
+  ui.taskBreakdown.hidden = ui.cycleTip.hidden = true;
   ui.toggleCosts.setAttribute('aria-expanded',false);
   treeView?.dispose();
-  treeView = mapRender = mapTasks = passRows = passAnchors = selection = code = capture = currentCTA = dragStart = null;
-  namedTasks.clear();
+  treeView = mapRender = mapTasks = passRows = passAnchors = selection = finding = listed = code = capture = currentCTA = dragStart = null;
   reader = next ? traceReader(next) : null;
   showTabs();
   if (!next) {
@@ -107,10 +107,30 @@ function loadSession(next) {
   const last = next.last;
   ui.probesTab.setAttribute('aria-pressed',last?.layer === 'probes');
   ui.alignedTab.setAttribute('aria-pressed',last ? last.layer === 'aligned' : next.index.some(c => c.passIndex));
+  selectDetails('clocks');
   startReport(last?.capture ?? 0,last);
   if (!last) return;
-  ui.mapMode.value = last.mode;
+  currentSM = last.sm;
+  if (currentCTA) restoreCTA(last);
+  // Selecting its event also restores the finding. Otherwise restore the selection itself.
+  if (last.finding) showFinding(last.finding);
+  if (last.hit) {
+    const {first,last:finalWarp,begin,end,label,groupId,item,peer} = last.hit;
+    if (peer) inspectPeer(...peer);
+    else if (groupId != null) inspectGroup(groupId,false);
+    else if (item != null && !last.finding) inspect(rows[first],item);
+    else if (item == null) select(first,finalWarp,begin,end,label);
+  }
+  // Selecting set the map to the selected warp. The user may have chosen another one since.
   ui.mapWarp.value = last.warp;
+  treeView.adopt();
+  selectDetails(last.tab);
+  drawDetails();
+  if (last.ranks) ui.rankTab.click();
+}
+
+function restoreCTA(last) {
+  ui.mapMode.value = last.mode;
   if (last.counters) ui.pmToggle.click();
   if (last.sample) {
     ui.sampleBins.value = last.sample.bins;
@@ -121,44 +141,38 @@ function loadSession(next) {
     const epoch = last.work ? capture.taskKey?.index[last.taskWarp+'/'+last.work] : null;
     taskBreakdown(rows[+last.taskWarp],epoch);
     if (last.costs) ui.toggleCosts.click();
-    draw();
   }
   if (last.cycles && !ui.cyclePanel.hidden) {
     setCycles(last.cycles[0],last.cycles[1]-last.cycles[0]);
     setAxis(true);
   }
-  if (last.hit) {
-    const {first,last:finalWarp,begin,end,label,groupId,item} = last.hit;
-    if (groupId != null) inspectGroup(groupId,false);
-    else if (item != null) inspect(rows[first],item);
-    else {
-      select(first,finalWarp,begin,end,label);
-      draw();
-    }
-  }
-  drawMap();
-  if (last.tree) {
-    showPage(ui.hierarchyTab);
-    drawHierarchy(true,last.tree);
-  } else if (last.tab === 'home') overview(last.sm);
-  else if (last.tab === 'rankTab' || last.tab === 'phaseTab') ui[last.tab].click();
 }
 
-function importTrace(source,job) {
+function progressText({launches,launch,done,events,read}) {
+  // Launches decode side by side but arrive in order. Report the one that is arriving.
+  const [name,total] = launches[launch] ?? [], parts = [];
+  if (launches.length > 1) parts.push((launch+1)+' of '+launches.length+' launches',name);
+  parts.push(total ? done+' of '+fmt(total)+' CTAs' : read == null ? fmt(done)+' CTAs' : Math.floor(100*read)+'%');
+  if (events) parts.push(fmt(events)+' events');
+  return parts.join(' · ');
+}
+
+function importTrace(source,job,report) {
   return new Promise((resolve,reject) => {
+    const keys = source.files?.map(f => f.name);
+    if (keys && new Set(keys).size !== keys.length) throw Error('Duplicate files. Drop separate capture folders.');
+    if (keys && !keys.includes('patched.json')) throw Error('Missing patched.json. Drop the full capture folder.');
+    if (keys && !keys.some(k => k.startsWith('ranks/trace_')) &&
+        (!keys.includes('launch.json') || !keys.some(k => k.startsWith('trace.bin'))))
+      throw Error('Missing launch.json or trace.bin. Drop the full capture folder.');
     const worker = new Worker('/loader.js');
-    job.cancel = () => {
-      job.aborted = true;
-      worker.terminate();
-      reject(new DOMException('Cancelled','AbortError'));
-    };
-    worker.onerror = event => {worker.terminate(); reject(Error(event.message));};
+    const stop = () => {job.stops.delete(cancel); worker.terminate();};
+    const cancel = () => {stop(); reject(new DOMException('Cancelled','AbortError'));};
+    job.stops.add(cancel);
+    worker.onerror = event => {stop(); reject(Error(event.message));};
     worker.onmessage = ({data}) => {
-      if (data.progress) {
-        ui.statusText.textContent = job.label+' · '+fmt(data.count)+' CTAs · '+fmt(data.events)+' events';
-        return;
-      }
-      worker.terminate();
+      if (data.progress) return report(progressText(data));
+      stop();
       if (data.error) return reject(Error(data.error));
       const prefix = ++nextId+'/';
       const records = new Map();
@@ -229,13 +243,17 @@ async function readFolder(folder,path,sources) {
   sources.push({name:path,files});
 }
 
+const PARALLEL_LOADS = 3;  // Each one holds a decoder process and a worker with one trace.
 async function openFiles(collect) {
   if (importJob) {
     importJob.queue.push(collect);
     ui.cancelLoad.textContent = 'Cancel · '+importJob.queue.length+' queued';
     return;
   }
-  const job = importJob = {queue:[collect],cancel:() => {job.aborted = true;}};
+  const job = importJob = {queue:[collect],stops:new Set(),cancel() {
+    job.aborted = true;
+    for (const stop of [...job.stops]) stop();
+  }};
   ui.statusLine.hidden = false;
   ui.statusLine.classList.remove('error');
   ui.statusText.textContent = 'Reading folders…';
@@ -253,22 +271,28 @@ async function openFiles(collect) {
         failures.push(error.message);
         continue;
       }
-      let opened = false;
+      let opened = false, current;
+      const loads = [];
+      function start(position) {
+        const source = sources[position];
+        const label = (sources.length > 1 ? (position+1)+' / '+sources.length+' · ' : '')+source.name;
+        const load = {status:'Opening '+label};
+        // Settle to a trace or an error, so that an early failure waits for its turn.
+        load.result = importTrace(source,job,progress => {
+          load.status = label+' · '+progress;
+          if (load === current) ui.statusText.textContent = load.status;
+        }).then(session => ({session}),error => ({error}));
+        return load;
+      }
       for (const [position,source] of sources.entries()) {
         if (job.aborted) break;
-        let session;
-        try {
-          const keys = source.files?.map(f => f.name);
-          if (keys && new Set(keys).size !== keys.length) throw Error('Duplicate files. Drop separate capture folders.');
-          if (keys && !keys.includes('patched.json')) throw Error('Missing patched.json. Drop the full capture folder.');
-          if (keys && !keys.some(k => k.startsWith('ranks/trace_')) &&
-              (!keys.includes('launch.json') || !keys.some(k => k.startsWith('trace.bin'))))
-            throw Error('Missing launch.json or trace.bin. Drop the full capture folder.');
-          job.label = (position+1)+' / '+sources.length+' · '+source.name;
-          ui.statusText.textContent = 'Opening '+job.label;
-          session = await importTrace(source,job);
-        } catch (error) {
-          if (error.name === 'AbortError' && job.aborted) break;
+        for (let ahead=position; ahead<Math.min(position+PARALLEL_LOADS,sources.length); ahead++)
+          loads[ahead] ??= start(ahead);
+        current = loads[position];
+        ui.statusText.textContent = current.status;
+        const {session,error} = await current.result;
+        if (job.aborted) break;
+        if (error) {
           failures.push(source.name+' · '+error.message);
           continue;
         }
@@ -305,10 +329,7 @@ ui.fileInput.onchange = ui.folderInput.onchange = event => {
 };
 ui.shortcuts.onclick = () => ui.keyDialog.showModal();
 ui.closeKeys.onclick = () => ui.keyDialog.close();
-if (ui.compareBtn) ui.compareBtn.onclick = () => {
-  showPage(ui.compareTab);
-  if (typeof openCompareView === 'function') openCompareView();
-};
+ui.compareBtn.onclick = () => ui.compareTab.click();
 window.addEventListener('dragover',event => {
   event.preventDefault();
   if (event.dataTransfer.types.includes('Files')) document.body.classList.add('dropping');

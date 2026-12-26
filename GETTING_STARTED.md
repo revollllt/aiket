@@ -629,6 +629,20 @@ in p50 cycles. Percent changes are undefined for a zero baseline. Check
 visit counts, instrumentation and effective clocks before interpreting
 changes. Use uninstrumented benchmarks to measure performance.
 
+Two captures are comparable when both ran the same kernel symbol. Otherwise
+the command prints **NOT COMPARABLE** with the reason and shows both sides
+without deltas. After a change that renames the symbol, such as a new
+template argument, state that both are versions of one kernel with
+`--same-kernel`. With `--json`, `comparability.comparable` says which case it
+is. Every delta is null when it is false. Each phase row also says
+whether the static `instructions` between its probes are the same, and
+grades each side in `grade_a` and `grade_b`.
+
+**Compare** in the viewer follows the same rule. It starts from the pass on
+the screen, and A and B name every open pass and rank. Warnings about either
+capture stay above the numbers. Kernel times are left out when a side does
+not hold the whole launch, such as an export of one CTA.
+
 ### Local timeline viewer
 
 ```sh
@@ -649,6 +663,12 @@ the directories on the command line. Stop the server with Ctrl+C.
   containing `patched.json` and `ranks/`. The browser sends the capture files
   to the local decoder. Temporary copies are removed after decoding. Use
   trusted captures. No CUDA installation is needed on the viewing machine.
+* The decoded result stays in `$XDG_CACHE_HOME/aiket/decoded`, or
+  `~/.cache/aiket/decoded`, so the next open is fast. It is reused only
+  while the capture, the decode options and the AIKET sources are unchanged.
+  The cache holds at most 2 GB. A damaged entry is decoded again. If the
+  folder cannot be written, the viewer says so and decodes at every open.
+  Use `aiket ui --no-cache` to bypass it.
 * **Reconstruct passes** opens a new tab for the selected runs, starting
   with the fewest recorded events. Check that the binary, launch and input
   are the same. The viewer checks saved binary identity and geometry. It
@@ -669,25 +689,54 @@ the directories on the command line. Stop the server with Ctrl+C.
   scripts. The separate `export --ui-json` format targets external frontends.
   Open `.pftrace` in [Perfetto](https://ui.perfetto.dev).
 
+The page is one window. The tree is on top and the details of your selection
+are below. Clicking an interval never scrolls, zooms or resizes the tree.
+Drag the divider to resize the details, or choose **Hide**.
+
+**Findings** are the first rows of the tree. Each one is a single recorded
+interval, SM or CTA whose time is furthest above the median of this launch.
+The number is that excess and its share of the launch. It is not a cause and
+not a saving. Click a row, or press **N** and **Shift+N**, to open its warps
+and its evidence. A cost that every CTA pays never appears here, so use
+**Phases** for that. A kind without a finding says whether it was checked.
+
+| Finding | Meaning | Needs |
+| --- | --- | --- |
+| Late CTA | Exits well after the median CTA | Warp lifetimes |
+| Idle SM | Holds no CTA while the median SM still has work | Warp lifetimes |
+| Long wait, or Long wait or TMA | A wait far longer than the median CTA's longest one. The second name means that the code also issues transfers | Adjacent probes around a wait, such as `--auto async` or `--sync` |
+| WGMMA gap | No WGMMA window on the CTA for unusually long. Other math can run in the gap | `--auto async` |
+
+**Color** is the kind of work: compute, data movement, wait / sync, control,
+other or unknown. It comes from the SASS between two probes and never from a
+phase name. **Texture** is how far to trust the interval. Solid is measured.
+Hatched is bounded: a probe sits a few instructions away, or a barrier or
+scoreboard wait moved slightly. A dashed outline means that the time cannot
+be attributed to the code between the probes. The grade does not say how much
+the probes slowed the kernel. **Not graded** means an older file. Export it
+again.
+
 Use **W** and **S** to zoom, **A** and **D** to pan, **F** to frame the
-selection, and **0** or **Home** to reset. Drag with Shift or the middle
-mouse button to pan. **Esc** clears a selection or exits presentation mode.
-The timeline zooms around the pointer on wheel input. In **SM tree**, the
-wheel scrolls tracks. Use **/** to find an SM, CTA or warp, for example
-`SM 26` or `CTA 58,0,0 W4`. Pin tracks to keep them in view while scrolling.
+selection, and **0** or **Home** to reset. Drag to measure a time window, or
+drag with Shift or the middle mouse button to pan. The wheel scrolls the
+tree. **Esc** clears the selection. Use **/** to find an SM, CTA or warp, for
+example `SM 26` or `CTA 58,0,0 W4`. Pin rows to keep them in view, also in the
+other passes and ranks of the trace.
+
+**Export figure** draws a paper or slide figure of a selection, a finding, a
+measured or visible window, or a whole CTA, as SVG with editable text or PNG at 3x. Its
+caption states the window, what the colors mean and the trust of the capture.
 
 ### Interactive report
 
 Run `aiket report trace_out -o report.html` and open the file locally.
 The file contains a launch index, one block of events per recorded CTA and
 a shared instruction table per profiling pass. It needs no server. Use `--title "Run A"` to
-label a capture for a talk. **Capture** retains the original kernel symbol,
-coverage warnings and any paired timings. **Present** or **P** toggles a
-compact layout. **Esc** returns to the explorer. In **Launch time**, **Save PNG**
-exports the full launch map and the selected window, with the visible tracks,
-units and capture status. The image excludes the instruction inspector.
+label a capture for a talk. The page is the same as in `aiket ui`, without the
+trace tabs. The **Trust** button shows the original kernel symbol, coverage
+warnings and any paired timings.
 
-1. The **Timeline** tab shows one lane per observed SM. Choose **Warp tasks**
+1. The **GPU map** tab shows one lane per observed SM. Choose **Warp tasks**
    to follow the same local warp number across all SMs. Click a colored
    interval to inspect that CTA and its clocks. Other choices include CTA
    lifetimes, the union of recorded ranges, or WGMMA windows from the first MMA marker
@@ -701,15 +750,15 @@ units and capture status. The image excludes the instruction inspector.
    shows the union and intersection of its recorded waits inside that gap.
    **Trace wait** follows the dependency. Overlap alone cannot establish
    the cause of a gap, other CTAs' activity or recoverable latency.
-3. In **SM tree**, expand an SM and then a CTA to see all its warps on a
+3. In the tree, expand an SM and then a CTA to see all its warps on a
    shared axis. Multiple CTAs can stay open. When CTAs overlap on an SM,
    click the stripe at the time of interest to choose the resident CTA.
-   Drag to select a time range and press **F** to zoom. **Focus CTA** returns to the active window.
-   In **SM distribution**, select an SM and sort its CTAs by entry, duration
+   Drag to select a time range and press **F** to zoom.
+   In the **CTAs** tab, select an SM and sort its CTAs by entry, duration
    or exit. An asterisk marks partial records. **All ranks** compares captures
    relative to each rank's first recorded warp. **Exit detail** magnifies
    the tail. The aligned starts cannot establish cross-device event order.
-4. In **Warp timeline**, gray shows the lifetime. **Tasks** partitions
+4. In the **CTA timeline** tab, gray shows the lifetime. **Tasks** partitions
    successive probe reads. **Probes** restores explicit ranges and point
    markers. Blue MMA-to-commit
    intervals bracket submission when the corresponding markers are available.
@@ -717,7 +766,7 @@ units and capture status. The image excludes the instruction inspector.
    Use **SM cycles** for a common cycle axis within a single SM. The SM button
    opens that SM's CTAs. `--cta X,Y,Z` exports a subset only.
 5. Click an interval or drag within one warp to inspect the enclosing
-   samples. **Expand SASS** shows the patched clock reads and stores at
+   samples in **Clocks**, **SASS** and **Dependencies**. **Expand SASS** shows the patched clock reads and stores at
    both boundaries. Use **Jump to A** and **Jump to B** to inspect the
    intervening static SASS for a forward interval. An isolated point has
    one reading. **At cursor** selects among overlapping visits. Follow

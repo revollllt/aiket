@@ -7,7 +7,9 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from aiket.analysis.work_kind import WorkKinds
 from aiket.views.report import export_report, task_windows
 from tests.fixtures.capture import cli, report_json, warp_slab
 
@@ -38,16 +40,54 @@ def save_work_queue(folder: Path, tiles: tuple[int, int], *, detailed: bool) -> 
 
 class TaskWindowTests(unittest.TestCase):
     def test_only_straight_line_sass_has_static_counts(self) -> None:
-        report = dict(sites=[dict(site_id=i, original_pc=16*i) for i in range(1, 6)])
+        report = dict(sites=[dict(site_id=i, original_pc=16*i) for i in (1, 3, 5)])
         table = dict(version=1, instructions={16: '@P0 MUFU.EX2 R2, R1', 32: 'FMUL R3, R2, R4',
                                               48: 'BRA 0x80', 64: 'MUFU.EX2 R2, R3', 80: 'NOP'})
         windows = task_windows(report, table, {(1, 3), (3, 5), (5, 1), (1, 1)}, {})
-        self.assertEqual(windows['1:3'], dict(kind='sfu', name='EX2 + math', annotated=False, linear=True,
-                                               counts={'MUFU.EX2': 1, 'FMUL': 1}, guarded=1))
+        self.assertEqual(windows['1:3'], dict(kind='sfu', name='EX2 + math', annotated=False, work_kind='compute',
+                                               linear=True, counts={'MUFU.EX2': 1, 'FMUL': 1}, guarded=1))
+        # This table has no encodings, so the target of the branch is not recorded.
+        self.assertEqual(windows['3:5']['work_kind'], 'unknown')
         self.assertEqual([windows[k]['kind'] for k in ['3:5', '5:1', '1:1']], ['control', 'control', 'unknown'])
         self.assertEqual(windows['3:5']['counts'], {})
-        unsupported = dict(version=1, instructions={16: 'UNKNOWN R2', 32: 'NOP'})
-        self.assertEqual(task_windows(report, unsupported, {(1, 2)}, {})['1:2']['kind'], 'unknown')
+        unsupported = dict(version=1, instructions={16: 'UNKNOWN R2', 32: 'NOP', 48: 'NOP'})
+        window = task_windows(report, unsupported, {(1, 3)}, {})['1:3']
+        self.assertEqual((window['kind'], window['work_kind']), ('unknown', 'unknown'))
+
+    def test_a_branching_region_is_named_after_its_kind_of_work(self) -> None:
+        # Two bars with one name and two colors would contradict each other.
+        report = dict(sites=[dict(site_id=1, original_pc=16), dict(site_id=2, original_pc=48)])
+        table = dict(version=1, instructions={16: 'SYNCS.PHASECHK.TRYWAIT.ACQUIRE gsb0, R2, R3', 32: 'BRA 0x10', 48: 'NOP'})
+        for kind, name in (('compute', 'Compute'), ('wait', 'Wait'), ('unknown', 'Between probes')):
+            with patch.object(WorkKinds, 'adjacent', return_value=kind):
+                windows = task_windows(report, table, {(1, 2), (2, 1)}, {})
+            self.assertEqual([windows[key]['name'] for key in ('1:2', '2:1')], [name, name + ' across loop'])
+
+    def test_kinds_and_grades_reach_both_sides_of_a_comparison(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ('base', 'candidate'):
+                save_work_queue(root/name, (80, 90), detailed=True)
+                path = root/name/'patched.json'
+                report = json.loads(path.read_text())
+                # The names suggest a wait. The code between the sites is math.
+                report['sites'] = [dict(site_id=1, original_pc=16, name='tma_wait', phase='start', has_payload=True),
+                                   dict(site_id=2, original_pc=48, name='scale', phase='mark'),
+                                   dict(site_id=3, original_pc=64, name='tma_wait', phase='end')]
+                path.write_text(json.dumps(report))
+            page = root/'report.html'
+            cli('report', root/'base', '--compare', root/'candidate', '--task', 'Barrier wait=0x10-0x30', '-o', page)
+            for block in ('capture-data', 'compare-data'):
+                with self.subTest(block=block):
+                    launch, = json.loads(report_json(page.read_text(), block))
+                    self.assertEqual({key: task['work_kind'] for key, task in launch['tasks'].items()},
+                                     {'1:2': 'compute', '2:3': 'compute'})
+                    self.assertEqual(launch['phase_kinds'], {'tma_wait': 'compute'})
+                    self.assertEqual(set(launch['site_trust']), {'1', '2', '3'})
+                    (opens, reason), closes = launch['site_trust']['1']
+                    self.assertEqual((opens, closes), ('unknown', [opens, reason]))
+                    self.assertIn('No barrier audit', reason)
+            self.assertEqual(launch['tasks']['1:2']['kind'], 'sfu')
 
     def test_pass_local_sites_and_cross_cta_work_ids(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -129,7 +169,6 @@ class TaskWindowTests(unittest.TestCase):
         script = fragment.split('<script>')[1].split('</script>')[0]
         subprocess.run(['node', '-e', script + """
 const assert = require('node:assert/strict');
-const palette = {};
 const launch = {image:'A', pcs:{1:16,2:32,3:48,4:64}, site_kinds:{},
   sites:{1:['outer','start','outer'],2:['inner','start','inner'],3:['inner','end'],4:['outer','end']},
   tasks:{'1:2':{kind:'other'},'2:3':{kind:'math'},'3:4':{kind:'other'}}};
@@ -153,17 +192,21 @@ assert.match(peer.reason,/Incomplete/);
     @unittest.skipUnless(shutil.which('node'), 'Node required for pass projection')
     def test_projection_follows_work_to_another_cta_without_retiming_the_source(self) -> None:
         fragment = (Path(__file__).parents[2]/'aiket/views/tasks.html').read_text()
-        script = fragment.split('<script>')[1].split('</script>')[0]
+        style = (Path(__file__).parents[2]/'aiket/views/style.html').read_text()
+        script = ''.join(part.split('<script>')[1].split('</script>')[0] for part in (style,fragment))
         subprocess.run(['node', '-e', script + """
 const assert = require('node:assert/strict');
-const ui = {capture:{value:'0'}}, palette = {}, workNames = {23:'FC1'};
+const ui = {capture:{value:'0'}}, workNames = {23:'FC1'};
 const capture = {rankIndex:0,image:'same',passName:'sparse',blocks:[{sm:7,cta:[0,0,0]}],
   pcs:{1:16,3:48},sites:{1:['job','mark'],3:['end','mark']},tasks:{'1:3':{name:'region',kind:'math'}},
   taskKey:{sites:{1:'job'},ends:{},index:{'4/23':[0,0,2]}}};
 const peer = {...capture,passName:'fine',blocks:[{sm:3},{sm:9,id:'other',cta:[1,0,0]}],
   taskKey:{sites:{7:'job',10:'producer'},ends:{},index:{'4/23':[1,1,4]}},pcs:{7:16,8:32,9:48},
   sites:{7:['job','mark'],8:['extra','mark'],9:['end','mark']},
-  tasks:{'9:7':{kind:'control'},'7:8':{kind:'sfu',name:'exp'},'8:9':{kind:'math',name:'scale'}}};
+  tasks:{'9:7':{kind:'control'},'7:8':{kind:'sfu',name:'exp',work_kind:'compute'},
+    '8:9':{kind:'math',name:'scale',work_kind:'move'}},
+  site_trust:{7:[['measured',null],['measured',null]],8:[['unknown','Shared PC'],['measured',null]],
+    9:[['measured',null],['measured',null]]}};
 const captures = [capture,peer];
 const row = {warp:4,events:[[2,1,10,23],[12,3,30]],intervals:[]};
 row.tasks = taskSegments(row);
@@ -175,6 +218,8 @@ function readRow(block,warp) {
 const parts = refineTasks(row,new Map()).get(0);
 assert.deepEqual(parts.map(p=>[p.begin,p.end,p.task.cycles]),[[0,.25,8],[.25,1,24]]);
 assert.deepEqual(parts[0].cta,[1,0,0]);
+// A projected position is an estimate even when the source pass measured the interval.
+assert.deepEqual(parts.map(p=>[p.kind,p.grade]),[['compute','bounded'],['move','unknown']]);
 assert.equal(parts[0].task.work,'job 23 · FC1');
 assert.equal(row.tasks[0].cycles,20);
 peer.taskKey.index['4/23'] = null;

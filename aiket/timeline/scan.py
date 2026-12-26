@@ -1,9 +1,10 @@
 """Reconstruct warp-local records and calibrated clocks from one launch."""
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from bisect import bisect_left
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterator, Mapping, Sequence
-from itertools import chain
+from itertools import compress, repeat
 from mmap import mmap
 import statistics
 import struct
@@ -38,6 +39,7 @@ MASK26 = (1 << (32 - SITE_ID_BITS)) - 1
 Buffer = bytes | bytearray | memoryview | mmap
 HEADER = struct.Struct('<QIIQII')
 RECORD = struct.Struct('<II')
+UNPACK_RECORDS = 512  # Records read at once. An idle warp in a large slab costs one small read.
 
 
 def dimensions(values: Sequence[int]) -> Dimensions:
@@ -103,6 +105,12 @@ class StandaloneScan:
         self.sync_ids = {i for i, site in self.sites.items() if site.phase == 'sync'}
         self.wide_ids = {i for i, site in self.sites.items() if site.payload_width == 64 and site.phase != 'sync'}
         self.site_table = [self.sites.get(i) for i in range(SITE_ID_MASK + 1)]
+        self.boundary_ids = {i for i, site in self.sites.items() if site.phase in ('start', 'end', 'push', 'pop')}
+        # A recorded payload is ((raw & kept bits) + addend) & width. Sites without a payload keep no bits.
+        self.payload_fields: dict[int, tuple[int, int, int]] = {}
+        for i, site in self.sites.items():
+            width = (1 << site.payload_width) - 1
+            self.payload_fields[i] = width if site.has_payload else 0, site.addend, width
         self.tag32_pairs = False
         self.packed_pairs: dict[int, int] = {}
         self.shared_boundaries: dict[int, tuple[int, ...]] = {}
@@ -318,6 +326,81 @@ class StandaloneScan:
                             )
                         yield w0, 1
 
+    def _plain_records(self, index: int, spans: tuple[range, ...]) -> tuple[list[int], list[int]]:
+        """Read the words and payloads of one-slot records, in recorded order."""
+        words: list[int] = []
+        payloads: list[int] = []
+        base = index * self.slab + HEADER.size
+        for span in spans:
+            for start in range(span.start, span.stop, UNPACK_RECORDS):
+                size = min(UNPACK_RECORDS, span.stop - start)
+                flat = struct.unpack_from(f'<{2 * size}I', self.raw, base + start * RECORD.size)
+                chunk = flat[::2]
+                if 0 not in chunk:
+                    words.extend(chunk)
+                    payloads.extend(flat[1::2])
+                elif self.mode == 'ring':
+                    words.extend(filter(None, chunk))
+                    payloads.extend(compress(flat[1::2], chunk))
+                else:
+                    end = chunk.index(0)
+                    words.extend(chunk[:end])
+                    payloads.extend(flat[1:2 * end:2])
+                    return words, payloads
+        return words, payloads
+
+    def _event_columns(self, index: int, spans: tuple[range, ...],
+                       clock: int) -> tuple[list[int], list[int], list[int], int]:
+        """Return site IDs, unwrapped clocks, raw payloads and the number of occupied slots.
+
+        `clock` is the unwrapped entry clock. Each record stores the low 26 bits of a later one.
+        """
+        site_ids: list[int] = []
+        clocks: list[int] = []
+        payloads: list[int] = []
+        used = 0
+        if self.tag32_pairs:
+            for word, slots in self._iter_tag32_pairs(index, spans):
+                used += slots
+                clock += ((word >> SITE_ID_BITS) - clock) & MASK26
+                site_id = word & SITE_ID_MASK
+                logical = self.shared_boundaries.get(site_id, (site_id,))
+                site_ids.extend(logical)
+                clocks.extend(repeat(clock, len(logical)))
+            payloads = [0] * len(site_ids)
+        elif self.sync_ids or self.wide_ids:
+            for word, payload, sync_clock, _ in self.records(index, spans):
+                site_id = word & SITE_ID_MASK
+                used += 2 if sync_clock is not None or site_id in self.wide_ids else 1
+                if sync_clock is not None:
+                    clock += u32_delta(clock, sync_clock)
+                    continue
+                clock += ((word >> SITE_ID_BITS) - clock) & MASK26
+                site_ids.append(site_id)
+                clocks.append(clock)
+                payloads.append(payload)
+        else:
+            words, payloads = self._plain_records(index, spans)
+            used = len(words)
+            site_ids = [word & SITE_ID_MASK for word in words]
+            clocks = [clock := clock + (((word >> SITE_ID_BITS) - clock) & MASK26) for word in words]
+        if not self.sites.keys() >= set(site_ids):
+            unknown = next(site_id for site_id in site_ids if site_id not in self.sites)
+            raise ValueError(f'Unknown site_id {unknown} at warp {index}')
+        return site_ids, clocks, payloads, used
+
+    @staticmethod
+    def _global_times(cal: AnchorCalibrator, clocks: Sequence[int]) -> list[int]:
+        """Map ascending clocks to global ns, one calibration segment at a time."""
+        times: list[int] = []
+        segment = 0
+        while len(times) < len(clocks):
+            segment, start, end, origin, cap, rate = cal.monotonic_segment(clocks[len(times)], segment)
+            stop = len(clocks) if end is None else bisect_left(clocks, end, len(times))
+            part = [origin + round((clock - start) * rate) for clock in clocks[len(times):stop]]
+            times.extend(part if cap is None or part[-1] <= cap else [min(cap, ns) for ns in part])
+        return times
+
     def reg_counters(self, cta_filter: Dimensions | None = None, sm_filter: set[int] | None = None,
                      warp_filter: set[int] | None = None) -> Iterator[tuple[int, Dimensions, int, int, int, int, float, list[tuple[str, int, int]]]]:
         """Yield per-warp register-only counter records `(name, w0, w1)` for reg-sum/reg-last captures."""
@@ -354,9 +437,6 @@ class StandaloneScan:
     def warps(self, cta_filter: Dimensions | None = None, sm_filter: set[int] | None = None,
               warp_filter: set[int] | None = None, *, include_events: bool = False,
               marks_only: bool = False, visit_order: bool = False) -> Iterator[Warp]:
-        site_table = self.site_table
-        has_two_slot = bool(self.sync_ids or self.wide_ids)
-        ring = self.mode == 'ring'
         gx, gy, gz = self.grid
         if cta_filter is None:
             indices = range(self.num_warps)
@@ -378,21 +458,21 @@ class StandaloneScan:
                 cta = (cta_index % gx, cta_index // gx % gy, cta_index // (gx * gy))
             cal = self.calibrators[sm]
             previous = cal.unwrap_entry(clock, entry)
-            seg_idx, seg_start, seg_end, gt_start, gt_cap, rate = cal.monotonic_segment(previous)
             named: dict[str, deque[tuple[int, int, int, int, int]]] = defaultdict(deque)
             stack: list[tuple[str, int, int, int, int, int]] = []
             events: list[Event] = []
-            site_counts: dict[int, int] = {}
             intervals: list[Interval] = []
             start_order: list[int] = []
             end_order: list[int] = []
-            count = unmatched = used = 0
+            unmatched = 0
             first = min(entry, exit_ns) if exit_ns else None
             last = max(entry, exit_ns) if exit_ns else None
             spans, wrapped = self.slot_spans(index, head)
             slot = self.entry_hw_warp_ids[index]
-            base = index * self.slab + HEADER.size
             if self.record_mode != 'timeline':
+                count = 0
+                site_counts: dict[int, int] = {}
+                segment = cal.monotonic_segment(previous)[0]
                 # Map each range name to its (start_sid, end_sid) from self.sites for accurate site_counts.
                 range_sids: dict[str, tuple[int, int]] = {}
                 for sid, sinfo in self.sites.items():
@@ -411,7 +491,7 @@ class StandaloneScan:
                         name = str(rinfo['name'])
                         delta_cyc = u32_delta(t_start, t_end)
                         start_cyc = previous + u32_delta(clock, t_start)
-                        s_seg = cal.monotonic_segment(start_cyc, seg_idx)
+                        s_seg = cal.monotonic_segment(start_cyc, segment)
                         start_ns = s_seg[3] + round((start_cyc - s_seg[1]) * s_seg[5])
                         if s_seg[4] is not None and start_ns > s_seg[4]:
                             start_ns = s_seg[4]
@@ -447,116 +527,42 @@ class StandaloneScan:
                 yield Warp(index, cta, local, sm, entry, exit_ns, events, intervals, count, 0,
                            False, False, first, last, slot, start_order, end_order, site_counts)
                 continue
-            # Release the per-warp view before yielding to the caller.
-            if self.tag32_pairs:
-                for word, slot_inc in self._iter_tag32_pairs(index, spans):
-                    used += slot_inc
-                    phys_sid = word & SITE_ID_MASK
-                    if site_table[phys_sid] is None:
-                        raise ValueError(f'Unknown site_id {phys_sid} at warp {index}')
-                    previous += ((word >> SITE_ID_BITS) - previous) & MASK26
-                    if seg_end is not None and previous >= seg_end:
-                        seg_idx, seg_start, seg_end, gt_start, gt_cap, rate = cal.monotonic_segment(previous, seg_idx)
-                    ns = gt_start + round((previous - seg_start) * rate)
-                    if gt_cap is not None and ns > gt_cap:
-                        ns = gt_cap
-                    for site_id in self.shared_boundaries.get(phys_sid, (phys_sid,)):
-                        site = site_table[site_id]
-                        if site is None:
-                            raise ValueError(f'Unknown site_id {site_id} at warp {index}')
-                        site_counts[site_id] = site_counts.get(site_id, 0) + 1
-                        count += 1
-                        first = ns if first is None or ns < first else first
-                        last = ns if last is None or ns > last else last
-                        if include_events or (marks_only and site.phase in ('mark', 'point')):
-                            events.append(Event(site_id, ns, previous, 0, 0))
-                        if site.phase in ('mark', 'point'):
-                            continue
-                        name = site.range_name
-                        if site.phase == 'start':
-                            named[name].append((ns, previous, 0, site_id, count))
-                            continue
-                        elif site.phase == 'push':
-                            stack.append((name, ns, previous, 0, site_id, count))
-                            continue
-                        elif site.phase == 'end' and named[name]:
-                            start_ns, start_clock, start_payload, start_sid, ordinal = named[name].popleft()
-                        elif site.phase == 'pop' and stack:
-                            name, start_ns, start_clock, start_payload, start_sid, ordinal = stack.pop()
-                        else:
-                            unmatched += site.phase in ('end', 'pop')
-                            continue
-                        intervals.append(Interval(name, start_ns, ns, previous - start_clock, start_payload, start_sid, site_id))
-                        if not visit_order:
-                            continue
-                        start_order.append(ordinal)
-                        end_order.append(count)
-            else:
-                with memoryview(self.raw) as raw_view:
-                    for record in (
-                        self.records(index, spans) if has_two_slot else chain.from_iterable(
-                            RECORD.iter_unpack(raw_view[base + span.start * RECORD.size:base + span.stop * RECORD.size])
-                            for span in spans
-                        )
-                    ):
-                        if len(record) == 4:
-                            word, raw_payload, sync_clock, sync_hi = record
-                        else:
-                            word, raw_payload = record
-                            sync_clock, sync_hi = None, 0
-                            if word:
-                                pass
-                            elif ring:
-                                continue
-                            else:
-                                break
-                        site_id = word & SITE_ID_MASK
-                        site = site_table[site_id]
-                        if site is None:
-                            raise ValueError(f'Unknown site_id {site_id} at warp {index}')
-                        if sync_clock is None:
-                            previous += ((word >> SITE_ID_BITS) - previous) & MASK26
-                            if seg_end is not None and previous >= seg_end:
-                                seg_idx, seg_start, seg_end, gt_start, gt_cap, rate = cal.monotonic_segment(previous, seg_idx)
-                            ns = gt_start + round((previous - seg_start) * rate)
-                            if gt_cap is not None and ns > gt_cap:
-                                ns = gt_cap
-                        else:
-                            previous += (sync_clock - previous) & 0xffffffff
-                            ns = (sync_hi << 32) | raw_payload
-                        if sync_clock is not None:
-                            used += 2
-                            continue
-                        mask = 0xFFFFFFFFFFFFFFFF if site.payload_width == 64 else 0xFFFFFFFF
-                        payload = ((raw_payload if site.has_payload else 0) + site.addend) & mask
-                        site_counts[site_id] = site_counts.get(site_id, 0) + 1
-                        count += 1
-                        used += 2 if site.payload_width == 64 else 1
-                        first = ns if first is None or ns < first else first
-                        last = ns if last is None or ns > last else last
-                        if include_events or (marks_only and site.phase in ('mark', 'point')):
-                            events.append(Event(site_id, ns, previous, payload, raw_payload))
-                        if site.phase in ('mark', 'point'):
-                            continue
-                        name = site.range_name
-                        if site.phase == 'start':
-                            named[name].append((ns, previous, payload, site_id, count))
-                            continue
-                        elif site.phase == 'push':
-                            stack.append((name, ns, previous, payload, site_id, count))
-                            continue
-                        elif site.phase == 'end' and named[name]:
-                            start_ns, start_clock, start_payload, start_sid, ordinal = named[name].popleft()
-                        elif site.phase == 'pop' and stack:
-                            name, start_ns, start_clock, start_payload, start_sid, ordinal = stack.pop()
-                        else:
-                            unmatched += site.phase in ('end', 'pop')
-                            continue
-                        intervals.append(Interval(name, start_ns, ns, previous - start_clock, start_payload, start_sid, site_id))
-                        if not visit_order:
-                            continue
-                        start_order.append(ordinal)
-                        end_order.append(count)
+            site_ids, clocks, raw_payloads, used = self._event_columns(index, spans, previous)
+            times = self._global_times(cal, clocks)
+            payloads = [((raw & kept) + addend) & width for raw, (kept, addend, width) in
+                        zip(raw_payloads, map(self.payload_fields.__getitem__, site_ids))]
+            if times:
+                first = min(times) if first is None else min(first, min(times))
+                last = max(times) if last is None else max(last, max(times))
+            if include_events:
+                # Event(...) and Event._make are Python calls. A capture holds millions of events.
+                events = list(map(tuple.__new__, repeat(Event),
+                                  zip(site_ids, times, clocks, payloads, raw_payloads)))
+            elif marks_only:
+                events = [Event(*row) for row in zip(site_ids, times, clocks, payloads, raw_payloads)
+                          if self.sites[row[0]].phase in ('mark', 'point')]
+            for order, (site_id, ns, clock, payload) in compress(
+                    enumerate(zip(site_ids, times, clocks, payloads), 1), map(self.boundary_ids.__contains__, site_ids)):
+                site = self.sites[site_id]
+                name = site.range_name
+                if site.phase == 'start':
+                    named[name].append((ns, clock, payload, site_id, order))
+                    continue
+                elif site.phase == 'push':
+                    stack.append((name, ns, clock, payload, site_id, order))
+                    continue
+                elif site.phase == 'end' and named[name]:
+                    start_ns, start_clock, start_payload, start_sid, ordinal = named[name].popleft()
+                elif site.phase == 'pop' and stack:
+                    name, start_ns, start_clock, start_payload, start_sid, ordinal = stack.pop()
+                else:
+                    unmatched += 1
+                    continue
+                intervals.append(Interval(name, start_ns, ns, clock - start_clock, start_payload, start_sid, site_id))
+                if not visit_order:
+                    continue
+                start_order.append(ordinal)
+                end_order.append(order)
             unmatched += len(stack) + sum(map(len, named.values()))
             if self.mode == 'stop' and self.capacity:
                 limit_bytes = HEADER.size + self.capacity * RECORD.size
@@ -570,5 +576,5 @@ class StandaloneScan:
                     overflow = used >= self.capacity
             else:
                 overflow = False
-            yield Warp(index, cta, local, sm, entry, exit_ns, events, intervals, count, unmatched,
-                       overflow, wrapped, first, last, slot, start_order, end_order, site_counts)
+            yield Warp(index, cta, local, sm, entry, exit_ns, events, intervals, len(site_ids), unmatched,
+                       overflow, wrapped, first, last, slot, start_order, end_order, dict(Counter(site_ids)))

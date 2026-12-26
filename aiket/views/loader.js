@@ -2,7 +2,12 @@
 
 // The loader owns parsing and compaction. Only transfer complete CTA blocks to the UI.
 const encoder = new TextEncoder();
-function packCTA(detail, transfers) {
+function packCTA(text, transfers) {
+  // The exporter writes the rows, then the async analysis. That second half is most of the text
+  // and only an opened CTA needs it, so keep it as JSON.
+  const split = text.indexOf('],"async":');
+  if (split < 0) throw Error('Unknown CTA block layout. Export the trace again with this version of AIKET.');
+  const detail = JSON.parse(text.slice(0,split)+']}'), rest = text.slice(split+10,-1);
   for (const row of detail.rows) {
     const events = row.events;
     const start = events[0]?.[0] ?? 0, clock = events[0]?.[2] ?? 0;
@@ -30,18 +35,20 @@ function packCTA(detail, transfers) {
     row.intervals = pairs;
     transfers.push(packed.buffer,pairs.buffer);
   }
-  if (detail.async) {
-    detail.async = encoder.encode(JSON.stringify(detail.async));
-    transfers.push(detail.async.buffer);
-  }
+  detail.async = rest === 'null' ? null : encoder.encode(rest);
+  if (detail.async) transfers.push(detail.async.buffer);
   return detail;
 }
 
 async function loadTrace({file,files,initial}) {
-  let stream;
+  // Each launch is [name, CTAs in its grid]. A prepared file does not say how much is to come.
+  let stream, launches = [], bytes = 0;
   const html = file && /\.html$/i.test(file.name);
   if (file) {
-    stream = file.stream();
+    stream = file.stream().pipeThrough(new TransformStream({transform(chunk,sink) {
+      bytes += chunk.length;
+      sink.enqueue(chunk);
+    }}));
     if (/\.gz$/i.test(file.name)) stream = stream.pipeThrough(new DecompressionStream('gzip'));
   } else {
     const options = {method:'POST'};
@@ -53,14 +60,18 @@ async function loadTrace({file,files,initial}) {
     if (!response.ok) throw Error(response.status===400 ? await response.text() :
       'Capture import failed ('+response.status+'). Check the local viewer connection.');
     stream = response.body;
+    launches = JSON.parse(response.headers.get('X-Aiket-Launches'));
+    postMessage({progress:true,launches,launch:0,done:0,events:0});
   }
   const reader = stream.pipeThrough(new TextDecoderStream()).getReader();
   const pieces = [], records = new Map(), transfers = [];
   const frame = html ? /^\s*<script id="([a-z0-9-]+)" type="application\/json">(.+)<\/script>\s*$/ :
     /^\["([a-z0-9-]+)",(.+)\]\s*$/;
-  let count = 0, events = 0, last = 0;
+  let events = 0, last = 0;
   for (;;) {
-    const {done,value} = await reader.read();
+    const {done,value} = await reader.read().catch(error => {
+      throw file ? error : Error('The viewer server stopped sending this trace. Check its terminal.');
+    });
     const lines = (done ? '\n' : value).split('\n');
     for (let i=0; i<lines.length-1; i++) {
       pieces.push(lines[i]);
@@ -75,12 +86,12 @@ async function loadTrace({file,files,initial}) {
       if (records.has(id)) throw Error('Duplicate data block '+id);
       if (id==='error') throw Error(JSON.parse(match[2]));
       if (id.startsWith('cta-') || id.startsWith('cmp-cta-')) {
-        const detail = packCTA(JSON.parse(match[2]),transfers);
+        const detail = packCTA(match[2],transfers);
         for (const row of detail.rows) events += row.events.length/3;
         records.set(id,detail);
-        count++;
         if (performance.now()-last > 100) {
-          postMessage({progress:true,count,events});
+          const [launch,position] = id.split('-').slice(-2).map(Number);
+          postMessage({progress:true,launches,launch,done:position+1,events,read:file ? bytes/file.size : null});
           last = performance.now();
         }
       } else if (id.startsWith('code-data') || id.startsWith('cmp-code-data')) {
@@ -101,7 +112,8 @@ async function loadTrace({file,files,initial}) {
   records.delete('compare-data');
   if (!index?.length || index.some(c => !c.tasks || !c.roles || !records.has(c.codeId) ||
       c.blocks.some(b => !b.unpaired || !records.has(b.id))))
-    throw Error('Missing data blocks. Open an AIKET capture folder or a recent AIKET report.');
+    throw Error(file ? 'Missing data blocks. Open an AIKET capture folder or a recent AIKET report.' :
+      'The trace is incomplete. Check the terminal of the viewer server.');
   // Discover potential task markers for older reports, which only stored this on the code side.
   const decoder = new TextDecoder();
   for (const launch of index) {

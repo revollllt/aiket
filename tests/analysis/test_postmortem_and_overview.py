@@ -150,6 +150,7 @@ def _write_minimal_capture(root: Path, *, overflow_warps: int = 0) -> None:
         },
         'bubble_stats': {'warps_with_ranges': 1, 'bubble_ratio_pct': 10.0, 'top_gaps': []},
         'warp_roles': [],
+        'findings': {'version': 1, 'items': [], 'skipped': []},
     }))
 
 

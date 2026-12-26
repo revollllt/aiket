@@ -22,6 +22,7 @@ from .analysis.agent_summary import (
 )
 from .analysis.overview import format_overview_agent, format_overview_table, summarize_overview
 from .analysis.fidelity import describe_probe_schedule, observation_filters, paired_timings
+from .analysis.findings import summarize_findings
 from .analysis.selection import read_selection
 from .timeline.capture import Capture, captures_from_dir, read_capture
 from .timeline.scan import dimensions
@@ -41,7 +42,7 @@ from .views.pftrace import TrackWriter, packet_stream, write_aligned_captures
 from .runtime.profile import (
     PM_PRESETS, execute_runtime_splice, run_overview_pass, run_runtime_trace, run_standalone_profile,
 )
-from .views.report import export_report
+from .views.report import DECODE_PROCESSES, export_report, unwind_on_signals
 from .views.ui_export import export_ui_trace
 from .views.show import brief_summary, format_merged_summary, format_pipeline_ascii, format_trace_summary, load_decoded_or_raw
 from .placement.sites import MAX_STANDALONE_SITES, RECORD_MODES, SpliceConfig, check_plan_output, default_trace_capacity
@@ -91,6 +92,7 @@ def collect_and_write_outputs(out_dir: Path, *, emit_pftrace: bool = False,
             capture.path = trace_bin
         with capture.scan() as scan:
             summary = collect_trace(scan, launch_meta=capture.launch, pm_data=capture.load_pm())
+            summary['findings'] = summarize_findings(scan)
             if emit_pftrace:
                 with packet_stream(out_dir / 'trace.pftrace') as stream:
                     TrackWriter(stream).scan(scan, None, None, None, 0, None)
@@ -482,6 +484,8 @@ def main(argv: list[str] | None = None) -> None:
     p_ui.add_argument('--no-open', action='store_true', help='Print the local URL without launching a browser')
     p_ui.add_argument('--combine', action='store_true',
                       help='Open the initial directories as passes of the same kernel and input')
+    p_ui.add_argument('--no-cache', action='store_true',
+                      help='Decode every capture again. Do not read or keep decoded captures on disk')
 
     p_report = sub.add_parser('report', help='Write an HTML report or a compressed trace for aiket ui')
     p_report.add_argument('trace', type=Path, help='Capture directory')
@@ -513,6 +517,8 @@ def main(argv: list[str] | None = None) -> None:
     p_compare.add_argument('--label-b', default='candidate')
     p_compare.add_argument('--rank', type=int, default=None,
                            help='Select a specific rank index on multi-GPU captures (default: slowest rank)')
+    p_compare.add_argument('--same-kernel', action='store_true',
+                           help='State that both captures are versions of one kernel and show deltas although the symbols differ')
     p_compare.add_argument('--json', action='store_true', help='Print structured comparison JSON')
 
     p_show = sub.add_parser('show', help='Render terminal latency summary for a decoded or raw trace')
@@ -675,7 +681,10 @@ def main(argv: list[str] | None = None) -> None:
     p_rt.add_argument('--out-meta', type=Path, required=True)
 
     options = parser.parse_args(argv or ['--help'])
+    if options.command in ('ui', 'report'):
+        unwind_on_signals()
     if options.command == 'ui':
+        from .views.decoded import DecodeOptions, user_cache
         from .views.server import serve
 
         if options.combine and len(options.inputs) < 2:
@@ -685,10 +694,10 @@ def main(argv: list[str] | None = None) -> None:
         if not 0 <= options.port <= 65535:
             parser.error('--port must be in 0..65535')
         try:
-            serve(options.inputs, port=options.port, open_browser=not options.no_open,
-                  combine=options.combine, infer_async=options.infer_async, async_plan=options.async_plan,
-                  tasks=options.tasks, task_keys=options.task_keys, task_ends=options.task_ends,
-                  task_names=options.task_names)
+            serve(options.inputs, port=options.port, open_browser=not options.no_open, combine=options.combine,
+                  options=DecodeOptions(options.infer_async, options.async_plan, tuple(options.tasks),
+                                        tuple(options.task_keys), tuple(options.task_ends), options.task_names),
+                  cache=None if options.no_cache else user_cache())
         except (OSError, ValueError) as error:
             parser.error(str(error))
         return
@@ -722,6 +731,7 @@ def main(argv: list[str] | None = None) -> None:
             resolved_a, rank_a, dev_a, multi_a = resolve_rank_summary(summary_a, options.label_a, rank=options.rank)
             resolved_b, rank_b, dev_b, multi_b = resolve_rank_summary(summary_b, options.label_b, rank=options.rank)
             pc_stalls_a = pc_stalls_b = None
+            reports: dict[str, Mapping[str, object] | None] = dict(a=None, b=None)
             for side_path, resolved, sel_rank, sel_dev, is_multi, slot in (
                 (options.baseline, resolved_a, rank_a, dev_a, multi_a, 'a'),
                 (options.candidate, resolved_b, rank_b, dev_b, multi_b, 'b'),
@@ -729,6 +739,7 @@ def main(argv: list[str] | None = None) -> None:
                 if side_path.is_dir():
                     patched_meta = side_path / 'patched.json'
                     report = json.loads(patched_meta.read_text()) if patched_meta.is_file() else {}
+                    reports[slot] = report if isinstance(report, dict) else None
                     stalls = summarize_pc_stalls(
                         side_path,
                         report if isinstance(report, dict) else {},
@@ -746,6 +757,7 @@ def main(argv: list[str] | None = None) -> None:
             diff = compare_traces(
                 resolved_a, resolved_b, options.label_a, options.label_b,
                 selected_ranks=sel_ranks, pc_stalls_a=pc_stalls_a, pc_stalls_b=pc_stalls_b,
+                report_a=reports['a'], report_b=reports['b'], same_kernel=options.same_kernel,
             )
         except (OSError, ValueError) as error:
             parser.error(str(error))
@@ -845,7 +857,8 @@ def main(argv: list[str] | None = None) -> None:
             export_report(options.trace, options.output, cta=options.cta, infer_async=options.infer_async,
                           async_plan=options.async_plan, timings=timings, sass=sass, title=options.title,
                           passes=options.passes, tasks=options.tasks, task_keys=options.task_keys,
-                          task_ends=options.task_ends, task_names=options.task_names, compare=options.compare)
+                          task_ends=options.task_ends, task_names=options.task_names, compare=options.compare,
+                          processes=DECODE_PROCESSES)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             parser.error(str(error))
         print(json.dumps(dict(report=str(options.output), perturbation=timings)) if timings else f'Wrote {options.output}')

@@ -106,13 +106,14 @@ aiket merge rank0 rank1 -o merged.pftrace         # Multi-GPU / multi-rank binar
 Start the [local viewer](GETTING_STARTED.md#local-timeline-viewer) once and
 drop in one or more captures. Choose **Reconstruct passes** for different
 probe layouts of the same workload. In the viewer or the
-[offline report](GETTING_STARTED.md#interactive-report), expand
-**SM tree** to compare CTA lifetimes and warp tasks. Click an interval to
-inspect its SM clock reads, writebacks, original SASS and confirmed dependencies.
+[offline report](GETTING_STARTED.md#interactive-report), start with the
+**Findings** rows, which list what is unusual in this launch. Press **N** to
+open the next one. Expand any SM to compare CTA lifetimes and warp tasks. Click
+an interval to inspect its SM clock reads, writebacks, original SASS and confirmed dependencies.
 Use [multiple passes](GETTING_STARTED.md#warp-tasks-across-profiling-passes)
 to resolve additional task boundaries or follow a work ID across CTAs.
 Captures made with `--pm` also show device counters on the launch timeline.
-Use **Present** for a compact view or **Save PNG** for a figure.
+Use **Export figure** for a paper or slide figure as SVG or PNG.
 Add [paired kernel timings](GETTING_STARTED.md#measurement-perturbation)
 to measure the impact of instrumentation on latency and candidate ranking.
 
