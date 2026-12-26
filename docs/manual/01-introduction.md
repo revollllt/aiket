@@ -1,35 +1,50 @@
 # 1. Introduction
 
-## 1.1. Problem Context
+A long attention kernel can move data for one tile while multiplying matrices for another. A launch duration tells you when the last thread block finished. It leaves two questions open. Which warps waited for their inputs? Was useful work still running elsewhere during those waits?
 
-Recent GPU kernels for large language model training and inference increasingly combine several stages inside a single long-running launch. Operators such as FlashAttention-3, FlashAttention-4, FlashMLA, FlashKDA, Llama-style megakernels, and multi-GPU MegaMoE commonly rely on persistent CTA scheduling, Warp Specialization across producer and consumer warpgroups, asynchronous TMA data movement and WGMMA computation, and direct inter-GPU synchronization over NVLink.
+AIKET (Agentic In-Kernel Execution Toolkit) records events inside a compiled GPU kernel. A kernel engineer or coding agent can follow a launch down to one thread block, warp and visit to an instruction. The same capture supports a compact JSON diagnosis, targeted terminal queries and an interactive timeline.
 
-At the same time, coding agents are increasingly used to iterate on kernel code written in CUDA C++, Triton, and CuTe DSL. Effective optimization—whether performed by an engineer or an agent—depends on knowing where execution time is actually spent: which stage stalls, whether latency is hidden by overlapping work, and whether specific CTAs, warps, or ranks fall behind.
+## 1.1. Why individual visits matter
 
-## 1.2. Limitations of Current Practice
+Consider a warp that repeatedly waits for a buffer. The first visit may pay for filling the pipeline. Later visits may overlap most of that work with arithmetic. A single stall count at the wait instruction cannot distinguish those cases. A late wait in a fused mixture-of-experts kernel might also coincide with a delay on a peer GPU.
 
-Existing profiling tools cover different parts of this problem, leaving three practical gaps during iterative optimization of complex kernels:
+| Question | Evidence | Limit of the observation |
+| --- | --- | --- |
+| Which kernel dominates a workload? | Launch counts, durations and overlap from an Activity overview | A gap between recorded kernels has no identified cause yet. |
+| Which warp waited, and when? | Repeated start and end events on a common timeline | Overlap alone cannot establish a dependency. |
+| Did a change help? | Numerical checks and paired, uninstrumented timings | A trace can suggest an edit but cannot measure its production benefit. |
 
-1. **Coarse granularity and replay constraints.** Timeline tools such as Nsight Systems (nsys) record host-device activity and kernel launch spans, treating each kernel as a black box. Hardware counter profilers such as Nsight Compute (ncu) collect detailed microarchitectural metrics and instruction-level stall histograms, but aggregate them across the entire kernel execution and rely on multi-pass kernel replay. Aggregation obscures transient utilization dips, cross-warp waits, and CTA or rank tail latency. Replay alters timing across synchronized devices and can deadlock multi-GPU persistent kernels over NVLink.
-2. **Instrumentation interference and placement burden.** Software intra-kernel tracers record per-warp timestamps inside a running kernel, making internal phases visible. However, tools that insert probes or placeholders before compilation (such as source macros, IR passes, or NVIDIA IKET) participate in register allocation and instruction scheduling. This can break cross-region scheduling optimizations, increase register pressure, or require manual edits on every iteration. It also precludes tracing closed-source compiled binaries.
-3. **Disconnected and verbose diagnostic outputs.** Hardware counter summaries, periodic utilization curves, warp timelines, and source mappings are typically produced by separate tools and runs in large raw formats. Without a compact, aligned view and structured offline queries, coding agents either spend large context budgets reading raw dumps or write ad-hoc parsing scripts to extract basic statistics.
+## 1.2. From instructions to a timeline
 
-## 1.3. Overview of AIKET
+![An agent selects a kernel, AIKET inserts clock probes into compiled SASS, and per-warp records become a timeline. The engineer tests changes without probes.](figures/fig1-profiling-hierarchy.svg)
 
-AIKET (Agentic In-Kernel Execution Toolkit) is a single-pass, intra-kernel GPU timeline profiler for NVIDIA Hopper (SM90) and Blackwell (SM120). Its goal is to help coding agents and kernel engineers analyze and optimize GPU kernels accurately and in fewer iterations.
+*Figure 1. The default binary path. The instruction sequence and warp intervals are illustrative. The lower row follows the engineer or agent from a finding to a separate performance experiment.*
 
-Rather than optimizing for a single instrumentation metric in isolation, AIKET makes three pragmatic design choices:
+1. **Choose a launch.** Give `aiket trace` a kernel name, or ask for an uninstrumented overview first. The runtime can intercept a loaded CUBIN from a CUDA C++, Triton or CuTe DSL workload. An offline CUBIN is another entry point.
+2. **Place probes.** By default AIKET looks for discoverable source markers. If it finds none, it analyzes the compiled instructions. Explicit source lines, program counters (PCs) and saved plans feed the same [binary site plan](06-probe-sites-and-plan-contract.md).
+3. **Instrument a copy.** The [splicer](08-binary-patching-and-runtime-injection.md) checks control flow, live registers, pending accesses and available resources before inserting instructions. The original image remains intact. The splicer can refuse a requested observation if it cannot establish safety. Inspect the effective sites and omissions in `patched.json`.
+4. **Capture the launch.** The CUPTI injector substitutes the instrumented kernel. Each warp records its own timestamps. Optional periodic performance monitor (PM) samples describe device activity. PC Sampling, when requested, runs earlier on uninstrumented code.
+5. **Reconstruct and inspect.** The decoder uses streaming multiprocessor (SM) clocks for local cycle counts and global timer anchors for cross-SM comparisons. The [analysis](05-bottleneck-analysis-and-diagnostics.md) identifies unusual visits and late thread blocks, and links async operations to waits where the evidence permits.
 
-- **Post-compile binary patching by default, with optional source recording.** AIKET splices SM-clock probes directly into compiled CUBIN binaries after compilation (avoiding compiler rescheduling and working on unmodified CUDA, Triton, CuTe DSL, and closed-source kernels). It reuses free uniform registers, predicates, and role-local GPRs first, uses occupancy-neutral register headroom when available on non-USETMAXREG kernels, and refuses unsafe edits explicitly rather than approximating. An opt-in CUDA C++ source backend (`--backend source`) remains available when arbitrary 32-bit payload expressions are needed.
-- **Co-observed single-pass evidence.** Within one workflow, AIKET pairs zero-patching multi-kernel overviews (CUPTI Activity API, `--overview`), optional uninstrumented PC Sampling pre-passes (`--pcsamp`), optional 1 MHz Periodic PM Sampling (`--pm`), and per-warp SM-clock timelines. No multi-pass kernel replay is required.
-- **Compact summaries and offline queries.** Every capture emits a Structured Summary (`show --agent`, targeting under 4 KB) containing fidelity checks, four-segment hardware utilization, top bottlenecks with source context, async wait decomposition, uncovered ratios, and PC stall hotspots. Built-in read-only Post-Mortem Queries (`show --stalls`, `--phases`, `--tail`, `--pm-window`, and `inspect --pc`/`--around`) answer follow-up questions offline from the same capture.
+The opt-in `--backend source` path compiles a temporary CUDA source file for C++ payload expressions. That compilation can change the schedule and register allocation. Its records use the common capture format, but its probes do not pass through the SASS splicer.
 
-![Profiling hierarchy and AIKET overview](figures/fig1-profiling-hierarchy.svg)
+## 1.3. A first investigation
 
-*Figure 1. (a) Three observation layers in GPU profiling, from workload-level timelines to intra-kernel per-warp timelines. (b) AIKET's single-pass flow: unmodified CUBIN binaries and a reusable `sites.json` plan feed the binary splicer and CUPTI injector, producing capture artifacts, compact summaries, and iterative refinements.*
+On a [configured GPU host](12-environment-and-troubleshooting.md), replace `NAME` with a kernel name or distinctive substring and `./workload` with the command that launches it. Use a fresh output directory.
 
-Final performance claims in AIKET workflows are always measured separately on uninstrumented binaries using warmed, order-swapped runs reporting latency (us), TFLOPS, and MFU.
+```bash
+aiket trace --kernel NAME -o run -- ./workload
+aiket show run --agent
+aiket show run --tail --top 3
+aiket report run -o run.html
+```
 
-## 1.4. Document Organization
+Only the first command runs the workload. Check the reported kernel, launch geometry, `fidelity_status` and `issues` before interpreting a long interval. If the trace records just entry and exit, it can still answer questions about block lifetimes. It cannot tell you how much time was spent in a particular loop.
 
-Chapter 2 presents the GPU execution model, reviews existing profiling tools (nsys, ncu, and NVIDIA IKET), and summarizes the compilation and instrumentation trade-offs that shape AIKET. Subsequent chapters in this manual cover the profiling workflow, timing and overhead model, bottleneck diagnostics, the `sites.json` plan contract, buffering and register allocation, binary patching and runtime injection, agent interfaces and schemas, CLI reference, environment troubleshooting, and empirical benchmark results. See the [manual index](index.md) for the complete chapter list.
+## 1.4. How to use the manual
+
+Start with the [profiling workflow](03-profiling-and-optimization-workflow.md) to select a mode. Use [timing](04-timing-telemetry-and-overhead-model.md) and [diagnostics](05-bottleneck-analysis-and-diagnostics.md) to interpret measurements. Chapters 6–8 cover how AIKET obtains them. For automation, see [captured files and schemas](09-agent-interface-and-schemas.md), the [CLI reference](10-cli-reference.md) and [command transcripts](11-cli-examples-and-transcripts.md). [Troubleshooting](12-environment-and-troubleshooting.md) and [benchmark evidence](13-release-notes-and-benchmarks.md) cover failed observations and the limits of performance claims.
+
+---
+
+[Manual](index.md)  ·  [Next](02-background.md)

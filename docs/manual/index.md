@@ -1,29 +1,40 @@
 # AIKET Reference Manual
 
-Release 0.0.1 · Targets: NVIDIA Hopper (SM90) and Blackwell (SM120)
+AIKET records what happened inside a GPU kernel, from the launch and placement of thread blocks to individual warp events. This reference covers the binary profiler, the optional CUDA source recorder and the tools that read a saved capture.
 
-This manual is the technical reference for AIKET (Agentic In-Kernel Execution Toolkit). It is written chapter by chapter in a direct, academic systems style, starting with the problem context and background on existing GPU profiling tools before covering workflows, mechanisms, interfaces, and empirical evaluations.
+[First trace](../../GETTING_STARTED.md) · [Command reference](10-cli-reference.md) · [Worked examples](11-cli-examples-and-transcripts.md) · [Troubleshooting](12-environment-and-troubleshooting.md) · [Editable figures](figures/AIKET-manual.drawio)
 
-## Chapters (Revised)
+[![AIKET follows a compiled kernel from probe placement through a recorded launch to an offline warp timeline and uninstrumented verification.](figures/fig1-profiling-hierarchy.svg)](01-introduction.md)
 
-1. [Introduction](01-introduction.md) — Problem context, limitations of current practice, overview of AIKET, and document organization. (Includes Figure 1.)
-2. [Background](02-background.md) — Execution model of modern GPU kernels, existing profiling approaches (Nsight Systems, Nsight Compute, NVIDIA IKET), and GPU compilation and instrumentation trade-offs. (Includes Figure 2.)
+## Start with a question
 
-## Subsequent Chapters (Draft Reference — Pending Chapter-by-Chapter Revision)
+| I want to… | Start here |
+| --- | --- |
+| Find the dominant kernel or a long gap between launches | [Choose a profiling mode](03-profiling-and-optimization-workflow.md) and [interpret the Activity overview](05-bottleneck-analysis-and-diagnostics.md) |
+| Understand why a consumer warp waits | [Read the clocks](04-timing-telemetry-and-overhead-model.md), then [separate pre-issue and post-issue time](05-bottleneck-analysis-and-diagnostics.md) |
+| Record an unmarked interval or reduce buffer loss | [Extend the site plan](06-probe-sites-and-plan-contract.md) and [choose what to retain](07-buffering-aggregation-and-registers.md) |
+| Check what changed in the executable | [Trace the sample and the store](08-binary-patching-and-runtime-injection.md) |
+| Automate analysis or compare captures | [Read the schemas](09-agent-interface-and-schemas.md) and [follow a real comparison](11-cli-examples-and-transcripts.md) |
+| Decide whether a timing difference is meaningful | [Check fidelity](12-environment-and-troubleshooting.md) and [inspect the underlying runs](13-release-notes-and-benchmarks.md) |
 
-- [Profiling and Optimization Workflow](02-profiling-and-optimization-workflow.md) — Closed-loop optimization, execution and attribution hierarchy, instrumentation granularity, and Code-as-Policy boundaries.
-- [Timing, Telemetry, and Overhead Model](03-timing-telemetry-and-overhead-model.md) — Occupancy preservation, SM and global clock domains, Periodic PM Sampling co-observation, fidelity status, and uninstrumented verification.
-- [Bottleneck Analysis and Diagnostics](04-bottleneck-analysis-and-diagnostics.md) — Multi-kernel breakdown and Launch Overhead, four-segment SOL attribution, asynchronous pipelines and Hidden/Exposed Latency, Warp Specialization, Load Imbalance, PC Stall taxonomy, and differential profiling.
-- [Probe Sites and Plan Contract](05-probe-sites-and-plan-contract.md) — Automatic and PC-Sampling-guided placement, explicit selectors, Multi-Pass Refinement with `sites.json`, source markers, and the `sites.json` schema.
-- [Buffering, Aggregation, and Registers](06-buffering-aggregation-and-registers.md) — Standard and compact slab layouts, 1019/123 auto-fit, Stop-on-Full Buffer, Ring Buffer, In-Register Aggregation, and Occupancy-preserving register allocation.
-- [Binary Patching and Runtime Injection](07-binary-patching-and-runtime-injection.md) — CFG, basic block, dominator, and liveness verification; Store Sinking and packed probe schedules; CUPTI CUBIN Patching; multi-rank and framework integration.
-- [Agent Interface and Schemas](08-agent-interface-and-schemas.md) — The compact Structured Summary, offline Post-Mortem Query interfaces, capture directory layout, and versioned additive schemas.
-- [CLI Reference](09-cli-reference.md) — Complete reference for every AIKET subcommand and flag.
-- [Environment and Troubleshooting](10-environment-and-troubleshooting.md) — Environment variables, safety refusal diagnostics, buffer sizing, and multi-GPU troubleshooting.
-- [Release Notes and Benchmarks](11-release-notes-and-benchmarks.md) — Release history, verified AIKET vs NCU benchmark matrix, five-layer module governance, and known limitations.
+## Chapters
 
-## Quick Navigation
+| Chapter | Focus |
+| --- | --- |
+| [1. Introduction](01-introduction.md) | A first capture and the questions it can answer |
+| [2. Background](02-background.md) | GPU execution, profiling scope and where probes enter compilation |
+| [3. Profiling and Optimization Workflow](03-profiling-and-optimization-workflow.md) | Target selection, offline investigation and a controlled change |
+| [4. Timing, Telemetry and Overhead](04-timing-telemetry-and-overhead-model.md) | SM cycles, clock anchors, PM windows and paired timing costs |
+| [5. Bottleneck Analysis and Diagnostics](05-bottleneck-analysis-and-diagnostics.md) | Utilization, async waits, launch tails, coverage and interpretation |
+| [6. Probe Sites and Plan Contract](06-probe-sites-and-plan-contract.md) | Placement, selectors, payloads, source markers and incremental plans |
+| [7. Buffering, Aggregation and Registers](07-buffering-aggregation-and-registers.md) | Per-warp storage, overflow policies and register budgets |
+| [8. Binary Patching and Runtime Injection](08-binary-patching-and-runtime-injection.md) | Control flow, writeback schedules, relocation and CUPTI substitution |
+| [9. Agent Interface and Schemas](09-agent-interface-and-schemas.md) | Capture files, response fields, rank selection and missing evidence |
+| [10. CLI Reference](10-cli-reference.md) | Public commands, arguments, option combinations and workload run counts |
+| [11. CLI Examples and Command Transcripts](11-cli-examples-and-transcripts.md) | Offline transcripts from archived launches and reproducible CPU fixtures |
+| [12. Environment and Troubleshooting](12-environment-and-troubleshooting.md) | Setup, failures, fidelity states and collector settings |
+| [13. Release Notes and Benchmarks](13-release-notes-and-benchmarks.md) | Version scope, logged candidate timings and limits on inference |
 
-- Integrating a Coding Agent? Read [SKILL.md](../../.agents/skills/optimize-kernel/SKILL.md).
-- Checking module boundaries? See [ARCHITECTURE.md](../ARCHITECTURE.md).
-- Looking up ISA-specific patching constraints? See [docs/isa_notes/](../isa_notes/README.md).
+For the code structure see [Architecture](../ARCHITECTURE.md). For implementation detail see the [handbook](../wiki/README.md) and [ISA notes](../isa_notes/README.md). The [kernel optimization skill](../../.agents/skills/optimize-kernel/SKILL.md) describes the agent workflow.
+
+The numbered illustrations have one editable page per chapter in the [draw.io source](figures/AIKET-manual.drawio). The published SVGs use outlined lettering so they display consistently without the editing font, Chalkboard SE.
