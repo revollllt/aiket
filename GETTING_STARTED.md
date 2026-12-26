@@ -697,8 +697,15 @@ Drag the divider to resize the details, or choose **Hide**.
 interval, SM or CTA whose time is furthest above the median of this launch.
 The number is that excess and its share of the launch. It is not a cause and
 not a saving. Click a row, or press **N** and **Shift+N**, to open its warps
-and its evidence. A cost that every CTA pays never appears here, so use
-**Phases** for that. A kind without a finding says whether it was checked.
+and its evidence. A kind without a finding says whether it was checked. A kind
+that the code of this kernel can never show is left out.
+
+In many kernels every CTA is equally slow, and nothing stands out. The rows
+then list the code between two probes that takes the most warp time, with its
+share. Each bar is the longest such interval. With findings, one line named
+**Most warp time** lists the same code. A share is no saving either.
+**Incomplete records** means that some warps filled their buffer. Capture again
+with a larger `--capacity` before you read an absence as good news.
 
 | Finding | Meaning | Needs |
 | --- | --- | --- |
@@ -709,10 +716,15 @@ and its evidence. A cost that every CTA pays never appears here, so use
 
 **Color** is the kind of work: compute, data movement, wait / sync, control,
 other or unknown. It comes from the SASS between two probes and never from a
-phase name. **Texture** is how far to trust the interval. Solid is measured.
+phase name. A collapsed SM or CTA row stacks the share of warp time of each
+kind, and stays empty where no probe covers a warp. Point at it for the
+percentages. When many CTAs run on an SM at once, its row adds them up, so its
+height shows how full the SM is. Confirmed WGMMA windows are blue even while
+the warps wait for them. In the overview each SM is one line with the color of
+its largest share, and a smaller share is paler. **Texture** is how far to trust the interval. Solid is measured.
 Hatched is bounded: a probe sits a few instructions away, or a barrier or
 scoreboard wait moved slightly. A dashed outline means that the time cannot
-be attributed to the code between the probes. The grade does not say how much
+be attributed to the code between the probes. Collapsed rows show no grade. Open a CTA for it. The grade does not say how much
 the probes slowed the kernel. **Not graded** means an older file. Export it
 again.
 

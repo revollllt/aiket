@@ -12,7 +12,8 @@ Timeline, SM tree, SM distribution and Phase timing pages.
 | First screen | What to look at first, then what each warp is doing. |
 | Layout | One tree on one time axis, with a fixed details panel below. Selecting an interval never scrolls, zooms or resizes the tree. |
 | Findings | The top rows of the tree, drawn on the same axis. Ranked by observed time. A finding never promises a saving. |
-| On load | Every SM listed and collapsed. |
+| On load | Every SM listed and collapsed. A collapsed row stacks the share of warp time of every kind of work. |
+| Any kernel | The first screen says what a kernel does without WGMMA, async bindings or names. A check that its code can never answer is not listed. |
 | Color | Six kinds of work, the same in every view. Phase names are text. |
 | Trust | Every interval is measured, bounded or unknown. Texture shows the grade. |
 | Test | Someone who has not seen a capture finds a known problem and its evidence within 60 seconds, without help. |
@@ -56,6 +57,12 @@ additive. A reader that does not find one says so and never guesses a value.
             "excess_ns": 7456, "exit_lag_ns": null,
             "range": [216000, 223456], "sm": 128, "cta": [0, 0, 0], "warps": [4],
             "event": [4, 120, 121], "grade": "measured", "reason": null}],
+ "largest": [{"kind": "largest", "title": "EX2 A", "detail": "…", "check": "…",
+              "share": 0.407, "count": 50640, "mean_ns": 164, "mean_cycles": 326,
+              "observed_ns": 168, "observed_cycles": 331, "range": [307, 475],
+              "sm": 109, "cta": [131, 0, 0], "warps": [5], "event": [5, 0, 1],
+              "grade": "measured", "reason": null}],
+ "incomplete": null,
  "skipped": [{"kind": "compute_gap", "title": "WGMMA gap", "checked": false,
               "reason": "…"}]}
 ```
@@ -74,7 +81,28 @@ outrank an unusual one. `range` is in launch-relative ns. `event` is
 exits. A value near zero means that the CTA still finished with the others.
 `skipped` lists every kind without an item. `checked` is true when the launch
 was compared and nothing stood out, and false when the capture cannot answer.
-`reason` counts the waits and probe pairs that could not be compared.
+`reason` counts the waits and probe pairs that could not be compared. A kind is
+missing from both lists when the recorded code proves that no capture can show
+it: `compute_gap` without an asynchronous MMA, and `long_wait` without a blocking
+wait or a load that a loop could poll.
+
+A comparison with the median finds nothing when every CTA is equally slow.
+`largest` therefore gives the three pairs of adjacent probes with the most warp
+time. `share` is their part of the lifetimes of all completely recorded warps, and
+`observed_ns` to `event` describe the longest interval. No other probe lies
+between the two, so nested ranges do not count twice. The viewer ranks these rows
+when `items` is empty, and names them in one line otherwise. `incomplete` says how
+many warps filled their buffer, or is null.
+
+`blocks[].mix` is `[first slice, text]`, and `mix_ns` is the length of a slice in ns.
+The text holds six characters per slice, one for each kind of work in the order of
+`WORK_KINDS`. A character from `A` to `Z`, `a` to `z`, `0` to `9`, `+` and `-`
+stands for 0 to 63, and 63 means that all warps did this work for the whole slice.
+Time without a recorded interval belongs to no kind. `mix` is null for a CTA
+without an exit. A launch has up to 1,024 slices, and fewer when many CTAs run at
+once. The summary has no evidence grades. Expand a CTA to see them. A confirmed
+WGMMA window is drawn as compute over the mix, because the MMA runs even while its
+warps wait. See `views/work_mix.py`.
 
 `long_wait` compares the intervals whose `work_kind` is `wait`, and the moves
 that hold both a wait and a TMA. Colors and findings share this rule, which is
@@ -101,6 +129,7 @@ Every view uses the same functions from `views/style.html`.
 | --- | --- |
 | `workKind(taskOrPhaseName, launch)` | One of the six kinds |
 | `intervalGrade(row, startOrder, endOrder, launch)` | `{grade, reason}`. `grade` is null for a file without `site_trust` |
+| `shareText(share)` | A share as a percentage |
 | `barStyle(kind, grade)` | The style passed to `drawSemanticBar`. Color depends on the kind alone and texture on the grade alone |
 | `drawSemanticBar(ctx, x, y, w, h, style, label)` | Draws one interval |
 

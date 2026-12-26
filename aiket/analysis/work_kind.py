@@ -290,6 +290,11 @@ class WorkKinds:
         return True
 
 
+def can_wait(row: PredicateInstruction) -> bool:
+    """Whether an interval that holds this instruction can be a wait. A load counts, because a loop can poll it."""
+    return bool(BLOCKING_WAIT.match(row.opcode)) or _reads_flag(row)
+
+
 def _reads_flag(row: PredicateInstruction) -> bool:
     """A load or a phase test returns at once. Only a loop that repeats it waits."""
     return row.family in ORDINARY_MEM_LOAD_FAMILIES or (

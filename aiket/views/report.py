@@ -41,6 +41,7 @@ from ..isa.opcodes import (
     CALL_RET_CONTROL_FAMILIES, FALLTHROUGH_FAMILIES, MMA_FAMILIES, ORDINARY_CONTROL_FAMILIES,
     TMA_TRANSFER_FAMILIES, UNSUPPORTED_LINE_CONTROL_FAMILIES,
 )
+from .work_mix import WorkMix
 
 
 def pack_analysis(analysis: Analysis) -> dict[str, object]:
@@ -217,6 +218,7 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
     origin = plan.origin if plan else scan.time_origin
     work = TraceWork()
     findings = LaunchFindings(scan, plan, table)
+    mix = WorkMix(scan, findings.kinds)
     lifetimes: list[WarpLifetime] = []
     blocks: list[dict[str, object]] = []
     durations: dict[str, Counter[int]] = defaultdict(Counter)
@@ -256,6 +258,7 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
         for warp in records if plan else group:
             work.observe(warp)
             findings.observe(warp)
+            mix.observe(warp)
             lifetime = WarpLifetime.from_warp(warp)
             lifetimes.append(lifetime)
             event_count += warp.event_count
@@ -331,8 +334,10 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
         window = work.windows.get(coords)
         last = window[1] if window else None
         members = lifetimes[first_warp:]
+        entry = min(w.entry_ns for w in members) - origin
         blocks.append(dict(id=block_id, cta=coords, sm=None if coords in scan.mixed_sm_ctas else members[0].sm_id,
-                           entry=min(w.entry_ns for w in members) - origin, exit=last - origin if last else None,
+                           entry=entry, exit=last - origin if last else None,
+                           mix=mix.finish(entry, last - origin, scan.warps_per_cta) if last else None,
                            last=[w.warp_in_cta for w in members if w.exit_ns == last],
                            warps=len(members), events=event_count, ranges=merged_windows(measured),
                            partial=incomplete or len(members) != scan.warps_per_cta, unpaired=unpaired, **coverage))
@@ -365,7 +370,7 @@ def write_cta_blocks(stream: IO[str], scan: StandaloneScan, rank_index: int | st
         taskKey=dict(sites=task_sites, ends=end_sites, index=task_index) if task_sites else None,
         tasks=task_windows(scan.report, table, transitions, labels or {}, kinds),
         sites={n: [s.name, s.phase, s.range_name] for n, s in scan.sites.items()},
-        blocks=blocks, phases=phases, longest=[(*key, *best) for key, best in longest.items()],
+        mix_ns=mix.slice_ns, blocks=blocks, phases=phases, longest=[(*key, *best) for key, best in longest.items()],
         launch_tail=tail, peaks=peaks, findings=findings.summarize(work, filtered=cta is not None), **diagnostics,
     )
 

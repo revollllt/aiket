@@ -75,6 +75,8 @@
       return cyc;
     }
 
+    const shareText = share => share < .001 ? '<0.1%' : (100*share).toFixed(share < .1 ? 1 : 0)+'%';
+
     // Color is the kind of work and texture is the evidence grade, in every view. The exporter
     // derives kinds and grades from SASS and resolved async actions. A name never decides either.
     const WORK_KINDS = [['compute','Compute'], ['move','Data movement'], ['wait','Wait / sync'],

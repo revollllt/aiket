@@ -9,6 +9,9 @@ probes take. The rate can change in between: one H100 launch ran at 1,988 MHz up
 its first exits and at 1,688 MHz on average over the next 430 us without a reading.
 CTAs share nearly the same average, so a comparison of them is one of cycles. The ns
 of one interval can still be 15% off there. An item therefore also gives its cycles.
+
+A comparison finds nothing in a kernel whose CTAs are all equally slow. The code that
+takes the most warp time is therefore listed as well, apart from the unusual intervals.
 """
 from __future__ import annotations
 
@@ -21,7 +24,8 @@ from typing import NamedTuple, cast
 from .async_trace import Analysis, Plan, WarpEvent, analyze_cta
 from .diagnostics import TraceWork
 from .trust import EndpointGrade, interval_grade, site_trust, weakest
-from .work_kind import Work, WorkKinds
+from .work_kind import Work, WorkKinds, can_wait
+from ..isa.opcodes import ASYNC_TENSOR_FAMILIES
 from ..timeline.calibration import GLOBALTIMER_TICK_NS
 from ..timeline.scan import StandaloneScan
 from ..timeline.trace_format import Dimensions, Warp
@@ -29,6 +33,7 @@ from ..timeline.trace_format import Dimensions, Warp
 TITLES = dict(late_cta='Late CTA', compute_gap='WGMMA gap', long_wait='Long wait', uneven_sm='Idle SM')
 MAX_ITEMS = 5
 MAX_PER_KIND = 2
+MAX_LARGEST = 3
 MIN_PEERS = 4  # Fewer values cannot fill four quarters
 CLOCK_RESOLUTION_NS = 2 * GLOBALTIMER_TICK_NS  # One timer tick at each end
 
@@ -50,6 +55,14 @@ class Occurrence(NamedTuple):
 
 
 Longest = dict[Dimensions, Occurrence]
+
+
+class Spent:
+    """Every interval between one pair of adjacent sites, and the longest one with its SM and CTA."""
+
+    def __init__(self) -> None:
+        self.ns = self.cycles = self.count = 0
+        self.longest: tuple[int, Dimensions, Occurrence] | None = None
 
 
 class Candidate(NamedTuple):
@@ -156,29 +169,39 @@ class LaunchFindings:
         self.work: dict[tuple[int, int], Work] = {}
         self.waits: dict[tuple[tuple[int, int], int], Longest] = defaultdict(dict)
         self.gaps: dict[tuple[int, int], Longest] = defaultdict(dict)
-        self.warps = self.incomplete_warps = self.ctas = self.unresolved_ctas = 0
+        self.spent: dict[tuple[int, int], Spent] = defaultdict(Spent)
+        self.warps = self.incomplete_warps = self.full_warps = self.lifetime_ns = self.ctas = self.unresolved_ctas = 0
 
     def observe(self, warp: Warp) -> None:
         self.warps += 1
+        self.full_warps += warp.overflow or warp.wrapped
         if (warp.overflow or warp.wrapped or warp.unmatched or warp.exit < warp.entry
                 or warp.index in self.scan.ambiguous_clock_warps or warp.cta in self.scan.mixed_sm_ctas
                 or self.scan.calibrators[warp.sm].measured_ns_per_cycle is None):
             self.incomplete_warps += 1
             return
+        self.lifetime_ns += warp.exit - warp.entry
         longest: dict[tuple[int, int], tuple[int, int]] = {}
         for order, (first, second) in enumerate(pairwise(warp.events)):
             pair = first.site_id, second.site_id
             ns = second.timestamp - first.timestamp
+            spent = self.spent[pair]
+            spent.ns += ns
+            spent.cycles += second.clock - first.clock
+            spent.count += 1
             if pair not in longest or ns > longest[pair][0]:
                 longest[pair] = ns, order
         for pair, (ns, order) in longest.items():
+            begin, end = warp.events[order], warp.events[order + 1]
+            row = Occurrence(ns, begin.timestamp - self.origin, (warp.local,), pair, (warp.local, order, order + 1),
+                             end.clock - begin.clock)
+            spent = self.spent[pair]
+            if spent.longest is None or ns > spent.longest[2].ns:
+                spent.longest = warp.sm, warp.cta, row
             if pair not in self.work:
                 self.work[pair] = self.kinds.work(*pair)
             if self.work[pair].only_waits:
-                begin, end = warp.events[order], warp.events[order + 1]
-                self.waits[pair, warp.local][warp.cta] = Occurrence(
-                    ns, begin.timestamp - self.origin, (warp.local,), pair, (warp.local, order, order + 1),
-                    end.clock - begin.clock)
+                self.waits[pair, warp.local][warp.cta] = row
 
     def observe_async(self, analysis: Analysis) -> None:
         """Measure the gaps between merged WGMMA windows, each from a first MMA to its confirming return."""
@@ -216,6 +239,12 @@ class LaunchFindings:
         else:
             checks = dict(late_cta=self.late_cta(windows), compute_gap=self.compute_gap(work),
                           long_wait=self.long_wait(work), uneven_sm=self.uneven_sm(windows))
+        # The recorded code can prove that this kernel never shows a kind. No other capture would change that.
+        code = self.kinds.code.rows.values()
+        if code and not any(row.family in ASYNC_TENSOR_FAMILIES for row in code):
+            del checks['compute_gap']
+        if code and not any(map(can_wait, code)):
+            del checks['long_wait']
         ranked = sorted((row for check in checks.values() for row in check.candidates), key=lambda row: -row.excess)
         chosen: list[Candidate] = []
         for row in ranked:
@@ -224,9 +253,32 @@ class LaunchFindings:
             if sum(other.kind == row.kind for other in chosen) < MAX_PER_KIND and not any(map(row.repeats, chosen)):
                 chosen.append(row)
         shown = {row.kind for row in chosen}
-        return dict(version=1, items=[row.item(windows) for row in chosen],
+        return dict(version=1, items=[row.item(windows) for row in chosen], largest=self.largest(),
+                    incomplete=f'{self.full_warps} of {self.warps} warps filled their buffer, so part of what they did '
+                               'was not recorded. Try a larger --capacity.' if self.full_warps else None,
                     skipped=[dict(kind=kind, title=TITLES[kind], checked=check.checked, reason=check.note)
                              for kind, check in checks.items() if kind not in shown])
+
+    def largest(self) -> list[dict[str, object]]:
+        """The pairs of adjacent sites with the most warp time. No other site lies between them, so nothing counts twice."""
+        rows: list[dict[str, object]] = []
+        if not self.lifetime_ns:
+            return rows  # Every warp can live for less than one tick of the global timer.
+        for sites, spent in sorted(self.spent.items(), key=lambda entry: -entry[1].ns)[:MAX_LARGEST]:
+            first, second = self.scan.sites[sites[0]], self.scan.sites[sites[1]]
+            sm, cta, row = cast(tuple[int, Dimensions, Occurrence], spent.longest)
+            grade = interval_grade(self.trust, *sites)
+            share, mean = spent.ns / self.lifetime_ns, round(spent.cycles / spent.count)
+            inside = first.range_name == second.range_name and first.phase in ('start', 'push')
+            rows.append(dict(
+                kind='largest', title=first.name if inside else f'{first.name} → {second.name}',
+                detail=f'{spent.count:,} interval{"s" if spent.count > 1 else ""} {self.place(sites)}, {mean:,} cycles on average.',
+                check=f'The longest is on W{row.warps[0]} of {cta_name(cta)}.',
+                share=round(share, 4), count=spent.count, mean_ns=round(spent.ns / spent.count), mean_cycles=mean,
+                observed_ns=row.ns, observed_cycles=row.cycles, range=[row.start, row.start + row.ns], sm=sm,
+                cta=list(cta), warps=list(row.warps), event=list(cast(tuple[int, int, int], row.event)),
+                grade=grade.grade, reason=grade.reason))
+        return rows
 
     def last_warps(self, cta: Dimensions) -> tuple[int, ...]:
         """The warps that decide when a complete CTA exits."""

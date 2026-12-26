@@ -73,15 +73,29 @@ def metric(a: Number | None, b: Number | None, *, comparable: bool) -> Metric:
 
 
 def kernel_name(symbol: str) -> str:
-    """The qualified function name in an Itanium symbol, without template arguments. For display only."""
-    prefix = re.match(r'_ZN?', symbol)
-    names: list[str] = []
-    position = prefix.end() if prefix else len(symbol)
-    while length := re.match(r'L?([1-9][0-9]*)', symbol[position:]):
-        start = position + length.end()
-        position = start + int(length[1])
-        names.append(symbol[start:position])
-    return '::'.join(names) or symbol
+    """The function in an Itanium symbol, and the classes that it launches. For display only.
+
+    A launcher such as cutlass::device_kernel is the same for many kernels. Its first template argument
+    says which one runs, and so can the first argument of that class. All other arguments are left out.
+    """
+    rest = re.match(r'_Z(.*)', symbol)
+    text, levels = rest[1] if rest else '', cast(list[str], [])
+    while len(levels) < 3:
+        # Only a nested name has several parts. A substitution such as S1_ repeats a namespace from before.
+        nested = re.match(r'N(S[0-9A-Z]*_|St)?', text)
+        text = text[nested.end():] if nested else text
+        names: list[str] = []
+        while (nested or not names) and (length := re.match(r'L?([1-9][0-9]*)', text)):
+            end = length.end() + int(length[1])
+            names.append(text[length.end():end])
+            text = text[end:]
+        if not names:
+            break
+        levels.append(names[-1] if levels else '::'.join(names))
+        if not text.startswith('I'):
+            break
+        text = text[1:]
+    return '<'.join(levels) + '>' * (len(levels) - 1) if levels else symbol
 
 
 def comparability(a: Mapping[str, object], b: Mapping[str, object], label_a: str, label_b: str, *,

@@ -835,15 +835,16 @@
         ui.emptyState.append(p);
       };
       const node = (tag, text) => Object.assign(document.createElement(tag), {textContent:text});
-      line(node('strong', 'Nothing is selected.'), capture.findings?.items.length ?
-        ' Click a finding to see what was measured. Click any bar for its clock reads, SASS and dependencies.' :
+      line(node('strong', 'Nothing is selected.'), capture.findings?.items.length || capture.findings?.largest?.length ?
+        ' Click a row under Findings to see what was measured. Click any bar for its clock reads, SASS and dependencies.' :
         ' Click any bar in the tree for its clock reads, SASS and dependencies.');
       if (!capture.findings) line('This file predates findings. Export the capture again with ',
         node('code', 'aiket report CAPTURE -o NAME.aiket.jsonl.gz'), ' to rank them.');
       else {
-        const {items,skipped} = capture.findings;
-        if (!items.length) line(skipped.some(s => s.checked) ? 'Nothing unusual was found in this launch.' :
-          'This capture cannot show unusual intervals.');
+        const {items,skipped,incomplete} = capture.findings;
+        if (incomplete) line(node('strong', 'Incomplete records'), ' · '+incomplete);
+        if (!items.length) line(skipped.some(s => s.checked) ? 'No CTA or SM stands out from the others.' :
+          'This capture cannot compare CTAs or SMs.');
         for (const {title,reason} of skipped) line(node('strong', title), ' · '+reason);
       }
       line('Color is the kind of code between two probes. A compute bar can still contain waiting.');
@@ -1569,7 +1570,7 @@
       ui.capture.value = index;
       ui.rankPicker.hidden = ui.rankTab.hidden = ui.capture.options.length < 2;
       ui.symbol.textContent = capture.kernel + ' · ' + capture.backend;
-      ui.reportName.textContent = capture.title || capture.kernel;
+      ui.reportName.textContent = capture.title || kernelName(capture.kernel);
       ui.reportName.title = capture.kernel;
       document.title = 'AIKET · ' + ui.reportName.textContent;
       ui.arch.textContent = [capture.arch && 'SM' + capture.arch, capture.device != null && 'GPU ' + capture.device]
@@ -1614,7 +1615,7 @@
       ui.mapMode.options[3].disabled = !hasTasks;
       ui.mapMode.options[0].disabled = !hasMma;
       ui.mapMode.options[1].disabled = !hasRanges;
-      ui.mapMode.value = hasMma ? 'mma' : hasTasks && Object.keys(capture.roles).length ? 'tasks' : hasRanges ? 'ranges' : 'life';
+      ui.mapMode.value = hasMma ? 'mma' : hasTasks ? 'tasks' : hasRanges ? 'ranges' : 'life';
       ui.mapMode.disabled = !(hasMma || hasRanges || hasTasks);
       gaps.sort((a,b) => (b.end-b.start)-(a.end-a.start));
       gaps.forEach((g,i) => g.rank=i);
@@ -2947,10 +2948,11 @@
       ui.findingDetail.textContent = item.detail + ' ' + item.check;
       showGrade(ui.findingGrade,ui.findingReason,item.grade,item.reason);
       const lag = item.exit_lag_ns;
-      ui.findingNumbers.replaceChildren(...[['Observed',durationText(item.observed_ns)],['Typical',durationText(item.typical_ns)],
-        ['Excess',durationText(item.excess_ns)],
-        ...lag == null ? [] : [['CTA exit',durationText(Math.abs(lag))+(lag < 0 ? ' before' : ' after')+' the median']]]
-        .map(([name,text]) => {
+      const numbers = item.share != null ? [['Warp time',shareText(item.share)],['Intervals',fmt(item.count)],
+        ['Mean',durationText(item.mean_ns)],['Longest',durationText(item.observed_ns)]] :
+        [['Observed',durationText(item.observed_ns)],['Typical',durationText(item.typical_ns)],['Excess',durationText(item.excess_ns)],
+          ...lag == null ? [] : [['CTA exit',durationText(Math.abs(lag))+(lag < 0 ? ' before' : ' after')+' the median']]];
+      ui.findingNumbers.replaceChildren(...numbers.map(([name,text]) => {
           const part = document.createElement('span'), value = document.createElement('b');
           value.textContent = text;
           part.append(name,value);

@@ -164,7 +164,9 @@
       const height = 24, grain = 4, barWidth = 5, launch = capture, details = new Map(), open = new Set(saved?.open);
       const pinned = new Map(), kindIds = WORK_KINDS.map(([id]) => id);
       const useWG = capture.warps_per_cta >= 8;
-      const items = launch.findings?.items ?? [];
+      // Without an unusual interval, the rows and N lead to the code that takes the most warp time.
+      const items = launch.findings?.items ?? [], largest = launch.findings?.largest ?? [];
+      const leads = items.length ? items : largest;
       let start = saved?.start ?? 0, end = saved?.end ?? limit, range = saved?.range ?? null;
       let width, gutter, frame, drag, cursor, matched = saved?.matched, priorSelection = selection;
       let highlight = selection ?? saved?.highlight ?? null;
@@ -185,6 +187,40 @@
       // A late CTA or an idle SM is not a kind of work, so it takes no kind color.
       const neutral = grade => ({...barStyle('other',grade),color:T().fg,ink:T().panel});
       ui.treePMToggle.hidden = !sampleTracks.length;
+      // The exporter sums up every CTA, because a launch holds too many warps to read them all here.
+      const kindCount = kindIds.length, sliceNs = launch.mix_ns, sliceMixes = new Map();
+      const levels = new Map([...'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-'].map((c,i) => [c,i/63]));
+      // Shares of warp time, one per kind for every slice. A file from before this summary has none.
+      function mixOf(block) {
+        if (!block.mix) return null;
+        if (!sliceMixes.has(block)) sliceMixes.set(block,{first:block.mix[0],shares:Float32Array.from(block.mix[1],c => levels.get(c))});
+        return sliceMixes.get(block);
+      }
+      // All CTAs of one SM together. A full share means that the most CTAs it ever holds at once all do this work.
+      function groupMix(placements, most) {
+        const shares = new Float32Array(kindCount*Math.ceil((limit+1)/sliceNs));
+        for (const {block,stop} of placements) {
+          const mix = mixOf(block);
+          if (!mix) continue;
+          for (let i=0; i<mix.shares.length; i++) {
+            const n = mix.first+Math.floor(i/kindCount);
+            const alive = (Math.min(stop,(n+1)*sliceNs)-Math.max(block.entry,n*sliceNs))/sliceNs;
+            shares[mix.first*kindCount+i] += mix.shares[i]*alive/most;
+          }
+          sliceMixes.delete(block);
+        }
+        return {first:0,shares};
+      }
+      // The union of named ranges mixes kinds, so it only stands in for a missing summary.
+      const windowsOf = block => block.mma?.length ? block.mma : block.ranges;
+      function union(spans) {
+        const merged = [];
+        for (const [from,to] of spans.sort((a,b) => a[0]-b[0])) {
+          if (merged.length && from <= merged.at(-1)[1]) merged.at(-1)[1] = Math.max(to,merged.at(-1)[1]);
+          else merged.push([from,to]);
+        }
+        return merged;
+      }
       const groups = mapRows.map(group => {
         const lanes = [];
         const placements = group.blocks.slice().sort((a,b) => a.entry-b.entry).map(block => {
@@ -195,7 +231,9 @@
           return track;
         });
         const laneHeight = (height-6)/lanes.length;
-        return {sm:group.sm, placements, lanes, laneHeight, lives:lanes.map(lane => lane.map(t => [t.block.entry,t.stop])), ranks:items.flatMap((item,i) => item.sm===group.sm ? i+1 : [])};
+        return {sm:group.sm, placements, lanes, laneHeight, lives:union(placements.map(t => [t.block.entry,t.stop])),
+          windows:union(placements.flatMap(t => windowsOf(t.block).map(span => [...span]))),
+          mix:sliceNs ? groupMix(placements,lanes.length) : null, ranks:items.flatMap((item,i) => item.sm===group.sm ? i+1 : [])};
       });
       const bySM = new Map(groups.map(group => [group.sm,group]));
       for (const item of kept) {
@@ -230,11 +268,12 @@
 
       function findingTracks() {
         if (!launch.findings) return [{note:'Not in this file',text:'This file predates findings. Export the capture again to see where to look first.'}];
-        const {skipped} = launch.findings, reasons = skipped.map(s => ({note:s.title,text:s.reason}));
-        if (!items.length) {
-          return [{note:skipped.some(s => s.checked) ? 'Nothing unusual found' : 'Not checked',text:''},...reasons];
-        }
-        const tracks = items.map((item,i) => ({item,rank:i+1}));
+        const {skipped,incomplete} = launch.findings, reasons = skipped.map(s => ({note:s.title,text:s.reason}));
+        const tracks = leads.map((item,i) => ({item,rank:i+1}));
+        if (incomplete) tracks.unshift({note:'Incomplete records',text:incomplete});
+        if (!items.length) return [...tracks,...reasons];
+        if (largest.length) tracks.push({note:'Most warp time',text:largest.map(row => row.title+' '+shareText(row.share)).join('  |  '),
+          full:largest.map(row => shareText(row.share)+' '+row.title+': '+row.detail).join('\n')});
         if (reasons.length) tracks.push({note:skipped.every(s => s.checked) ? 'No finding' : skipped.some(s => s.checked) ? 'No finding / not checked' : 'Not checked',text:reasons.map(r => r.note+' · '+r.text).join('  |  '),
           full:reasons.map(r => r.note+': '+r.text).join('\n')});
         return tracks;
@@ -327,7 +366,7 @@
       }
 
       function visit(index) {
-        const item = items[index], block = blocks.get(item.cta.join(','));
+        const item = leads[index], block = blocks.get(item.cta.join(','));
         showFinding(item);
         priorSelection = highlight = selection;
         matched = null;
@@ -341,15 +380,15 @@
           const at = body.tracks.findIndex(t => t.group?.sm === item.sm);
           scrollToRows(Math.max(0,at-2),at,Math.min(body.tracks.length-1,at+2));
         } else expand(block,item.warps);
-        const top = (index+1)*height, pane = findings.pane;
+        const top = findings.tracks.findIndex(track => track.item === item)*height, pane = findings.pane;
         if (!folded) pane.scrollTop = Math.min(top,Math.max(pane.scrollTop,top+height-pane.clientHeight));
         for (const s of surfaces) s.first = -1;
         paint();
       }
 
       function step(direction) {
-        if (!items.length) return;
-        visit(visited == null ? (direction > 0 ? 0 : items.length-1) : (visited+direction+items.length)%items.length);
+        if (!leads.length) return;
+        visit(visited == null ? (direction > 0 ? 0 : leads.length-1) : (visited+direction+leads.length)%leads.length);
       }
 
       // The live viewer can unpack a single warp. Embedded JSON decodes a CTA at a time.
@@ -423,8 +462,8 @@
         node.className = 'treeHead';
         node.setAttribute('aria-expanded',!folded);
         extra.textContent = items.length || '';
-        if (!items.length) return;
-        for (const [text,name,direction] of [['‹','Previous finding (Shift+N)',-1],['›','Next finding (N)',1]]) {
+        if (!leads.length) return;
+        for (const [text,name,direction] of [['‹','Previous row (Shift+N)',-1],['›','Next row (N)',1]]) {
           const move = button(text,() => step(direction));
           move.className = 'treeStep';
           move.title = name;
@@ -530,9 +569,13 @@
         const kind = findingKinds.get(item);
         return kind ? barStyle(kind,item.grade) : neutral(item.grade);
       }
-      const excessText = item => {
-        const share = 100*item.excess_ns/limit;
-        return '+'+durationText(item.excess_ns)+' ('+(share < .1 ? '<0.1' : share.toFixed(share < 10 ? 1 : 0))+'%)';
+      const excessText = item => item.share != null ? shareText(item.share)+' of warp time' :
+        '+'+durationText(item.excess_ns)+' ('+shareText(item.excess_ns/limit)+')';
+      const verdict = () => {
+        if (!launch.findings || launch.findings.incomplete && !leads.length) return '';
+        if (items.length) return 'One CTA or SM against the median, as a share of the launch. Not a saving.';
+        const compared = launch.findings.skipped.some(s => s.checked) ? 'No CTA or SM stands out.' : 'There is nothing to compare.';
+        return compared+(leads.length ? ' This code takes the most warp time. Each bar is its longest interval.' : '');
       };
       function paintFinding(ctx, {item}, y) {
         const th = T(), [from,to] = item.range, text = excessText(item);
@@ -563,11 +606,11 @@
         ctx.fillStyle = th.muted;
         if (track.note) return ctx.fillText(clipText(ctx,track.text,width-gutter-right-10),gutter+8,y+16);
         if (!folded) {
-          if (items.length) ctx.fillText('One CTA or SM against the median, as a share of the launch. Not a saving. For costs that every CTA pays, see Phases.',gutter+8,y+16);
+          ctx.fillText(verdict(),gutter+8,y+16);
           return;
         }
         ctx.font = '600 '+sans;
-        for (const [i,item] of items.entries()) {
+        for (const [i,item] of leads.entries()) {
           if (item.range[1] < start || item.range[0] > end) continue;
           const l = x(Math.max(start,item.range[0]));
           ctx.fillStyle = th.fg;
@@ -589,15 +632,49 @@
         if (from !== null) ctx.fillRect(from,y,Math.max(.5,to-from),h);
       }
 
-      // WGMMA windows are compute. The union of named ranges mixes kinds, so it stays neutral.
-      const windowsOf = block => block.mma?.length ? block.mma : block.ranges;
+      // Average shares of warp time between two launch times. The next call reuses the result.
+      const sums = new Float64Array(kindCount);
+      function sharesBetween({first,shares}, from, to) {
+        const last = first+shares.length/kindCount;
+        sums.fill(0);
+        for (let n=Math.max(first,Math.floor(from/sliceNs)); n<last && n*sliceNs<to; n++) {
+          const part = (Math.min(to,(n+1)*sliceNs)-Math.max(from,n*sliceNs))/(to-from);
+          for (let k=0; k<kindCount; k++) sums[k] += part*shares[(n-first)*kindCount+k];
+        }
+        return sums;
+      }
+
+      // Calls back with the shares of every pixel column between two launch times inside the window.
+      function eachColumn(mix, from, to, size, use) {
+        const l = x(Math.max(from,start)), r = x(Math.min(to,end));
+        for (let at=gutter+size*Math.floor((l-gutter)/size); at<r; at+=size) {
+          const a = Math.max(l,at), b = Math.min(r,at+size);
+          if (b > a) use(a,b-a,sharesBetween(mix,time(a),time(b)));
+        }
+      }
+
+      // A row of many warps stacks the share of every kind. What no probe covers stays empty.
+      function paintMix(ctx, mix, from, to, y, h) {
+        const paths = [];
+        eachColumn(mix,from,to,grain,(l,w,shares) => {
+          let bottom = y+h;
+          for (let k=0; k<kindCount; k++) if (shares[k]) (paths[k] ??= new Path2D()).rect(l,bottom -= h*shares[k],w,h*shares[k]);
+        });
+        paths.forEach((path,k) => {
+          ctx.fillStyle = barStyle(kindIds[k]).color;
+          ctx.fill(path);
+        });
+      }
+
       function paintLifetime(ctx, {block,stop}, y, h, label = '') {
         if (stop<start || block.entry>end) return;
-        const th = T(), l = x(Math.max(block.entry,start)), w = Math.max(1,x(Math.min(stop,end))-l);
+        const th = T(), l = x(Math.max(block.entry,start)), w = Math.max(1,x(Math.min(stop,end))-l), mix = mixOf(block);
         ctx.fillStyle = hexAlpha(th.muted,.16);
         ctx.fillRect(l,y,w,h);
-        ctx.fillStyle = block.mma?.length ? hexAlpha(barStyle('compute').color,.55) : hexAlpha(th.muted,.1);
-        paintWindows(ctx,windowsOf(block),y,h);
+        if (mix) paintMix(ctx,mix,block.entry,stop,y,h);
+        // A WGMMA in flight is compute, even while every warp waits for it.
+        ctx.fillStyle = block.mma?.length ? barStyle('compute').color : hexAlpha(th.muted,.1);
+        if (block.mma?.length || !mix) paintWindows(ctx,windowsOf(block),y,h);
         if (h > 6 && w > 3) {
           ctx.strokeStyle = th.muted;
           ctx.lineWidth = .8;
@@ -607,6 +684,10 @@
         }
         ctx.font = sans;
         if (!label || h < 14 || w < ctx.measureText(label).width+10) return;
+        ctx.lineWidth = 4;
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = th.lane;
+        ctx.strokeText(label,l+6,y+h/2+4);
         ctx.fillStyle = th.fg;
         ctx.fillText(label,l+6,y+h/2+4);
       }
@@ -685,7 +766,12 @@
         ctx.fillRect(gutter,y+height-1,width-gutter,1);
         if (group) {
           const named = group.placements.length > 1;
-          for (const [index,lane] of group.lanes.entries())
+          if (group.mix && group.laneHeight < 4) {
+            // Too many CTAs at once for a line each. The height shows how many of them there are.
+            ctx.fillStyle = hexAlpha(th.muted,.16);
+            paintWindows(ctx,group.lives,y+2.5,height-6);
+            paintMix(ctx,group.mix,start,end,y+2.5,height-6);
+          } else for (const [index,lane] of group.lanes.entries())
             for (let j=timeIndex(lane,start,'stop'); j<lane.length && lane[j].block.entry<=end; j++)
               paintLifetime(ctx,lane[j],y+2.5+index*group.laneHeight,Math.max(2,group.laneHeight-(group.lanes.length>1 ? 1 : 0)),
                 named ? ctaShort(lane[j].block) : '');
@@ -695,7 +781,7 @@
       }
 
       function paintHighlight(ctx, track, y) {
-        const {group,block,wg,warp} = track, th = T(), item = items[visited];
+        const {group,block,wg,warp} = track, th = T(), item = leads[visited];
         const box = (from,to,exact) => {
           if (to < start || from > end) return;
           const l = x(Math.max(start,from)), w = Math.max(3,x(Math.min(end,to))-l);
@@ -741,21 +827,43 @@
         ctx.fillRect(gutter-1,0,1,height*sampleTracks.length);
       }
 
+      // One line is too thin for a stack. It takes the kind with the largest share, and a smaller share is paler.
+      function paintMainKinds(ctx, mix, y, h) {
+        let from = gutter, to = gutter, main = 0, tone = 0;
+        const flush = () => {
+          if (!tone) return;
+          ctx.fillStyle = hexAlpha(barStyle(kindIds[main]).color,.25+.1875*tone);
+          ctx.fillRect(from,y,to-from,h);
+        };
+        eachColumn(mix,start,end,2,(l,w,shares) => {
+          let largest = 0;
+          for (let k=1; k<kindCount; k++) if (shares[k] > shares[largest]) largest = k;
+          const next = Math.ceil(4*shares[largest]);
+          if (largest !== main || next !== tone) {
+            flush();
+            from = l;
+            main = largest;
+            tone = next;
+          }
+          to = l+w;
+        });
+        flush();
+      }
+
       const overviewPad = 4;
       function paintOverview() {
-        const th = T(), compute = hexAlpha(barStyle('compute').color,.55);
+        const th = T(), hasMma = launch.blocks.some(block => block.mma?.length);
         // Half a CSS pixel is one device pixel, so lines never blur into each other.
         lineHeight = Math.min(6,Math.max(.5,Math.floor((innerHeight >= 1100 ? 296 : 144)/groups.length)/2));
         const full = Math.max(64,Math.ceil(groups.length*lineHeight)+2*overviewPad), ctx = plotSurface(ui.treeSMs,full);
         for (const [i,group] of groups.entries()) {
           const y = overviewPad+i*lineHeight, h = lineHeight > 1 ? lineHeight-.5 : lineHeight;
           ctx.fillStyle = hexAlpha(th.muted,.2);
-          for (const lives of group.lives) paintWindows(ctx,lives,y,h);
-          for (const {block,stop} of group.placements) {
-            if (stop < start || block.entry > end) continue;
-            ctx.fillStyle = block.mma?.length ? compute : hexAlpha(th.muted,.3);
-            paintWindows(ctx,windowsOf(block),y,h);
-          }
+          paintWindows(ctx,group.lives,y,h);
+          if (group.mix) paintMainKinds(ctx,group.mix,y,h);
+          if (!hasMma && group.mix) continue;
+          ctx.fillStyle = hasMma ? barStyle('compute').color : hexAlpha(th.muted,.3);
+          paintWindows(ctx,group.windows,y,h);
         }
         const [title,span,view] = ui.treeGPU.children;
         title.textContent = 'GPU'+(launch.device == null ? '' : ' '+launch.device)+' · '+fmt(groups.length)+' SM'+(groups.length===1 ? '' : 's');
@@ -930,14 +1038,15 @@
 
       function hitFinding({head,item,note,text,full}, event, click) {
         if (click) {
-          if (item) visit(items.indexOf(item));
+          if (item) visit(leads.indexOf(item));
           return;
         }
         if (head) return;
         if (note) return text && showTip(event,note+'\n'+(full ?? text));
         showTip(event,[item.title+' · '+excessText(item),smName(item.sm)+' · '+ctaName(item)+
           (item.warps.length ? ' · '+item.warps.map(w => 'W'+w).join(' ') : ''),item.detail+' '+item.check,
-          'Observed '+durationText(item.observed_ns)+' · typical '+durationText(item.typical_ns),
+          item.share != null ? 'Longest '+durationText(item.observed_ns)+' · mean '+durationText(item.mean_ns) :
+            'Observed '+durationText(item.observed_ns)+' · typical '+durationText(item.typical_ns),
           gradeText(item)].join('\n'));
       }
 
@@ -977,12 +1086,23 @@
           ...x(task.end)-x(task.begin) < barWidth ? ['Too short to draw alone. Columns show the share of each kind.'] : []].join('\n'));
       }
 
+      // What the row shows at the pointer, over the slice of time that one column of it covers.
+      function mixText(mix, from, to, t) {
+        const span = Math.max(sliceNs,(end-start)*grain/(width-gutter-right)), at = Math.floor(t/span)*span;
+        const a = Math.max(from,at), b = Math.min(to,at+span), shares = sharesBetween(mix,a,b), total = shares.reduce((sum,v) => sum+v,0);
+        const parts = [...WORK_KINDS.map(([,label],k) => [label,shares[k]]),['No probes',1-total]].filter(([,share]) => share >= .01);
+        return 'Warp time '+durationText(a)+' – '+durationText(b)+': '+
+          parts.sort((p,q) => q[1]-p[1]).map(([label,share]) => Math.round(100*share)+'% '+label.toLowerCase()).join(', ');
+      }
+
       function blockTip(event, {block,stop}, t, hint = '') {
         const windows = windowsOf(block), at = timeIndex(windows,t,1), name = block.mma?.length ? 'WGMMA window' : 'Recorded ranges';
-        const inside = windows[at]?.[0] <= t, gap = !inside && at && at < windows.length;
+        const inside = windows[at]?.[0] <= t, gap = !inside && at && at < windows.length, mix = mixOf(block);
         showTip(event,[smName(block.sm)+' · '+ctaName(block)+(block.partial ? ' · partial' : ''),
           block.exit == null ? 'Entered at '+durationText(block.entry)+' · no exit recorded' : 'CTA '+spanText(block.entry,stop),
-          ...inside ? [name+' '+spanText(...windows[at])] : gap ? ['No '+name.toLowerCase()+' '+spanText(windows[at-1][1],windows[at][0])] : [],
+          ...mix ? [mixText(mix,block.entry,stop,t)] : [],
+          ...!block.mma?.length && mix ? [] : inside ? [name+' '+spanText(...windows[at])] :
+            gap ? ['No '+(block.mma?.length ? name : name.toLowerCase())+' '+spanText(windows[at-1][1],windows[at][0])] : [],
           ...hint ? [hint] : []].join('\n'));
       }
 

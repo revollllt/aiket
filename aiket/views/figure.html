@@ -83,16 +83,24 @@
       return info.annotated || info.linear && info.kind !== 'other' ? name : '';
     }
 
-    // The function name in an Itanium symbol, without template arguments. For display only.
+    // The function in an Itanium symbol, and the classes that it launches, like kernel_name() in compare.py.
     function kernelName(symbol) {
-      const names = [];
-      let rest = symbol.replace(/^_ZN?/,''), length;
-      while (rest !== symbol && (length = /^L?([1-9]\d*)/.exec(rest))) {
-        const end = length[0].length+Number(length[1]);
-        names.push(rest.slice(length[0].length,end));
-        rest = rest.slice(end);
+      const levels = [];
+      let text = symbol.startsWith('_Z') ? symbol.slice(2) : '', length;
+      while (levels.length < 3) {
+        const names = [], nested = /^N(S[0-9A-Z]*_|St)?/.exec(text);
+        if (nested) text = text.slice(nested[0].length);
+        while ((nested || !names.length) && (length = /^L?([1-9]\d*)/.exec(text))) {
+          const end = length[0].length+Number(length[1]);
+          names.push(text.slice(length[0].length,end));
+          text = text.slice(end);
+        }
+        if (!names.length) break;
+        levels.push(levels.length ? names.at(-1) : names.join('::'));
+        if (!text.startsWith('I')) break;
+        text = text.slice(1);
       }
-      return names.join('::') || symbol;
+      return levels.length ? levels.join('<')+'>'.repeat(levels.length-1) : symbol;
     }
 
     function mixColor(shade, base, part) {

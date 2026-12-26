@@ -17,6 +17,16 @@ VIEWS = Path(__file__).parents[2] / 'aiket' / 'views'
 MATMUL_A = '_ZN4demo6matmulILi4EEEvPfS1_'
 MATMUL_B = '_ZN4demo6matmulILi8EEEvPfS1_'
 SOFTMAX = '_ZN4demo7softmaxEPf'
+KERNEL_NAMES = {
+    MATMUL_A: 'demo::matmul', SOFTMAX: 'demo::softmax', '_Z5scalePf': 'scale', 'example': 'example',
+    '_ZN12_GLOBAL__N_1L4copyEv': '_GLOBAL__N_1::copy',
+    # A launcher is the same for many kernels. S1_ repeats a namespace, and the third level is where the name ends.
+    '_ZN7cutlass13device_kernelIN5flash11enable_sm90INS1_16FlashAttnFwdSm90INS1_25CollectiveMainloopFwdSm90ILi2EEEEEEEvv':
+        'cutlass::device_kernel<enable_sm90<FlashAttnFwdSm90>>',
+    '_ZN7kittens6kernelI17attn_fwd_templateILi128EEEEvv': 'kittens::kernel<attn_fwd_template>',
+    # Two arguments in a row are not one nested name, and a value names no class.
+    '_Z5applyI2Op5ShapeEvv': 'apply<Op>', '_ZN3lib4gemmILN4cute4UMMA5MajorE0ELj4EEEvv': 'lib::gemm',
+}
 SUNK = dict(sunk=[dict(site_id=1)])
 
 
@@ -283,9 +293,8 @@ class ComparabilityTests(unittest.TestCase):
         self.assertIn('B − A instructions', format_comparison(shown))
         self.assertNotIn('B − A instructions', format_comparison(withheld))
 
-    def test_kernel_name_reads_only_the_function_of_an_itanium_symbol(self) -> None:
-        for symbol, name in ((MATMUL_A, 'demo::matmul'), ('_Z5scalePf', 'scale'), ('example', 'example'),
-                             ('_ZN12_GLOBAL__N_1L4copyEv', '_GLOBAL__N_1::copy')):
+    def test_kernel_name_reads_the_function_and_the_class_it_launches(self) -> None:
+        for symbol, name in KERNEL_NAMES.items():
             self.assertEqual(kernel_name(symbol), name)
 
     def test_launch_shape_code_and_probe_layout_are_flagged(self) -> None:
@@ -458,7 +467,7 @@ assert.deepEqual([first.label,second.intervals],['WG0 · W0',[]]);
 """)
 
     def test_page_names_kernels_like_the_command_line(self) -> None:
-        symbols = [MATMUL_A, SOFTMAX, '_Z5scalePf', 'example', '_ZN12_GLOBAL__N_1L4copyEv']
+        symbols = [*KERNEL_NAMES]
         names = json.loads(self.run_page([], f'console.log(JSON.stringify({json.dumps(symbols)}.map(kernelName)));'))
         self.assertEqual(names, [kernel_name(symbol) for symbol in symbols])
 
