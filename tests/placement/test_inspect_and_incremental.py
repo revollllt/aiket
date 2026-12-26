@@ -307,6 +307,41 @@ class InspectAndIncrementalTests(unittest.TestCase):
         self.assertEqual(format_loop_nest(deep), '0x600..0x680, 0x700..0x780 (+5 outer)')
         self.assertEqual(format_loop_nest([]), 'outside loop')
 
+    def test_caller_frame_selection_and_inspect_top_callers(self) -> None:
+        from aiket.isa.lineinfo import pick_caller_frame
+
+        frames = (
+            ('/repo/deep_gemm/ptx/wgmma.cuh', 22),
+            ('/repo/cutlass/include/cutlass/arch/barrier.h', 434),
+            ('/repo/deep_gemm/impls/sm90_fp8_mega_moe.cuh', 1780),
+            ('/repo/deep_gemm/impls/sm90_fp8_mega_moe.cuh', 2634),
+        )
+        self.assertEqual(pick_caller_frame(frames), ('/repo/deep_gemm/impls/sm90_fp8_mega_moe.cuh', 1780))
+        all_wrappers = (
+            ('/usr/local/cuda/include/sm_70_rt.hpp', 169),
+            ('/repo/deep_gemm/ptx/ld_st.cuh', 151),
+        )
+        self.assertEqual(pick_caller_frame(all_wrappers), ('/repo/deep_gemm/ptx/ld_st.cuh', 151))
+        self.assertIsNone(pick_caller_frame((('/repo/a.cu', 10),)))
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / 'patched.json').write_text(json.dumps({
+                'kernel': 'moe_k',
+                'sites': [],
+                'sass': {
+                    'version': 1,
+                    'files': ['/repo/ptx/ld_st.cuh', '/repo/impls/sm90_fp8_mega_moe.cuh'],
+                    'file_lines': {'16': [0, 151], '32': [0, 151]},
+                    'caller_lines': {'16': [1, 1780], '32': [1, 1780]},
+                    'instructions': {'16': 'LDS R2, [R4]', '32': 'STS [R4], R2'},
+                    'lines': {'16': 'ld_st.cuh:151', '32': 'ld_st.cuh:151'},
+                },
+            }))
+            insp = inspect_target(root, uncovered_only=True)
+            blk = cast(list[dict[str, object]], insp['blocks'])[0]
+            self.assertEqual(blk['top_callers'], ['sm90_fp8_mega_moe.cuh:1780'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -6,11 +6,8 @@
   </picture>
 </p>
 
-<h3 align="center">
-  Zero-Intrusion In-Kernel GPU Timeline Profiler
-</h3>
-
 <p align="center">
+  <a href="docs/manual/index.md"><b>Reference Manual</b></a> ·
   <a href="GETTING_STARTED.md"><b>Getting Started</b></a> ·
   <a href="docs/ARCHITECTURE.md"><b>Architecture</b></a> ·
   <a href="docs/wiki/00-execution-model.zh.md"><b>执行模型图解</b></a> ·
@@ -24,23 +21,29 @@
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat"></a>
 </p>
 
-**AIKET** is an in-kernel GPU timeline profiler for coding agents and kernel engineers on NVIDIA GPUs. It splices per-warp SM-cycle probes directly into compiled cubins without recompiling the kernel, aligns local SM clocks onto a GPU-wide timeline, and emits compact diagnostics (`summary.json`, ASCII pipelines, interactive HTML reports, and binary `.pftrace`).
+**AIKET** is an in-kernel GPU profiler for coding agents and kernel engineers.
+Trace one launch to see which warps waited, what overlapped, and which thread
+blocks finished last.
 
 <p align="center">
-  <img alt="H100 FlashAttention-3 warp timeline" src="docs/images/trace_fa3_fwd_h100.png" width="100%">
+  <a href="docs/manual/figures/fig1-profiling-hierarchy.svg">
+    <img alt="AIKET selects probe sites, instruments compiled SASS, records warp events and reconstructs a GPU timeline for offline analysis." src="docs/manual/figures/fig1-profiling-hierarchy.svg" width="100%">
+  </a>
 </p>
 <p align="center">
-  <i>H100 FlashAttention-3 BF16 forward pass (<code>B=1, S=4096, H=64, D=128</code>): 809,984 ranges, 0 unmatched, <code>168 → 168</code> GPRs, <code>409.2 µs</code> vs. <code>393.5 µs</code> unmodified (<code>+4.0%</code> under that measurement protocol).</i>
+  <a href="#quickstart">Capture a kernel</a> ·
+  <a href="docs/manual/01-introduction.md">How it works</a> ·
+  <a href="#production-traces">Measured traces</a>
 </p>
 
 ## Highlights
 
-- **Zero compiler intrusion by default:** Splices SASS probes into compiled cubins at `+0` extra GPRs, verified against liveness, scoreboards, async `WGMMA`/`HGMMA` hazards, and `USETMAXREG` quotas.
-- **Single-SM-cycle resolution:** Records per-SM `SR_CLOCKLO` cycles (`~0.57 ns` on H100) and calibrates against GPU-wide `SR_GLOBALTIMER` entry, exit, and sync anchors.
-- **Zero launcher or source edits:** A zero-trampoline CUPTI injector (`libaiket_inject.so`) swaps spliced cubins transparently at `cuLaunchKernel`—working across CUDA C++, CUTLASS, Triton, CuTe DSL, prebuilt cubins, and CUDA Graphs.
-- **Agent-native diagnostics:** Compact `summary.json`, terminal `aiket show --pipeline`, side-by-side `aiket compare`, interactive HTML reports, and binary [Perfetto](https://ui.perfetto.dev) `.pftrace` export.
-- **Optional source recorder:** Opt into `--backend source` when arbitrary 32-bit C++ payload expressions are needed, using the same launcher and capture format.
-- **Standard-library Python core:** Zero third-party Python dependencies.
+- **Inspect one launch offline.** Start with `show --agent` for findings and fidelity checks. Query stalls, phases, late CTAs and SASS windows, compare two captures, or open the timeline in HTML or [Perfetto](https://ui.perfetto.dev).
+- **Trace compiled kernels.** CUPTI injection supports CUDA C++, CUTLASS, Triton, CuTe DSL, prebuilt cubins and supported CUDA Graph launches without editing the launcher or kernel source.
+- **Choose the observation.** Use an uninstrumented Activity overview to rank kernels or a PC Sampling prepass to guide placement. Periodic PM Sampling can run alongside the warp probes. [See how many times each mode runs the workload.](docs/manual/10-cli-reference.md)
+- **Control probe cost.** The splicer checks register liveness, pending accesses and occupancy limits. For long loops, `reg-sum` and `reg-last` keep measurements in registers until exit.
+- **Record C++ values.** The optional `--backend source` recorder recompiles a temporary source file to evaluate 32-bit payload expressions.
+- **Analyze with Python's standard library.** The core has no third-party Python dependencies.
 
 <details>
 <summary>Low-level binary splicing guarantees and ISA safety details</summary>
@@ -81,7 +84,8 @@ aiket trace --kernel my_kernel_name -o trace_out -- python3 run_workload.py
 aiket trace --kernel my_kernel_name --auto cta -o lifetimes -- python3 run_workload.py
 ```
 
-Without markers, the default plans up to 16 sites and 1024 records per warp.
+Without markers, the default plans up to 16 sites. The nominal 1,024 slots
+per warp [fit 1,019 ordinary records](docs/manual/07-buffering-aggregation-and-registers.md) in an 8 KiB stop buffer.
 It can omit resource-conflicting intervals before launch, down to lifetimes only.
 Inspect the actual sites and omissions in `patched.json`. Explicit `--auto`
 forces skeleton discovery and reports scratch allocation failures.
@@ -91,22 +95,29 @@ See [automatic tracing](GETTING_STARTED.md#automatic-tracing).
 
 ```bash
 aiket show trace_out                              # Fidelity banner, phase latencies, and CTA/SM balance
+aiket show trace_out --agent                      # JSON findings and measurement limitations
 aiket show trace_out --brief                      # JSON coverage, last exits, same-count peers and limitations
 aiket show trace_out --pipeline                   # Measured SM-cycle ASCII pipeline (median active CTA)
 aiket show trace_out --pipeline --cta tail        # Latest active CTA to exit
 aiket compare baseline_out candidate_out --json   # Side-by-side capture or summary diff
+aiket ui                                         # Drop capture directories into a local timeline
+aiket ui sparse fine --combine --task-key tile   # Follow the same work across two profiling runs
 aiket report trace_out -o trace_out/report.html   # GPU → SM → CTA → warp → instruction
 aiket export trace_out -o trace.pftrace           # Stream binary Perfetto trace (or .pftrace.gz)
 aiket merge rank0 rank1 -o merged.pftrace         # Multi-GPU / multi-rank binary merge
 ```
 
-In the [offline report](GETTING_STARTED.md#interactive-report), expand
-**SM tree** to compare CTA lifetimes and warp tasks. Click an interval to
-inspect its SM clock reads, writebacks, original SASS and confirmed dependencies.
+Start the [local viewer](GETTING_STARTED.md#local-timeline-viewer) once and
+drop in one or more captures. Choose **Reconstruct passes** for different
+probe layouts of the same workload. In the viewer or the
+[offline report](GETTING_STARTED.md#interactive-report), start with the
+**Findings** rows, which list what is unusual in this launch. Press **N** to
+open the next one. Expand any SM to compare CTA lifetimes and warp tasks. Click
+an interval to inspect its SM clock reads, writebacks, original SASS and confirmed dependencies.
 Use [multiple passes](GETTING_STARTED.md#warp-tasks-across-profiling-passes)
 to resolve additional task boundaries or follow a work ID across CTAs.
 Captures made with `--pm` also show device counters on the launch timeline.
-Use **Present** for a compact view or **Save PNG** for a figure.
+Use **Export figure** for a paper or slide figure as SVG or PNG.
 Add [paired kernel timings](GETTING_STARTED.md#measurement-perturbation)
 to measure the impact of instrumentation on latency and candidate ranking.
 
@@ -164,14 +175,25 @@ AIKET complements hardware-counter profilers like NCU—it does not replace them
 | | NCU | Source Timers / Macros | **AIKET (SASS Backend)** |
 | :--- | :---: | :---: | :---: |
 | **Observation granularity** | Kernel / PC-sampled counters | Per-warp events | **Per-warp SM-cycle timeline** |
-| **Register & schedule impact** | None | Recompiles (`±N` GPR, shifted barriers) | **`+0` GPR default**, preserves schedule |
+| **Measurement impact** | Depends on metrics and replay mode | Recompilation can change registers and scheduling | Checks register budgets and theoretical residency. Probes can still affect timing. |
 | **Source / launcher changes** | None | Kernel, build, and launcher edits | **None** (CUPTI cubin swap) |
 | **JIT & closed cubins** | Supported | Requires framework source edits | **Supported** (`--auto` / `--range`) |
 | **Best used for** | Roofline, occupancy, L2/HBM, bank conflicts | Arbitrary C++ payload expressions | **Warp roles, async overlap, tail skew, waits** |
 
 ---
 
-## More Production Traces
+## Production Traces
+
+### FlashAttention-3 on H100
+
+[![Measured FlashAttention-3 warp timeline on H100](docs/images/trace_fa3_fwd_h100.png)](docs/images/trace_fa3_fwd_h100.png)
+
+This BF16 forward pass (`B=1, S=4096, H=64, D=128`) recorded **809,984 ranges**
+with no unmatched endpoints. Both images used 168 GPRs per thread. The median
+instrumented span was 409.2 µs versus 393.5 µs without probes
+([+4.0% in this experiment](docs/wiki/22-reading-production-traces.md)).
+
+### FlashMLA on H100
 
 | H100 FlashMLA Dense (`B=32, H=128, KV=8192`, `+3.5%` span, `240 → 240` GPR) | H100 FlashMLA Sparse FP8 (`B=16, S=32768, top-k=2048`, `+2.6%` span, `168 → 168` GPR) |
 | :---: | :---: |
@@ -206,6 +228,7 @@ See [Getting Started](GETTING_STARTED.md#measured-production-kernel-showcases) a
 
 | Resource | Description |
 | :--- | :--- |
+| **[Reference Manual](docs/manual/index.md)** | Illustrated guide to capture modes, measurement limits, offline queries, CLI examples and benchmarks |
 | **[Getting Started](GETTING_STARTED.md)** | CLI reference, source recorder, capture format, and MLA decode walkthrough |
 | **[Architecture](docs/ARCHITECTURE.md)** & **[Roadmap](docs/ROADMAP.md)** | 5-layer module boundaries, contracts, and milestones |
 | **[AIKET glossary](docs/wiki/99-glossary.md)** · **[中文术语表](docs/wiki/99-glossary.zh.md)** | Preferred terms, measurement definitions and limits of interpretation for `summary.json` |

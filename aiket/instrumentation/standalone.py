@@ -43,7 +43,7 @@ from .scratch import (
 from ..isa import Instruction, UnsupportedStaticDecodeError, arch_spec
 from ..isa.common import DISABLED_GUARDS
 from ..isa.opcodes import QUALIFIED_CALL_RET_OPCODES, UNSUPPORTED_CONTROL_OPCODES
-from ..isa.lineinfo import KernelImage, line_info_listing, parse_source_rows
+from ..isa.lineinfo import KernelImage, line_info_listing, parse_source_rows, pick_caller_frame
 from ..isa.operands import parse_life_listing, parse_listing
 from ..placement.payload import resolve_explicit_payload_expr
 from ..placement.plan import implicit_sites
@@ -101,6 +101,7 @@ def instruction_table(rows: Sequence[Instruction], successors: Mapping[int, set[
     files: list[str] = []
     file_index: dict[str, int] = {}
     file_lines: dict[int, list[int]] = {}
+    caller_lines: dict[int, list[int]] = {}
     if '//##' in listing:
         for row in parse_source_rows(listing, kernel):
             if not row.frames:
@@ -113,6 +114,15 @@ def instruction_table(rows: Sequence[Instruction], successors: Mapping[int, set[
                 file_index[path] = idx
                 files.append(path)
             file_lines[row.pc] = [idx, line]
+            caller = pick_caller_frame(row.frames)
+            if caller is not None:
+                c_path, c_line = caller
+                c_idx = file_index.get(c_path)
+                if c_idx is None:
+                    c_idx = len(files)
+                    file_index[c_path] = c_idx
+                    files.append(c_path)
+                caller_lines[row.pc] = [c_idx, c_line]
     pending, priorities = constraints or issue_constraints(rows, successors, arch)
     holds = scoreboard_holds(rows, successors=successors) if holds is None else holds
     waits = {}
@@ -142,6 +152,8 @@ def instruction_table(rows: Sequence[Instruction], successors: Mapping[int, set[
     if files:
         table['files'] = files
         table['file_lines'] = file_lines
+    if caller_lines:
+        table['caller_lines'] = caller_lines
     return table
 
 
@@ -1069,7 +1081,8 @@ def splice_standalone_sm_clock(
                                  barrier_origins=barrier_origins, compact=slab.compact)]
     else:
         plans = writeback_candidates(
-            placed, scratch, arch=arch, max_growth=max_growth, elide_zero_payload=slab.elide_zero_payload,
+            placed, scratch, arch=arch, max_growth=max_growth,
+            tag_only=overflow_mode == 'stop' and all(site.tag_only for site in sites),
             barrier_origins=barrier_origins, text_size=len(original.text), automatic=extra_registers == 'auto',
             compact=slab.compact,
         )
@@ -1205,10 +1218,7 @@ def splice_standalone_sm_clock(
         'init_1d_cta': init_1d_cta,
         'init_coalesced_header_store': entry_gprs[2] % 2 == 0 and entry_gprs[3] == entry_gprs[2] + 1,
         'coalesced_record_sites': sum(record.resources.coalesced for record in records),
-        'elided_zero_payload_sites': (
-            0 if packed_pairs
-            else (len(sites) - sum(len(sb.members) - 1 for sb in shared_boundaries)) if slab.elide_zero_payload else 0
-        ),
+        'elided_zero_payload_sites': sum(record.elided for record in records),
         'cold_exit_stub_count': len(exits.stubs),
         'deduplicated_cold_exit_stubs': len(exits.redirects) - len(exits.stubs),
         'sites': site_reports,

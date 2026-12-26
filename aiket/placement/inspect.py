@@ -9,7 +9,7 @@ import re
 from typing import cast
 
 from ..isa.common import split_instruction_guard
-from ..isa.lineinfo import KernelImage, SourceRow, parse_source_rows
+from ..isa.lineinfo import KernelImage, SourceRow, parse_source_rows, pick_caller_frame
 from ..isa.opcodes import (
     ASYNC_TENSOR_FAMILIES, ORDINARY_ATOMIC_FAMILIES, ORDINARY_CONTROL_FAMILIES,
     ORDINARY_MEM_LOAD_FAMILIES, ORDINARY_RED_FAMILIES, ORDINARY_STORE_FAMILIES,
@@ -117,9 +117,11 @@ def _rows_from_patched_report(report: Mapping[str, object]) -> list[SourceRow]:
     if not isinstance(raw_insns, Mapping):
         return []
     lines_map: dict[int, tuple[str, int]] = {}
+    callers_map: dict[int, tuple[str, int]] = {}
     # Prefer full-path sass.files + sass.file_lines when available so identical basenames never collide.
     raw_files = sass_tbl.get('files')
     raw_file_lines = sass_tbl.get('file_lines')
+    raw_caller_lines = sass_tbl.get('caller_lines')
     if (isinstance(raw_files, Sequence) and not isinstance(raw_files, (str, bytes))
             and isinstance(raw_file_lines, Mapping)):
         files = [str(p) for p in raw_files]
@@ -133,6 +135,17 @@ def _rows_from_patched_report(report: Mapping[str, object]) -> list[SourceRow]:
                 continue
             if 0 <= f_idx < len(files):
                 lines_map[pc] = (files[f_idx], line_no)
+        if isinstance(raw_caller_lines, Mapping):
+            for k, v in raw_caller_lines.items():
+                if not (isinstance(v, Sequence) and not isinstance(v, (str, bytes)) and len(v) == 2):
+                    continue
+                try:
+                    pc = int(k, 0) if isinstance(k, str) else int(k)
+                    c_idx, c_line = int(v[0]), int(v[1])
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= c_idx < len(files):
+                    callers_map[pc] = (files[c_idx], c_line)
     if not lines_map:
         raw_lines = sass_tbl.get('lines')
         if isinstance(raw_lines, Mapping):
@@ -164,7 +177,14 @@ def _rows_from_patched_report(report: Mapping[str, object]) -> list[SourceRow]:
         opcode = parts[0] if parts else ''
         operands = parts[1] if len(parts) > 1 else ''
         frame = lines_map.get(pc)
-        rows.append(SourceRow(pc, opcode, guard, operands, (frame,) if frame is not None else ()))
+        caller = callers_map.get(pc)
+        if frame is not None and caller is not None:
+            frames_tuple: tuple[tuple[str, int], ...] = (frame, caller)
+        elif frame is not None:
+            frames_tuple = (frame,)
+        else:
+            frames_tuple = ()
+        rows.append(SourceRow(pc, opcode, guard, operands, frames_tuple))
     return rows
 
 
@@ -337,6 +357,7 @@ def inspect_rows(
     line_sfu_ops: dict[tuple[str, int], Counter[str]] = defaultdict(Counter)
     line_stalls: dict[tuple[str, int], int] = defaultdict(int)
     line_stall_reasons: dict[tuple[str, int], Counter[str]] = defaultdict(Counter)
+    line_callers: dict[tuple[str, int], Counter[str]] = defaultdict(Counter)
     total_kinds: Counter[str] = Counter()
     mapped_insns = 0
 
@@ -359,6 +380,10 @@ def inspect_rows(
             line_covered_pcs[key] += 1
             line_cov_names[key].update(cov)
         line_kinds[key][kind] += 1
+        if len(row.frames) > 1:
+            c_frame = pick_caller_frame(row.frames)
+            if c_frame is not None and Path(c_frame[0]).name != Path(file_path).name:
+                line_callers[key][f'{Path(c_frame[0]).name}:{c_frame[1]}'] += 1
         if kind == 'sfu':
             line_sfu_ops[key][row.opcode] += 1
         if row.pc in stalls_map:
@@ -397,6 +422,7 @@ def inspect_rows(
             cov_set: set[str] = set()
             stalls = 0
             reasons: Counter[str] = Counter()
+            callers: Counter[str] = Counter()
             for ln in cluster:
                 k = (file_path, ln)
                 counts.update(line_kinds[k])
@@ -406,6 +432,7 @@ def inspect_rows(
                 cov_set.update(line_cov_names[k])
                 stalls += line_stalls[k]
                 reasons.update(line_stall_reasons[k])
+                callers.update(line_callers[k])
             pcs.sort()
             # Group into contiguous PC islands (gap <= 64 B) so unrolled/inlined copies and their stall share are visible.
             island_groups: list[list[int]] = [[pcs[0]]]
@@ -461,6 +488,8 @@ def inspect_rows(
             )
             if islands > 1:
                 block['hot_copies'] = hot_copies
+            if callers:
+                block['top_callers'] = [loc for loc, _ in callers.most_common(2)]
             if sfu_ops:
                 block['sfu_opcodes'] = dict(sfu_ops.most_common())
             blocks.append(block)
@@ -574,5 +603,127 @@ def format_inspect_table(result: Mapping[str, object]) -> str:
         lines.append(
             f"{loc:<28} {str(blk['dominant_kind']):<9} {int(cast(int, blk['instruction_count'])):>5} "
             f"{int(cast(int, blk['inlined_copies'])):>6} {stall_txt:>7} {cov:<16} {blk['suggested_flag']}"
+        )
+    return '\n'.join(lines)
+
+
+def parse_pc_range_spec(spec: str) -> tuple[int, int]:
+    """Parse START-END hex/int PC range into (start_pc, end_pc)."""
+    parts = spec.split('-', 1)
+    if len(parts) != 2:
+        raise ValueError(f'Expected START-END PC range, got {spec!r}')
+    try:
+        start_pc = int(parts[0].strip(), 0)
+        end_pc = int(parts[1].strip(), 0)
+    except ValueError as error:
+        raise ValueError(f'Expected hex or decimal PCs in {spec!r}') from error
+    if start_pc < 0 or end_pc < start_pc:
+        raise ValueError(f'Invalid PC range {spec!r}: require 0 <= START <= END')
+    return start_pc, end_pc
+
+
+def inspect_pc_window(
+    target: Path,
+    *,
+    pc_range: tuple[int, int] | None = None,
+    around_pc: int | None = None,
+    window: int = 20,
+    kernel: str | None = None,
+    pcsamp_path: Path | None = None,
+) -> dict[str, object]:
+    """Return SASS instructions, source lines, site coverage, and PC stalls for a PC window."""
+    if (pc_range is None) == (around_pc is None):
+        raise ValueError('Provide exactly one of --pc START-END or --around PC')
+    if window < 0:
+        raise ValueError('--window cannot be negative')
+    report: Mapping[str, object] | None = None
+    if target.is_dir():
+        meta_path = target / 'patched.json'
+        if not meta_path.is_file():
+            raise ValueError(f'Capture directory missing patched.json: {target}')
+        report = json.loads(meta_path.read_text())
+        symbol = kernel or str(report.get('kernel', ''))
+        rows = _rows_from_patched_report(report)
+        if not rows:
+            orig_cubin = target / 'original.cubin'
+            if not orig_cubin.is_file():
+                raise ValueError(
+                    f'No embedded original SASS table or original.cubin found in {target}; '
+                    'pass the uninstrumented cubin directly'
+                )
+            image = KernelImage(orig_cubin, symbol or None)
+            rows = parse_source_rows(image.listing, image.symbol)
+            symbol = image.symbol
+        effective_pcsamp = pcsamp_path if pcsamp_path is not None else (target / 'pcsamp.json')
+    else:
+        image = KernelImage(target, kernel)
+        rows = parse_source_rows(image.listing, image.symbol)
+        symbol = image.symbol
+        effective_pcsamp = pcsamp_path
+    stalls_map = _load_pcsamp_by_pc(effective_pcsamp, symbol)
+    half_open_spans, point_marks = _site_coverage_spans(report)
+    ordered = sorted(rows, key=lambda r: r.pc)
+    if pc_range is not None:
+        lo_pc, hi_pc = pc_range
+        selected = [r for r in ordered if lo_pc <= r.pc <= hi_pc]
+    else:
+        assert around_pc is not None
+        pcs = [r.pc for r in ordered]
+        if not pcs:
+            selected = []
+        else:
+            nearest_idx = min(range(len(pcs)), key=lambda i: abs(pcs[i] - around_pc))
+            lo_idx = max(0, nearest_idx - window)
+            hi_idx = min(len(ordered), nearest_idx + window + 1)
+            selected = ordered[lo_idx:hi_idx]
+    insn_rows: list[dict[str, object]] = []
+    for row in selected:
+        cov = sorted(_pc_covering_sites(row.pc, half_open_spans, point_marks))
+        item: dict[str, object] = dict(
+            pc=hex(row.pc),
+            kind=classify_instruction_kind(row.opcode),
+            sass=row.text,
+        )
+        if row.frames:
+            leaf_file, leaf_line = row.frames[0]
+            item['line'] = f'{Path(leaf_file).name}:{leaf_line}'
+            if len(row.frames) > 1:
+                caller = pick_caller_frame(row.frames)
+                if caller is not None and Path(caller[0]).name != Path(leaf_file).name:
+                    item['caller'] = f'{Path(caller[0]).name}:{caller[1]}'
+        if cov:
+            item['sites'] = cov
+        if row.pc in stalls_map:
+            s_cnt, s_reason = stalls_map[row.pc]
+            item['pc_stalls'] = s_cnt
+            item['stall_reason'] = s_reason
+        insn_rows.append(item)
+    return dict(
+        version=1,
+        kernel=symbol,
+        count=len(insn_rows),
+        pc_span=[insn_rows[0]['pc'], insn_rows[-1]['pc']] if insn_rows else [],
+        instructions=insn_rows,
+    )
+
+
+def format_pc_window(result: Mapping[str, object]) -> str:
+    rows = cast(Sequence[Mapping[str, object]], result.get('instructions', ()))
+    span = cast(Sequence[str], result.get('pc_span', ()))
+    span_txt = f'{span[0]}-{span[1]}' if len(span) == 2 else 'empty'
+    lines = [
+        f"AIKET SASS Window: {result.get('kernel')} ({span_txt}, {len(rows)} insns)",
+        f"{'PC':<10} {'Kind':<9} {'Stalls':>7} {'Location':<24} {'SASS':<42} Sites",
+        '-' * 108,
+    ]
+    for r in rows:
+        loc = str(r.get('line', '-'))
+        if len(loc) > 23:
+            loc = loc[:20] + '...'
+        stalls = r.get('pc_stalls')
+        stall_txt = f"{stalls}" if isinstance(stalls, int) and stalls > 0 else '-'
+        sites = ','.join(cast(Sequence[str], r.get('sites', ()))) or '-'
+        lines.append(
+            f"{str(r['pc']):<10} {str(r['kind']):<9} {stall_txt:>7} {loc:<24} {str(r['sass']):<42} {sites}"
         )
     return '\n'.join(lines)

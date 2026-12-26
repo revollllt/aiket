@@ -14,10 +14,11 @@ import re
 from collections import deque
 from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass
+from typing import TypeVar
 
 from .flow import ScoreboardHolds, control_flow, scoreboard_holds
 from . import Instruction, UnsupportedStaticDecodeError
-from .common import DISABLED_GUARDS
+from .common import DISABLED_GUARDS, PredicateInstruction
 from .opcodes import (
     ASYNC_TENSOR_FAMILIES,
     ORDINARY_HAZARD_FAMILIES,
@@ -26,6 +27,8 @@ from .opcodes import (
     UNBARRIERED_MEM_FAMILIES,
 )
 from .sm90 import WARPGROUP_ARRIVE, WARPGROUP_WAIT, WGMMA_COMMIT
+
+Hold = TypeVar('Hold')
 
 
 @dataclass(frozen=True)
@@ -155,12 +158,45 @@ def pending_register_holds(
     return scoreboard_holds(instructions, successors=successors)
 
 
-def propagate_register_holds(
-    entry: int, successors: Mapping[int, set[int]],
-    transfers: Mapping[int, tuple[frozenset[str], frozenset[str]]],
-) -> dict[int, frozenset[str]]:
-    """Return may-held registers on entry to each original instruction."""
-    pending: dict[int, frozenset[str]] = {pc: frozenset() for pc in successors}
+def started_slots(instruction: PredicateInstruction) -> frozenset[int]:
+    """Scoreboard slots that the instruction starts to hold, whether or not it names a register."""
+    control = instruction.control
+    return frozenset(slot for slot in (control.read_barrier, control.write_barrier) if slot < 6)
+
+
+def awaited_slots(instruction: PredicateInstruction) -> frozenset[int]:
+    """Scoreboard slots that the instruction waits to be empty. DEPBAR names its slot outside the wait mask."""
+    depbar = re.search(r'\bDEPBAR\.LE SB([0-5]), 0x0\b', instruction.text)
+    return frozenset(instruction.control.wait_slots) | ({int(depbar[1])} if depbar else frozenset())
+
+
+def released_slots(instruction: PredicateInstruction) -> frozenset[int]:
+    """A guarded instruction can be skipped, so only an unguarded wait proves that a slot is empty."""
+    return awaited_slots(instruction) if instruction.predicate is None else frozenset()
+
+
+def held_slots(
+    instructions: Sequence[PredicateInstruction], successors: Mapping[int, Set[int]],
+) -> dict[int, frozenset[tuple[int, int]]]:
+    """Slots that may still be held immediately before each PC, each with the PC of an instruction that holds it.
+
+    Fences and flushes hold a slot without a register, so pending_register_holds cannot see them.
+    That projection also keeps its registers after a DEPBAR. An empty slot does not make them free.
+    """
+    starts = {row.pc: frozenset((slot, row.pc) for slot in started_slots(row)) for row in instructions}
+    holders = {slot: frozenset(hold for holds in starts.values() for hold in holds if hold[0] == slot)
+               for slot in range(6)}
+    transfers = {row.pc: (frozenset[tuple[int, int]]().union(*(holders[slot] for slot in released_slots(row))),
+                          starts[row.pc]) for row in instructions}
+    return propagate_holds(instructions[0].pc, successors, transfers)
+
+
+def propagate_holds(
+    entry: int, successors: Mapping[int, Set[int]],
+    transfers: Mapping[int, tuple[frozenset[Hold], frozenset[Hold]]],
+) -> dict[int, frozenset[Hold]]:
+    """Return the holds that may be pending on entry to each original instruction."""
+    pending: dict[int, frozenset[Hold]] = {pc: frozenset() for pc in successors}
     reached = {entry}
     queue = deque([entry])
     queued = {entry}
@@ -191,7 +227,7 @@ def unbarriered_async_writes(
         slotless = family in UNBARRIERED_ASYNC_LOAD_FAMILIES and row.control.write_barrier >= 6
         transfers[row.pc] = (row.reads if row.predicate is None else frozenset(),
                              row.writes if slotless and row.predicate not in DISABLED_GUARDS else frozenset())
-    return propagate_register_holds(rows[0].pc, successors, transfers)
+    return propagate_holds(rows[0].pc, successors, transfers)
 
 
 def unbarriered_async_reads(
@@ -242,4 +278,4 @@ def unbarriered_async_reads(
                 continue
         kill = frozenset(destinations)
         transfers[row.pc] = kill, gen
-    return propagate_register_holds(rows[0].pc, successors, transfers)
+    return propagate_holds(rows[0].pc, successors, transfers)

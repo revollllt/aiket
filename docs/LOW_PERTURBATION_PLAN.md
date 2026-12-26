@@ -83,9 +83,10 @@ NOP. Use distinct scratch GPRs and predicates until the stores consume them.
 | [Register budgets](../aiket/isa/roles.py) and [hazards](../aiket/isa/hazards.py) | Intersect available registers separately from A and B through writeback using the guaranteed cap, ordinary scoreboard holds, pending tensor operands, future fence uses and existing slotless read/write holds. Preserve both clocks and predicates through the stores. Try +0 first and avoid predicate spills. |
 | [Scoreboards](../aiket/isa/flow.py) and [control fields](../aiket/isa/common.py) | Allocate the store barrier where the store actually issues. Check read/write slots and wait masks there. Retire A's source reads before reuse. Exclude slot reclamation in the pilot. Preserve fixed-latency spacing, predicate readiness and the original instruction after the pair. |
 
-**First implementation.** Restrict the experiment to ordinary records for
-which the existing whole-plan `elide_zero_payload` condition holds in
-`stop` mode. Use the same [encoders](../aiket/isa/emit.py) for both schedules.
+**First implementation.** Restrict the experiment to `stop` plans in which
+every site is an ordinary record without a payload. Dropping the empty
+payload store does not need this. Each probe decides that for itself.
+Use the same [encoders](../aiket/isa/emit.py) for both schedules.
 Place the two fragments through the existing `insertion` map before
 `entry_map` and `pc_map` are built. Never split a finished Cubin by a
 fixed instruction count. Keep INIT, EXIT, SYNC, ring mode, payload recording

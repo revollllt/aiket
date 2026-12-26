@@ -53,6 +53,11 @@ class StandaloneSite:
             return (f'R{self.payload_register}',)
         return ()
 
+    @property
+    def tag_only(self) -> bool:
+        """Whether the tag word is the whole record. An RZ payload is the zero that a cleared slot already holds."""
+        return self.phase != 'sync' and not self.payload_names
+
 
 RECORD_MODES = ('timeline', 'reg-sum', 'reg-last')
 

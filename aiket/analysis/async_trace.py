@@ -14,9 +14,13 @@ from ..timeline.scan import StandaloneScan
 from ..timeline.trace_format import Dimensions, Warp
 
 
-@dataclass(frozen=True)
+@dataclass(slots=True)
 class WarpEvent:
-    """A dynamic event identified by (warp, order) within the selected CTA."""
+    """A dynamic event identified by (warp, order) within the selected CTA.
+
+    Treat it as read-only. A frozen dataclass takes three times as long to build,
+    and one launch can bind more than half a million events.
+    """
 
     warp: int
     order: int
@@ -232,7 +236,7 @@ def collective_epoch(track: str, epoch: tuple[list[WarpEvent], ...], actions: di
     for group in zip(*epoch):
         points = list(group)
         sid = points[0].site
-        boundary = max(p.ns for p in points)
+        boundary = max([p.ns for p in points])
         for kind, value in actions[sid]:
             if kind == 'start' and not first and not waiting:
                 first = points
@@ -542,10 +546,8 @@ def analyze_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions, *, records: I
         w = record.local
         sms.add(record.sm)
         role = roles[w]
-        points = [WarpEvent(w, i, e.site_id, e.clock, e.timestamp - origin, e.payload)
-                  for i, e in enumerate(record.events)]
-        rows[w] = points
-        sites = {p.site for p in points}
+        events = record.events
+        sites = {e.site_id for e in events}
         observed.update(sites)
         entry, clock, sm, end, exit_clock = scan.headers[record.index][:5]
         role.lifetime_cycles = (exit_clock - clock) & 0xffffffff
@@ -553,12 +555,12 @@ def analyze_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions, *, records: I
         faults = [label for label, flag in (
             ('overflow', record.overflow), ('wrapped', record.wrapped), ('unmatched', record.unmatched),
             ('ambiguous clock', end < entry or record.index in scan.ambiguous_clock_warps or
-             (points and points[-1].cycle > start + role.lifetime_cycles))) if flag]
+             (events and events[-1].clock > start + role.lifetime_cycles))) if flag]
         if faults:
             invalid.add(w)
             result.health.append(f'W{w}: {", ".join(faults)}. Check boundaries, time anchors and capacity.')
             role.state = 'incomplete'
-        elif not points:
+        elif not events:
             role.state = 'declared idle' if role.declared == 'idle' else 'anchors only'
         else:
             role.state = 'no bound phase observed'
@@ -580,9 +582,12 @@ def analyze_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions, *, records: I
         spans = sorted((v.start, v.end) for v in record.ranges)
         if any(end > start for (_, end), (start, _) in itertools.pairwise(spans)):
             result.findings.append(f'W{w}: overlapping ranges. Use the union before attributing time to phases.')
-        elif not plan.automatic and not role.evidence and len(spans) == 1 and len(points) == 2:
+        elif not plan.automatic and not role.evidence and len(spans) == 1 and len(events) == 2:
             result.findings.append(f'W{w}: only outer range visible. Bind or capture one critical wait.')
         bound = {sid for ids in role.evidence.values() for sid in ids}
+        # Skip unbound sites while retaining their positions in the original event stream.
+        rows[w] = [WarpEvent(w, i, site, clock, ns - origin, payload)
+                   for i, (site, ns, clock, payload, _) in enumerate(events) if site in bound]
         for sid in sorted(sites - bound):
             role.evidence.setdefault(f'site {scan.sites[sid].name}', []).append(sid)
         role.state = 'observed' if role.evidence and not faults else role.state
@@ -632,8 +637,10 @@ def analyze_cta(scan: StandaloneScan, plan: Plan, cta: Dimensions, *, records: I
         covered = 0
         previous = waits[0].begin.cycle
         for wait in waits:
-            covered += max(0, wait.end.cycle - max(previous, wait.begin.cycle))
-            previous = max(previous, wait.end.cycle)
+            begin, end = wait.begin.cycle, wait.end.cycle
+            if end > previous:
+                covered += end - max(begin, previous)
+                previous = end
         roles[warp].wait_cycles[name] = covered
         if name == 'all' and covered < sum(w.cycles for w in waits):
             result.findings.append(f'W{warp}: overlapping waits. Use the union, check crossed boundaries.')

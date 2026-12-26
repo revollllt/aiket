@@ -345,7 +345,8 @@ class WritebackTests(SpliceTestCase):
         sites = [StandaloneSite(0, 'outer'), StandaloneSite(16, 'begin'), StandaloneSite(32, 'end')]
         _, meta = self.splice_kernel(90, body, sites, probe_schedule='deferred')
         self.assertEqual(meta['probe_schedule']['pairs'][0]['site_ids'], [2, 3])
-        for arch, plan in [(120, sites), (90, [StandaloneSite(0, 'outer', payload_ur=3), *sites[1:]])]:
+        for arch, plan in [(120, sites), (90, [StandaloneSite(0, 'outer', payload_ur=3), *sites[1:]]),
+                           (90, [StandaloneSite(0, 'outer', phase='sync'), *sites[1:]])]:
             ordinary, _ = self.splice_kernel(arch, body, plan)
             actual, meta = self.splice_kernel(arch, body, plan, probe_schedule='interleaved')
             self.assertEqual(ordinary, actual)

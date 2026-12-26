@@ -2,9 +2,11 @@
 
 [中文执行模型](wiki/00-execution-model.zh.md) · [Module boundaries](#3-five-layer-unidirectional-module-architecture) · [Glossary](wiki/99-glossary.md)
 
-AIKET (Agentic In-Kernel Execution Toolkit) is an **Agent-native, zero-intrusion,
-in-kernel GPU timeline profiler** for NVIDIA Hopper (`SM90`) and Blackwell
-(`SM120`).
+AIKET (Agentic In-Kernel Execution Toolkit) is an **Agent-native in-kernel GPU
+timeline profiler** for NVIDIA Hopper (SM90) and Blackwell (SM120), built to
+help Coding Agents and kernel engineers analyze and optimize GPU kernels
+accurately and in fewer iterations. See the [Reference Manual](manual/index.md)
+for the complete specification.
 
 In the [interactive report](../GETTING_STARTED.md#interactive-report), select
 an SM in a GPU launch, open a CTA and follow each warp in time. A warp can
@@ -207,14 +209,13 @@ L2       ──► L1 binary and ISA core
   and [sm120.py](../aiket/isa/sm120.py). For example, range discovery counts
   both warp and warpgroup MMA, while only the latter uses the SM90 group
   scoreboard. See the [ISA layout](isa_notes/README.md#where-instruction-forms-live).
-- **Layer 2 (`placement/` — `sites.py`, `markers.py`, `lines.py`, `auto_sites.py`, `async_sites.py`, `match.py`, `payload.py`, `plan.py`, `ranges.py`)**
+- **Layer 2 (`placement/` — `sites.py`, `markers.py`, `lines.py`, `auto_sites.py`, `async_sites.py`, `match.py`, `payload.py`, `plan.py`, `ranges.py`, `inspect.py`)**
   Resolves automatic, marker, line and sentinel inputs into site plans.
-  Includes static SASS range audits and placement previews.
-- **Layer 3 (`instrumentation/` — `standalone.py`, `source.py`, `scratch.py`, `probes.py`, `schedule.py`, `relocation.py`, `occupancy.py`; `runtime/` — `profile.py`, `aiket_inject.cpp`, `pm_sampler.h`, …)**
-  Produces runnable instrumented binaries (`sass` zero-intrusion splicing or
-  explicit `source` nvcc recording) and captures traces via the zero-trampoline
-  CUPTI injector (`libaiket_inject.so`).
-- **Layer 4 (`timeline/` — `trace_format.py`, `calibration.py`, `scan.py`, `capture.py`; `analysis/` — `decode.py`, `diagnostics.py`, `fidelity.py`, `pm.py`, `async_trace.py`, `tensor.py`, `selection.py`, `agent_summary.py`)**
+  Includes static SASS range audits, placement previews, and read-only source/PC window inspection (`inspect.py`).
+- **Layer 3 (`instrumentation/` — `standalone.py`, `source.py`, `scratch.py`, `probes.py`, `schedule.py`, `relocation.py`, `occupancy.py`; `runtime/` — `profile.py`, `aiket_inject.cpp`, `activity_overview.h`, `pc_sampler.h`, `pm_sampler.h`, …)**
+  Produces runnable instrumented binaries (Load-Time Binary Patching or
+  explicit `source` nvcc recording) and captures traces, multi-kernel Activity overviews (`activity_overview.h`), PC Sampling (`pc_sampler.h`), and Periodic PM Sampling (`pm_sampler.h`) via the CUPTI injector (`libaiket_inject.so`).
+- **Layer 4 (`timeline/` — `trace_format.py`, `calibration.py`, `scan.py`, `capture.py`; `analysis/` — `decode.py`, `diagnostics.py`, `fidelity.py`, `pm.py`, `async_trace.py`, `tensor.py`, `selection.py`, `agent_summary.py`, `overview.py`)**
   Owns decoded records, clock calibration, launch tails, repeated visits,
   warp-peer comparison and async wait analysis. It combines optional
   `async_bindings` from `patched.json` with per-CTA evidence or uses an
@@ -230,7 +231,11 @@ L2       ──► L1 binary and ISA core
   from [SM90 WGMMA instructions](../aiket/isa/wgmma.py) and applies
   SM capacity constraints to confirmed WGMMA groups. These conditional
   completion bounds reuse the measured event references. They cannot add
-  dependency edges or identify actual arbitration order. At report export,
+  dependency edges or identify actual arbitration order.
+  [work_kind.py](../aiket/analysis/work_kind.py) names the kind of work on every
+  path between two probes, [trust.py](../aiket/analysis/trust.py) grades whether
+  their time belongs to that code, and [findings.py](../aiket/analysis/findings.py)
+  ranks intervals against the median CTA of the launch. At report export,
   [Capture.machine_fields](../aiket/timeline/capture.py) resolves saved words through
   [lineinfo.py](../aiket/isa/lineinfo.py) and the [generated SASS tables](DENVDIS_PLAN.md).
   The HTML stores these operand layouts separately from the original SASS.
@@ -239,7 +244,11 @@ L2       ──► L1 binary and ISA core
   the shared decode and diagnostic results. The offline report indexes
   placement and launch statistics up front. Each CTA block stores its events
   once. Intervals and confirmed dependencies reference the same zero-based
-  warp event positions. The SM tree reads the visible CTA rows on demand.
+  warp event positions. The tree reads the visible CTA rows on demand.
+  [work_mix.py](../aiket/views/work_mix.py) sums up the kinds of work of each CTA
+  over time, so collapsed rows show what any kernel does.
+  [VIEWER_PLAN.md](VIEWER_PLAN.md) defines the page layout and the fields that
+  the views share.
   The task view compares independent runs at shared original PC and phase
   boundaries. A named payload can identify work assigned to different CTAs.
   Estimated subdivisions never replace recorded timestamps. Optional

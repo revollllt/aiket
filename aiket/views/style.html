@@ -1,0 +1,219 @@
+  <script>
+    'use strict';
+    // Canvas code reads the same variables as the page. Each kind of work has a fill and a label ink.
+    const THEME = {bg:'bg', panel:'panel', card:'card', cardBorder:'card-border', border:'border', line:'line',
+      fg:'foreground', muted:'muted-foreground', primary:'primary', ink:'ink', lane:'lane-bg', laneAlt:'lane-alt',
+      grid:'grid-line', chart1:'chart-1', chart2:'chart-2', chart3:'chart-3', chart4:'chart-4',
+      success:'success', warning:'warning', error:'error', unmarked:'unmarked'};
+    let _themeCache = null;
+    function T() {
+      if (_themeCache) return _themeCache;
+      const css = typeof document === 'undefined' ? null : getComputedStyle(document.documentElement);
+      const read = name => css ? css.getPropertyValue('--'+name).trim() : 'var(--'+name+')';
+      const theme = Object.fromEntries(Object.entries(THEME).map(([key,name]) => [key,read(name)]));
+      theme.mode = css && document.documentElement.dataset.theme || 'light';
+      theme.kinds = Object.fromEntries(WORK_KINDS.map(([kind]) =>
+        [kind,{color:read('kind-'+kind),ink:read('kind-'+kind+'-ink')}]));
+      barStyles.clear();
+      barTiles.clear();
+      return _themeCache = theme;
+    }
+    function hexAlpha(col, alpha) {
+      if (!col) return `rgba(37,99,235,${alpha})`;
+      const s = col.trim();
+      if (s.startsWith('#')) {
+        let h = s.slice(1);
+        if (h.length === 3) h = h[0]+h[0]+h[1]+h[1]+h[2]+h[2];
+        if (h.length >= 6) {
+          const r = parseInt(h.slice(0,2),16), g = parseInt(h.slice(2,4),16), b = parseInt(h.slice(4,6),16);
+          return `rgba(${r},${g},${b},${alpha})`;
+        }
+      }
+      const m = /^rgb\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)\s*\)$/.exec(s);
+      if (m) return `rgba(${m[1]},${m[2]},${m[3]},${alpha})`;
+      const hm = /^hsl\((.+)\)$/.exec(s);
+      if (hm) return `hsla(${hm[1]} / ${alpha})`;
+      return s;
+    }
+    function formatPhaseLabel(raw, opts = {}) {
+      if (raw == null || raw === '') return { short: '—', display: '—', loopTag: '', raw: '' };
+      const str = String(raw);
+      let loopTag = '', rest = str;
+      const lm = /^L(\d+)_(.+)$/.exec(str);
+      const lpm = /^loop(\d+)_(.+)$/i.exec(str);
+      const bm = /^body_(.+)$/i.exec(str);
+      if (lm) { loopTag = 'Loop' + lm[1]; rest = lm[2]; }
+      else if (lpm) { loopTag = 'Loop' + (Number(lpm[1]) + 1); rest = lpm[2]; }
+      else if (bm) { rest = bm[1]; }
+      const prettyToken = (tok, longForm) => {
+        let m;
+        if ((m = /^mbar_(\d+)$/i.exec(tok))) return (longForm ? 'mbarrier #' : 'mbar #') + m[1];
+        if ((m = /^bar_(\d+)$/i.exec(tok))) return (longForm ? 'barrier #' : 'bar #') + m[1];
+        if ((m = /^mma_(\d+)$/i.exec(tok))) return (longForm ? 'WGMMA #' : 'MMA #') + m[1];
+        if ((m = /^wait_(\d+)$/i.exec(tok))) return (longForm ? 'WG wait #' : 'wait #') + m[1];
+        if ((m = /^tma_(\d+)$/i.exec(tok))) return 'TMA #' + m[1];
+        if ((m = /^sfu_(\d+)$/i.exec(tok))) return 'SFU #' + m[1];
+        if ((m = /^arith_(\d+)$/i.exec(tok))) return (longForm ? 'FP math #' : 'math #') + m[1];
+        if ((m = /^mem_(\d+)$/i.exec(tok))) return (longForm ? 'memory #' : 'mem #') + m[1];
+        if ((m = /^wgmma_wait_(\d+)$/i.exec(tok))) return (longForm ? 'WGMMA wait #' : 'WG wait #') + m[1];
+        if ((m = /^wgmma_commit_(\d+)$/i.exec(tok))) return 'MMA commit #' + m[1];
+        if ((m = /^wgmma_first_(\d+)$/i.exec(tok))) return 'MMA issue #' + m[1];
+        return lm || lpm || bm ? tok.replace(/_/g, ' ') : tok;
+      };
+      const shortCore = prettyToken(rest, false);
+      const longCore = prettyToken(rest, true);
+      const short = (opts.withLoop && loopTag) ? loopTag + ' ' + shortCore : shortCore;
+      const display = loopTag ? loopTag + ' · ' + longCore : longCore;
+      return { short, display, loopTag, raw: str };
+    }
+    function formatBarText(rawName, cycles, width) {
+      if (width < 30) return '';
+      const f = formatPhaseLabel(rawName);
+      const cyc = cycles != null && cycles > 0 ? Math.round(cycles) + 'c' : '';
+      if (cyc && width >= 92) return f.short + ': ' + cyc;
+      if (width >= 44) return f.short;
+      return cyc;
+    }
+
+    const shareText = share => share < .001 ? '<0.1%' : (100*share).toFixed(share < .1 ? 1 : 0)+'%';
+
+    // Color is the kind of work and texture is the evidence grade, in every view. The exporter
+    // derives kinds and grades from SASS and resolved async actions. A name never decides either.
+    const WORK_KINDS = [['compute','Compute'], ['move','Data movement'], ['wait','Wait / sync'],
+      ['control','Control'], ['other','Other'], ['unknown','Unknown work']];
+    const GRADES = [['measured','Measured'], ['bounded','Bounded'], ['unknown','Attribution unknown']];
+    const TEXTURES = {measured:'solid', bounded:'hatched', unknown:'dashed'};
+    const barStyles = new Map(), barTiles = new Map();
+
+    // Accepts a taskSegments() entry or a phase name.
+    function workKind(item, launch = capture) {
+      return (typeof item === 'string' ? launch.phase_kinds?.[item] : item.info.work_kind) ?? 'unknown';
+    }
+
+    // Null means that the file predates interval grading. Never report it as measured.
+    function intervalGrade(row, startOrder, endOrder, launch = capture) {
+      const trust = launch.site_trust;
+      if (!trust) return {grade:null, reason:'Not graded. Export this capture again to grade its intervals.'};
+      if (row.ambiguous_clock || row.overflow || row.wrapped)
+        return {grade:'unknown', reason:'Incomplete or ambiguous warp records'};
+      const opens = trust[row.events[startOrder][1]][0], closes = trust[row.events[endOrder][1]][1];
+      const [grade, reason] = weakerGrade(opens[0],closes[0]) === opens[0] ? opens : closes;
+      return {grade, reason};
+    }
+    function weakerGrade(a, b) {
+      const rank = value => GRADES.findIndex(([id]) => id === value);
+      return rank(a) >= rank(b) ? a : b;
+    }
+
+    // One shared object per kind and grade. Its color never depends on the grade.
+    function barStyle(kind, grade = null) {
+      const theme = T(), key = kind+'/'+grade;
+      let style = barStyles.get(key);
+      if (!style) barStyles.set(key,style = {...theme.kinds[kind], kind, grade, styleType:TEXTURES[grade] ?? 'solid'});
+      return style;
+    }
+
+    // Tiles are opaque and drawn at four times the bar scale. A bar too narrow for a dashed
+    // outline is itself dashed.
+    function barTile(shade, tone) {
+      const key = tone+shade;
+      if (barTiles.has(key)) return barTiles.get(key);
+      const tile = document.createElement('canvas'), scale = 4, size = 6;
+      tile.width = tile.height = size*scale;
+      const ctx = tile.getContext('2d');
+      ctx.scale(scale,scale);
+      ctx.fillStyle = T().lane;
+      ctx.fillRect(0,0,size,size);
+      ctx.fillStyle = hexAlpha(shade,{hatched:.26, dashed:.26, faint:.12}[tone]);
+      ctx.fillRect(0,0,size,size);
+      ctx.fillStyle = ctx.strokeStyle = shade;
+      if (tone === 'hatched') {
+        ctx.lineWidth = 1.9;
+        ctx.beginPath();
+        for (const offset of [-size,0,size]) {
+          ctx.moveTo(offset-1,size+1);
+          ctx.lineTo(offset+size+1,-1);
+        }
+        ctx.stroke();
+      } else if (tone === 'dashed') ctx.fillRect(0,0,size,size/2);
+      const pattern = ctx.createPattern(tile,'repeat');
+      pattern.setTransform(new DOMMatrix().scale(1/scale));
+      barTiles.set(key,pattern);
+      return pattern;
+    }
+
+    // Draws one interval. A style with fillOp is a container such as a CTA lifetime, not an interval.
+    function drawSemanticBar(ctx, x, y, w, h, st, label = '') {
+      if (w <= 0) return;
+      // One pixel of the lane separates neighbors as soon as a bar can spare it.
+      const width = w >= 4 ? w-1 : Math.max(1,w), container = st.fillOp != null;
+      const outlined = w >= 7 && (container || st.grade === 'unknown');
+      ctx.fillStyle = container ? hexAlpha(st.color,st.fillOp) : st.grade === 'bounded' ? barTile(st.color,'hatched') :
+        st.grade === 'unknown' ? barTile(st.color,outlined ? 'faint' : 'dashed') : st.color;
+      ctx.fillRect(x,y,width,h);
+      if (outlined) {
+        ctx.strokeStyle = st.color;
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash(container ? st.dash ?? [] : [4,3]);
+        ctx.strokeRect(x+.6,y+.6,width-1.2,h-1.2);
+        ctx.setLineDash([]);
+      }
+      if (label && w >= 30 && h >= 12) drawBarLabel(ctx,x,y,width,h,st,label);
+    }
+
+    // Textured bars carry a halo in the lane color, so stripes never run through the text.
+    function drawBarLabel(ctx, x, y, w, h, st, label) {
+      ctx.save();
+      ctx.font = (st.kind === 'wait' ? '600 ' : '500 ')+'12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+      const fits = text => ctx.measureText(text).width <= w-8;
+      const text = [label, label.split(' · ')[0].split(': ')[0]].find(fits);
+      if (text) {
+        const solid = st.fillOp == null && (st.grade === 'measured' || st.grade == null);
+        ctx.textAlign = 'center';
+        if (st.grade === 'bounded') {
+          ctx.lineWidth = 5;
+          ctx.lineJoin = 'round';
+          ctx.strokeStyle = T().lane;
+          ctx.strokeText(text,x+w/2,y+h/2+4);
+        }
+        ctx.fillStyle = solid ? st.ink : T().fg;
+        ctx.fillText(text,x+w/2,y+h/2+4);
+      }
+      ctx.restore();
+    }
+
+    // The same textures for page elements. Variables keep them right after a theme change.
+    function dressBar(node, shade, texture = 'solid') {
+      const tint = part => 'color-mix(in srgb,'+shade+' '+part+'%,var(--lane-bg))';
+      node.style.background = texture === 'hatched' ?
+        'repeating-linear-gradient(-45deg,'+shade+' 0 1.9px,'+tint(26)+' 1.9px 4.24px)' : texture === 'dashed' ? tint(12) : shade;
+      node.style.border = '1px '+(texture === 'dashed' ? 'dashed ' : 'solid ')+shade;
+    }
+    function keyItem(parent, name, shade, texture = 'solid') {
+      const item = document.createElement('span'), swatch = document.createElement('i');
+      dressBar(swatch,shade,texture);
+      swatch.dataset.texture = texture;
+      item.append(swatch,name);
+      parent.append(item);
+      return item;
+    }
+    const kindColor = kind => 'var(--kind-'+kind+')';
+
+    // Lists the kinds and grades that are present, in a fixed order. Grade null means not graded.
+    function drawWorkLegend(parent, kinds, grades) {
+      const shown = new Set(kinds), trust = new Set(grades);
+      parent.replaceChildren();
+      for (const [kind,name] of WORK_KINDS) if (shown.has(kind)) keyItem(parent,name,kindColor(kind));
+      const items = GRADES.filter(([grade]) => trust.has(grade)).map(([grade,name]) =>
+        keyItem(parent,name,'var(--foreground)',TEXTURES[grade]));
+      if (trust.has(null)) {
+        const item = document.createElement('span');
+        item.textContent = 'Not graded';
+        item.title = 'This file has no evidence grades. Export the capture again.';
+        items.push(item);
+        parent.append(item);
+      }
+      // A rule separates what the texture means from what the color means.
+      if (items.length && shown.size) Object.assign(items[0].style,{borderLeft:'1px solid var(--border)',paddingLeft:'14px'});
+    }
+  </script>

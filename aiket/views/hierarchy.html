@@ -1,374 +1,1280 @@
   <style>
-    #hierarchy { --rail:clamp(156px,18vw,228px); padding:0; overflow:hidden; }
-    #hierarchy .tools { padding:12px 15px; }
-    #treeControls { gap:8px; }
-    #treeRange { font:12px var(--mono); color:#bad6f7; }
-    #treeKey { display:flex; gap:15px; padding:9px 15px 0; border-top:1px solid var(--line); overflow:auto;
-      white-space:nowrap; color:#bed0e6; font-size:11.5px; }
-    #treeKey i { display:inline-block; width:12px; height:9px; border-radius:2px; margin-right:6px; }
-    #treeHelp { margin:0; padding:6px 15px 9px; font-size:12px; }
-    #treeScale { position:relative; background:#151f2d; border-block:1px solid var(--line); }
-    #treeCount { position:absolute; left:13px; top:5px; color:var(--muted); font-size:11px;
-      max-width:calc(var(--rail) - 112px); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
-    #treeScale canvas, #treeSheet canvas { width:100%; display:block; cursor:crosshair; touch-action:pan-y; }
-    #treeViewport { overflow:auto; max-height:max(260px,calc(100dvh - 274px)); position:relative; overflow-anchor:none;
-      max-height:round(down,max(260px,100dvh - 274px),28px); background:#0b111b; }
-    #treeContent { position:relative; }
-    #treeSheet { position:absolute; inset-inline:0; }
-    #treeNames { position:absolute; top:0; left:0; width:var(--rail); border-right:1px solid #36465b; }
-    #treeNames button { border:0; border-bottom:1px solid #202e40; border-radius:0; width:100%; display:flex;
-      align-items:center; text-align:left; white-space:nowrap; font:12px var(--mono); padding:0 10px; gap:7px; }
-    #treeNames button:hover, #treeNames button:focus-visible { background:#283b52; color:white; outline-offset:-2px; }
-    #treeNames button::before { content:""; width:0; height:0; border-block:4px solid transparent;
-      border-left:6px solid currentColor; transition:transform .1s; }
-    #treeNames button[aria-expanded=true]::before { transform:rotate(90deg); }
-    #treeNames button[aria-expanded=true] { color:#96cdff; }
-    #treeNames .treeSM { background:#1a2738; font-weight:600; }
-    #treeNames .treeCTA { padding-left:25px; background-color:#142030; color:#c4d9f2; }
-    #treeNames .treeWarp { padding-left:47px; background:#101925; color:#a9bbd1; }
-    #treeNames .treeWarp::before { border:0; height:5px; width:5px; border-radius:50%; background:currentColor; }
-    #treeNames [data-selected] { box-shadow:inset 3px 0 #71b9ff; }
-    #treeNames [data-partial] { color:#ffc27d; }
-    #treeNames small { color:var(--muted); margin-left:auto; overflow:hidden; text-overflow:ellipsis; font-size:11px; }
-    #treeNames span { overflow:hidden; text-overflow:ellipsis; }
-    #treeGuide { position:absolute; inset-block:0; border-left:1px solid #c5e1ff; background:#80c8ff25; pointer-events:none; }
-    @media (max-width:650px) {
-      #hierarchy { --rail:115px; }
-      #treeNames button { font-size:11px; padding-inline:7px 4px; gap:5px; }
-      #treeNames .treeCTA { padding-left:14px; }
-      #treeNames .treeWarp { padding-left:28px; }
-      #treeNames small { display:none; }
-      #treeCount { display:none; }
-      #treeViewport { max-height:58dvh; max-height:round(down,58dvh,28px); }
+    #hierarchy { --rail:clamp(228px,21vw,276px); --row:24px; display:flex; flex-direction:column; min-height:0; padding:0; margin:0; overflow:hidden; }
+    #hierarchy > * { flex:none; }
+    #treeControls { padding:6px 10px; gap:6px 8px; }
+    #treeControls button { padding:3px 9px; white-space:nowrap; }
+    #treeFind { width:calc(var(--rail) - 20px); padding-block:3px; }
+    #treeFind::placeholder { color:var(--muted-foreground); }
+    #treeRange, #treeSpan { font:12px var(--mono); color:var(--muted-foreground); white-space:nowrap; }
+    #treeSpan { color:var(--foreground); font-weight:600; }
+    #treeControls > :nth-child(3) { margin-right:auto; }
+    #treeScale { position:relative; background:var(--card); border-block:1px solid var(--line); }
+    #treeCount { position:absolute; left:10px; top:4px; color:var(--muted-foreground); font:12px var(--mono);
+      max-width:calc(var(--rail) - 139px); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+    #treeTime { position:absolute; top:4px; transform:translateX(-50%); padding:0 5px; border-radius:4px; pointer-events:none;
+      font:600 12px/18px var(--mono); white-space:nowrap; background:var(--foreground); color:var(--panel); }
+    #hierarchy canvas { display:block; width:100%; cursor:crosshair; touch-action:pan-y; }
+    #hierarchy canvas:focus { outline:none; }
+    #hierarchy canvas:focus-visible { outline:1.5px solid var(--primary); outline-offset:-1px; }
+    #hierarchy #treeStack { flex:1 1 0; display:flex; flex-direction:column; position:relative; min-height:0; overflow:hidden; background:var(--panel); }
+    #treeStack > * { flex:none; }
+    .treePane { overflow:auto; position:relative; overflow-anchor:none; overscroll-behavior:contain; }
+    #treeStack > #treeFindings { flex:0 1 auto; min-height:var(--row); max-height:calc(7*var(--row) + 1px); border-bottom:1px solid var(--border); }
+    #treeFindings canvas { cursor:pointer; }
+    #treeOverview { position:relative; border-bottom:1px solid var(--border); }
+    #hierarchy #treeSMs { cursor:pointer; }
+    #treeStack > #treePMWrap { flex:0 1000 auto; min-height:calc(1.5*var(--row)); max-height:calc(5*var(--row)); overflow:auto; border-bottom:1px solid var(--border); }
+    #treeStack > #treePins { flex:0 1000 auto; min-height:var(--row); max-height:calc(4*var(--row)); border-bottom:1px solid var(--border); }
+    #treeStack > #treeViewport { flex:1 1 0; min-height:calc(5*var(--row)); }
+    /* A short window keeps the rows that were asked for and drops the overview of all SMs. */
+    @media (max-height:700px) {
+      #treeStack > #treeOverview { display:none; }
+      #treeStack > #treeViewport { min-height:calc(3*var(--row)); }
+    }
+    .treeContent { position:relative; }
+    .treeSheet { position:absolute; inset-inline:0; }
+    .treeNames { position:absolute; top:0; left:0; width:var(--rail); border-right:1px solid var(--border); background:var(--panel); }
+    .treeNames > div { display:flex; height:var(--row); border-bottom:1px solid var(--line); }
+    .treeNames button { border:0; border-radius:0; display:flex; align-items:center; text-align:left; white-space:nowrap;
+      font-size:12px; padding:0 9px; gap:6px; color:var(--foreground); background:var(--panel); }
+    .treeNames button:first-child { flex:1; min-width:0; }
+    .treeNames button:hover, .treeNames button:focus-visible { background:var(--active-bg); color:var(--active-fg); outline-offset:-2px; }
+    .treeNames [aria-expanded]::before { content:""; border-block:4px solid transparent; border-left:5px solid currentColor; opacity:.6; flex-shrink:0; }
+    .treeNames [aria-expanded=true]::before { transform:rotate(90deg); }
+    .treeNames .treeHead { font-weight:600; }
+    .treeNames .treeFinding { padding-left:20px; }
+    .treeNames .treeNote { padding:0 9px 0 20px; line-height:23px; font-size:12px; color:var(--muted-foreground); }
+    .treeNames .treeSM { font-weight:550; }
+    .treeNames .treeCTA { padding-left:22px; }
+    .treeNames .treeWG { padding-left:35px; }
+    .treeNames .treeWarp { padding-left:59px; }
+    .treeNames .treeWG ~ .treePin, .treeNames .treeWG, .treeNames .treeCTA, .treeNames .treeWarp { color:var(--muted-foreground); }
+    .treeNames [aria-expanded=true] { color:var(--foreground); }
+    .treeNames button[data-selected] { box-shadow:inset 3px 0 var(--primary); color:var(--active-fg); background:var(--active-bg); }
+    .treeNames [data-partial] small { color:var(--warning); }
+    .treeNames small { color:var(--muted-foreground); margin-left:auto; overflow:hidden; text-overflow:ellipsis; font-size:12px; font-weight:400; }
+    .treeNames span { overflow:hidden; text-overflow:ellipsis; }
+    .treeRank { flex:none; min-width:16px; padding:0 4px; border-radius:8px; text-align:center; font:600 12px/16px var(--mono);
+      background:var(--foreground); color:var(--panel); }
+    .treeNames .treeStep { font-size:15px; padding:0 8px; color:var(--muted-foreground); }
+    .treeNames .treePin { color:var(--muted-foreground); padding:0 6px; }
+    .treeNames [data-selected] + button { background:var(--active-bg); }
+    .treeNames > div:not(:hover,:focus-within) .treePin[aria-pressed=false] { visibility:hidden; }
+    .treeNames .treePin[aria-pressed=true] { color:var(--primary); }
+    #treePins button:first-child { padding-left:9px; }
+    #treePins button::before { display:none; }
+    #treeGPU { position:absolute; inset-block:0; left:0; width:calc(var(--rail) - 8px); padding:5px 9px;
+      background:var(--panel); font-size:12px; line-height:18px; pointer-events:none; }
+    #treeGPU > * { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+    #treeGPU b { font-weight:600; }
+    #treeGPU span { color:var(--muted-foreground); }
+    #treeGuide, #treeSelection { position:absolute; inset-block:0; pointer-events:none; z-index:2; }
+    #treeGuide { border-left:1px solid var(--primary); background:color-mix(in srgb, var(--primary) 12%, transparent); }
+    #treeSelection { border-inline:1px dashed var(--foreground); background:color-mix(in srgb, var(--foreground) 5%, transparent); }
+    #treeKey { display:flex; gap:14px; height:25px; align-items:center; padding:0 10px; border-top:1px solid var(--line);
+      overflow:hidden; white-space:nowrap; color:var(--muted-foreground); font-size:12px; }
+    #treeKey span { display:inline-flex; align-items:center; gap:6px; }
+    #treeKey small { font-size:12px; margin-left:auto; padding-left:14px; overflow:hidden; text-overflow:ellipsis; }
+    #hierarchy #treeKey canvas { width:22px; cursor:default; }
+    #treeKey i { width:1px; height:13px; background:var(--border); }
+    #cycleTip { max-width:min(92vw,620px); }
+    #cycleTip::first-line { font-weight:600; }
+    @media (max-width:700px) {
+      #hierarchy { --rail:152px; }
+      .treeNames button { padding-inline:7px 4px; gap:5px; }
+      .treeNames .treeCTA { padding-left:14px; }
+      .treeNames .treeWG { padding-left:20px; }
+      .treeNames .treeWarp { padding-left:36px; }
+      .treeNames small, #treeCount { display:none; }
     }
   </style>
   <section id="hierarchy" hidden>
     <div class="tools" id="treeControls">
-      <h1>Execution tracks</h1>
+      <form id="treeSearch">
+        <input id="treeFind" type="search" placeholder="Find SM, CTA or warp  /" aria-label="Find SM, CTA or warp"
+          title="SM 8 · CTA 173 · CTA (0,1,0) W3 · W4 in the current CTA" autocomplete="off" required />
+      </form>
       <span id="treeRange"></span>
-      <label class="push"><select id="treeJump" aria-label="Jump to SM"></select></label>
-      <button id="treeCurrent" title="Jump to the CTA and time window selected in Timeline">Focus CTA</button>
+      <span><b id="treeSpan" hidden></b></span>
+      <button id="treeUnpin" hidden>Unpin all</button>
+      <button id="treePMToggle" aria-pressed="true" hidden>PM curves</button>
       <button id="treeCollapse">Collapse all</button>
       <div class="switch">
-        <button id="treeOut" aria-label="Zoom out on all tracks">−</button>
-        <button id="treeIn" aria-label="Zoom in on all tracks">+</button>
-        <button id="treeFull">Full launch</button>
+        <button id="treeOut" aria-label="Zoom out" title="Zoom out (S)">−</button>
+        <button id="treeIn" aria-label="Zoom in" title="Zoom in (W)">+</button>
+        <button id="treeFocus" title="Zoom to the selected interval (F)">Fit</button>
+        <button id="treeFull" title="Show the whole launch (0)">Full launch</button>
       </div>
     </div>
     <div id="treeScale">
       <span id="treeCount"></span>
       <canvas id="treeAxis" aria-label="Shared launch time ruler"></canvas>
+      <b id="treeTime" hidden></b>
     </div>
-    <div id="treeViewport">
-      <div id="treeContent">
-        <div id="treeSheet">
-          <canvas id="treeGraph" aria-label="SM placement, CTA lifetimes and per-warp tasks"></canvas>
-          <div id="treeNames"></div>
-          <div id="treeGuide" hidden></div>
+    <div id="treeStack">
+      <div id="treeFindings" class="treePane">
+        <div class="treeContent">
+          <div class="treeSheet">
+            <canvas aria-label="Findings on the launch time axis"></canvas>
+            <div class="treeNames"></div>
+          </div>
         </div>
       </div>
+      <div id="treeOverview">
+        <canvas id="treeSMs" aria-label="Every SM as one thin line"></canvas>
+        <div id="treeGPU"><b></b><span></span><span></span></div>
+      </div>
+      <div id="treePMWrap" hidden>
+        <canvas id="treePM" aria-label="Device PM counters on the launch time axis"></canvas>
+      </div>
+      <div id="treePins" class="treePane" aria-label="Pinned tracks" hidden>
+        <div class="treeContent">
+          <div class="treeSheet">
+            <canvas aria-label="Pinned SM, CTA, warpgroup and warp tracks" tabindex="0"></canvas>
+            <div class="treeNames"></div>
+          </div>
+        </div>
+      </div>
+      <div id="treeViewport" class="treePane">
+        <div class="treeContent">
+          <div class="treeSheet">
+            <canvas aria-label="SM placement, CTA lifetimes, warpgroups and per-warp intervals" tabindex="0"></canvas>
+            <div class="treeNames"></div>
+          </div>
+        </div>
+      </div>
+      <div id="treeGuide" hidden></div>
+      <div id="treeSelection" hidden></div>
     </div>
     <div id="treeKey"></div>
-    <p id="treeHelp">Click an SM stripe to open its CTA · Drag to zoom · Ctrl + scroll to scale · Shift + scroll to pan · Click a task to inspect its probes</p>
   </section>
   <script>
     'use strict';
     let treeView;
-    function drawHierarchy(reset = false) {
-      if (!reset && treeView?.launch === capture) {
+    function drawHierarchy(reset = false, saved = null) {
+      if (!reset && !saved && treeView?.launch === capture) {
         treeView.paint();
         return;
       }
-      const pane = ui.treeViewport, canvas = ui.treeGraph, height = 28;
-      const open = new Set(), details = new Map();
-      let tracks = [], start = 0, end = limit, gutter, width, first, drag;
-      // An SM may host overlapping CTAs. Give each concurrent lifetime its own stripe.
-      const groups = mapRows.map(group => {
-        const releases = [];
-        const placements = group.blocks.slice().sort((a,b) => a.entry-b.entry).map((block,i) => {
-          let lane = releases.findIndex(stop => stop <= block.entry);
-          if (lane < 0) lane = releases.length;
-          releases[lane] = block.exit ?? block.entry;
-          return {block, lane, shade:block.partial ? '#b48450' : i%2 ? '#68b9ee' : '#448fe8'};
-        });
-        const laneHeight = Math.min(20,(height-2)/releases.length);
-        return {sm:group.sm, placements, laneHeight, inset:(height-releases.length*laneHeight)/2};
-      });
+      // Pins name a CTA or an SM, so they still mean something in another pass or rank of this trace.
+      const kept = saved?.pinned ?? treeView?.save().pinned ?? [];
+      treeView?.dispose();
+      const controller = new AbortController();
+      const listen = (element,type,handler) => element.addEventListener(type,handler,{signal:controller.signal});
+      const height = 24, grain = 4, barWidth = 5, launch = capture, details = new Map(), open = new Set(saved?.open);
+      const pinned = new Map(), kindIds = WORK_KINDS.map(([id]) => id);
+      const useWG = capture.warps_per_cta >= 8;
+      // Without an unusual interval, the rows and N lead to the code that takes the most warp time.
+      const items = launch.findings?.items ?? [], largest = launch.findings?.largest ?? [];
+      const leads = items.length ? items : largest;
+      let start = saved?.start ?? 0, end = saved?.end ?? limit, range = saved?.range ?? null;
+      let width, gutter, frame, drag, cursor, matched = saved?.matched, priorSelection = selection;
+      let highlight = selection ?? saved?.highlight ?? null;
+      let folded = saved?.folded ?? false, visited = saved?.visited ?? null, lineHeight, chips = [], priorKey, bins;
+      const surfaces = [ui.treeFindings,ui.treePins,ui.treeViewport].map(pane => ({
+        pane, content:pane.querySelector('.treeContent'), sheet:pane.querySelector('.treeSheet'),
+        canvas:pane.querySelector('canvas'), names:pane.querySelector('.treeNames'), tracks:[], visible:[]
+      }));
+      const [findings,pins,body] = surfaces;
+      const ctaName = b => 'CTA ('+b.cta+')';
+      const ctaShort = b => 'CTA '+(b.cta[1] || b.cta[2] ? b.cta : b.cta[0]);
+      const wgKey = (block, wg) => block.id + ':wg' + wg;
+      const trackKey = t => t.group ? 'sm:'+t.group.sm :
+        t.wg != null ? wgKey(t.block, t.wg) : t.block.id+':'+(t.warp ?? '');
       const x = ns => gutter + (ns-start)/(end-start) * (width-gutter-right);
-      const time = px => start + (end-start) * Math.min(1,Math.max(0,(px-gutter)/(width-gutter-right)));
-      const ctaName = b => 'CTA (' + b.cta + ')';
+      const fraction = px => Math.min(1,Math.max(0,(px-gutter)/(width-gutter-right)));
+      const time = px => start+(end-start)*fraction(px);
+      // A late CTA or an idle SM is not a kind of work, so it takes no kind color.
+      const neutral = grade => ({...barStyle('other',grade),color:T().fg,ink:T().panel});
+      ui.treePMToggle.hidden = !sampleTracks.length;
+      // The exporter sums up every CTA, because a launch holds too many warps to read them all here.
+      const kindCount = kindIds.length, sliceNs = launch.mix_ns, sliceMixes = new Map();
+      const levels = new Map([...'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-'].map((c,i) => [c,i/63]));
+      // Shares of warp time, one per kind for every slice. A file from before this summary has none.
+      function mixOf(block) {
+        if (!block.mix) return null;
+        if (!sliceMixes.has(block)) sliceMixes.set(block,{first:block.mix[0],shares:Float32Array.from(block.mix[1],c => levels.get(c))});
+        return sliceMixes.get(block);
+      }
+      // All CTAs of one SM together. A full share means that the most CTAs it ever holds at once all do this work.
+      function groupMix(placements, most) {
+        const shares = new Float32Array(kindCount*Math.ceil((limit+1)/sliceNs));
+        for (const {block,stop} of placements) {
+          const mix = mixOf(block);
+          if (!mix) continue;
+          for (let i=0; i<mix.shares.length; i++) {
+            const n = mix.first+Math.floor(i/kindCount);
+            const alive = (Math.min(stop,(n+1)*sliceNs)-Math.max(block.entry,n*sliceNs))/sliceNs;
+            shares[mix.first*kindCount+i] += mix.shares[i]*alive/most;
+          }
+          sliceMixes.delete(block);
+        }
+        return {first:0,shares};
+      }
+      // The union of named ranges mixes kinds, so it only stands in for a missing summary.
+      const windowsOf = block => block.mma?.length ? block.mma : block.ranges;
+      function union(spans) {
+        const merged = [];
+        for (const [from,to] of spans.sort((a,b) => a[0]-b[0])) {
+          if (merged.length && from <= merged.at(-1)[1]) merged.at(-1)[1] = Math.max(to,merged.at(-1)[1]);
+          else merged.push([from,to]);
+        }
+        return merged;
+      }
+      const groups = mapRows.map(group => {
+        const lanes = [];
+        const placements = group.blocks.slice().sort((a,b) => a.entry-b.entry).map(block => {
+          const track = {block,stop:block.exit ?? block.entry};
+          const lane = lanes.find(items => items.at(-1).stop <= block.entry);
+          if (lane) lane.push(track);
+          else lanes.push([track]);
+          return track;
+        });
+        const laneHeight = (height-6)/lanes.length;
+        return {sm:group.sm, placements, lanes, laneHeight, lives:union(placements.map(t => [t.block.entry,t.stop])),
+          windows:union(placements.flatMap(t => windowsOf(t.block).map(span => [...span]))),
+          mix:sliceNs ? groupMix(placements,lanes.length) : null, ranks:items.flatMap((item,i) => item.sm===group.sm ? i+1 : [])};
+      });
+      const bySM = new Map(groups.map(group => [group.sm,group]));
+      for (const item of kept) {
+        // Another pass can place the CTA on another SM, and another rank may not have it at all.
+        const block = item.cta && blocks.get(item.cta), group = bySM.get(item.cta ? block?.sm : item.sm);
+        if (!group) continue;
+        const track = block ? group.placements.find(t => t.block === block) : {group};
+        const pin = item.wg != null ? {block:track.block, wg:item.wg} : item.warp == null ? track : {block:track.block,warp:item.warp};
+        pinned.set(trackKey(pin),pin);
+      }
 
-      function rebuild(jump, nearest = false) {
-        tracks = [];
+      function dispose() {
+        // The panes outlive their trace tabs. Remove closures over rows and release the large canvas buffers.
+        cancelAnimationFrame(frame);
+        resized.disconnect();
+        controller.abort();
+        for (const s of surfaces) s.names.replaceChildren();
+        for (const canvas of ui.treeStack.querySelectorAll('canvas')) {
+          canvas.width = 0;
+          canvas.style.cursor = '';
+        }
+        ui.treeGuide.hidden = ui.treeTime.hidden = ui.treeSelection.hidden = true;
+      }
+
+      function save() {
+        return {start,end,range,matched,query:ui.treeFind.value,open:[...open],scroll:body.pane.scrollTop,pinScroll:pins.pane.scrollTop,
+          findingScroll:findings.pane.scrollTop,folded,visited,
+          highlight:highlight && {first:highlight.first,last:highlight.last,begin:highlight.begin,end:highlight.end},
+          pinned:[...pinned.values()].map(t => t.group ? {sm:t.group.sm} :
+            {sm:t.block.sm,cta:t.block.cta.join(','),wg:t.wg,warp:t.warp})};
+      }
+
+      function findingTracks() {
+        if (!launch.findings) return [{note:'Not in this file',text:'This file predates findings. Export the capture again to see where to look first.'}];
+        const {skipped,incomplete} = launch.findings, reasons = skipped.map(s => ({note:s.title,text:s.reason}));
+        const tracks = leads.map((item,i) => ({item,rank:i+1}));
+        if (incomplete) tracks.unshift({note:'Incomplete records',text:incomplete});
+        if (!items.length) return [...tracks,...reasons];
+        if (largest.length) tracks.push({note:'Most warp time',text:largest.map(row => row.title+' '+shareText(row.share)).join('  |  '),
+          full:largest.map(row => shareText(row.share)+' '+row.title+': '+row.detail).join('\n')});
+        if (reasons.length) tracks.push({note:skipped.every(s => s.checked) ? 'No finding' : skipped.some(s => s.checked) ? 'No finding / not checked' : 'Not checked',text:reasons.map(r => r.note+' · '+r.text).join('  |  '),
+          full:reasons.map(r => r.note+': '+r.text).join('\n')});
+        return tracks;
+      }
+
+      // The spare pixels at the end let the last row scroll into view without cutting the first one.
+      function fitContent({pane,content,sheet,tracks}) {
+        const full = tracks.length*height+(pane === body.pane ? pane.clientHeight%height : 0);
+        content.style.height = full+'px';
+        // Rows drawn far down would hold the old scroll height open after a collapse.
+        if (sheet.offsetTop >= full) sheet.style.top = '0px';
+      }
+
+      function rebuild() {
+        const tracks = [];
         for (const group of groups) {
           tracks.push({group});
           if (!open.has(group.sm)) continue;
-          for (const {block,shade} of group.placements) {
-            tracks.push({block,shade});
-            if (!open.has(block.id)) continue;
-            for (let warp = 0; warp < capture.warps_per_cta; warp++) tracks.push({block,warp});
+          for (const track of group.placements) {
+            tracks.push(track);
+            if (!open.has(track.block.id)) continue;
+            for (let w = 0; w < capture.warps_per_cta; w++) {
+              const wg = w >> 2;
+              if (useWG && w%4 === 0) tracks.push({block:track.block, wg});
+              if (!useWG || open.has(wgKey(track.block, wg))) tracks.push({block:track.block, warp:w});
+            }
           }
         }
-        ui.treeContent.style.height = tracks.length*height + 'px';
-        let top = pane.scrollTop;
-        if (jump) {
-          const index = tracks.findIndex(t => t.group === jump || t.block === jump);
-          const bottom = (index+1+(tracks[index].group ? 0 : capture.warps_per_cta))*height;
-          // A stripe click keeps neighbouring CTAs visible. A direct jump reveals the SM
-          // header unless preceding CTAs are outside the time window.
-          const header = tracks.findIndex(t => t.group?.sm === jump.sm);
-          const offscreen = index>header && tracks[header+1].block.exit<=start;
-          top = nearest ? Math.min(index*height,Math.max(top,bottom-pane.clientHeight))
-            : !offscreen && bottom-header*height<=pane.clientHeight ? header*height : index*height;
+        body.tracks = tracks;
+        pins.tracks = [...pinned.values()];
+        findings.tracks = [{head:true},...folded ? [] : findingTracks()];
+        ui.treeUnpin.hidden = pins.pane.hidden = !pinned.size;
+        for (const s of surfaces) {
+          s.first = -1;
+          fitContent(s);
         }
-        pane.scrollTop = Math.min(top, Math.max(0, tracks.length*height-pane.clientHeight));
-        ui.treeCollapse.disabled = tracks.length === groups.length;
+        if (saved) {
+          body.pane.scrollTop = saved.scroll;
+          pins.pane.scrollTop = saved.pinScroll;
+          findings.pane.scrollTop = saved.findingScroll;
+          saved = null;
+        }
+        ui.treeCollapse.disabled = tracks.length===groups.length;
         paint();
       }
 
-      function toggle(track) {
-        if (track.warp != null) {
-          openCTA(track.block,[start,end]);
-          return;
-        }
-        const key = track.group ? track.group.sm : track.block.id;
+      function toggle({group,block,wg}) {
+        const key = group ? group.sm : wg != null ? wgKey(block,wg) : block.id;
         if (open.has(key)) open.delete(key);
-        else open.add(key);
+        else {
+          open.add(key);
+          // An SM with a single CTA has nothing to choose from.
+          if (group?.placements.length === 1) open.add(group.placements[0].block.id);
+        }
         rebuild();
       }
 
-      function paint() {
-        if (ui.hierarchy.hidden) return;
-        width = pane.clientWidth;
-        gutter = ui.treeNames.offsetWidth;
-        const offset = gutter-left;
-        const axis = ui.treeAxis;
-        axis.style.width = width+'px';
-        const ruler = plotSurface(axis,topPad);
-        ruler.translate(offset,0);
-        timeTicks(ruler,width-offset,start,end,topPad);
-        ui.treeRange.textContent = durationText(start) + ' – ' + durationText(end);
-        ui.treeIn.disabled = end-start <= 1;
-        ui.treeOut.disabled = ui.treeFull.disabled = end-start >= limit;
-        // Only parse the CTA payloads needed for visible warp rows. Collapsed SM and CTA
-        // lanes use the small launch index, including on scroll through large grids.
-        first = Math.floor(pane.scrollTop/height);
-        const visible = tracks.slice(first, first + Math.ceil(pane.clientHeight/height) + 1);
-        const heading = visible[0];
-        ui.treeCount.textContent = heading.block ? smName(heading.block.sm)+(heading.warp == null ? '' : ' · '+heading.block.cta)
-          : fmt(blocks.size)+' CTA'+(blocks.size===1 ? '' : 's');
-        ui.treeSheet.style.top = first*height+'px';
-        const ctx = plotSurface(canvas,height*visible.length);
-        const labels = document.createDocumentFragment(), keep = new Set();
-        const swatches = new Map([['CTA lifetime','#448fe8']]);
-        const bar = (a,b,y,h,shade,label,ink='#061728') => {
-          if (b == null || b < start || a > end) return;
-          const l = x(Math.max(a,start)), w = x(Math.min(b,end))-l;
-          ctx.fillStyle = shade;
-          // Adjacent subpixel intervals must not overwrite their neighbours at launch scale.
-          ctx.fillRect(l,y,a===b ? 1 : w,h);
-          if (label && h >= 12 && w > 24 && w >= ctx.measureText(label).width+10) {
-            ctx.fillStyle = ink;
-            ctx.fillText(label,l+5,y+h/2+4);
-          }
-        };
-        for (const [i,track] of visible.entries()) {
-          const {group,block,warp} = track, y = i*height;
-          const node = button('', () => toggle(track));
-          const label = document.createElement('span'), extra = document.createElement('small');
-          node.style.height = height+'px';
-          node.append(label,extra);
-          labels.append(node);
-          if (group) {
-            node.className = 'treeSM';
-            node.setAttribute('aria-expanded',open.has(group.sm));
-            label.textContent = smName(group.sm);
-            extra.textContent = fmt(group.placements.length)+' CTA'+(group.placements.length === 1 ? '' : 's');
-            ctx.fillStyle = '#172538';
-            ctx.fillRect(gutter,y,width-gutter-right,height-1);
-            const lane = group.laneHeight;
-            for (const entry of group.placements) {
-              const b = entry.block;
-              const top = y+group.inset+entry.lane*lane;
-              if (b.partial) swatches.set('Partial CTA',entry.shade);
-              bar(b.entry,b.exit ?? b.entry,top,lane*.93,entry.shade+'60',ctaName(b),'#d4eaff');
-              bar(b.entry,b.exit ?? b.entry,top,Math.min(2,lane*.15),entry.shade);
-            }
-            continue;
-          }
-          node.toggleAttribute('data-selected',block === currentCTA);
-          if (warp == null) {
-            node.className = 'treeCTA';
-            node.setAttribute('aria-expanded',open.has(block.id));
-            node.toggleAttribute('data-partial',block.partial);
-            label.textContent = ctaName(block);
-            node.title = smName(block.sm)+' · '+label.textContent;
-            extra.textContent = block.partial ? 'Partial' : block.exit == null ? 'No exit' : durationText(block.exit-block.entry);
-            ctx.fillStyle = '#101c2b';
-            ctx.fillRect(gutter,y,width-gutter-right,height-1);
-            bar(block.entry,block.exit ?? block.entry,y+5,height-11,track.shade);
-            if (block.ranges.length) swatches.set('Recorded ranges','#bbf3ff');
-            for (const [a,b] of block.ranges) bar(a,b,y+5,3,'#bbf3ff');
-            continue;
-          }
-          node.className = 'treeWarp';
-          label.textContent = 'Warp ' + warp + (capture.roles[warp] ? ' · '+capture.roles[warp] : '');
-          node.title = smName(block.sm)+' · '+ctaName(block)+' · '+label.textContent;
-          keep.add(block.id);
-          if (!details.has(block.id)) {
-            const records = block === currentCTA ? rows : readBlock(block.id).rows;
-            details.set(block.id,new Map(records.filter(row => !row.missing)
-              .map(row => [row.warp, {row, tasks:row.tasks ?? taskSegments(row,capture)}])));
-          }
-          const value = details.get(block.id).get(warp);
-          node.disabled = !value;
-          if (!value) {
-            extra.textContent = 'Missing';
-            continue;
-          }
-          const {row,tasks} = value;
-          extra.textContent = row.overflow || row.ambiguous_clock || row.wrapped || row.unmatched ? 'Partial' :
-            row.events.length ? fmt(row.events.length)+(row.events.length===1 ? ' event' : ' events') : 'Lifetime';
-          swatches.set('Unmarked',palette.life);
-          bar(row.entry,row.exit,y+5,height-11,palette.life);
-          for (const task of tasks) {
-            if (task.end < start || task.begin > end) continue;
-            swatches.set(taskLegend(task),task.shade);
-            bar(task.begin,task.end,y+4,height-9,task.shade,task.name,task.kind === 'unknown' ? '#edf5ff' : '#061728');
-          }
-          for (const [t,site] of row.events) {
-            if (t<start || t>end || !['mark','point','sync'].includes(capture.sites[site][1])) continue;
-            bar(t,t,y+2,tasks.length ? 5 : height-7,'#c5edff');
-          }
-          if (block !== currentCTA || !selection || warp<selection.first || warp>selection.last ||
-              selection.end<start || selection.begin>end) continue;
-          const from = x(Math.max(start,selection.begin)), until = x(Math.min(end,selection.end));
-          ctx.strokeStyle = '#fff';
-          ctx.lineWidth = 1.5;
-          ctx.strokeRect(from,y+3,Math.max(2,until-from),height-7);
-        }
-        for (const id of details.keys()) if (!keep.has(id)) details.delete(id);
-        ui.treeNames.replaceChildren(labels);
-        ui.treeKey.replaceChildren();
-        for (const [name,shade] of swatches) keyItem(ui.treeKey,name,shade);
-        ctx.translate(offset,-topPad);
-        timeTicks(ctx,width-offset,start,end,height*visible.length+topPad);
+      // Scroll only as far as needed. Keep the wanted row in view when its ancestors do not fit.
+      function scrollToRows(first, wanted, last) {
+        const space = Math.floor(body.pane.clientHeight/height), top = body.pane.scrollTop/height;
+        if (first >= top && last < top+space) return;
+        body.pane.scrollTop = height*(last-first < space ? first : Math.min(wanted,last+1-space));
       }
 
-      function zoom(center,span,fraction=.5) {
-        span = Math.max(1,Math.min(limit,span));
-        start = Math.max(0,Math.min(limit-span,center-span*fraction));
-        end = start+span;
-        ui.cycleTip.hidden = ui.treeGuide.hidden = true;
+      function expand(block, warps) {
+        open.add(block.sm);
+        open.add(block.id);
+        for (const warp of warps) open.add(wgKey(block,warp >> 2));
+        rebuild();
+        const header = body.tracks.findIndex(t => t.group?.sm === block.sm);
+        const rows = body.tracks.flatMap((t,i) => t.block === block && (warps.length ? warps.includes(t.warp) : t.warp == null) ? i : []);
+        scrollToRows(header,rows[0],rows.at(-1));
+      }
+
+      // Explicit navigation is the only caller that may move the time window or the rows.
+      function reveal(block, {warp = null, range:target = null} = {}) {
+        if (target) setWindow((target[0]+target[1])/2,Math.max(8,1.2*(target[1]-target[0])));
+        else if (block.exit != null && (block.exit <= start || block.entry >= end)) setWindow((block.entry+block.exit)/2,end-start);
+        matched = trackKey({block,warp});
+        expand(block,warp == null ? [] : [warp]);
         paint();
       }
 
-      function hit(event,click) {
-        const {x:px,y} = canvasPoint(event), track = tracks[first+Math.floor(y/height)];
-        ui.cycleTip.hidden = true;
-        if (!track || px<gutter || px>width-right) return;
-        const t = time(px), {group,block,warp} = track;
-        if (group || warp == null) {
-          // Pick the exact concurrent CTA under the pointer, even if hundreds ran on this SM.
-          const lane = group && Math.floor((y%height-group.inset)/group.laneHeight);
-          const target = group ? group.placements.find(p =>
-            p.lane===lane && p.block.entry<=t && t<p.block.exit)?.block : block;
-          if (click) {
-            if (!group || !target) return toggle(track);
-            open.add(group.sm);
-            open.add(target.id);
-            rebuild(target,true);
-            return;
-          }
-          const where = smName(group ? group.sm : block.sm)+' · '+durationText(t);
-          showTip(event,!target ? where : where+'\n'+ctaName(target)+' · '+(target.exit == null ? 'missing exit' :
-            durationText(target.entry)+' – '+durationText(target.exit))+(target.partial ? ' · partial' : ''));
-          return;
-        }
-        const value = details.get(block.id).get(warp);
-        if (!value) return;
-        const {row,tasks} = value;
-        const task = tasks.findLast(s => s.begin <= t && t < s.end);
-        const point = task && y%height>=7 ? -1 : row.events.findIndex(([at,id]) =>
-          ['mark','point','sync'].includes(capture.sites[id][1]) && Math.abs(x(at)-px)<1.5);
-        const who = smName(block.sm)+' · '+ctaName(block)+' · W'+warp;
-        if (point >= 0) {
-          const [at,site] = row.events[point];
-          if (click) return openOccurrence(block,warp,point,point,[start,end]);
-          showTip(event,who+' · '+capture.sites[site][0]+'\n'+durationText(at)+' · event '+point);
-        } else if (task) {
-          const {begin,end:stop,startOrder,endOrder} = task;
-          if (click) return openOccurrence(block,warp,startOrder,endOrder,[start,end]);
-          showTip(event,who+(task.work == null ? '' : ' · '+task.work)+
-            ' · '+task.name+'\n'+durationText(begin)+' – '+durationText(stop)+' · '+durationText(stop-begin)+
-            '\n'+fmt(task.cycles)+' cycles · '+task.evidence);
-        } else if (click) toggle(track);
-        else showTip(event,who+' · '+durationText(t));
+      function revealSM(group) {
+        const index = body.tracks.findIndex(t => t.group === group), space = Math.floor(body.pane.clientHeight/height);
+        matched = trackKey({group});
+        body.pane.scrollTop = height*(index-(space >> 1));
+        for (const s of surfaces) s.first = -1;
+        paint();
       }
 
-      ui.treeCurrent.disabled = !currentCTA;
-      ui.treeJump.replaceChildren(option('Jump to SM',''), ...groups.map((group,i) => option(smName(group.sm),i)));
-      ui.treeJump.onchange = () => {
-        if (!ui.treeJump.value) return;
-        const group = groups[+ui.treeJump.value];
-        open.add(group.sm);
-        rebuild(group);
-        ui.treeJump.value = '';
-      };
-      ui.treeCurrent.onclick = () => {
-        open.add(currentCTA.sm);
-        open.add(currentCTA.id);
-        [start,end] = view;
-        rebuild(currentCTA);
-      };
-      ui.treeCollapse.onclick = () => { open.clear(); rebuild(); };
-      ui.treeFull.onclick = () => zoom(0,limit,0);
-      ui.treeOut.onclick = () => zoom((start+end)/2,2*(end-start));
-      ui.treeIn.onclick = () => zoom((start+end)/2,.5*(end-start));
-      pane.onscroll = () => {
-        ui.cycleTip.hidden = ui.treeGuide.hidden = true;
-        if (Math.floor(pane.scrollTop/height)!==first) paint();
-      };
-      pane.onwheel = ui.treeAxis.onwheel = event => {
-        const pan = event.shiftKey || Math.abs(event.deltaX)>Math.abs(event.deltaY);
-        if (event.currentTarget === pane && !event.ctrlKey && !pan) return;
-        event.preventDefault();
-        const p = event.clientX-canvas.getBoundingClientRect().left;
-        const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? width : 1;
-        if (pan) zoom(start+scale*(event.deltaX || event.deltaY)*(end-start)/(width-gutter-right),end-start,0);
-        else {
-          const focus = Math.min(1,Math.max(0,(p-gutter)/(width-gutter-right)));
-          zoom(start+focus*(end-start), (end-start)*Math.exp(Math.max(-2,Math.min(2,event.deltaY*scale*.006))),focus);
-        }
-      };
-      canvas.onpointerdown = event => {
-        if (event.button!==0 || event.offsetX<gutter) return;
-        drag = event.offsetX;
-        canvas.setPointerCapture(event.pointerId);
-      };
-      canvas.onpointermove = event => {
-        const p = Math.min(width-right,Math.max(gutter,event.offsetX));
-        ui.treeGuide.hidden = false;
-        ui.treeGuide.style.left = Math.min(p,drag ?? p)+'px';
-        ui.treeGuide.style.width = Math.abs(p-(drag ?? p))+'px';
-        if (drag != null) {
-          showTip(event,'Zoom · '+durationText(Math.abs(time(p)-time(drag))));
-        } else hit(event,false);
-      };
-      canvas.onpointerleave = () => { ui.cycleTip.hidden = ui.treeGuide.hidden = true; };
-      canvas.onpointercancel = () => { drag = null; canvas.onpointerleave(); };
-      canvas.onpointerup = event => {
-        const origin = drag;
-        canvas.onpointercancel();
-        if (origin == null) return;
-        if (Math.abs(origin-event.offsetX)<3) hit(event,true);
-        else zoom(Math.min(time(origin),time(event.offsetX)),Math.abs(time(origin)-time(event.offsetX)),0);
-      };
-      treeView = {launch:capture,paint};
-      if (currentCTA) {
-        open.add(currentCTA.sm);
-        open.add(currentCTA.id);
+      function visit(index) {
+        const item = leads[index], block = blocks.get(item.cta.join(','));
+        showFinding(item);
+        priorSelection = highlight = selection;
+        matched = null;
+        visited = index;
+        range = item.range;
+        // Three times the range leaves room for what happened before and after it.
+        setWindow((range[0]+range[1])/2,Math.max(64,3*(range[1]-range[0])));
+        // Neighboring SMs explain an idle one. Neighboring warps explain everything else.
+        if (item.kind === 'uneven_sm') {
+          rebuild();
+          const at = body.tracks.findIndex(t => t.group?.sm === item.sm);
+          scrollToRows(Math.max(0,at-2),at,Math.min(body.tracks.length-1,at+2));
+        } else expand(block,item.warps);
+        const top = findings.tracks.findIndex(track => track.item === item)*height, pane = findings.pane;
+        if (!folded) pane.scrollTop = Math.min(top,Math.max(pane.scrollTop,top+height-pane.clientHeight));
+        for (const s of surfaces) s.first = -1;
+        paint();
       }
-      rebuild(currentCTA);
+
+      function step(direction) {
+        if (!leads.length) return;
+        visit(visited == null ? (direction > 0 ? 0 : leads.length-1) : (visited+direction+leads.length)%leads.length);
+      }
+
+      // The live viewer can unpack a single warp. Embedded JSON decodes a CTA at a time.
+      function warpData(block,warp) {
+        if (!details.has(block.id)) {
+          const records = block===currentCTA ? rows : reader ? [] : readRows(block);
+          details.set(block.id,new Map(records.filter(r => !r.missing).map(row => [row.warp,{row}])));
+        }
+        const warps = details.get(block.id);
+        if (reader && !warps.has(warp)) {
+          const row = readRow(block,warp);
+          warps.set(warp,row && {row});
+        }
+        const value = warps.get(warp);
+        if (!value || value.tasks) return value;
+        const {row} = value;
+        value.tasks = row.tasks ?? taskSegments(row,launch);
+        // Kind and grade never change with the zoom, so painting only looks up their combination.
+        value.grades = value.tasks.map(task => intervalGrade(row,task.startOrder,task.endOrder,launch));
+        value.mix = value.tasks.map((task,i) => mixes.findIndex(([kind,grade]) =>
+          kind === workKind(task,launch) && grade === value.grades[i].grade));
+        value.marks = [];
+        for (let order=0; order<row.events.length; order++) {
+          const [time,id] = row.events[order];
+          if (['mark','point','sync'].includes(launch.sites[id][1])) value.marks.push({time,id,order});
+        }
+        if (row.ambiguous_clock) value.marks.sort((a,b) => a.time-b.time);
+        return value;
+      }
+
+      // Whether the selected interval lies in this row, or inside this row while it is collapsed.
+      function holds({group,block,wg,warp}) {
+        if (!highlight || !(group ? group.sm===currentCTA.sm : block===currentCTA)) return false;
+        if (warp != null) return warp >= highlight.first && warp <= highlight.last;
+        if (wg != null) return !open.has(wgKey(block,wg)) && highlight.first >> 2 <= wg && highlight.last >> 2 >= wg;
+        return !open.has(group ? group.sm : block.id);
+      }
+
+      const pinIcon = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">'+
+        '<path d="M4 2h8M5 2v5l-2 3h10l-2-3V2M8 10v5"/></svg>';
+      const place = item => smName(item.sm)+(item.warps.length===1 ? ' · W'+item.warps[0] : '');
+      function rankChip(rank) {
+        const chip = document.createElement('b');
+        chip.className = 'treeRank';
+        chip.textContent = rank;
+        return chip;
+      }
+
+      function findingLabel(line, {head,item,rank,note}) {
+        if (note) {
+          line.className = 'treeNote';
+          line.textContent = note;
+          return;
+        }
+        const node = button('',() => {
+          if (item) return visit(rank-1);
+          folded = !folded;
+          rebuild();
+        });
+        const label = document.createElement('span'), extra = document.createElement('small');
+        label.textContent = head ? 'Findings' : item.title;
+        node.append(...item ? [rankChip(rank)] : [],label,extra);
+        line.append(node);
+        if (item) {
+          node.className = 'treeFinding';
+          node.title = item.title+' · '+ctaName(item);
+          node.toggleAttribute('data-selected',visited===rank-1);
+          extra.textContent = place(item);
+          return;
+        }
+        node.className = 'treeHead';
+        node.setAttribute('aria-expanded',!folded);
+        extra.textContent = items.length || '';
+        if (!leads.length) return;
+        for (const [text,name,direction] of [['‹','Previous row (Shift+N)',-1],['›','Next row (N)',1]]) {
+          const move = button(text,() => step(direction));
+          move.className = 'treeStep';
+          move.title = name;
+          move.setAttribute('aria-label',name);
+          line.append(move);
+        }
+      }
+
+      function trackLabel(s, line, track) {
+        const {group,block,wg,warp} = track, key = trackKey(track);
+        const node = button('',() => {
+          if (s === pins) return group ? revealSM(group) : reveal(block,{warp:wg != null ? wg*4 : warp});
+          if (warp != null) return openBlock(block,track);
+          toggle(track);
+        });
+        const label = document.createElement('span'), extra = document.createElement('small');
+        node.append(label);
+        if (group) {
+          node.className = 'treeSM';
+          node.setAttribute('aria-expanded',open.has(group.sm));
+          label.textContent = smName(group.sm);
+          extra.textContent = group.placements.length===1 ? ctaShort(group.placements[0].block) : fmt(group.placements.length)+' CTAs';
+          node.append(...group.ranks.map(rankChip));
+          node.title = label.textContent;
+        } else if (wg != null) {
+          const w0 = wg * 4, w1 = Math.min(capture.warps_per_cta - 1, w0 + 3);
+          node.className = 'treeWG';
+          node.setAttribute('aria-expanded', open.has(wgKey(block, wg)));
+          label.textContent = 'WG' + wg + ' · W' + w0 + '–W' + w1;
+          extra.textContent = capture.roles[w0] ?? '';
+          node.title = smName(block.sm) + ' · ' + ctaName(block) + ' · ' + label.textContent + '\nThe row shows W' + w0;
+        } else if (warp == null) {
+          node.className = 'treeCTA';
+          node.setAttribute('aria-expanded',open.has(block.id));
+          node.toggleAttribute('data-partial',block.partial);
+          label.textContent = ctaName(block);
+          node.title = smName(block.sm)+' · '+label.textContent;
+          extra.textContent = block.partial ? 'Partial' : block.exit == null ? 'No exit' : durationText(block.exit-block.entry);
+        } else {
+          node.className = 'treeWarp';
+          label.textContent = 'W'+warp+(capture.roles[warp] ? ' · '+capture.roles[warp] : '');
+          node.title = smName(block.sm)+' · '+ctaName(block)+' · '+label.textContent;
+          const value = warpData(block,warp);
+          node.disabled = !value;
+          const partial = value && (value.row.overflow || value.row.ambiguous_clock || value.row.wrapped || value.row.unmatched);
+          extra.textContent = !value ? 'Missing' : partial ? 'Partial' : value.row.events.length ? '' : 'Lifetime';
+          node.toggleAttribute('data-partial',!!partial);
+        }
+        if (s===pins && block) {
+          label.textContent = smName(block.sm)+' · '+ctaShort(block)+(wg!=null ? ' · WG'+wg : warp==null ? '' : ' · W'+warp);
+          extra.textContent = '';
+        }
+        node.toggleAttribute('data-selected',matched ? matched===key : holds(track));
+        node.append(extra);
+        const pin = button('',()=>{
+          if (pinned.has(key)) pinned.delete(key);
+          else pinned.set(key,track);
+          rebuild();
+        });
+        pin.className = 'treePin';
+        pin.title = (pinned.has(key) ? 'Unpin ' : 'Pin ')+node.title;
+        pin.setAttribute('aria-label',pin.title);
+        pin.setAttribute('aria-pressed',pinned.has(key));
+        pin.innerHTML = pinIcon;
+        line.append(node,pin);
+      }
+
+      function renderLabels(s) {
+        // A pin button changes its title when it is used, but it stays the same button.
+        const same = node => node.className+node.title.replace(/^(Pin|Unpin) /,'');
+        const held = s.names.contains(document.activeElement) ? same(document.activeElement) : null;
+        s.names.replaceChildren(...s.visible.map(track => {
+          const line = document.createElement('div');
+          if (s === findings) findingLabel(line,track);
+          else trackLabel(s,line,track);
+          return line;
+        }));
+        // Rows are rebuilt on every toggle. Keep the keyboard where it was.
+        if (held) [...s.names.querySelectorAll('button')].find(node => same(node) === held)?.focus({preventScroll:true});
+      }
+
+      const sans = '12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+      function clipText(ctx, text, space) {
+        const size = ctx.measureText(text).width;
+        if (size <= space) return text;
+        // The average width gives the length to start from. Digits and capitals can still be wider.
+        for (let count=Math.floor(text.length*space/size); count > 5; count--) {
+          const short = text.slice(0,count).trimEnd()+'…';
+          if (ctx.measureText(short).width <= space) return short;
+        }
+        return '';
+      }
+
+      // The excess stays readable next to a bar that is too short to hold it.
+      // A finding shares the color of the interval it points at. Without one single kind, it stays neutral.
+      const findingKinds = new Map();
+      function findingStyle(item) {
+        if (!findingKinds.has(item)) {
+          const [warp,first,last] = item.event ?? [], value = item.event && warpData(blocks.get(item.cta.join(',')),warp);
+          const kinds = new Set(value?.tasks.filter(t => t.startOrder >= first && t.endOrder <= last).map(t => workKind(t,launch)));
+          findingKinds.set(item,kinds.size === 1 ? [...kinds][0] : null);
+        }
+        const kind = findingKinds.get(item);
+        return kind ? barStyle(kind,item.grade) : neutral(item.grade);
+      }
+      const excessText = item => item.share != null ? shareText(item.share)+' of warp time' :
+        '+'+durationText(item.excess_ns)+' ('+shareText(item.excess_ns/limit)+')';
+      const verdict = () => {
+        if (!launch.findings || launch.findings.incomplete && !leads.length) return '';
+        if (items.length) return 'One CTA or SM against the median, as a share of the launch. Not a saving.';
+        const compared = launch.findings.skipped.some(s => s.checked) ? 'No CTA or SM stands out.' : 'There is nothing to compare.';
+        return compared+(leads.length ? ' This code takes the most warp time. Each bar is its longest interval.' : '');
+      };
+      function paintFinding(ctx, {item}, y) {
+        const th = T(), [from,to] = item.range, text = excessText(item);
+        const outside = to < start || from > end, l = x(Math.min(end,Math.max(start,from)));
+        const r = outside ? l : Math.max(l+3,x(Math.min(end,to)));
+        ctx.font = '600 '+sans;
+        const size = ctx.measureText(text).width, inside = r-l >= size+14;
+        if (!outside) drawSemanticBar(ctx,l,y+3,r-l,height-7,findingStyle(item),inside ? text : '');
+        // Text goes to the side with more room, and an arrow points at a finding outside the window.
+        const after = gutter+width-right > l+r, away = inside ? 0 : outside ? 22 : 8;
+        const edge = after ? r+away+(inside ? 0 : size) : l-away-(inside ? 0 : size);
+        ctx.font = '600 '+sans;
+        ctx.fillStyle = th.fg;
+        if (!inside) ctx.fillText(text,after ? edge-size : edge,y+16);
+        if (outside) ctx.fillText(after ? '←' : '→',after ? gutter+5 : width-right-14,y+16);
+        ctx.font = sans;
+        ctx.fillStyle = th.muted;
+        const detail = clipText(ctx,item.detail,after ? width-right-edge-14 : edge-gutter-18);
+        ctx.fillText(detail,after ? edge+10 : edge-10-ctx.measureText(detail).width,y+16);
+      }
+
+      function paintFindingRow(ctx, track, y) {
+        const th = T();
+        ctx.fillStyle = track.rank-1 === visited ? hexAlpha(th.primary,.09) : track.item ? th.lane : th.panel;
+        ctx.fillRect(gutter,y,width-gutter,height-1);
+        if (track.item) return paintFinding(ctx,track,y);
+        ctx.font = sans;
+        ctx.fillStyle = th.muted;
+        if (track.note) return ctx.fillText(clipText(ctx,track.text,width-gutter-right-10),gutter+8,y+16);
+        if (!folded) {
+          ctx.fillText(verdict(),gutter+8,y+16);
+          return;
+        }
+        ctx.font = '600 '+sans;
+        for (const [i,item] of leads.entries()) {
+          if (item.range[1] < start || item.range[0] > end) continue;
+          const l = x(Math.max(start,item.range[0]));
+          ctx.fillStyle = th.fg;
+          ctx.fillRect(l,y+4,2,height-9);
+          ctx.fillText(i+1,Math.min(width-right-8,l+5),y+16);
+        }
+      }
+
+      // Neighboring windows that share a half pixel merge. This keeps thousands of them cheap to draw.
+      function paintWindows(ctx, spans, y, h) {
+        let from = null, to;
+        for (let i=timeIndex(spans,start,1); i<spans.length && spans[i][0]<=end; i++) {
+          const a = x(Math.max(start,spans[i][0])), b = x(Math.min(end,spans[i][1]));
+          if (from !== null && a-to < .5) { to = b; continue; }
+          if (from !== null) ctx.fillRect(from,y,Math.max(.5,to-from),h);
+          from = a;
+          to = b;
+        }
+        if (from !== null) ctx.fillRect(from,y,Math.max(.5,to-from),h);
+      }
+
+      // Average shares of warp time between two launch times. The next call reuses the result.
+      const sums = new Float64Array(kindCount);
+      function sharesBetween({first,shares}, from, to) {
+        const last = first+shares.length/kindCount;
+        sums.fill(0);
+        for (let n=Math.max(first,Math.floor(from/sliceNs)); n<last && n*sliceNs<to; n++) {
+          const part = (Math.min(to,(n+1)*sliceNs)-Math.max(from,n*sliceNs))/(to-from);
+          for (let k=0; k<kindCount; k++) sums[k] += part*shares[(n-first)*kindCount+k];
+        }
+        return sums;
+      }
+
+      // Calls back with the shares of every pixel column between two launch times inside the window.
+      function eachColumn(mix, from, to, size, use) {
+        const l = x(Math.max(from,start)), r = x(Math.min(to,end));
+        for (let at=gutter+size*Math.floor((l-gutter)/size); at<r; at+=size) {
+          const a = Math.max(l,at), b = Math.min(r,at+size);
+          if (b > a) use(a,b-a,sharesBetween(mix,time(a),time(b)));
+        }
+      }
+
+      // A row of many warps stacks the share of every kind. What no probe covers stays empty.
+      function paintMix(ctx, mix, from, to, y, h) {
+        const paths = [];
+        eachColumn(mix,from,to,grain,(l,w,shares) => {
+          let bottom = y+h;
+          for (let k=0; k<kindCount; k++) if (shares[k]) (paths[k] ??= new Path2D()).rect(l,bottom -= h*shares[k],w,h*shares[k]);
+        });
+        paths.forEach((path,k) => {
+          ctx.fillStyle = barStyle(kindIds[k]).color;
+          ctx.fill(path);
+        });
+      }
+
+      function paintLifetime(ctx, {block,stop}, y, h, label = '') {
+        if (stop<start || block.entry>end) return;
+        const th = T(), l = x(Math.max(block.entry,start)), w = Math.max(1,x(Math.min(stop,end))-l), mix = mixOf(block);
+        ctx.fillStyle = hexAlpha(th.muted,.16);
+        ctx.fillRect(l,y,w,h);
+        if (mix) paintMix(ctx,mix,block.entry,stop,y,h);
+        // A WGMMA in flight is compute, even while every warp waits for it.
+        ctx.fillStyle = block.mma?.length ? barStyle('compute').color : hexAlpha(th.muted,.1);
+        if (block.mma?.length || !mix) paintWindows(ctx,windowsOf(block),y,h);
+        if (h > 6 && w > 3) {
+          ctx.strokeStyle = th.muted;
+          ctx.lineWidth = .8;
+          ctx.setLineDash(block.partial ? [3,2] : []);
+          ctx.strokeRect(l+.4,y+.4,w-.8,h-.8);
+          ctx.setLineDash([]);
+        }
+        ctx.font = sans;
+        if (!label || h < 14 || w < ctx.measureText(label).width+10) return;
+        ctx.lineWidth = 4;
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = th.lane;
+        ctx.strokeText(label,l+6,y+h/2+4);
+        ctx.fillStyle = th.fg;
+        ctx.fillText(label,l+6,y+h/2+4);
+      }
+
+      // A bar below five pixels is mostly outline. Such runs become columns that stack the exact
+      // share of time of every kind and grade, so a zoomed-out row shows the mix and its evidence.
+      const mixes = kindIds.flatMap(kind => [null,...GRADES.map(([id]) => id)].map(grade => [kind,grade]));
+      function paintTasks(ctx, {tasks,mix}, y, h, ground, seen) {
+        const count = mixes.length, stride = count+2, columns = Math.ceil((width-gutter-right)/grain);
+        if (bins?.length !== columns*stride) bins = new Float64Array(columns*stride);
+        else bins.fill(0);
+        const from = timeIndex(tasks,start,'end'), until = timeIndex(tasks,end,'begin',true), wide = [];
+        for (let j=from; j<until; j++) {
+          const task = tasks[j], l = x(Math.max(task.begin,start))-gutter, r = x(Math.min(task.end,end))-gutter;
+          seen.add(mixes[mix[j]][1]);
+          if (r-l >= barWidth) { wide.push(j); continue; }
+          for (let c=Math.floor(l/grain); c*grain<r; c++) {
+            const at = c*stride, a = Math.max(l,c*grain), b = Math.min(r,(c+1)*grain);
+            if (!bins[at+count+1]) bins[at+count] = a;
+            bins[at+count+1] = b;
+            bins[at+mix[j]] += b-a;
+          }
+        }
+        const paths = [];
+        for (let at=0; at<bins.length; at+=stride) {
+          const left = bins[at+count], right = bins[at+count+1];
+          if (right <= left) continue;
+          let total = 0, bottom = y+h;
+          for (let k=0; k<count; k++) total += bins[at+k];
+          for (let k=0; k<count; k++) {
+            const share = bins[at+k]*h/total;
+            if (share) (paths[k] ??= new Path2D()).rect(gutter+left,bottom -= share,right-left,share);
+          }
+        }
+        // Clipping one wide bar keeps the color and texture that the legend shows.
+        paths.forEach((path,k) => {
+          ctx.save();
+          ctx.clip(path);
+          drawSemanticBar(ctx,gutter-9,y-9,width,h+18,barStyle(...mixes[k]));
+          ctx.restore();
+        });
+        for (const j of wide) {
+          const task = tasks[j], l = x(Math.max(task.begin,start)), r = x(Math.min(task.end,end));
+          ctx.fillStyle = ground;
+          ctx.fillRect(l,y,r-l,h);
+          drawSemanticBar(ctx,l,y,r-l,h,barStyle(...mixes[mix[j]]),formatBarText(task.name,task.cycles,r-l));
+        }
+      }
+
+      function paintWarp(ctx, {block,wg,warp}, y, ground, seen) {
+        const value = warpData(block,wg != null ? wg*4 : warp);
+        if (!value) return;
+        const {row,tasks,marks} = value, th = T();
+        // The warp ran before its first probe and after its last one, but nothing says what it did.
+        const idle = (from,to) => {
+          const l = x(Math.max(from,start)), r = x(Math.min(to,end));
+          if (r > l) ctx.fillRect(l,y+height/2-3,r-l,5);
+        };
+        ctx.fillStyle = hexAlpha(th.unmarked,.55);
+        if (tasks.length) idle(row.entry,tasks[0].begin);
+        if (row.exit != null) idle(tasks.length ? tasks.at(-1).end : row.entry,row.exit);
+        paintTasks(ctx,value,y+3,height-7,ground,seen);
+        const first = timeIndex(marks,start,'time'), last = timeIndex(marks,end,'time',true);
+        // Point events are detail. They appear once the zoom leaves room between them.
+        if (tasks.length && last-first > (width-gutter)/16) return;
+        ctx.fillStyle = th.fg;
+        for (let j=first; j<last; j++) ctx.fillRect(x(marks[j].time)-.75,y+1,1.5,tasks.length ? 4 : height-4);
+      }
+
+      function paintTrack(ctx, track, y, seen) {
+        const {group,block,wg,warp} = track, th = T();
+        const ground = warp == null && wg == null ? th.lane : matched === trackKey(track) ? th.laneAlt : th.panel;
+        ctx.fillStyle = ground;
+        ctx.fillRect(gutter,y,width-gutter,height-1);
+        ctx.fillStyle = th.grid;
+        ctx.fillRect(gutter,y+height-1,width-gutter,1);
+        if (group) {
+          const named = group.placements.length > 1;
+          if (group.mix && group.laneHeight < 4) {
+            // Too many CTAs at once for a line each. The height shows how many of them there are.
+            ctx.fillStyle = hexAlpha(th.muted,.16);
+            paintWindows(ctx,group.lives,y+2.5,height-6);
+            paintMix(ctx,group.mix,start,end,y+2.5,height-6);
+          } else for (const [index,lane] of group.lanes.entries())
+            for (let j=timeIndex(lane,start,'stop'); j<lane.length && lane[j].block.entry<=end; j++)
+              paintLifetime(ctx,lane[j],y+2.5+index*group.laneHeight,Math.max(2,group.laneHeight-(group.lanes.length>1 ? 1 : 0)),
+                named ? ctaShort(lane[j].block) : '');
+        } else if (warp == null && wg == null) paintLifetime(ctx,track,y+5,height-11);
+        else paintWarp(ctx,track,y,ground,seen);
+        paintHighlight(ctx,track,y);
+      }
+
+      function paintHighlight(ctx, track, y) {
+        const {group,block,wg,warp} = track, th = T(), item = leads[visited];
+        const box = (from,to,exact) => {
+          if (to < start || from > end) return;
+          const l = x(Math.max(start,from)), w = Math.max(3,x(Math.min(end,to))-l);
+          if (!exact) return ctx.fillRect(l,y+height-3,w,2);
+          ctx.lineWidth = 2;
+          ctx.strokeRect(l-1,y+2,w+2,height-5);
+        };
+        ctx.fillStyle = ctx.strokeStyle = th.fg;
+        const lead = wg != null ? wg*4 : warp;
+        if (item && !item.event && (group ? group.sm===item.sm && item.kind === 'uneven_sm' :
+            lead != null && block.cta.join()===item.cta.join() && item.warps.includes(lead))) box(...item.range,true);
+        if (holds(track)) box(highlight.begin,highlight.end,lead != null && lead >= highlight.first && lead <= highlight.last);
+      }
+
+      function paintSamples() {
+        const shown = sampleTracks.length > 0 && ui.treePMToggle.getAttribute('aria-pressed') === 'true';
+        ui.treePMWrap.hidden = !shown;
+        if (!shown) return;
+        const th = T(), ctx = plotSurface(ui.treePM,height*sampleTracks.length), {windows} = capture.pm;
+        const first = timeIndex(windows,start,1,true), last = timeIndex(windows,end,0);
+        for (const [n,track] of sampleTracks.entries()) {
+          const y = n*height, ceiling = '0–'+fmt(Math.ceil(track.ceiling))+track.unit;
+          ctx.fillStyle = th.lane;
+          ctx.fillRect(gutter,y,width-gutter-right,height-1);
+          ctx.fillStyle = th.muted;
+          ctx.font = sans;
+          const size = ctx.measureText(ceiling).width;
+          ctx.fillText(ceiling,gutter-size-9,y+16);
+          ctx.fillStyle = th.fg;
+          ctx.fillText(clipText(ctx,track.label,gutter-size-30),9,y+16);
+          // Counters are not a kind of work. One neutral ink keeps the six kinds readable.
+          for (let i=first; i<last; i++) {
+            const [a,b,values] = windows[i], value = track.rates ? track.rates[i] : values[track.index];
+            if (value == null) continue;
+            const l = x(Math.max(start,a)), w = x(Math.min(end,b))-l, h = (height-4)*value/track.divisor/track.ceiling;
+            ctx.fillStyle = hexAlpha(th.muted,.26);
+            ctx.fillRect(l,y+height-1-h,w,h);
+            ctx.fillStyle = th.muted;
+            ctx.fillRect(l,y+height-1-h,w,1.25);
+          }
+        }
+        ctx.fillStyle = th.border;
+        ctx.fillRect(gutter-1,0,1,height*sampleTracks.length);
+      }
+
+      // One line is too thin for a stack. It takes the kind with the largest share, and a smaller share is paler.
+      function paintMainKinds(ctx, mix, y, h) {
+        let from = gutter, to = gutter, main = 0, tone = 0;
+        const flush = () => {
+          if (!tone) return;
+          ctx.fillStyle = hexAlpha(barStyle(kindIds[main]).color,.25+.1875*tone);
+          ctx.fillRect(from,y,to-from,h);
+        };
+        eachColumn(mix,start,end,2,(l,w,shares) => {
+          let largest = 0;
+          for (let k=1; k<kindCount; k++) if (shares[k] > shares[largest]) largest = k;
+          const next = Math.ceil(4*shares[largest]);
+          if (largest !== main || next !== tone) {
+            flush();
+            from = l;
+            main = largest;
+            tone = next;
+          }
+          to = l+w;
+        });
+        flush();
+      }
+
+      const overviewPad = 4;
+      function paintOverview() {
+        const th = T(), hasMma = launch.blocks.some(block => block.mma?.length);
+        // Half a CSS pixel is one device pixel, so lines never blur into each other.
+        lineHeight = Math.min(6,Math.max(.5,Math.floor((innerHeight >= 1100 ? 296 : 144)/groups.length)/2));
+        const full = Math.max(64,Math.ceil(groups.length*lineHeight)+2*overviewPad), ctx = plotSurface(ui.treeSMs,full);
+        for (const [i,group] of groups.entries()) {
+          const y = overviewPad+i*lineHeight, h = lineHeight > 1 ? lineHeight-.5 : lineHeight;
+          ctx.fillStyle = hexAlpha(th.muted,.2);
+          paintWindows(ctx,group.lives,y,h);
+          if (group.mix) paintMainKinds(ctx,group.mix,y,h);
+          if (!hasMma && group.mix) continue;
+          ctx.fillStyle = hasMma ? barStyle('compute').color : hexAlpha(th.muted,.3);
+          paintWindows(ctx,group.windows,y,h);
+        }
+        const [title,span,view] = ui.treeGPU.children;
+        title.textContent = 'GPU'+(launch.device == null ? '' : ' '+launch.device)+' · '+fmt(groups.length)+' SM'+(groups.length===1 ? '' : 's');
+        span.textContent = fmt(blocks.size)+' CTA'+(blocks.size===1 ? '' : 's')+' · '+durationText(limit);
+        view.textContent = '';
+        ctx.fillStyle = th.border;
+        ctx.fillRect(gutter-1,0,1,full);
+        // A capture can lose every warp header. The tree is then empty.
+        if (!groups.length) return;
+        const shown = body.visible.map(t => (t.group ?? t.block).sm);
+        const from = groups.findIndex(g => g.sm===shown[0]), to = groups.findIndex(g => g.sm===shown.at(-1));
+        const top = overviewPad+from*lineHeight, tallest = Math.max(5,(to-from+1)*lineHeight);
+        // A thumb in the margin shows which SMs the rows below are scrolled to.
+        ctx.fillStyle = th.primary;
+        ctx.fillRect(gutter-7,top-1,5,tallest+2);
+        ctx.fillStyle = hexAlpha(th.primary,.14);
+        ctx.fillRect(gutter,top-1,width-gutter-right,tallest+2);
+        paintChips(ctx,full);
+        view.textContent = 'In view: '+smName(shown[0])+(from===to ? '' : ' – '+smName(shown.at(-1)));
+      }
+
+      // Mark each finding on the line of its SM. The rank sits in the right margin.
+      function paintChips(ctx, full) {
+        const th = T(), size = 14, room = Math.floor(full/size);
+        const marks = items.map((item,i) => ({rank:i+1, item, at:overviewPad+(groups.indexOf(bySM.get(item.sm))+.5)*lineHeight}));
+        ctx.strokeStyle = th.fg;
+        for (const {item,at} of marks) {
+          if (item.range[1] < start || item.range[0] > end) continue;
+          const l = x(Math.max(start,item.range[0]));
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(l-1,at-3,Math.max(4,x(Math.min(end,item.range[1]))-l+2),6);
+        }
+        chips = marks.slice(0,room).sort((a,b) => a.at-b.at);
+        chips.forEach((chip,i) => { chip.y = Math.max(chip.at-size/2,i ? chips[i-1].y+size : 0); });
+        for (let i=chips.length-1, floor=full; i>=0; i--) floor = chips[i].y = Math.min(chips[i].y,floor-size);
+        ctx.font = '600 11px Menlo, Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.lineWidth = 1;
+        for (const {rank,at,y} of chips) {
+          ctx.fillStyle = th.fg;
+          ctx.beginPath();
+          ctx.roundRect(width-right+1,y+.5,13,size-1,4);
+          ctx.fill();
+          ctx.fillStyle = th.panel;
+          ctx.fillText(rank,width-right+7.5,y+11);
+          ctx.beginPath();
+          ctx.moveTo(width-right-3,at);
+          ctx.lineTo(width-right+1,y+size/2);
+          ctx.stroke();
+        }
+        ctx.textAlign = 'left';
+      }
+
+      function drawKey(seen) {
+        const grades = [...GRADES,[null,'Not graded']].filter(([id]) => seen.has(id));
+        const key = [T().mode,...grades].join();
+        if (key === priorKey) return;
+        priorKey = key;
+        const divider = document.createElement('i'), help = document.createElement('small');
+        help.textContent = 'N next finding · W/S zoom · A/D pan · F fit · Drag to measure';
+        ui.treeKey.replaceChildren();
+        const add = (name,st) => {
+          const item = document.createElement('span'), swatch = document.createElement('canvas');
+          item.append(swatch,name);
+          ui.treeKey.append(item);
+          drawSemanticBar(plotSurface(swatch,12),0,0,22,12,st);
+        };
+        const present = new Set([...Object.values(launch.phase_kinds ?? {}),...Object.values(launch.tasks).map(t => t.work_kind ?? 'unknown')]);
+        for (const [id,name] of WORK_KINDS) if (present.has(id)) add(name,barStyle(id));
+        add('CTA lifetime',{...barStyle('other'),color:T().muted,fillOp:.2});
+        if (grades.length) ui.treeKey.append(divider);
+        for (const [id,name] of grades) add(name,neutral(id));
+        ui.treeKey.append(help);
+      }
+
+      function paint() {
+        cancelAnimationFrame(frame);
+        frame = null;
+        if (ui.hierarchy.hidden || capture!==launch || treeView?.paint!==paint) return;
+        width = body.pane.clientWidth;
+        gutter = body.names.offsetWidth;
+        if (selection!==priorSelection) {
+          range = matched = visited = null;
+          highlight = priorSelection = selection;
+          for (const s of surfaces) s.first = -1;
+        }
+        const offset = gutter-left;
+        ui.treeAxis.style.width = width+'px';
+        const ruler = plotSurface(ui.treeAxis,topPad);
+        ruler.translate(offset,0);
+        timeTicks(ruler,width-offset,start,end,topPad);
+        paintSamples();
+        ui.treeRange.textContent = durationText(start)+' – '+durationText(end);
+        ui.treeIn.disabled = end-start<=1;
+        ui.treeOut.disabled = ui.treeFull.disabled = end-start>=limit;
+        ui.treeFocus.disabled = !range && !highlight;
+        ui.treeSpan.hidden = !range;
+        ui.treeSpan.textContent = range ? 'Δ '+durationText(range[1]-range[0]) : '';
+        ui.treeSelection.hidden = !range || range[1]<start || range[0]>end;
+        if (!ui.treeSelection.hidden) {
+          const from = x(Math.max(range[0],start));
+          ui.treeSelection.style.left = from+'px';
+          ui.treeSelection.style.width = Math.max(1,x(Math.min(range[1],end))-from)+'px';
+        }
+        const keep = new Set(), seen = new Set();
+        for (const s of surfaces) {
+          if (s.pane.hidden) continue;
+          fitContent(s);
+          const first = Math.floor(s.pane.scrollTop/height);
+          const count = Math.min(s.tracks.length-first,Math.ceil(s.pane.clientHeight/height)+1);
+          if (first!==s.first || count!==s.visible.length) {
+            s.first = first;
+            s.visible = s.tracks.slice(first,first+count);
+            s.sheet.style.top = first*height+'px';
+            renderLabels(s);
+          }
+          const ctx = plotSurface(s.canvas,height*count);
+          for (const [i,track] of s.visible.entries()) {
+            if (s === findings) paintFindingRow(ctx,track,i*height);
+            else paintTrack(ctx,track,i*height,seen);
+            if (track.item) seen.add(track.item.grade);
+            if (track.block) keep.add(track.block.id);
+          }
+          if (s === findings) continue;
+          ctx.translate(offset,-topPad);
+          timeTicks(ctx,width-offset,start,end,height*count+topPad);
+        }
+        paintOverview();
+        const heading = body.visible[0]?.block;
+        ui.treeCount.textContent = heading ? smName(heading.sm)+' · '+ctaShort(heading) : '';
+        for (const id of details.keys()) if (!keep.has(id)) details.delete(id);
+        drawKey(seen);
+      }
+
+      function schedule() {
+        ui.cycleTip.hidden = ui.treeGuide.hidden = ui.treeTime.hidden = true;
+        frame ??= requestAnimationFrame(paint);
+      }
+
+      function setWindow(center,span,anchor=.5) {
+        span = Math.max(1,Math.min(limit,span));
+        start = Math.max(0,Math.min(limit-span,center-span*anchor));
+        end = start+span;
+      }
+
+      function zoom(center,span,anchor) {
+        setWindow(center,span,anchor);
+        schedule();
+      }
+
+      function focus() {
+        if (range) zoom(range[0],range[1]-range[0],0);
+        else if (highlight) reveal(currentCTA,{warp:highlight.first,range:[highlight.begin,highlight.end]});
+      }
+
+      // A whole CTA has no selected interval, so its row carries the mark instead.
+      function openBlock(block, row) {
+        // Opening the panel would resize the tree under the pointer.
+        if (ui.details.classList.contains('collapsed')) {
+          loadCTA(block);
+          selectDetails('cta');
+        } else openCTA(block);
+        priorSelection = highlight = selection;
+        range = visited = null;
+        matched = trackKey(row);
+        for (const s of surfaces) s.first = -1;
+        paint();
+      }
+
+      const spanText = (from,to) => durationText(from)+' – '+durationText(to)+' ('+durationText(to-from)+')';
+      const gradeText = ({grade,reason}) => [GRADES.find(([id]) => id === grade)?.[1],reason].filter(Boolean).join(': ');
+
+      function hitFinding({head,item,note,text,full}, event, click) {
+        if (click) {
+          if (item) visit(leads.indexOf(item));
+          return;
+        }
+        if (head) return;
+        if (note) return text && showTip(event,note+'\n'+(full ?? text));
+        showTip(event,[item.title+' · '+excessText(item),smName(item.sm)+' · '+ctaName(item)+
+          (item.warps.length ? ' · '+item.warps.map(w => 'W'+w).join(' ') : ''),item.detail+' '+item.check,
+          item.share != null ? 'Longest '+durationText(item.observed_ns)+' · mean '+durationText(item.mean_ns) :
+            'Observed '+durationText(item.observed_ns)+' · typical '+durationText(item.typical_ns),
+          gradeText(item)].join('\n'));
+      }
+
+      function hitTrack(track, event, click, y) {
+        const t = time(event.offsetX), px = x(t), {group,block,wg,warp} = track;
+        if (group || (warp == null && wg == null)) {
+          const lane = group?.lanes[Math.min(group.lanes.length-1,Math.max(0,Math.floor((y-2.5)/group.laneHeight)))] ?? [track];
+          const target = lane[timeIndex(lane,t,'stop')];
+          if (!target || target.block.entry > t) return;
+          if (click) return openBlock(target.block,track);
+          return blockTip(event,target,t);
+        }
+        const lead = wg != null ? wg*4 : warp, value = warpData(block,lead);
+        if (!value) return;
+        const {tasks,mix,grades,marks} = value, at = timeIndex(tasks,t,'end',true);
+        const task = tasks[at]?.begin <= t ? tasks[at] : null;
+        const index = timeIndex(marks,t,'time'), before = marks[index-1], after = marks[index];
+        const mark = !after || before && t-before.time<after.time-t ? before : after;
+        const where = smName(block.sm)+' · '+ctaName(block)+' · W'+lead+
+          (wg != null ? ', first of WG'+wg : '')+(capture.roles[lead] ? ' · '+capture.roles[lead] : '');
+        if (mark && (!task || y<7) && Math.abs(x(mark.time)-px)<1.5) {
+          if (click) {
+            openOccurrence(block,lead,mark.order,mark.order,[start,end]);
+            return paint();
+          }
+          return showTip(event,formatPhaseLabel(capture.sites[mark.id][0]).display+'\n'+where+'\nPoint event at '+durationText(mark.time));
+        }
+        if (!task) return;
+        if (click) {
+          openOccurrence(block,lead,task.startOrder,task.endOrder,[start,end]);
+          return paint();
+        }
+        const stats = capture.phases[task.name];
+        showTip(event,[formatPhaseLabel(task.name).display,where+(task.work == null ? '' : ' · '+task.work),
+          fmt(task.cycles)+' cycles · '+durationText(task.end-task.begin)+(stats ? ' · p50 '+fmt(stats[1])+' / p95 '+fmt(stats[2])+' cycles' : ''),
+          WORK_KINDS.find(([id]) => id === mixes[mix[at]][0])[1]+' · '+gradeText(grades[at]),
+          ...x(task.end)-x(task.begin) < barWidth ? ['Too short to draw alone. Columns show the share of each kind.'] : []].join('\n'));
+      }
+
+      // What the row shows at the pointer, over the slice of time that one column of it covers.
+      function mixText(mix, from, to, t) {
+        const span = Math.max(sliceNs,(end-start)*grain/(width-gutter-right)), at = Math.floor(t/span)*span;
+        const a = Math.max(from,at), b = Math.min(to,at+span), shares = sharesBetween(mix,a,b), total = shares.reduce((sum,v) => sum+v,0);
+        const parts = [...WORK_KINDS.map(([,label],k) => [label,shares[k]]),['No probes',1-total]].filter(([,share]) => share >= .01);
+        return 'Warp time '+durationText(a)+' – '+durationText(b)+': '+
+          parts.sort((p,q) => q[1]-p[1]).map(([label,share]) => Math.round(100*share)+'% '+label.toLowerCase()).join(', ');
+      }
+
+      function blockTip(event, {block,stop}, t, hint = '') {
+        const windows = windowsOf(block), at = timeIndex(windows,t,1), name = block.mma?.length ? 'WGMMA window' : 'Recorded ranges';
+        const inside = windows[at]?.[0] <= t, gap = !inside && at && at < windows.length, mix = mixOf(block);
+        showTip(event,[smName(block.sm)+' · '+ctaName(block)+(block.partial ? ' · partial' : ''),
+          block.exit == null ? 'Entered at '+durationText(block.entry)+' · no exit recorded' : 'CTA '+spanText(block.entry,stop),
+          ...mix ? [mixText(mix,block.entry,stop,t)] : [],
+          ...!block.mma?.length && mix ? [] : inside ? [name+' '+spanText(...windows[at])] :
+            gap ? ['No '+(block.mma?.length ? name : name.toLowerCase())+' '+spanText(windows[at-1][1],windows[at][0])] : [],
+          ...hint ? [hint] : []].join('\n'));
+      }
+
+      function hitOverview(event, click) {
+        const {y} = canvasPoint(event), chip = chips.find(c => y >= c.y && y < c.y+14);
+        if (event.offsetX > width-right) {
+          if (!chip) return;
+          if (click) return visit(chip.rank-1);
+          return hitFinding(chip,event,false);
+        }
+        const group = groups[Math.floor((y-overviewPad)/lineHeight)];
+        if (!group) return;
+        if (click) return revealSM(group);
+        const t = time(event.offsetX), target = group.placements.find(p => p.block.entry <= t && p.stop >= t);
+        if (target) blockTip(event,target,t,'Click to scroll to '+smName(group.sm));
+        else showTip(event,smName(group.sm)+'\nNo CTA at '+durationText(t));
+      }
+
+      function hitSurface(s, event, click) {
+        const {y} = canvasPoint(event), track = s.visible[Math.floor(y/height)];
+        if (!track) return;
+        if (s === findings) hitFinding(track,event,click);
+        else hitTrack(track,event,click,y%height);
+      }
+
+      function hitSamples(event, click) {
+        const track = sampleTracks[Math.floor(canvasPoint(event).y/height)];
+        if (track && !click) sampleTip(event,track,time(event.offsetX));
+      }
+
+      function key(event) {
+        if (drag || event.altKey || event.ctrlKey || event.metaKey || event.target.closest('input,select,textarea,[contenteditable]')) return false;
+        const anchor = cursor==null ? .5 : fraction(cursor), span = end-start;
+        switch (event.key.toLowerCase()) {
+          case 'w': zoom(start+anchor*span,span*.65,anchor); break;
+          case 's': zoom(start+anchor*span,span/.65,anchor); break;
+          case 'a': zoom(start-span*.2,span,0); break;
+          case 'd': zoom(start+span*.2,span,0); break;
+          case 'f': focus(); break;
+          case 'n': step(event.shiftKey ? -1 : 1); break;
+          case 'home': case '0': zoom(0,limit,0); break;
+          case '/': ui.treeFind.focus(); ui.treeFind.select(); break;
+          case 'escape':
+            if (!range && !matched && !highlight) return false;
+            if (!range && !matched) {
+              highlight = null;
+              clearSelection();
+            }
+            matched = range = visited = null;
+            rebuild();
+            break;
+          default: return false;
+        }
+        return true;
+      }
+
+      ui.treeFind.value = saved?.query ?? '';
+      ui.treeFind.setCustomValidity('');
+      listen(ui.treeFind,'input',() => ui.treeFind.setCustomValidity(''));
+      listen(ui.treeFind,'keydown',event => {
+        if (event.key!=='Escape') return;
+        ui.treeFind.value = '';
+        body.canvas.focus({preventScroll:true});
+      });
+      listen(ui.treeSearch,'submit',event => {
+        event.preventDefault();
+        // Exact coordinates avoid picking the wrong CTA when x repeats in a 2D or 3D grid.
+        const text = ui.treeFind.value.trim();
+        const sm = /^sm\s*(\d+)$/i.exec(text);
+        const cta = /^(?:(?:cta\s*)?\(?(\d+)(?:\s*,\s*(\d+))?(?:\s*,\s*(\d+))?\)?)?\s*(?:w(?:arp)?\s*(\d+))?$/i.exec(text);
+        const warp = cta?.[4]==null ? null : +cta[4];
+        const block = cta?.[1]!=null ? blocks.get([+cta[1],+(cta[2]||0),+(cta[3]||0)].join(',')) : currentCTA;
+        const group = sm && bySM.get(+sm[1]);
+        if (!group && (!text || !cta || !block || warp>=capture.warps_per_cta)) {
+          ui.treeFind.setCustomValidity('Track not found. Try SM 8, CTA 173, CTA (0,1,0) W3 or W4.');
+          ui.treeFind.reportValidity();
+          return;
+        }
+        if (group) revealSM(group);
+        else {
+          // The details follow, so a later search for a warp alone means this CTA.
+          loadCTA(block);
+          reveal(block,{warp});
+        }
+        body.canvas.focus({preventScroll:true});
+      });
+      listen(ui.treePMToggle,'click',() => {
+        ui.treePMToggle.setAttribute('aria-pressed', ui.treePMToggle.getAttribute('aria-pressed') !== 'true');
+        paint();
+      });
+      listen(ui.treeCollapse,'click',() => { open.clear(); matched = null; rebuild(); });
+      listen(ui.treeUnpin,'click',() => { pinned.clear(); rebuild(); });
+      listen(ui.treeFull,'click',() => zoom(0,limit,0));
+      listen(ui.treeOut,'click',() => zoom((start+end)/2,2*(end-start)));
+      listen(ui.treeIn,'click',() => zoom((start+end)/2,.5*(end-start)));
+      listen(ui.treeFocus,'click',focus);
+      for (const s of surfaces) {
+        listen(s.pane,'scroll',() => {
+          if (Math.floor(s.pane.scrollTop/height)!==s.first) schedule();
+        });
+      }
+      for (const target of [ui.treeStack,ui.treeAxis]) {
+        listen(target,'wheel',event => {
+          const pan = !event.ctrlKey && (event.shiftKey || Math.abs(event.deltaX)>Math.abs(event.deltaY));
+          if (target!==ui.treeAxis && !event.ctrlKey && !pan) return;
+          event.preventDefault();
+          if (drag) return;
+          const unit = event.deltaMode===1 ? 16 : event.deltaMode===2 ? width : 1;
+          const anchor = fraction(event.clientX-target.getBoundingClientRect().left);
+          if (pan) zoom(start+unit*(event.deltaX||event.deltaY)*(end-start)/(width-gutter-right),end-start,0);
+          else zoom(start+anchor*(end-start),(end-start)*Math.exp(Math.max(-2,Math.min(2,event.deltaY*unit*.006))),anchor);
+        });
+      }
+      for (const [canvas,hit] of [...surfaces.map(s => [s.canvas,(event,click) => hitSurface(s,event,click)]),
+          [ui.treeSMs,hitOverview],[ui.treePM,hitSamples],[ui.treeAxis,() => {}]]) {
+        listen(canvas,'auxclick',event => event.preventDefault());
+        listen(canvas,'pointerdown',event => {
+          if (event.button>1 || event.offsetX<gutter) return;
+          const pan = event.button===1 || event.shiftKey || spaceHeld;
+          drag = {origin:event.offsetX,start,span:end-start,pan};
+          ui.cycleTip.hidden = true;
+          if (pan) {
+            event.preventDefault();
+            canvas.style.cursor = 'grabbing';
+          }
+          canvas.setPointerCapture(event.pointerId);
+        });
+        listen(canvas,'pointermove',event => {
+          cursor = Math.min(width-right,Math.max(gutter,event.offsetX));
+          if (drag?.pan) {
+            zoom(drag.start+(drag.origin-event.offsetX)*drag.span/(width-gutter-right),drag.span,0);
+            return;
+          }
+          ui.treeGuide.hidden = ui.treeTime.hidden = event.offsetX<gutter;
+          ui.treeGuide.style.left = Math.min(cursor,drag?.origin ?? cursor)+'px';
+          ui.treeGuide.style.width = Math.abs(cursor-(drag?.origin ?? cursor))+'px';
+          ui.treeTime.style.left = cursor+'px';
+          ui.treeTime.textContent = durationText(time(cursor));
+          ui.cycleTip.hidden = true;
+          if (drag) showTip(event,'Δ '+durationText(Math.abs(time(cursor)-time(drag.origin))));
+          else if (event.offsetX>=gutter) hit(event,false);
+        });
+        listen(canvas,'pointerleave',() => {
+          cursor = null;
+          ui.cycleTip.hidden = ui.treeGuide.hidden = ui.treeTime.hidden = true;
+        });
+        const cancelDrag = () => {
+          drag = null;
+          canvas.style.cursor = '';
+          ui.cycleTip.hidden = ui.treeGuide.hidden = ui.treeTime.hidden = true;
+        };
+        listen(canvas,'pointercancel',cancelDrag);
+        listen(canvas,'pointerup',event => {
+          const action = drag;
+          cancelDrag();
+          if (!action || action.pan) return;
+          if (Math.abs(action.origin-event.offsetX)<3) return hit(event,true);
+          const a = time(action.origin), b = time(event.offsetX);
+          range = [Math.min(a,b),Math.max(a,b)];
+          if (canvas===ui.treeAxis) focus();
+          else schedule();
+        });
+      }
+      const resized = new ResizeObserver(schedule);
+      // A selection restored together with this tree belongs to it. It must not clear the visited finding.
+      function adopt() {
+        priorSelection = highlight = selection;
+        paint();
+      }
+
+      treeView = {launch,paint,key,reveal,save,adopt,dispose};
+      rebuild();
+      resized.observe(ui.treeStack);
     }
   </script>

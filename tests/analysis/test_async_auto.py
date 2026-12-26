@@ -116,6 +116,24 @@ class AutomaticAsyncTests(unittest.TestCase):
         self.assertFalse(partial['tensor']['bounds'])
         self.assertFalse(partial['visits'])
 
+    def test_pm_bins_count_collectives_once_and_exclude_cross_launch_samples(self) -> None:
+        body = [mma, 'NOP', mma, *['NOP'] * 13, 'WARPGROUP.DEPBAR.LE gsb0, 0x0', 'EXIT']
+        self.replay(body, [list(range(len(body))) * 2] * 4, {})
+        metric = 'sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed'
+        anchors = [dict(globaltimer_ns=1000, cupti_before_ns=4998, cupti_after_ns=5002)]
+        samples = [dict(start_ns=5000, end_ns=5095, values={metric: 72}),
+                   dict(start_ns=5095, end_ns=5200, values={metric: 65})]
+        output = self.root / 'report.html'
+        for replay in ('none', 'multi_launch'):
+            (self.root / 'pm.json').write_text(json.dumps(dict(clock_anchors=anchors, samples=samples, replay=replay)))
+            export_report(self.root, output)
+            pm = json.loads(report_json(output.read_text(), 'capture-data'))[0]['pm']
+            self.assertEqual([window[2] for window in pm['windows']], [[72], [65]])
+            if replay == 'none':
+                self.assertEqual([(m['groups'], m['operations']) for m in pm['wgmma']], [(2, 2), (2, 2)])
+            else:
+                self.assertNotIn('wgmma', pm)
+
     def test_wgmma_partial_then_full_wait(self) -> None:
         body = [mma, 'NOP', mma, 'WARPGROUP.DEPBAR.LE gsb0, 0x1', 'NOP',
                 'WARPGROUP.DEPBAR.LE gsb0, 0x0', 'EXIT']

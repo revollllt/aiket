@@ -8,7 +8,7 @@ from typing import NamedTuple
 
 from ..isa.flow import register_liveness
 from ..isa.hazards import (
-    pending_register_holds, pending_tensor_holds, tensor_fence_uses, unbarriered_async_reads,
+    held_slots, pending_register_holds, pending_tensor_holds, tensor_fence_uses, unbarriered_async_reads,
     unbarriered_async_writes,
 )
 from ..isa import Instruction, arch_spec
@@ -64,7 +64,6 @@ class WarpSlab:
     cursor_pair: int
     init_ur: int
     size_bytes: int
-    elide_zero_payload: bool
     stop_clamp: CursorBounds | None = None
     ring_wrap: CursorBounds | None = None
     compact: bool = False
@@ -153,32 +152,27 @@ def allocate_warp_slab(
     if not pairs:
         raise ValueError(f'Standalone splicer requires at least one untouched even UR pair; found {pairs}')
 
-    elide = (overflow_mode == 'stop' and bool(sites) and not has_wide
-             and all(site.payload_register is None and site.payload_ur is None for site in sites))
-
     # Fast 5-UR + 1-UP path (or 2-pair header-only path).
     if not force_compact and len(pairs) >= 2:
         cursor_pair, base_pair = pairs[:2]
         init_ur = _select_init_ur({cursor_pair, cursor_pair + 1, base_pair, base_pair + 1},
                                   used, entry_live, max_scratch_ur)
         if not sites:
-            return WarpSlab(base_pair, cursor_pair, init_ur, raw_size, elide_zero_payload=False,
-                            effective_capacity=0)
+            return WarpSlab(base_pair, cursor_pair, init_ur, raw_size)
         predicate = next((p for p in range(6, -1, -1) if f'UP{p}' not in used), None)
         if f'UR{init_ur}' not in used and predicate is not None:
             bounds = CursorBounds(base_pair, init_ur, predicate, limit)
             if overflow_mode == 'ring':
-                return WarpSlab(base_pair, cursor_pair, init_ur, raw_size, elide_zero_payload=False,
+                return WarpSlab(base_pair, cursor_pair, init_ur, raw_size,
                                 ring_wrap=bounds, effective_capacity=eff_cap)
-            return WarpSlab(base_pair, cursor_pair, init_ur, raw_size, elide_zero_payload=elide,
+            return WarpSlab(base_pair, cursor_pair, init_ur, raw_size,
                             stop_clamp=bounds, effective_capacity=eff_cap)
 
     # Compact 2-UR + 0-UP power-of-2 aligned slab path.
     cursor_pair = pairs[0]
     init_ur = _select_init_ur({cursor_pair, cursor_pair + 1}, used, entry_live, max_scratch_ur)
     if not sites:
-        return WarpSlab(cursor_pair, cursor_pair, init_ur, WARP_HEADER_BYTES, elide_zero_payload=False,
-                        compact=True, effective_capacity=0)
+        return WarpSlab(cursor_pair, cursor_pair, init_ur, WARP_HEADER_BYTES, compact=True)
     # Compact stop mode needs max_cursor_offset < size and max_written <= size (raw_size <= size).
     # Compact ring mode advances before checking, so max_new_offset == raw_size must stay strictly < size.
     size = 1 << (raw_size.bit_length() if overflow_mode == 'ring' else (raw_size - 1).bit_length())
@@ -186,9 +180,9 @@ def allocate_warp_slab(
         raise ValueError(f'{overflow_mode} mode compact warp slab size must be less than 2^31 bytes; got {size}')
     bounds = CursorBounds(cursor_pair, None, None, limit, size)
     if overflow_mode == 'ring':
-        return WarpSlab(cursor_pair, cursor_pair, init_ur, size, elide_zero_payload=False,
+        return WarpSlab(cursor_pair, cursor_pair, init_ur, size,
                         ring_wrap=bounds, compact=True, effective_capacity=eff_cap)
-    return WarpSlab(cursor_pair, cursor_pair, init_ur, size, elide_zero_payload=elide,
+    return WarpSlab(cursor_pair, cursor_pair, init_ur, size,
                     stop_clamp=bounds, compact=True, effective_capacity=eff_cap)
 
 
@@ -347,6 +341,7 @@ class Scratch:
         self.branch_targets = non_fallthrough_targets(self.by_pc, successors)
         self.caps = caps
         self.holds = pending_register_holds(rows, successors=successors)
+        self.slots = held_slots(rows, successors)
         self.tensors = pending_tensor_holds(rows, successors=successors)
         self.future = tensor_fence_uses(rows, successors=successors)
         self.late_writes = unbarriered_async_writes(rows, successors)
@@ -363,8 +358,8 @@ class Scratch:
         )
 
     def occupied_slots(self, pc: int) -> set[int]:
-        holds = self.holds[pc]
-        return {slot for slot, _ in holds.reads | holds.writes}
+        """Slots that an original instruction may still hold, including those that name no register."""
+        return {slot for slot, _ in self.slots[pc]}
 
     def held(self, pc: int) -> set[str]:
         holds = self.holds[pc]

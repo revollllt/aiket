@@ -31,4 +31,4 @@ namespaces = false
 [tool.setuptools.package-data]
 aiket = ["include/*.cuh", "py.typed"]
 "aiket.runtime" = ["*.cpp", "*.h", "*.map"]
-"aiket.views" = ["report.html", "tasks.html", "hierarchy.html"]
+"aiket.views" = ["*.html", "*.js"]

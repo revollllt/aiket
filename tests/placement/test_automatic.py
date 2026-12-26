@@ -41,7 +41,7 @@ class LoopDiscoveryTests(unittest.TestCase):
                                  'LDG', '@P0 BRA 5', 'RET.REL.NODEC R10 `(test)'])
                 sites = cast(list[dict[str, object]], plan['sites'])
                 self.assertEqual([site['original_pc'] for site in sites], [0x50, 0x60])
-                self.assertEqual(sites[0]['name'], 'L0_mem_0')
+                self.assertEqual(sites[0]['name'], 'loop0_mem_0')
 
     def test_bsync_exposing_shared_ret_drops_stale_backedge(self) -> None:
         body = ['BSSY B0, 2', 'CALL.REL.NOINC 5', 'CALL.REL.NOINC 8', 'BSYNC B0', 'EXIT',
@@ -87,7 +87,7 @@ class LoopDiscoveryTests(unittest.TestCase):
         plan = discover(['CALL.REL.NOINC 2', 'EXIT', 'LDG', '@P0 BRA 2', 'RET.REL.NODEC R10 `(test)'])
         sites = cast(list[dict[str, object]], plan['sites'])
         self.assertEqual([site['original_pc'] for site in sites], [0x20, 0x30])
-        self.assertEqual(sites[0]['name'], 'L0_mem_0')
+        self.assertEqual(sites[0]['name'], 'loop0_mem_0')
 
     def test_shared_b1_helper_keeps_callers_b0_separate(self) -> None:
         for fallthrough in ('NOP', 'EXIT'):
@@ -103,7 +103,7 @@ class LoopDiscoveryTests(unittest.TestCase):
                 self.assertEqual((cfg[0x20], cfg[0x50]), ({0x30}, {0x60}))
                 plan = discover_auto_sites_from_listing(listing, 'test', text, arch=120)
                 self.assertEqual(plan['warnings'], [])
-                self.assertIn('L0_mem_0', format_line_site_preview(plan))
+                self.assertIn('loop0_mem_0', format_line_site_preview(plan))
 
     def test_shared_helper_preserves_each_callers_barrier_binding(self) -> None:
         caller = ['BSSY B0, 3', 'CALL.REL.NOINC 10', 'BSYNC B0',
@@ -122,7 +122,7 @@ class LoopDiscoveryTests(unittest.TestCase):
                 plan = discover_auto_sites_from_listing(listing, 'test', text, arch=120)
                 self.assertEqual(plan['warnings'], [])
                 sites = cast(list[dict[str, object]], plan['sites'])
-                self.assertEqual([site['name'] for site in sites], ['L0_mem_0', 'L0_mem_0'])
+                self.assertEqual([site['name'] for site in sites], ['loop0_mem_0', 'loop0_mem_0'])
 
     def test_nested_barrier_binding_reaches_caller(self) -> None:
         plan = discover(['CALL.REL.NOINC 5', 'BSYNC B0', 'NOP', 'LDG', 'EXIT',
@@ -131,7 +131,7 @@ class LoopDiscoveryTests(unittest.TestCase):
         self.assertEqual(plan['warnings'], [])
 
     def test_shared_helper_does_not_join_caller_loops(self) -> None:
-        for latch, prefix, bounds in [('@P0 BRA 1', 'L0', [16, 80]), ('NOP', 'body', [])]:
+        for latch, prefix, bounds in [('@P0 BRA 1', 'loop0', [16, 80]), ('NOP', 'body', [])]:
             with self.subTest(latch=latch):
                 plan = discover(['NOP', 'LDG', 'CALL.REL.NOINC 7', 'HMMA', 'CALL.REL.NOINC 7',
                                  latch, 'EXIT', 'MUFU.RCP', 'RET.REL.NODEC R10 `(test)'])
@@ -168,7 +168,7 @@ class RangeSelectionTests(unittest.TestCase):
         self.assertEqual(audit['warnings'], [])
 
     def test_budget_keeps_pc_identity_of_later_heavy_span(self) -> None:
-        for suffix, prefix in [(['EXIT'], 'body'), (['@P0 BRA 0', 'EXIT'], 'L0')]:
+        for suffix, prefix in [(['EXIT'], 'body'), (['@P0 BRA 0', 'EXIT'], 'loop0')]:
             body = ['HMMA', 'BAR.SYNC', 'HMMA', 'HMMA', *suffix]
             small = discover(body, max_ranges=1)
             full = discover(body)
@@ -183,7 +183,7 @@ class RangeSelectionTests(unittest.TestCase):
         plan = discover(body, max_ranges=2)
         self.assertEqual([s['auto_resolution']['loop_bounds'] for s in plan['sites'][::2]],
                          [[48, 64], [80, 112]])
-        self.assertEqual(discover(body, max_ranges=1)['sites'][0]['name'], 'L0_mma_0')
+        self.assertEqual(discover(body, max_ranges=1)['sites'][0]['name'], 'loop0_mma_0')
         self.assertEqual(len(discover(body)['sites']), 6)
 
     def test_warp_roles_replay_disjoint_loops(self) -> None:
@@ -191,10 +191,10 @@ class RangeSelectionTests(unittest.TestCase):
                 'HGMMA.64x128x16.F32', 'WARPGROUP.DEPBAR.LE', '@P0 BRA 5', 'EXIT']
         plan = discover(body)
         sites = cast(list[dict[str, object]], plan['sites'])
-        self.assertEqual([s['name'] for s in sites[::2]], ['L0_tma_0', 'L0_bar_0', 'L1_mma_0', 'L1_wait_0'])
+        self.assertEqual([s['name'] for s in sites[::2]], ['loop0_tma_0', 'loop0_bar_0', 'loop1_mma_0', 'loop1_wait_0'])
         self.assertEqual([s['original_pc'] for s in sites], [16, 32, 32, 48, 80, 96, 96, 112])
         limited = discover(body, max_ranges=2)
-        self.assertEqual({s['name'].split('_')[0] for s in limited['sites']}, {'L0', 'L1'})
+        self.assertEqual({s['name'].split('_')[0] for s in limited['sites']}, {'loop0', 'loop1'})
         self.assertEqual(len(limited['sites']), 4)
 
         # Collect records in execution order (including coincident end/start PCs).
@@ -215,7 +215,7 @@ class RangeSelectionTests(unittest.TestCase):
     def test_three_loops_and_dead_padding(self) -> None:
         plan = discover(['NOP', 'LDGSTS.E', '@P0 BRA 1', 'LDSM', '@P0 BRA 3',
                          'MUFU.EX2', '@P0 BRA 5', 'EXIT', 'HMMA', 'BRA 8'])
-        self.assertEqual([s['name'] for s in plan['sites'][::2]], ['L0_copy_0', 'L1_ldsm_0', 'L2_sfu_0'])
+        self.assertEqual([s['name'] for s in plan['sites'][::2]], ['loop0_copy_0', 'loop1_ldsm_0', 'loop2_sfu_0'])
         self.assertEqual(plan['sites'][2]['auto_resolution']['loop_bounds'], [48, 64])
 
     def test_loop_free_work_and_source_hints(self) -> None:
@@ -249,10 +249,10 @@ class RangeSelectionTests(unittest.TestCase):
         body = ['IMAD.MOV.U32', 'LDG.E', 'FMUL', 'MOV', 'FFMA.FTZ', 'FADD', 'IMAD', 'STG.E', '@P0 BRA 1', 'EXIT']
         plan = discover(body)
         sites = cast(list[dict[str, object]], plan['sites'])
-        self.assertEqual([site['name'] for site in sites[::2]], ['L0_mem_0', 'L0_arith_0', 'L0_arith_1', 'L0_mem_1'])
+        self.assertEqual([site['name'] for site in sites[::2]], ['loop0_mem_0', 'loop0_arith_0', 'loop0_arith_1', 'loop0_mem_1'])
         self.assertEqual([site['original_pc'] for site in sites], [16, 32, 32, 48, 64, 112, 112, 128])
         limited = cast(list[dict[str, object]], discover(body, max_ranges=1)['sites'])
-        self.assertEqual([site['name'] for site in limited], ['L0_arith_1', 'L0_arith_1'])
+        self.assertEqual([site['name'] for site in limited], ['loop0_arith_1', 'loop0_arith_1'])
 
     def test_arithmetic_preserves_pipeline_spans(self) -> None:
         body = ['LDGSTS', 'IADD3', 'LDGSTS', 'HMMA', 'FFMA', 'HMMA', 'DEPBAR.LE', 'EXIT']
@@ -286,10 +286,10 @@ class RangeSelectionTests(unittest.TestCase):
                 plan = discover(body, max_ranges=2)
                 sites = cast(list[dict[str, object]], plan['sites'])
                 names = [s['name'] for s in sites[::2]]
-                self.assertIn('L0_mbar_0', names)
-                mbar_pcs = [s['original_pc'] for s in sites if s['name'] == 'L0_mbar_0']
+                self.assertIn('loop0_mbar_0', names)
+                mbar_pcs = [s['original_pc'] for s in sites if s['name'] == 'loop0_mbar_0']
                 self.assertEqual(mbar_pcs, [0x30, 0x50])
-                self.assertNotIn('L0_bar_0', names)
+                self.assertNotIn('loop0_bar_0', names)
 
     def test_pcsamp_weights_prioritize_hot_mbarrier_retry_loop_and_fallback_when_sparse(self) -> None:
         # Two mbarrier waits in the same loop: mbar_0 (cold, 0x10..0x30, retry at 0x80..0xb0)
@@ -322,7 +322,7 @@ class RangeSelectionTests(unittest.TestCase):
             pc_stall_weights={0x10: 5, 0x40: 100, 0xd0: 400, 0x50: 20},
         )
         sites = cast(list[dict[str, object]], plan['sites'])
-        self.assertEqual([s['name'] for s in sites], ['L0_mbar_1', 'L0_mbar_1'])
+        self.assertEqual([s['name'] for s in sites], ['loop0_mbar_1', 'loop0_mbar_1'])
         self.assertEqual([s['original_pc'] for s in sites], [0x30, 0x50])
         self.assertEqual(sites[0]['auto_resolution']['pc_stall_samples'], 500)
 
@@ -333,9 +333,9 @@ class RangeSelectionTests(unittest.TestCase):
             pc_stall_weights={0xd0: 26},
         )
         self.assertTrue(any('fell back to static' in str(w) for w in sparse['warnings']))
-        self.assertEqual([s['name'] for s in sparse['sites']], ['L0_sfu_0', 'L0_sfu_0'])
+        self.assertEqual([s['name'] for s in sparse['sites']], ['loop0_sfu_0', 'loop0_sfu_0'])
 
-        # P1-08: Changing PC stall weights between two loops must NOT swap L0/L1 phase identities.
+        # P1-08: Changing PC stall weights between two loops must NOT swap loop0/loop1 phase identities.
         two_loops = [
             'NOP',
             'MUFU.EX2 R0, R1', 'MUFU.EX2 R2, R3', '@P0 BRA 1',

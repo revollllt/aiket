@@ -106,6 +106,7 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
             pm_acc = PmPhaseAccumulator(pm_data, min(hdr_entries), max(hdr_exits))
     active = events = ranges = 0
     bubble_warps = 0
+    bubble_truncated_warps = 0
     bubble_active_ns = 0
     bubble_lifetime_ns = 0
     top_gaps: list[tuple[int, int, str, str, int, Dimensions, int]] = []
@@ -150,7 +151,12 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
                 clamped_active = min(merged_active, w_life)
                 bubble_warps += 1
                 bubble_active_ns += clamped_active
-                bubble_lifetime_ns += w_life
+                if truncated:
+                    recorded_span = max(clamped_active, w_spans[-1][1] - w_spans[0][0])
+                    bubble_lifetime_ns += min(w_life, recorded_span)
+                    bubble_truncated_warps += 1
+                else:
+                    bubble_lifetime_ns += w_life
                 role_recorded_ns[warp.local] += clamped_active
         if detailed:
             location: dict[str, object] = dict(
@@ -323,8 +329,9 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
     clock_summary['quantized_calibration_segments'] = sum(cal.quantized_segments for cal in scan.calibrators.values())
     result['clock_summary'] = clock_summary
     if bubble_warps > 0 and bubble_lifetime_ns > 0:
-        result['bubble_stats'] = dict(
+        bubble_stats: dict[str, object] = dict(
             warps_with_ranges=bubble_warps,
+            truncated_warps=bubble_truncated_warps,
             active_ratio_pct=round(100.0 * bubble_active_ns / bubble_lifetime_ns, 1),
             bubble_ratio_pct=round(100.0 * (1.0 - bubble_active_ns / bubble_lifetime_ns), 1),
             top_gaps=[
@@ -332,6 +339,9 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
                 for g, _, p0, p1, sm, cta, w in sorted(top_gaps, reverse=True)
             ],
         )
+        if bubble_truncated_warps > 0:
+            bubble_stats['scope'] = 'recorded_window_only'
+        result['bubble_stats'] = bubble_stats
     if pm_acc is not None:
         result['hardware_utilization'] = pm_acc.summarize()
     if role_lifetimes:

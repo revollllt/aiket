@@ -1,21 +1,77 @@
 """Tests for SASS 64-bit register pair and mem_addr payload capture and decoding."""
 from __future__ import annotations
 
+import random
 import struct
 import unittest
 from typing import cast
 
-from aiket.isa import Control
+from aiket.isa import Control, encode_nop
 from aiket.isa.emit import encode_exit, encode_stg_ur
 from aiket.placement.lines import parse_point_spec, resolve_line_sites_from_listing
 from aiket.placement.payload import parse_payload_override, resolve_mem_addr_operand
 from aiket.site_format import SITE_ID_BITS, WARP_HEADER_BYTES
 from aiket.placement.sites import StandaloneSite
 from aiket.timeline.scan import StandaloneScan
+from tests.fixtures.capture import warp_slab
 from tests.fixtures.cubin import SpliceTestCase
 
 
 class WidePayloadTests(SpliceTestCase):
+    def test_emitted_stores_round_trip_when_sites_differ_in_payload(self) -> None:
+        """Replay every store of a spliced kernel into a cleared buffer, also past its end, and decode the result."""
+        nop = encode_nop(Control())
+        sites = [
+            StandaloneSite(0, 'plain'), StandaloneSite(16, 'pair', payload_register=7, payload_addend=3),
+            StandaloneSite(32, 'plain too', payload_addend=9), StandaloneSite(48, 'scalar', payload_register=4),
+            StandaloneSite(64, 'uniform', payload_ur=12), StandaloneSite(80, 'zero register', payload_register=255),
+            StandaloneSite(96, 'address', payload_register=2, payload_width=64), StandaloneSite(112, 'anchor', phase='sync'),
+        ]
+        body = [*[('NOP', nop)] * len(sites), ('EXIT', encode_exit(7, False, Control()))]
+        rng = random.Random(1)
+        for arch, compact in ((90, False), (90, True), (120, False)):
+            for narrow in (True, False):
+                plan = sites[:6] if narrow else sites
+                capacity = 7
+                words, report = self.splice_kernel(arch, body, plan, capacity=capacity, register_count=16,
+                                                   force_compact=compact)
+                self.assertEqual(report['elided_zero_payload_sites'], 3)
+                slab = cast(int, report['warp_slab_bytes'])
+                spans = cast(dict[str, dict[int, tuple[int, int]]], report['probe_layout'])['spans']
+                stores: dict[int, list[tuple[int, int]]] = {}
+                for site_id, (pc, count) in spans.items():
+                    probe = [word for word in words[pc // 16:pc // 16 + count] if word & 0xFFF == 0x986]
+                    stores[site_id] = [(word >> 40 & 0xFFFFFF, 8 if word >> 64 & 0x200 else 4) for word in probe]
+                self.assertEqual([len(stores[i]) for i in range(1, 7)], [1, 1, 1, 2, 1, 1])
+                for visit in range(60):
+                    clock, cursor, overflow = 1000, WARP_HEADER_BYTES, False
+                    limit = WARP_HEADER_BYTES + capacity * 8
+                    raw = bytearray(warp_slab(capacity, 3, (10_000, 1000), (20_000, 21_000), []).ljust(slab, b'\0'))
+                    expected: list[tuple[int, int, int]] = []
+                    for site_id in rng.choices(range(1, len(plan) + 1), k=rng.randrange(3, 14)):
+                        site = plan[site_id - 1]
+                        clock += rng.randrange(1, 900)
+                        payload = rng.getrandbits(site.payload_width) | 1 if site.payload_names else 0
+                        low = (payload & 0xFFFFFFFF, payload >> 32, 0)
+                        record = struct.pack('<4I', (clock << SITE_ID_BITS | site_id) & 0xFFFFFFFF,
+                                             *((10_000 + (clock - 1000) // 2, clock, 0) if site.phase == 'sync' else low))
+                        for offset, width in stores[site_id]:
+                            at = cursor + offset
+                            self.assertLessEqual(at + width, slab)
+                            raw[at:at + width] = record[offset:offset + width]
+                        if cursor >= limit:
+                            overflow = True
+                            continue
+                        cursor += 16 if site.phase == 'sync' or site.payload_width == 64 else 8
+                        if site.phase != 'sync':
+                            expected.append((site_id, clock, payload))
+                    with self.subTest(arch=arch, compact=compact, narrow=narrow, visit=visit):
+                        warp, = StandaloneScan(raw, report, (1, 1, 1), (32, 1, 1)).warps(include_events=True)
+                        self.assertEqual([(e.site_id, e.clock, e.raw_payload) for e in warp.events], expected)
+                        addends = [plan[i - 1].payload_addend or 0 for i, *_ in expected]
+                        self.assertEqual([e.payload - e.raw_payload for e in warp.events], addends)
+                        self.assertEqual(warp.overflow, overflow)
+
     def test_parse_64bit_register_pair_and_mem_addr(self) -> None:
         ov_gpr = parse_payload_override('ptr=R12:R13+0x10')
         self.assertEqual((ov_gpr.reg_kind, ov_gpr.reg_num, ov_gpr.width, ov_gpr.addend), ('R', 12, 64, 16))

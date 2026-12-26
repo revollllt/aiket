@@ -20,8 +20,13 @@ If a matching capture exists, start with `aiket show OUT --agent` (or `--brief`)
 
 ```bash
 out=$(mktemp -d "${TMPDIR:-/tmp}/aiket.XXXXXXXX") &&
-  python3 -m aiket trace --agent --kernel "$kernel" --pcsamp --pm -o "$out" -- "${workload[@]}"
+  python3 -m aiket trace --overview --agent -o "$out" -- "${workload[@]}"
+python3 -m aiket trace --agent --kernel "$kernel" --pcsamp --pm -o "$out" -- "${workload[@]}"
+# Or let --kernel auto pick the top kernel from a zero-patching overview pass:
+python3 -m aiket trace --agent --kernel auto --pcsamp --pm -o "$out" -- "${workload[@]}"
 ```
+
+For multi-kernel workloads (such as Triton attention or linear attention pipelines), start with `aiket trace --overview --agent -o OUT -- ./workload` (single-pass CUPTI Activity API, zero cubin patching, zero replay) to list per-kernel duration shares, launch counts, register/SMEM usage, and inter-kernel launch gaps, or pass `--kernel auto` to auto-select the highest-duration kernel for in-kernel instrumentation.
 
 Here `kernel` is the target symbol and `workload` is the original Bash argument array, including the executable. Use the workload's Python environment with the intended AIKET checkout importable. The examples below abbreviate `python3 -m aiket` as `aiket`. Pass `--agent` on `aiket trace` (or `aiket show OUT --agent`) to emit a compact `< 4 KB` single-JSON diagnostic brief directly without verbose ASCII tables. Pass `--pcsamp` (or `--auto pcsamp`) to run a single uninstrumented CUPTI PC Sampling pre-pass (`pcsamp.json`) that weights automatic site selection by real hardware stall counts (including out-of-line mbarrier retry loops) and surfaces Top-5 PC stall reasons (`long_scoreboard`, `wait`, `barrier`, `mio_throttle`, etc.) in `--agent`; omit `--pcsamp` (or add `--pcsamp-continuous`) for concurrent multi-stream/multi-GPU launches where kernel serialization is undesirable. For multi-GPU persistent kernels (such as MegaMoE) whose workload launches more than once, pass `--skip-launches 1` so one-time CUPTI/splicer initialization finishes on the warmup launch instead of skewing cross-rank arrival times (and tune `--pcsamp-period` or `AIKET_PCSAMP_HW_MB` / `AIKET_PCSAMP_SCRATCH_MB` for multi-millisecond kernels). Return the capture path. Check the actual symbol, rank, grid and coverage. If the caller wants a plan only, use the offline preview when a cubin is available. Do not launch a workload for that request.
 
@@ -58,18 +63,39 @@ Stop if the required evidence cannot be obtained safely. Do not silently replay 
 
 ```bash
 aiket show OUT --agent                           # Compact ~1.5-2.5 KB Agent summary (PM dips, bubbles, Top-5 bottlenecks + source snippets)
+aiket show OUT --stalls [--top 15] [--json]      # Full pcsamp.json stall-reason histogram and Top-N stalled PCs
+aiket show OUT --phases [--top N] [--json]       # Full phase_stats table sorted by total_ns
+aiket show OUT --tail [--top 10] [--json]        # Full launch_tail, work_groups tail/last_exit_ctas, straggler details
+aiket show OUT --pm-window 0:200|tail [--json]   # Aligned pm.json samples over START_US:END_US or tail
 aiket show OUT                                   # Fidelity banner + phase latencies + PM utilization + CTA work + tail
 aiket show OUT --pipeline                        # Measured SM-cycle ASCII pipeline (--cta X,Y,Z|tail, --rank N)
-aiket compare BASELINE_OUT CANDIDATE_OUT         # Side-by-side diff (multi-GPU slowest rank or --rank N, hw_sol_delta, Top PC Stalls, --json)
+aiket compare BASELINE_OUT CANDIDATE_OUT         # Side-by-side diff, same kernel symbol only unless --same-kernel (multi-GPU slowest rank or --rank N, hw_sol_delta, Top PC Stalls, --json)
 aiket inspect OUT --uncovered                    # Map source lines ↔ SFU/ALU/WGMMA/TMA + PC stalls + ready --range flags
+aiket inspect OUT --pc 0x21500-0x21910 [--json]  # SASS window with lineinfo, covering sites, and PC stalls
+aiket inspect OUT --around 0x21600 --window 20   # SASS window centered on a single PC
+aiket ui                                         # Open once and drop capture directories into the local viewer
+aiket ui sparse fine --combine --task-key tile   # Compare different layouts of the same work
+aiket report OUT -o run.aiket.jsonl.gz           # Predecode to share or keep. aiket ui also caches its own decodes (--no-cache bypasses that)
 aiket report OUT -o OUT/report.html              # GPU → SM → CTA → warp → original SASS
 aiket export OUT --ui-json OUT/ui_trace.json     # Hierarchical Rank→SM(lanes)→CTA→Warp + CS2R/STG SASS + grouped PM JSON
 aiket export OUT -o OUT/trace.pftrace            # Perfetto binary timeline
 ```
 
-Use **SM tree** for successive or overlapping CTAs. Add marks around unresolved work and export [warp tasks](../../../GETTING_STARTED.md#warp-tasks-across-profiling-passes) with `aiket report FINE --pass COARSE --task NAME=0xPC-0xPC -o tasks.html`. Use each layout’s resolved original PCs. For dynamic queues, add `--task-key MARK` only for a verified, unique work-ID payload at task entry. Repeat it for different roles. When CTA completion runs after the last task, stop before its observed entry with `--task-end PC`. Use `--task-names FILE` for display labels only. Compare the ordered shared boundaries within each task. Striped refinements use estimated positions. Inspect both patched SM clock reads, stores and any fallback with **Expand SASS**. Report mixed instruction windows as inclusive elapsed time.
+Prefer these built-in offline post-mortem queries over writing ad-hoc Python scripts to parse `summary.json`, `pcsamp.json`, `patched.json`, or `pm.json`.
+aiket ui sparse fine --combine --task-key tile   # Compare different layouts of the same work
+aiket report OUT -o run.aiket.jsonl.gz           # Predecode for repeated viewing in aiket ui
+aiket report OUT -o OUT/report.html              # GPU → SM → CTA → warp → original SASS
+aiket export OUT --ui-json OUT/ui_trace.json     # Hierarchical Rank→SM(lanes)→CTA→Warp + CS2R/STG SASS + grouped PM JSON
+aiket export OUT -o OUT/trace.pftrace            # Perfetto binary timeline
+```
 
-The offline report accepts an optional `--title`. Its SM map links to the selected CTA and its warp intervals. With `--pm` captures, check the device sample window and anchor uncertainty before comparing the curves to a wait. **All ranks** uses a separate time origin for each rank. **Save PNG** exports the launch view and selected detail.
+In the [local viewer](../../../GETTING_STARTED.md#local-timeline-viewer), use **Reconstruct passes** only for the same input, original binary and launch geometry. Select a unique payload marker per rank and local warp for dynamic queues. Follow stripes to the measured source pass before interpreting the cycles. **Tensor active** is device-wide. **WGMMA / µs** bins confirmed groups by their earliest first probe. Inspect clock sensitivity before inferring overlap.
+
+Start with the **Findings** rows: each is one recorded interval, CTA or SM furthest above the median of this launch, with its excess and share. `show --agent` carries the top two in `findings.items`, and `findings.unchecked` says what to capture before reading an absence as good news. A kind that the recorded code can never show, such as a WGMMA gap without WGMMA, is left out. An excess is not a cause or a saving, and a cost that every CTA pays is never an item, so also read `top_bottlenecks`. The viewer shows the code with the most warp time in the same rows, and `findings.largest` in `summary.json` holds it. Color is the kind of work from the SASS. A collapsed SM or CTA row stacks the share of warp time of each kind. Only solid intervals are measured. Before using a delta from `compare --json`, check `comparability.comparable`.
+
+Use the tree for successive or overlapping CTAs. Add marks around unresolved work and export [warp tasks](../../../GETTING_STARTED.md#warp-tasks-across-profiling-passes) with `aiket report FINE --pass COARSE --task NAME=0xPC-0xPC -o tasks.html`. Use each layout’s resolved original PCs. For dynamic queues, add `--task-key MARK` only for a verified, unique work-ID payload at task entry. Repeat it for different roles. When CTA completion runs after the last task, stop before its observed entry with `--task-end PC`. Use `--task-names FILE` for display labels only. Compare the ordered shared boundaries within each task. Striped refinements use estimated positions. Inspect both patched SM clock reads, stores and any fallback with **Expand SASS**. Report mixed instruction windows as inclusive elapsed time.
+
+The offline report accepts an optional `--title`. Its SM map links to the selected CTA and its warp intervals. With `--pm` captures, check the device sample window and anchor uncertainty before comparing the curves to a wait. **All ranks** uses a separate time origin for each rank. **Export figure** draws a selection, finding or time window as SVG or PNG.
 
 1. **Check record coverage.** Inspect `fidelity`, the backend, GPR delta, shifted sites, truncated histories, ambiguous clocks, mixed-SM CTAs and calibration fallbacks. For overflow or wrap, `--brief` supplies a trial `suggested_capacity`. If complete histories would change the decision, use that capacity in a separate run with the same layout, then verify coverage again.
 2. **Read exit times separately from work.** Start with `launch_tail`, `work_groups` and `visit_dynamics`. A unique `largest_exit_gap` gives the number of CTAs after that gap. Check their IDs with `--brief --top N`. This can reflect waves or late entry. Check rank-local clocks and host alignment slack before comparing devices. Legacy `equal_work_tail` groups by range count. SM activity uses the observed peak as denominator.

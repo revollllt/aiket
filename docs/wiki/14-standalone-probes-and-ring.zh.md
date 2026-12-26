@@ -85,7 +85,7 @@ warp_id 的 slab 基址 = trace_buf + warp_id * slab_bytes
 这是影响观测开销的核心路径，根据 payload 类型有 **4 种精简形态**：
 
 ```text
-[最简形态：elide_zero_payload=True（stop 模式、无 sync、所有站点均无 payload）—— 仅 5 条指令！]
+[最简形态：elide_zero_payload=True（stop 模式下每个无 payload 的站点，与其他站点无关）—— 仅 5 条指令！]
   1. ELECT p_guard
   2. CS2R.32 r_clk, SR_CLOCKLO
   3. LEA r_clk, r_clk, site_id, 6
@@ -93,7 +93,7 @@ warp_id 的 slab 基址 = trace_buf + warp_id * slab_bytes
   5. UIADD3.64 URcursor, URcursor, 8, URZ                (wait_mask = 1 << sb_slot)
 ```
 
-> 为什么 `elide_zero_payload` 可以省掉写 `+4` 的第二条 `STG.E`？因为整块 `trace_buf` 启动前已清零，且在 `stop` 模式无回绕覆盖、无 16-byte `SYNC` 错位覆盖的前提下，每个槽位的高 32 位天然永远是 `0`！
+> 为什么 `elide_zero_payload` 可以省掉写 `+4` 的第二条 `STG.E`？因为整块 `trace_buf` 启动前已清零，`stop` 模式下每个保留的槽位只写一次，没写过的高 32 位始终是 `0`。溢出后反复覆盖的只有末尾的 sink 槽位，解码器只读它的 tag。因此每个站点可以单独判断，同一计划里带 payload 的站点照常写入。`ring` 模式会重复使用槽位，仍需写满两个字。
 
 其余 3 种形态的精巧设计同样值得一提：
 - **偶数对合并写（`coalesced = True`）**：当站点采集的是奇数编号 GPR payload（如 `R15`）且紧挨着它的偶数搭档 `R14` 恰好空闲时（或者采集 `UR` payload 且有空闲偶对 `r_clk:r_clk+1`），把 `r_clk` 放在偶号 `R14` 上，用单条 **`STG.E.64 [URcursor + 0], R14`** 把原本两条 32-bit 写合并为一条 64-bit 写！

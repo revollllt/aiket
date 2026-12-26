@@ -1,8 +1,12 @@
 # Getting Started
 
-> Quick CLI & workflow reference. For a chapter-by-chapter tutorial on how AIKET
-> works under the hood (ELF/`-lineinfo`, SASS liveness & hazards, SM-clock
-> splicing, CUPTI injection, `.pftrace`, and Coding Agent loops), see the
+> Quick CLI & workflow reference. For the structured 11-chapter specification
+> (goals, profiling workflow, timing and overhead model, diagnostics, probe
+> site contracts, buffering, patching, schemas, CLI, troubleshooting, and
+> verified benchmarks), see the [AIKET Reference Manual](docs/manual/index.md).
+> For a chapter-by-chapter tutorial on how AIKET works under the hood
+> (ELF/`-lineinfo`, SASS liveness & hazards, SM-clock splicing, CUPTI injection,
+> `.pftrace`, and Coding Agent loops), see the
 > [AIKET Technical Handbook (English)](docs/wiki/README.md) or
 > [中文技术手册](docs/wiki/README.zh.md).
 
@@ -146,7 +150,7 @@ marker discovery and request a specific layout.
   default budget is eight ranges (16 sites), adjustable from 1 to 31.
   On SM90, complete sets of WGMMA commit/wait and TMA issue/wait sites
   take priority within that site budget. The remaining sites cover work ranges.
-  `L0_mma_0` labels a matrix work span, `body_wait_0` a wait outside loops.
+  `loop0_mma_0` labels a matrix work span, `body_wait_0` a wait outside loops.
   For kernels without reachable MMA, TMA, LDGSTS or LDSM instructions,
   contiguous arithmetic runs such as `FADD` followed by `FFMA` are also
   candidates. A straight-line `LDG → FADD → FFMA → STG` can yield
@@ -625,18 +629,126 @@ in p50 cycles. Percent changes are undefined for a zero baseline. Check
 visit counts, instrumentation and effective clocks before interpreting
 changes. Use uninstrumented benchmarks to measure performance.
 
+Two captures are comparable when both ran the same kernel symbol. Otherwise
+the command prints **NOT COMPARABLE** with the reason and shows both sides
+without deltas. After a change that renames the symbol, such as a new
+template argument, state that both are versions of one kernel with
+`--same-kernel`. With `--json`, `comparability.comparable` says which case it
+is. Every delta is null when it is false. Each phase row also says
+whether the static `instructions` between its probes are the same, and
+grades each side in `grade_a` and `grade_b`.
+
+**Compare** in the viewer follows the same rule. It starts from the pass on
+the screen, and A and B name every open pass and rank. Warnings about either
+capture stay above the numbers. Kernel times are left out when a side does
+not hold the whole launch, such as an export of one CTA.
+
+### Local timeline viewer
+
+```sh
+aiket ui
+aiket ui run_a run_b --no-open --port 8765
+aiket ui sparse stages fine --combine --task-key tile_idx
+```
+
+The first command starts a loopback server and opens a browser. Leave it
+running while you work. Drop one or more capture folders into the page, or
+use **Open folders**. A parent directory can contain several captures.
+Each run opens in its own tab. Switch tabs to revisit a time window or a
+pinned warp. Refreshing the page discards dropped files and reopens only
+the directories on the command line. Stop the server with Ctrl+C.
+
+* A capture contains `patched.json`, `launch.json` and `trace.bin` or
+  `trace.bin.gz`, with optional `pm.json`. For multiple ranks, drop the root
+  containing `patched.json` and `ranks/`. The browser sends the capture files
+  to the local decoder. Temporary copies are removed after decoding. Use
+  trusted captures. No CUDA installation is needed on the viewing machine.
+* The decoded result stays in `$XDG_CACHE_HOME/aiket/decoded`, or
+  `~/.cache/aiket/decoded`, so the next open is fast. It is reused only
+  while the capture, the decode options and the AIKET sources are unchanged.
+  The cache holds at most 2 GB. A damaged entry is decoded again. If the
+  folder cannot be written, the viewer says so and decodes at every open.
+  Use `aiket ui --no-cache` to bypass it.
+* **Reconstruct passes** opens a new tab for the selected runs, starting
+  with the fewest recorded events. Check that the binary, launch and input
+  are the same. The viewer checks saved binary identity and geometry. It
+  cannot verify the input. For a dynamic work queue, select the payload
+  markers carrying the work ID, and optionally enter end PCs before an
+  epilogue. Without a key, comparison stays within the same rank, CTA and
+  local warp. **Edit matching** lets you change the selection and load
+  `NAME=0xPC-0xPC` labels as a JSON list, a decimal work-ID dictionary, or a
+  `{"roles":{"4":"Compute"}}` mapping. See [warp tasks](#warp-tasks-across-profiling-passes)
+  for what the striped projections can establish.
+* The third command opens a joint view in the order given. Task and async
+  options apply to the startup directories. With no startup paths they
+  become defaults for dropped raw captures.
+* For frequent use, predecode a trace once with
+  `aiket report sparse --pass fine --task-key tile_idx -o run.aiket.jsonl.gz`.
+  Reopen it with `aiket ui run.aiket.jsonl.gz`. **Open trace files** accepts that compressed data or a recent AIKET HTML
+  report. The worker reads the report's JSON records without executing its
+  scripts. The separate `export --ui-json` format targets external frontends.
+  Open `.pftrace` in [Perfetto](https://ui.perfetto.dev).
+
+The page is one window. The tree is on top and the details of your selection
+are below. Clicking an interval never scrolls, zooms or resizes the tree.
+Drag the divider to resize the details, or choose **Hide**.
+
+**Findings** are the first rows of the tree. Each one is a single recorded
+interval, SM or CTA whose time is furthest above the median of this launch.
+The number is that excess and its share of the launch. It is not a cause and
+not a saving. Click a row, or press **N** and **Shift+N**, to open its warps
+and its evidence. A kind without a finding says whether it was checked. A kind
+that the code of this kernel can never show is left out.
+
+In many kernels every CTA is equally slow, and nothing stands out. The rows
+then list the code between two probes that takes the most warp time, with its
+share. Each bar is the longest such interval. With findings, one line named
+**Most warp time** lists the same code. A share is no saving either.
+**Incomplete records** means that some warps filled their buffer. Capture again
+with a larger `--capacity` before you read an absence as good news.
+
+| Finding | Meaning | Needs |
+| --- | --- | --- |
+| Late CTA | Exits well after the median CTA | Warp lifetimes |
+| Idle SM | Holds no CTA while the median SM still has work | Warp lifetimes |
+| Long wait, or Long wait or TMA | A wait far longer than the median CTA's longest one. The second name means that the code also issues transfers | Adjacent probes around a wait, such as `--auto async` or `--sync` |
+| WGMMA gap | No WGMMA window on the CTA for unusually long. Other math can run in the gap | `--auto async` |
+
+**Color** is the kind of work: compute, data movement, wait / sync, control,
+other or unknown. It comes from the SASS between two probes and never from a
+phase name. A collapsed SM or CTA row stacks the share of warp time of each
+kind, and stays empty where no probe covers a warp. Point at it for the
+percentages. When many CTAs run on an SM at once, its row adds them up, so its
+height shows how full the SM is. Confirmed WGMMA windows are blue even while
+the warps wait for them. In the overview each SM is one line with the color of
+its largest share, and a smaller share is paler. **Texture** is how far to trust the interval. Solid is measured.
+Hatched is bounded: a probe sits a few instructions away, or a barrier or
+scoreboard wait moved slightly. A dashed outline means that the time cannot
+be attributed to the code between the probes. Collapsed rows show no grade. Open a CTA for it. The grade does not say how much
+the probes slowed the kernel. **Not graded** means an older file. Export it
+again.
+
+Use **W** and **S** to zoom, **A** and **D** to pan, **F** to frame the
+selection, and **0** or **Home** to reset. Drag to measure a time window, or
+drag with Shift or the middle mouse button to pan. The wheel scrolls the
+tree. **Esc** clears the selection. Use **/** to find an SM, CTA or warp, for
+example `SM 26` or `CTA 58,0,0 W4`. Pin rows to keep them in view, also in the
+other passes and ranks of the trace.
+
+**Export figure** draws a paper or slide figure of a selection, a finding, a
+measured or visible window, or a whole CTA, as SVG with editable text or PNG at 3x. Its
+caption states the window, what the colors mean and the trust of the capture.
+
 ### Interactive report
 
 Run `aiket report trace_out -o report.html` and open the file locally.
 The file contains a launch index, one block of events per recorded CTA and
 a shared instruction table per profiling pass. It needs no server. Use `--title "Run A"` to
-label a capture for a talk. **Capture** retains the original kernel symbol,
-coverage warnings and any paired timings. **Present** or **P** toggles a
-compact layout. **Esc** returns to the explorer. In **Launch time**, **Save PNG**
-exports the full launch map and the selected window, with the visible tracks,
-units and capture status. The image excludes the instruction inspector.
+label a capture for a talk. The page is the same as in `aiket ui`, without the
+trace tabs. The **Trust** button shows the original kernel symbol, coverage
+warnings and any paired timings.
 
-1. The **Timeline** tab shows one lane per observed SM. Choose **Warp tasks**
+1. The **GPU map** tab shows one lane per observed SM. Choose **Warp tasks**
    to follow the same local warp number across all SMs. Click a colored
    interval to inspect that CTA and its clocks. Other choices include CTA
    lifetimes, the union of recorded ranges, or WGMMA windows from the first MMA marker
@@ -650,15 +762,15 @@ units and capture status. The image excludes the instruction inspector.
    shows the union and intersection of its recorded waits inside that gap.
    **Trace wait** follows the dependency. Overlap alone cannot establish
    the cause of a gap, other CTAs' activity or recoverable latency.
-3. In **SM tree**, expand an SM and then a CTA to see all its warps on a
+3. In the tree, expand an SM and then a CTA to see all its warps on a
    shared axis. Multiple CTAs can stay open. When CTAs overlap on an SM,
    click the stripe at the time of interest to choose the resident CTA.
-   Drag to zoom. **Focus CTA** returns to the active window.
-   In **SM distribution**, select an SM and sort its CTAs by entry, duration
+   Drag to select a time range and press **F** to zoom.
+   In the **CTAs** tab, select an SM and sort its CTAs by entry, duration
    or exit. An asterisk marks partial records. **All ranks** compares captures
    relative to each rank's first recorded warp. **Exit detail** magnifies
    the tail. The aligned starts cannot establish cross-device event order.
-4. In **Warp timeline**, gray shows the lifetime. **Tasks** partitions
+4. In the **CTA timeline** tab, gray shows the lifetime. **Tasks** partitions
    successive probe reads. **Probes** restores explicit ranges and point
    markers. Blue MMA-to-commit
    intervals bracket submission when the corresponding markers are available.
@@ -666,14 +778,14 @@ units and capture status. The image excludes the instruction inspector.
    Use **SM cycles** for a common cycle axis within a single SM. The SM button
    opens that SM's CTAs. `--cta X,Y,Z` exports a subset only.
 5. Click an interval or drag within one warp to inspect the enclosing
-   samples. **Expand SASS** shows the patched clock reads and stores at
+   samples in **Clocks**, **SASS** and **Dependencies**. **Expand SASS** shows the patched clock reads and stores at
    both boundaries. Use **Jump to A** and **Jump to B** to inspect the
    intervening static SASS for a forward interval. An isolated point has
    one reading. **At cursor** selects among overlapping visits. Follow
    a register link to its local definition or a confirmed async
    link to another warp. **Inspect wait** also works for waits bound to two
    separate marks. The report uses automatic bindings when present.
-6. For SM90 dense BF16 WGMMA, select a hatched interval in **Tensor Core**
+6. For SM90 dense BF16 WGMMA, select a hatched interval in **WGMMA completion bounds**
    or use **Group** and **Focus group**. Follow the four first MMA markers,
    commits and confirming returns. Clicking a wait highlights only the groups
    it confirms. **At cursor** distinguishes overlapping occurrences.
@@ -692,6 +804,24 @@ markers or inconsistent times leave the estimate unknown. Confirmed
 dependencies remain available. A subset or an SM with several CTAs shows
 local evidence only. The report makes no claim about shared SM activity
 in those cases.
+
+#### Tensor activity and WGMMA
+
+Each WG row identifies the four issuing warps. **Tensor active** is the
+device-wide PM metric. For a full launch with a compatible single-pass
+Tensor Active counter and resolved SM90 BF16 groups, **WGMMA / µs** bins
+each group's original SASS operation count once at its earliest first-MMA
+probe across the four warps. It includes only confirmed groups with bounds.
+Submission and execution can span several bins. The rate cannot establish
+physical Tensor Core assignment or the fraction of cycles each WG kept busy.
+
+Click either row to inspect a sample, then use **Inspect group** to open
+one example and its clocks. Choose 5 or 15 contiguous samples for a
+duration-weighted activity average. **Clock sensitivity** counts operations
+inside the window after shrinking or expanding both outer edges by the PM
+anchor uncertainty. It excludes other uncertainty such as probe overhead
+and the time between the marker and the actual operation. Within a narrow
+warp window, the hardware counter can be too coarse to order events.
 
 #### Warp tasks across profiling passes
 

@@ -522,7 +522,8 @@ class PmAlignmentAndAgentSummaryTests(unittest.TestCase):
                      top_phases=[dict(phase=f'p{w}', pct=10.0)])
                 for w in range(32)
             ]
-            (root / 'patched.json').write_text(json.dumps(dict(kernel='k', sites=[], warp_slab_bytes=32)))
+            (root / 'patched.json').write_text(json.dumps(dict(
+                kernel='k', sites=[], capacity_per_warp=0, warp_slab_bytes=32, warp_header_bytes=32, warp_record_bytes=8)))
             (root / 'launch.json').write_text(json.dumps(dict(kernel='k', grid=[1, 1, 1], block=[1024, 1, 1])))
             (root / 'trace.bin').write_bytes(b'\0' * (32 * 32))
             (root / 'summary.json').write_text(json.dumps(dict(
