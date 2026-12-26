@@ -8,7 +8,7 @@ from typing import NamedTuple
 
 from ..isa.flow import register_liveness
 from ..isa.hazards import (
-    pending_register_holds, pending_tensor_holds, tensor_fence_uses, unbarriered_async_reads,
+    held_slots, pending_register_holds, pending_tensor_holds, tensor_fence_uses, unbarriered_async_reads,
     unbarriered_async_writes,
 )
 from ..isa import Instruction, arch_spec
@@ -347,6 +347,7 @@ class Scratch:
         self.branch_targets = non_fallthrough_targets(self.by_pc, successors)
         self.caps = caps
         self.holds = pending_register_holds(rows, successors=successors)
+        self.slots = held_slots(rows, successors)
         self.tensors = pending_tensor_holds(rows, successors=successors)
         self.future = tensor_fence_uses(rows, successors=successors)
         self.late_writes = unbarriered_async_writes(rows, successors)
@@ -363,8 +364,8 @@ class Scratch:
         )
 
     def occupied_slots(self, pc: int) -> set[int]:
-        holds = self.holds[pc]
-        return {slot for slot, _ in holds.reads | holds.writes}
+        """Slots that an original instruction may still hold, including those that name no register."""
+        return {slot for slot, _ in self.slots[pc]}
 
     def held(self, pc: int) -> set[str]:
         holds = self.holds[pc]

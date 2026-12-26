@@ -74,7 +74,7 @@ In 240- or 255-register production kernels, even with exact dynamic budgets and 
 
 ### Escape Hatch 1: Scoreboard Slot Reclamation (`pick_free_scoreboard`)
 
-The standalone probe's `STG.E` needs 1 scoreboard slot (`read_barrier = sb_slot`) to guard its source register until the immediately following `UIADD3.64` drains it via `wait_mask`. What if all 6 slots `SB0..SB5` are already occupied by the original kernel at that PC?
+The standalone probe's `STG.E` needs 1 scoreboard slot (`read_barrier = sb_slot`) to guard its source register until the immediately following `UIADD3.64` drains it via `wait_mask`. A slot counts as occupied from the instruction that starts to hold it until an unguarded instruction waits for it. The holder need not name a register: `UTMACMDFLUSH` and some fences hold a slot too. What if all 6 slots `SB0..SB5` are already occupied by the original kernel at that PC?
 
 Rather than aborting, AIKET selects one slot `sb_slot`, marks `reclaimed = True`, and stamps `wait_mask = 1 << sb_slot` on the probe's **first instruction**: this safely drains the original kernel's in-flight operation on that slot before borrowing it for the probe's `STG.E` (and the probe drains the slot again before exiting, leaving zero residual holds).
 

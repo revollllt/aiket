@@ -74,7 +74,7 @@ cap = max(0, min(guaranteed_cap - RESERVED_TAIL_GPRS, 255))
 
 ### 逃生阀 1：记分牌槽位回收（`pick_free_scoreboard`）
 
-Standalone 探针的 `STG.E` 需要占用 1 块记分牌（`read_barrier = sb_slot`）保护源寄存器，直到紧接着的 `UIADD3.64` 用 `wait_mask` 回收它。如果当前 PC 上 `SB0..SB5` 已经**6 块全被原内核占着**怎么办？
+Standalone 探针的 `STG.E` 需要占用 1 块记分牌（`read_barrier = sb_slot`）保护源寄存器，直到紧接着的 `UIADD3.64` 用 `wait_mask` 回收它。从某条指令开始占用槽位，到有一条不带谓词的指令等待该槽位为止，这块槽位都算被占用。占用它的指令不一定带寄存器，例如 `UTMACMDFLUSH` 和部分 fence。如果当前 PC 上 `SB0..SB5` 已经**6 块全被原内核占着**怎么办？
 
 AIKET 不会直接报错退出，而是挑出 1 块槽位 `sb_slot` 并标记 `reclaimed = True`，在探针的**第一条指令**上打上 `wait_mask = 1 << sb_slot`：先把该槽位原本挂着的旧操作安全等完退役，再放心把它借给探针自己的 `STG.E` 使用（探针结束前同样会把该槽位等空，不留后患）！
 
