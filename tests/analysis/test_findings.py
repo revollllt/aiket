@@ -99,8 +99,9 @@ class FindingsTests(unittest.TestCase):
         for row in cast(list[dict[str, object]], found['skipped']):
             self.assertEqual(row['checked'], not str(row['reason']).startswith('Not checked: '))
         skipped = {row['kind']: row['reason'] for row in cast(list[dict[str, str]], found['skipped'])}
-        self.assertEqual({item['kind'] for item in items} | skipped.keys(),
-                         {'late_cta', 'compute_gap', 'long_wait', 'uneven_sm'})
+        kinds = {item['kind'] for item in items} | skipped.keys()
+        self.assertLessEqual({'late_cta', 'uneven_sm'}, kinds)
+        self.assertLessEqual(kinds, {'late_cta', 'compute_gap', 'long_wait', 'uneven_sm'})
         self.assertFalse({item['kind'] for item in items} & skipped.keys())
         return items, skipped
 
@@ -139,7 +140,39 @@ class FindingsTests(unittest.TestCase):
         self.assertIn('W1 of CTA 5,0,0 waits 3.00 µs (3,000 cycles) in ready', item['detail'])
         self.assertIn('the median CTA is 200 ns', item['detail'])
         self.assertEqual(skipped['late_cta'], 'Checked 8 CTAs. The last exit is within their usual spread.')
+
+    def test_a_kind_that_the_code_can_never_show_is_left_out(self) -> None:
+        ctas = [Cta([[(1, 1000), (2, 1200)]]) for _ in range(8)]
+        for body, kinds in ((['FADD R1, R1, R2'], set()), (['FADD R1, R1, R2', BARRIER], {'long_wait'}),
+                            # A loop could poll this address.
+                            (['LDG.E R3, [R4]'], {'long_wait'}), ([MMA], {'compute_gap'}),
+                            ([MMA, BARRIER], {'compute_gap', 'long_wait'}),
+                            # An SM120 MMA is synchronous, so it has no window that could leave a gap.
+                            (['QMMA.16816.F32 R24, R4, R8, R24', BARRIER], {'long_wait'})):
+            with self.subTest(body=body):
+                _, skipped = self.findings(ctas, between(body))
+                self.assertEqual(skipped.keys() - {'late_cta', 'uneven_sm'}, kinds)
+        # Without recorded code, nothing proves that the kernel has no WGMMA and no wait.
+        _, skipped = self.findings(ctas, dict(between(['FADD R1, R1, R2']), sass=None))
         self.assertIn('no async bindings', skipped['compute_gap'])
+        self.assertIn('long_wait', skipped)
+
+    def test_the_largest_costs_are_ranked_when_every_cta_is_alike(self) -> None:
+        # Each warp lives 100 us. It spends 30 us in ready, 10 us in drain and 20 us between them.
+        ctas = [Cta([[(1, 0), (2, 30_000), (3, 50_000), (4, 60_000)]] * 2) for _ in range(8)]
+        ctas[6] = Cta([[(1, 0), (2, 30_000), (3, 50_000), (4, 60_000)], [(1, 0), (2, 30_008), (3, 50_000), (4, 60_000)]])
+        self.save(ctas, pair_report('ready', 'drain'), rate=2)
+        with captures_from_dir(self.root)[0].scan() as scan:
+            found = summarize_findings(scan)
+        self.assertEqual((found['items'], found['incomplete']), ([], None))
+        rows = cast(list[Item], found['largest'])
+        self.assertEqual([(row['title'], row['share'], row['count'], row['mean_ns'], row['mean_cycles']) for row in rows],
+                         [('ready', 0.3, 16, 30_000, 60_001), ('ready → drain', 0.2, 16, 20_000, 39_999),
+                          ('drain', 0.1, 16, 10_000, 20_000)])
+        self.assertEqual(rows[0]['detail'], '16 intervals in ready, 60,001 cycles on average.')
+        self.assertEqual((rows[0]['check'], rows[0]['cta'], rows[0]['sm'], rows[0]['event'], rows[0]['range']),
+                         ('The longest is on W1 of CTA 6,0,0.', [6, 0, 0], 6, [1, 0, 1], [0, 30_008]))
+        self.assertIn('between ready and drain', rows[1]['detail'])
 
     def test_spread_and_clock_resolution_drop_trivial_waits(self) -> None:
         def waits(*lengths: int) -> list[Cta]:
@@ -250,6 +283,11 @@ class FindingsTests(unittest.TestCase):
         with captures_from_dir(self.root)[0].scan() as scan:
             overflowed = [warp.cta for warp in scan.warps(include_events=True) if warp.overflow or warp.unmatched]
             skipped = {row['kind']: row['reason'] for row in cast(list[dict[str, str]], summarize_findings(scan)['skipped'])}
+            found = summarize_findings(scan)
+        self.assertEqual(found['incomplete'], '1 of 8 warps filled their buffer, so part of what they did was not recorded. '
+                                              'Try a larger --capacity.')
+        # The other seven warps recorded one interval each.
+        self.assertEqual([row['count'] for row in cast(list[Item], found['largest'])], [7])
         self.assertEqual(overflowed, [(5, 0, 0)])
         self.assertEqual(skipped['long_wait'], 'Checked the longest waits of 7 CTAs. None of those is unusually long. '
                                                'Incomplete records from 1 of 8 warps were not compared.')

@@ -245,6 +245,8 @@ L2       ──► L1 binary and ISA core
   placement and launch statistics up front. Each CTA block stores its events
   once. Intervals and confirmed dependencies reference the same zero-based
   warp event positions. The tree reads the visible CTA rows on demand.
+  [work_mix.py](../aiket/views/work_mix.py) sums up the kinds of work of each CTA
+  over time, so collapsed rows show what any kernel does.
   [VIEWER_PLAN.md](VIEWER_PLAN.md) defines the page layout and the fields that
   the views share.
   The task view compares independent runs at shared original PC and phase

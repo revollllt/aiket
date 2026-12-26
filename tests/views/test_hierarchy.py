@@ -109,15 +109,83 @@ assert.deepEqual(labels(ui.treeViewport),['SM 3 CTA 0','SM 7 CTA 1']);
 assert.deepEqual(labels(ui.treeFindings),['Findings','Not in this file']);
 capture.findings = {version:1,items:[],skipped:[{kind:'compute_gap',title:'WGMMA gap',checked:false,reason:'Not checked: no async bindings.'}]};
 drawHierarchy(true);
-assert.deepEqual(labels(ui.treeFindings),['Findings','Not checked','WGMMA gap']);
+assert.deepEqual(labels(ui.treeFindings),['Findings','WGMMA gap']);
 capture.findings.skipped.push({kind:'late_cta',title:'Late CTA',checked:true,reason:'Checked 2 CTAs.'});
 drawHierarchy(true);
-assert.deepEqual(labels(ui.treeFindings),['Findings','Nothing unusual found','WGMMA gap','Late CTA']);
+assert.deepEqual(labels(ui.treeFindings),['Findings','WGMMA gap','Late CTA']);
+capture.findings.incomplete = '1 of 8 warps filled their buffer.';
+drawHierarchy(true);
+assert.deepEqual(labels(ui.treeFindings),['Findings','Incomplete records','WGMMA gap','Late CTA']);
+capture.findings.incomplete = null;
 capture.findings.items = [finding];
 drawHierarchy(true);
 assert.deepEqual(labels(ui.treeFindings),['Findings 1 ‹ ›','1 Long wait SM 7 · W5','No finding / not checked']);
 assert.deepEqual(labels(ui.treeViewport),['SM 3 CTA 0','SM 7 1 CTA 1']);
 assert.match(ui.treeGPU.children[0].text,/GPU 0 · 2 SMs/);
+""")
+
+    def test_the_largest_costs_fill_in_when_nothing_is_unusual(self) -> None:
+        run("""
+const cost = {...finding,kind:'largest',title:'hold',share:.62,count:1600,mean_ns:3,mean_cycles:6,event:[5,200,201]};
+capture.findings = {version:1,items:[],largest:[cost,{...cost,title:'step',share:.0004}],incomplete:null,
+  skipped:[{kind:'late_cta',title:'Late CTA',checked:true,reason:'Checked 2 CTAs.'}]};
+const texts = [];
+paper.fillText = text => texts.push(text);
+drawHierarchy();
+assert.deepEqual(labels(ui.treeFindings),['Findings  ‹ ›','1 hold SM 7 · W5','2 step SM 7 · W5','Late CTA']);
+// A cost of every CTA is no reason to look at one SM.
+assert.deepEqual(labels(ui.treeViewport),['SM 3 CTA 0','SM 7 CTA 1']);
+assert.ok(texts.includes('No CTA or SM stands out. This code takes the most warp time. Each bar is its longest interval.'));
+assert.ok(texts.includes('62% of warp time') && texts.includes('<0.1% of warp time'));
+press('n');
+assert.deepEqual([calls[0],treeView.save().visited],[['finding','hold'],0]);
+// A note above the ranked rows must not shift which of them scrolls into view.
+capture.findings.incomplete = '1 of 8 warps filled their buffer.';
+drawHierarchy(true);
+ui.treeFindings.clientHeight = 48;
+press('N',true);
+assert.equal(ui.treeFindings.scrollTop,3*24+24-48);
+Object.assign(ui.treeFindings,{clientHeight:240,scrollTop:0});
+capture.findings.incomplete = null;
+capture.findings.items = [finding];
+drawHierarchy(true);
+assert.deepEqual(labels(ui.treeFindings),['Findings 1 ‹ ›','1 Long wait SM 7 · W5','Most warp time','No finding']);
+""")
+
+    def test_collapsed_rows_show_the_mix_of_work(self) -> None:
+        run("""
+const area = (color,top,bottom) => filled.filter(([style]) => style === color).flatMap(([,rects]) => rects)
+  .filter(([,y]) => y >= top && y < bottom).reduce((sum,[,,w,h]) => sum+w*h,0);
+const filled = [], color = kind => barStyle(kind).color, bar = 18*(1100-200-right);
+paper.fill = path => { if (path) filled.push([paper.fillStyle,path.rects]); };
+const theme = T(); // Without a page every color is empty. Give each kind its own.
+for (const [i,[kind]] of WORK_KINDS.entries()) Object.assign(theme.kinds[kind],{color:'#00000'+(i+1)}), barStyle(kind).color = '#00000'+(i+1);
+// Slices of 500 ns. All warps of the first CTA compute for 1 us. Then half of them wait, and the others recorded nothing.
+capture.mix_ns = 500;
+const row = (compute,wait) => compute+'A'+wait+'AAA';
+capture.blocks[0].mix = [0,row('+','A').replaceAll('+','-').repeat(2)+row('A','f').repeat(2)];
+Object.assign(capture.blocks[0],{entry:0});
+drawHierarchy();
+assert.ok(Math.abs(area(color('compute'),0,24)/bar-.5) < .01);
+assert.ok(Math.abs(area(color('wait'),0,24)/bar-.25) < .01);
+// The second CTA has no summary, as in an older file.
+assert.equal(area(color('compute'),24,48),0);
+canvas(ui.treeViewport).listeners.pointermove({offsetX:1000,offsetY:12});
+assert.match(ui.cycleTip.textContent,/Warp time 1500 ns – 2000 ns: 51% no probes, 49% wait/);
+""")
+
+    def test_many_ctas_at_once_share_one_stack(self) -> None:
+        run("""
+// Eight CTAs at once on SM 3. Four of them exit halfway.
+const filled = [], bar = 18*(1100-200-right);
+paper.fill = path => { if (path) filled.push(path.rects); };
+capture.mix_ns = 100;
+capture.blocks.splice(0,2,...Array.from({length:8},(_,i) => ({...block('c'+i,3,i),entry:0,exit:i < 4 ? 1000 : 2000,
+  mix:[0,'-AAAAA'.repeat(i < 4 ? 10 : 20)]})));
+mapRows.splice(0,2,{sm:3,blocks:capture.blocks});
+drawHierarchy();
+const covered = filled.flat().reduce((sum,[,,w,h]) => sum+w*h,0);
+assert.ok(Math.abs(covered/bar-.75) < .01,covered/bar);
 """)
 
     def test_selecting_an_interval_never_moves_the_tree(self) -> None:

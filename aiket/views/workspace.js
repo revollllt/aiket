@@ -181,7 +181,6 @@ function importTrace(source,job,report) {
         launch.codeId = prefix+launch.codeId;
         for (const block of launch.blocks) block.id = prefix+block.id;
         if (source.files) launch.passName = source.name;
-        if (!launch.title && launch.kernel.length > 70) launch.title = source.name;
       }
       if (data.compare) {
         for (const launch of data.compare) {
