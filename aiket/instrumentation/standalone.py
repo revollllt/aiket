@@ -1081,7 +1081,8 @@ def splice_standalone_sm_clock(
                                  barrier_origins=barrier_origins, compact=slab.compact)]
     else:
         plans = writeback_candidates(
-            placed, scratch, arch=arch, max_growth=max_growth, elide_zero_payload=slab.elide_zero_payload,
+            placed, scratch, arch=arch, max_growth=max_growth,
+            tag_only=overflow_mode == 'stop' and all(site.tag_only for site in sites),
             barrier_origins=barrier_origins, text_size=len(original.text), automatic=extra_registers == 'auto',
             compact=slab.compact,
         )
@@ -1217,10 +1218,7 @@ def splice_standalone_sm_clock(
         'init_1d_cta': init_1d_cta,
         'init_coalesced_header_store': entry_gprs[2] % 2 == 0 and entry_gprs[3] == entry_gprs[2] + 1,
         'coalesced_record_sites': sum(record.resources.coalesced for record in records),
-        'elided_zero_payload_sites': (
-            0 if packed_pairs
-            else (len(sites) - sum(len(sb.members) - 1 for sb in shared_boundaries)) if slab.elide_zero_payload else 0
-        ),
+        'elided_zero_payload_sites': sum(record.elided for record in records),
         'cold_exit_stub_count': len(exits.stubs),
         'deduplicated_cold_exit_stubs': len(exits.redirects) - len(exits.stubs),
         'sites': site_reports,

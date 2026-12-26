@@ -42,6 +42,7 @@ class RecordProbe:
     offset: int = 0  # Byte offset within the insertions at this boundary.
     clock_offset: int = 0  # Byte offset of the CS2R instruction within insertions at this boundary.
     store_offset: int = 0  # Byte offset of a deferred/packed store at its writeback PC.
+    elided: bool = False  # The probe leaves the zero payload word of its cleared slot alone.
 
     def to_report(self) -> dict[str, object]:
         """Serialize the resources and instruction count after writeback scheduling."""
@@ -165,7 +166,7 @@ def sample_registers(
 
 def schedule_writebacks(
     records: Sequence[RecordProbe], scratch: Scratch, *, arch: int, growth: int,
-    elide_zero_payload: bool, barrier_origins: Mapping[int, list[int]], text_size: int,
+    tag_only: bool, barrier_origins: Mapping[int, list[int]], text_size: int,
     previous: ProbeSchedule | None, guard_waits: bool, compact: bool = False,
 ) -> tuple[list[Writeback], dict[int, str]]:
     """Choose store boundaries and resources without moving clocks or renumbering events."""
@@ -179,7 +180,7 @@ def schedule_writebacks(
             return 'requires SM90'
         if compact:
             return 'requires 2-pair uniform slab'
-        if not elide_zero_payload:
+        if not tag_only:
             return 'requires stop mode without SYNC or stored payloads'
         if start == sample:
             return 'same observation boundary'
@@ -310,7 +311,7 @@ def schedule_writebacks(
 
 def writeback_candidates(
     records: list[RecordProbe], scratch: Scratch, *, arch: int, max_growth: int,
-    elide_zero_payload: bool, barrier_origins: Mapping[int, list[int]], text_size: int,
+    tag_only: bool, barrier_origins: Mapping[int, list[int]], text_size: int,
     automatic: bool, compact: bool = False,
 ) -> list[ProbeSchedule]:
     """Try distinct improvements in order of pair coverage, with the original plan last."""
@@ -325,7 +326,7 @@ def writeback_candidates(
                 break
         trial = [replace(record) for record in records] if growth else records
         pairs, fallback = schedule_writebacks(
-            trial, scratch, arch=arch, growth=growth, elide_zero_payload=elide_zero_payload,
+            trial, scratch, arch=arch, growth=growth, tag_only=tag_only,
             barrier_origins=barrier_origins, text_size=text_size, previous=previous,
             guard_waits=automatic and previous is not None, compact=compact,
         )
@@ -714,10 +715,12 @@ def encode_records(
             )
         else:
             payload = site.payload_register if site.payload_register is not None else 255
+            # In stop mode each retained slot is written once. The reader takes only the tag from the overflow slot.
+            record.elided = slab.ring_wrap is None and site.tag_only
             record.words = build_record_words(
                 record.site_id, slab.cursor_pair, regs.clock_gpr, payload, regs.guard_predicate, regs.scoreboard_slot,
                 payload_ur=site.payload_ur, payload_width=site.payload_width, coalesced=regs.coalesced,
-                elide_zero_payload=slab.elide_zero_payload, r_save_pred=regs.predicate_save_gpr,
+                elide_zero_payload=record.elided, r_save_pred=regs.predicate_save_gpr,
                 reclaim_entry_wait=wait, ring_wrap=slab.ring_wrap, stop_clamp=slab.stop_clamp, arch=arch,
             )
 
