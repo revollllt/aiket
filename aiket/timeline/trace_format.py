@@ -1,8 +1,19 @@
 """Decoded per-warp records shared by the trace reader and diagnostics."""
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import NamedTuple
+from typing import NamedTuple, TypeGuard, cast
 
 Dimensions = tuple[int, int, int]
+
+
+def is_array(value: object) -> TypeGuard[Sequence[object]]:
+    """Capture arrays may be lists or tuples, never text or bytes."""
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
+
+
+def int_field(record: Mapping[str, object], key: str, default: int = 0) -> int:
+    """Read a numeric metadata field, using the default only for absent keys."""
+    return int(cast(int, record.get(key, default)))
 
 
 class Site(NamedTuple):

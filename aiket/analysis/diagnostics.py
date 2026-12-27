@@ -99,9 +99,8 @@ class TraceWork:
         cta_work = summarize_cta_work(self, scan.grid, peaks, scan.mixed_sm_ctas, filtered=filtered,
                                       lifetime_only=scan.capacity == 0)
         result: dict[str, object] = dict(fidelity=fidelity, cta_work=cta_work)
-        if filtered:
-            return result, peaks or {}
-        result['work_groups'] = self.work_groups(scan, top_k)
+        if not filtered:
+            result['work_groups'] = self.work_groups(scan, top_k)
         return result, peaks or {}
 
     def exit_windows(self, scan: StandaloneScan) -> Mapping[Dimensions, tuple[int, int, int]]:
@@ -237,7 +236,7 @@ def summarize_launch_tail(
     active: Counter[int] = Counter()
     live_sms = peak = sm_ns = 0
     peak_end = times[-1] if times else 0
-    for start, end in zip(times, times[1:]):
+    for start, end in pairwise(times):
         for sm, delta in changes[start].items():
             was_live = active[sm] > 0
             active[sm] += delta
@@ -252,6 +251,8 @@ def summarize_launch_tail(
     else:
         entries = {cta: window[0] for cta, window in windows.items()}
         exits = {cta: window[1] for cta, window in windows.items()}
+    if cluster and prod(cluster) <= 1:
+        cluster = None
     cluster_exits: dict[Dimensions, list[int]] = defaultdict(list)
     counts: Counter[str] = Counter()
     winners: dict[Dimensions, list[WarpLifetime]] = {}
@@ -262,7 +263,7 @@ def summarize_launch_tail(
             counts[str(winners[cta][0].warp_in_cta)] += 1
         else:
             counts['tied'] += 1
-        if cluster and prod(cluster) > 1:
+        if cluster:
             cluster_exits[cluster_location(cta, cluster)[0]].append(exits[cta])
     tail_ctas: list[dict[str, object]] = []
     origin = times[0] if times else 0
@@ -298,7 +299,7 @@ def summarize_launch_tail(
             last_warps_in_cta=[w.warp_in_cta for w in last],
         )
         tail_ctas.append(row)
-        if cluster and prod(cluster) > 1:
+        if cluster:
             group, rank = cluster_location(cta, cluster)
             partners = cluster_exits[group]
             row.update(
@@ -310,10 +311,11 @@ def summarize_launch_tail(
     span = times[-1] - times[0] if times else 0
     since_peak = times[-1] - peak_end if times else 0
     mean_active_sms = sm_ns / span if span else 0.0
-    if missing_headers and 'missing_warp_lifetimes' not in partial_reasons:
-        reasons = [*partial_reasons, 'missing_warp_lifetimes']
-    else:
-        reasons = list(partial_reasons)
+    reasons = list(partial_reasons)
+    if missing_headers and 'missing_warp_lifetimes' not in reasons:
+        reasons.append('missing_warp_lifetimes')
+    if len(exits) != len(by_cta):
+        reasons.append('excluded_cta_lifetimes')
     return dict(
         observed_sms=len({w.sm_id for rows in by_cta.values() for w in rows}),
         observed_ctas=len(by_cta),
@@ -322,20 +324,20 @@ def summarize_launch_tail(
         observed_warps=observed_warps,
         expected_warps=expected_warps,
         missing_headers=missing_headers,
-        partial_observation_reasons=reasons if len(exits) == len(by_cta) else [*reasons, 'excluded_cta_lifetimes'],
+        partial_observation_reasons=reasons,
         kernel_span_ns=span,
         peak_active_sms=peak,
         time_weighted_active_sms=mean_active_sms,
         time_weighted_active_sm_pct=round(100 * mean_active_sms / peak, 1) if peak else 0.0,
         first_cta_entry_ns=min(entries.values(), default=None),
         last_cta_entry_ns=max(entries.values(), default=None),
-        first_cta_exit_ns=min(exits.values(), default=None),
-        last_cta_exit_ns=max(exits.values(), default=None),
-        drain_tail_ns=max(exits.values()) - min(exits.values()) if exits else None,
+        first_cta_exit_ns=exits[latest_first[-1]] if exits else None,
+        last_cta_exit_ns=exits[latest_first[0]] if exits else None,
+        drain_tail_ns=offsets[-1] - offsets[0] if offsets else None,
         largest_exit_gap=exit_gap,
         median_to_last_exit_ns=offsets[-1] - p50_exit_offset if offsets else None,
         p90_to_last_exit_ns=offsets[-1] - offsets[ceil(0.90 * len(offsets)) - 1] if offsets else None,
-        post_last_entry_ns=max(exits.values()) - max(entries.values()) if exits else None,
+        post_last_entry_ns=exits[latest_first[0]] - max(entries.values()) if exits else None,
         time_since_last_peak_ns=since_peak,
         time_since_last_peak_pct=round(100 * since_peak / span, 1) if span else 0.0,
         last_exiting_warp_counts=dict(counts),

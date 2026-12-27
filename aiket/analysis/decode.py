@@ -48,9 +48,8 @@ def _summarize_warp_roles(
     for w in sorted(role_lifetimes):
         sig = frozenset(name for name, ns in role_phase_ns.get(w, {}).items() if ns > 0)
         groups[sig].append(w)
-    ordered = sorted(groups.items(), key=lambda item: item[1][0])
     out: list[dict[str, object]] = []
-    for _sig, w_list in ordered:
+    for w_list in groups.values():  # Groups were inserted by ascending local warp index.
         spans = sorted(ns for w in w_list for ns in role_lifetimes[w])
         total_life = sum(spans)
         if not spans or total_life <= 0:
@@ -70,6 +69,27 @@ def _summarize_warp_roles(
             top_phases=[dict(phase=pname, pct=round(100.0 * p_ns / total_life, 1)) for pname, p_ns in top_phases],
         ))
     return out
+
+
+class _RegisterTotals:
+    """Independent per-warp distributions for one reg-sum range."""
+
+    def __init__(self) -> None:
+        self.cycles: list[int] = []
+        self.counts: list[int] = []
+        self.means: list[float] = []
+        self.means_ns: list[int] = []
+        self.sums_ns: list[int] = []
+        self.lifetime = 0.0
+        self.warps: set[int] = set()
+
+
+def _phase_stats(times: Sequence[int], count: int, total_ns: int, median_cycles: int) -> dict[str, int]:
+    """Summarize sorted visit times, or sorted per-warp means for register counters."""
+    median = times[len(times) // 2]
+    return dict(count=count, total_ns=total_ns, min_ns=times[0], max_ns=times[-1],
+                p50_ns=median, median_ns=median, p95_ns=times[int(len(times) * .95)],
+                p50_cycles=median_cycles, median_sm_cycles=median_cycles)
 
 
 def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_events: bool = False,
@@ -98,17 +118,12 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
     site_table = scan.site_table
     earliest: int | None = None
     latest: int | None = None
-    pm_acc: PmPhaseAccumulator | None = None
-    if pm_data is not None:
-        hdr_entries = [entry for entry, *_ in scan.headers if entry]
-        hdr_exits = [exit_ns for entry, _, _, exit_ns, *_ in scan.headers if entry and exit_ns >= entry]
-        if hdr_entries and hdr_exits:
-            pm_acc = PmPhaseAccumulator(pm_data, min(hdr_entries), max(hdr_exits))
+    pm_acc = None
+    if pm_data is not None and (last_exit := scan.last_exit) is not None:
+        pm_acc = PmPhaseAccumulator(pm_data, scan.time_origin, last_exit)
     active = events = ranges = 0
-    bubble_warps = 0
-    bubble_truncated_warps = 0
-    bubble_active_ns = 0
-    bubble_lifetime_ns = 0
+    bubble_warps = bubble_truncated_warps = 0
+    bubble_active_ns = bubble_lifetime_ns = 0
     top_gaps: list[tuple[int, int, str, str, int, Dimensions, int]] = []
     role_lifetimes: dict[int, list[int]] = defaultdict(list)
     role_recorded_ns: dict[int, int] = defaultdict(int)
@@ -191,91 +206,61 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
                 range_rows.append(dict(location, name=interval.name, start_ns=interval.start, end_ns=interval.end,
                                        duration_ns=duration, duration_sm_cycles=interval.cycles, payload=interval.payload))
 
-    unmatched, overflow, wrapped = work.unmatched, work.overflow, work.wrapped
     phase_stats: dict[str, dict[str, int]] = {}
     reg_summary: dict[str, dict[str, object]] = {}
     if scan.record_mode == 'reg-sum':
-        per_name_sums: dict[str, list[int]] = defaultdict(list)
-        per_name_counts: dict[str, list[int]] = defaultdict(list)
-        per_name_means_cyc: dict[str, list[float]] = defaultdict(list)
-        per_name_means_ns: dict[str, list[int]] = defaultdict(list)
-        per_name_sum_ns: dict[str, list[int]] = defaultdict(list)
-        per_name_warp_life_cyc: dict[str, float] = defaultdict(float)
-        per_name_local_warps: dict[str, set[int]] = defaultdict(set)
+        totals: dict[str, _RegisterTotals] = defaultdict(_RegisterTotals)
         wrap_warning = False
-        for _widx, _cta, _local, _sm, entry, exit_ns, rate, pairs in scan.reg_counters(cta_filter, sm_filter, warp_filter):
-            _, entry_clk, _, _, exit_clk, _ = scan.headers[_widx]
+        for index, _, local, _, entry, exit_ns, rate, pairs in scan.reg_counters(cta_filter, sm_filter, warp_filter):
+            _, entry_clk, _, _, exit_clk, _ = scan.headers[index]
             warp_life_cyc = 0.0
             if exit_ns > entry and rate > 0:
-                est_cyc = (exit_ns - entry) / rate
-                if est_cyc >= 0.9 * (1 << 32):
+                warp_life_cyc = (exit_ns - entry) / rate
+                if warp_life_cyc >= 0.9 * (1 << 32):
                     wrap_warning = True
-                    warp_life_cyc = est_cyc
                 elif exit_clk != entry_clk:
                     warp_life_cyc = float((exit_clk - entry_clk) & 0xFFFFFFFF)
-                else:
-                    warp_life_cyc = est_cyc
             for name, sum_cyc, cnt in pairs:
                 if cnt == 0:
                     continue
-                per_name_sums[name].append(sum_cyc)
-                per_name_counts[name].append(cnt)
+                stats = totals[name]
                 mean_cyc = sum_cyc / cnt
-                per_name_means_cyc[name].append(mean_cyc)
-                per_name_means_ns[name].append(round(mean_cyc * rate))
-                sum_ns_val = round(sum_cyc * rate)
-                per_name_sum_ns[name].append(sum_ns_val)
-                per_name_warp_life_cyc[name] += warp_life_cyc
-                per_name_local_warps[name].add(_local)
-                role_phase_ns[_local][name] += sum_ns_val
+                sum_ns = round(sum_cyc * rate)
+                stats.cycles.append(sum_cyc)
+                stats.counts.append(cnt)
+                stats.means.append(mean_cyc)
+                stats.means_ns.append(round(mean_cyc * rate))
+                stats.sums_ns.append(sum_ns)
+                stats.lifetime += warp_life_cyc
+                stats.warps.add(local)
+                role_phase_ns[local][name] += sum_ns
                 ranges += cnt
                 events += 2 * cnt
-        for name in sorted(per_name_sums):
-            sums = sorted(per_name_sums[name])
-            cnts = sorted(per_name_counts[name])
-            m_cycs = sorted(per_name_means_cyc[name])
-            m_ns = sorted(per_name_means_ns[name])
-            s_ns = sorted(per_name_sum_ns[name])
-            nw = len(sums)
-            total_cnt = sum(cnts)
-            total_cyc = sum(sums)
-            total_ns = sum(s_ns)
-            mean_cyc_all = total_cyc / total_cnt
-            mean_ns_all = round(total_ns / total_cnt)
-            life_cyc = per_name_warp_life_cyc[name]
-            pct_life = round(100.0 * total_cyc / life_cyc, 2) if life_cyc > 0 else None
-            local_warps = sorted(per_name_local_warps[name])
+        for name, stats in sorted(totals.items()):
+            stats.cycles.sort()
+            stats.means_ns.sort()
+            nw = len(stats.cycles)
+            mid = nw // 2
+            total_cnt = sum(stats.counts)
+            total_cyc = sum(stats.cycles)
+            total_ns = sum(stats.sums_ns)
+            median_mean = sorted(stats.means)[mid]
             reg_summary[name] = dict(
-                active_warps=nw,
-                active_local_warps=local_warps,
-                total_count=total_cnt,
-                total_cycles=total_cyc,
-                total_ns=total_ns,
-                pct_of_active_warp_cycles=pct_life,
-                mean_cycles_per_visit=round(mean_cyc_all, 2),
-                mean_ns_per_visit=mean_ns_all,
-                p50_warp_sum_cycles=sums[nw // 2],
-                p95_warp_sum_cycles=sums[int(nw * .95)],
-                max_warp_sum_cycles=sums[-1],
-                p50_warp_sum_ns=s_ns[nw // 2],
-                p50_warp_count=cnts[nw // 2],
-                p50_warp_mean_cycles=round(m_cycs[nw // 2], 2),
-                wrap_warning=wrap_warning,
+                active_warps=nw, active_local_warps=sorted(stats.warps),
+                total_count=total_cnt, total_cycles=total_cyc, total_ns=total_ns,
+                pct_of_active_warp_cycles=round(100.0 * total_cyc / stats.lifetime, 2) if stats.lifetime > 0 else None,
+                mean_cycles_per_visit=round(total_cyc / total_cnt, 2),
+                mean_ns_per_visit=round(total_ns / total_cnt),
+                p50_warp_sum_cycles=stats.cycles[mid], p95_warp_sum_cycles=stats.cycles[int(nw * .95)],
+                max_warp_sum_cycles=stats.cycles[-1],
+                p50_warp_sum_ns=sorted(stats.sums_ns)[mid], p50_warp_count=sorted(stats.counts)[mid],
+                p50_warp_mean_cycles=round(median_mean, 2), wrap_warning=wrap_warning,
             )
-            phase_stats[name] = dict(
-                count=total_cnt, total_ns=total_ns, min_ns=m_ns[0], max_ns=m_ns[-1],
-                p50_ns=m_ns[nw // 2], median_ns=m_ns[nw // 2], p95_ns=m_ns[int(nw * .95)],
-                p50_cycles=round(m_cycs[nw // 2]), median_sm_cycles=round(m_cycs[nw // 2]),
-            )
+            phase_stats[name] = _phase_stats(stats.means_ns, total_cnt, total_ns, round(median_mean))
     for name, times in sorted(durations.items()):
         times.sort()
         cycles[name].sort()
-        n = len(times)
-        median = times[n // 2]
-        median_cycles = cycles[name][n // 2]
-        phase_stats[name] = dict(count=n, total_ns=sum(times), min_ns=times[0], max_ns=times[-1],
-                                 p50_ns=median, median_ns=median, p95_ns=times[int(n * .95)],
-                                 p50_cycles=median_cycles, median_sm_cycles=median_cycles)
+        phase_stats[name] = _phase_stats(times, len(times), sum(times), cycles[name][len(times) // 2])
         if combined_durations is not None:
             combined_durations.setdefault(name, []).extend(times)
     span = latest - earliest if earliest is not None and latest is not None else 0
@@ -293,7 +278,8 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
         overflow_mode=scan.mode, capacity_per_warp=scan.capacity, total_events=events, total_ranges=ranges,
         **({'record_mode': scan.record_mode} if scan.record_mode != 'timeline' else {}),
         **({'reg_summary': reg_summary} if reg_summary else {}),
-        unmatched_events=unmatched, overflow_warps=overflow, ring_wrapped_warps=wrapped, phase_stats=phase_stats,
+        unmatched_events=work.unmatched, overflow_warps=work.overflow, ring_wrapped_warps=work.wrapped,
+        phase_stats=phase_stats,
         clock_bounds=dict(min_ts_ns=earliest, max_ts_ns=latest, kernel_span_ns=span),
         launch_meta=dict(launch_meta or {}), cluster=cluster, cluster_source=cluster_source,
         top_slowest=[dict(name=r.name, duration_ns=d, cycles=r.cycles, sm_id=sm, cta_id=list(cta),
@@ -321,8 +307,8 @@ def collect_trace(scan: StandaloneScan, *, detailed: bool = False, include_event
         windows=work.windows if filtered else work.exit_windows(scan))
     result['visit_dynamics'] = summarize_visit_dynamics(visits)
     clock_summary = summarize_clock_coverage(
-        scan.mhz, {sm: 1000 / rate for sm, cal in scan.calibrators.items()
-                   if (rate := cal.measured_ns_per_cycle) is not None},
+        scan.mhz, {sm: 1000 / measured for sm, cal in scan.calibrators.items()
+                   if (measured := cal.measured_ns_per_cycle) is not None},
         {sm: cal.anchors for sm, cal in scan.calibrators.items()}, scan.sync_count,
         (MIN_NS_PER_CYCLE, MAX_NS_PER_CYCLE),
     )
@@ -414,29 +400,20 @@ def align_trace_clocks(
     for trace in traces:
         bounds = cast(Mapping[str, int | None], trace['clock_bounds'])
         bounds_list.append((bounds['min_ts_ns'] or 0, bounds['max_ts_ns'] or 0))
-    hostnames = {launch.get('hostname', 'unknown') for launch in launches}
-    same_host = len(hostnames) == 1
-
-    host_sync_anchors: list[tuple[int, int | None] | None] = []
-    for lm, (lo_ns, hi_ns) in zip(launches, bounds_list):
-        if same_host:
-            h_launch = lm.get('host_launch_monotonic_ns')
-            h_sync = lm.get('host_sync_monotonic_ns')
-        else:
-            h_launch = lm.get('host_launch_realtime_ns')
-            h_sync = lm.get('host_sync_realtime_ns')
-        if isinstance(h_sync, int) and h_sync > 0:
-            if isinstance(h_launch, int) and h_launch > 0 and h_sync >= h_launch:
-                slack: int | None = (h_sync - h_launch) - max(0, hi_ns - lo_ns)
-            else:
-                slack = None
-            host_sync_anchors.append((h_sync, slack))
-        else:
-            host_sync_anchors.append(None)
-
-    all_have_host_sync = all(item is not None for item in host_sync_anchors)
-    slacks = [item[1] for item in host_sync_anchors if item is not None and item[1] is not None]
-    max_slack_ns = max(slacks) if slacks else None
+    same_host = len({launch.get('hostname', 'unknown') for launch in launches}) == 1
+    host_clock = 'monotonic' if same_host else 'realtime'
+    syncs: list[int] = []
+    slacks: list[int | None] = []
+    for launch, (lo_ns, hi_ns) in zip(launches, bounds_list):
+        start = launch.get(f'host_launch_{host_clock}_ns')
+        sync = launch.get(f'host_sync_{host_clock}_ns')
+        slack = None
+        if isinstance(sync, int) and sync > 0:
+            syncs.append(sync)
+            if isinstance(start, int) and 0 < start <= sync:
+                slack = sync - start - max(0, hi_ns - lo_ns)
+        slacks.append(slack)
+    max_slack_ns = max((s for s in slacks if s is not None), default=None)
 
     if align == 'none':
         resolved_align = 'none'
@@ -447,12 +424,11 @@ def align_trace_clocks(
         align_reason = 'subtracted the earliest GPU timestamp from all ranks'
         global_origin = min(lo_ns for lo_ns, _ in bounds_list)
         final_offsets = [-global_origin] * len(traces)
-    elif all_have_host_sync and (max_slack_ns is None or max_slack_ns <= max_auto_host_slack_ns):
+    elif len(syncs) == len(traces) and (max_slack_ns is None or max_slack_ns <= max_auto_host_slack_ns):
         resolved_align = 'host_sync'
         clock_kind = 'CLOCK_MONOTONIC_RAW' if same_host else 'CLOCK_REALTIME'
         align_reason = f'anchored GPU exits to {clock_kind} (max bracket slack={max_slack_ns} ns)'
-        raw_offsets = [anchor[0] - hi for (_, hi), anchor in zip(bounds_list, host_sync_anchors)
-                       if anchor is not None]
+        raw_offsets = [sync - hi for (_, hi), sync in zip(bounds_list, syncs)]
         global_origin = min(lo + offset for (lo, _), offset in zip(bounds_list, raw_offsets))
         final_offsets = [offset - global_origin for offset in raw_offsets]
     else:
@@ -461,9 +437,7 @@ def align_trace_clocks(
         final_offsets = [-lo for lo, _ in bounds_list]
 
     rank_summaries: list[dict[str, object]] = []
-    for idx, (trace, (lo_ns, hi_ns), launch, offset_ns, anchor) in enumerate(
-        zip(traces, bounds_list, launches, final_offsets, host_sync_anchors)
-    ):
+    for idx, (trace, (lo_ns, hi_ns), launch, offset_ns) in enumerate(zip(traces, bounds_list, launches, final_offsets)):
         rank = launch.get('rank')
         device = launch.get('device')
         if rank is not None:
@@ -483,18 +457,13 @@ def align_trace_clocks(
             'hostname': launch.get('hostname', 'unknown'),
             'pid': launch.get('pid'),
             'effective_sm_clock_mhz': trace.get('effective_sm_clock_mhz'),
-            'anchored_sms': trace.get('anchored_sms', 0),
-            'active_warps': trace.get('active_warps', 0),
-            'num_warps': trace.get('num_warps', 0),
-            'total_events': trace.get('total_events', 0),
-            'total_ranges': trace.get('total_ranges', 0),
-            'unmatched_events': trace.get('unmatched_events', 0),
-            'overflow_warps': trace.get('overflow_warps', 0),
+            **{key: trace.get(key, 0) for key in ('anchored_sms', 'active_warps', 'num_warps', 'total_events',
+                                                   'total_ranges', 'unmatched_events', 'overflow_warps')},
             'kernel_span_ns': max(0, hi_ns - lo_ns),
             'aligned_start_ns': lo_ns + offset_ns,
             'aligned_end_ns': hi_ns + offset_ns,
             'offset_applied_ns': offset_ns,
-            'host_bracket_slack_ns': anchor[1] if anchor is not None else None,
+            'host_bracket_slack_ns': slacks[idx],
             'phase_stats': trace.get('phase_stats', {}),
         })
     backends = {row['backend'] for row in rank_summaries}
@@ -521,19 +490,13 @@ def combined_phase_statistics(combined_durs: Mapping[str, list[int]], traces: Se
         ordered = sorted(durs)
         n = len(ordered)
         rank_meds = per_rank_medians.get(name, [])
-        if rank_meds and min(rank_meds) > 0:
-            straggler_ratio: float | None = round(max(rank_meds) / min(rank_meds), 3)
-        else:
-            straggler_ratio = None
+        low = min(rank_meds, default=None)
+        high = max(rank_meds, default=None)
         combined_phase_stats[name] = {
-            'count': n,
-            'median_ns': ordered[n // 2],
-            'p95_ns': ordered[min(n - 1, int(n * 0.95))],
-            'min_ns': ordered[0],
-            'max_ns': ordered[-1],
-            'rank_median_min_ns': min(rank_meds) if rank_meds else None,
-            'rank_median_max_ns': max(rank_meds) if rank_meds else None,
-            'straggler_ratio': straggler_ratio,
+            'count': n, 'median_ns': ordered[n // 2], 'p95_ns': ordered[int(n * 0.95)],
+            'min_ns': ordered[0], 'max_ns': ordered[-1],
+            'rank_median_min_ns': low, 'rank_median_max_ns': high,
+            'straggler_ratio': round(high / low, 3) if low is not None and high is not None and low > 0 else None,
         }
 
     return combined_phase_stats

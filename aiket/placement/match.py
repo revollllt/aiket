@@ -1,6 +1,7 @@
 """Map AIKET sentinels in a marked cubin onto PCs and payload registers in the clean cubin."""
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -86,10 +87,7 @@ def _parse_int_literal(token: str) -> int | None:
     if not HEX_OR_DEC_RE.fullmatch(cleaned):
         return None
     val = int(cleaned, 0)
-    if cleaned.startswith('0x') and val >= 0x80000000:
-        return val - 0x100000000
-    else:
-        return val
+    return val - 0x100000000 if cleaned.startswith('0x') and val >= 0x80000000 else val
 
 
 def _normalize_operands(operands: str) -> str:
@@ -112,26 +110,12 @@ def parse_line_info_listing(listing: str, kernel: str) -> list[LineRow]:
             frame = (Path(path).name, line_no)
             if not frames or frames[-1] != frame:
                 frames.append(frame)
-        family = opcode.split('.')[0]
-        sig = f'{opcode}|{_normalize_operands(operands)}'
-        call_stack = tuple(frames)
-        user_stack = tuple(
-            frame for frame in frames
-            if frame[0] != 'aiket_markers.cuh'
-        )
-        const_offsets = tuple(CONST_RE.findall(operands))
-        gpr_operands = tuple(int(m) for m in GPR_RE.findall(operands))
         rows.append(LineRow(
-            pc=row.pc,
-            opcode=opcode,
-            family=family,
-            predicate=row.predicate,
-            operands=operands,
-            structural_sig=sig,
-            call_stack=call_stack,
-            user_stack=user_stack,
-            const_offsets=const_offsets,
-            gpr_operands=gpr_operands,
+            pc=row.pc, opcode=opcode, family=opcode.partition('.')[0], predicate=row.predicate, operands=operands,
+            structural_sig=f'{opcode}|{_normalize_operands(operands)}', call_stack=tuple(frames),
+            user_stack=tuple(f for f in frames if f[0] != 'aiket_markers.cuh'),
+            const_offsets=tuple(CONST_RE.findall(operands)),
+            gpr_operands=tuple(map(int, GPR_RE.findall(operands))),
         ))
     return rows
 
@@ -156,33 +140,19 @@ def _trace_affine_payload(rows: Sequence[LineRow], reg_m: int, up_to_idx: int) -
         if row.family in ('BRA', 'RET', 'EXIT', 'BSSY', 'BSYNC', 'JMP', 'CALL'):
             break
         parts = [p.strip() for p in row.operands.split(',')]
-        if not parts or parts[0] != reg_token:
+        if parts[0] != reg_token:
             continue
-        if row.family == 'VIADD' and len(parts) == 3:
-            src = parts[1].replace('.reuse', '')
+        if ((row.family == 'VIADD' and len(parts) == 3)
+                or (row.family == 'IADD3' and len(parts) == 4 and parts[3] == 'RZ')):
             imm = _parse_int_literal(parts[2])
-            src_m = GPR_RE.fullmatch(src)
-            if src_m is not None and imm is not None:
-                return int(src_m.group(1)), imm, idx
-            else:
-                return reg_m, 0, None
-        elif row.family == 'IADD3' and len(parts) == 4 and parts[3] == 'RZ':
-            src = parts[1].replace('.reuse', '')
-            imm = _parse_int_literal(parts[2])
-            src_m = GPR_RE.fullmatch(src)
-            if src_m is not None and imm is not None:
-                return int(src_m.group(1)), imm, idx
-            else:
-                return reg_m, 0, None
         elif row.family == 'MOV' and len(parts) == 2:
-            src = parts[1].replace('.reuse', '')
-            src_m = GPR_RE.fullmatch(src)
-            if src_m is not None:
-                return int(src_m.group(1)), 0, idx
-            else:
-                return reg_m, 0, None
+            imm = 0
         else:
-            return reg_m, 0, None
+            break
+        src = GPR_RE.fullmatch(parts[1].replace('.reuse', ''))
+        if src is not None and imm is not None:
+            return int(src[1]), imm, idx
+        break
     return reg_m, 0, None
 
 
@@ -191,12 +161,11 @@ def _reg_read_after(rows: Sequence[LineRow], reg_m: int, start_idx: int, limit: 
     for idx in range(start_idx, min(len(rows), start_idx + limit)):
         row = rows[idx]
         parts = [p.strip().replace('.reuse', '') for p in row.operands.split(',')]
-        if not parts:
-            continue
-        reads = parts[1:] if row.family not in ('STG', 'STS', 'STL', 'ST') else parts
+        store = row.family in ('STG', 'STS', 'STL', 'ST')
+        reads = parts if store else parts[1:]
         if any(GPR_RE.search(tok) is not None and reg_token in tok for tok in reads):
             return True
-        elif row.family not in ('STG', 'STS', 'STL', 'ST') and parts[0] == reg_token and row.predicate is None:
+        if not store and parts[0] == reg_token and row.predicate is None:
             return False
     return False
 
@@ -226,48 +195,35 @@ def detect_markers_in_m(
             pred_name = row.predicate.lstrip('@!')
             for back in range(idx - 1, max(-1, idx - 16), -1):
                 cand = rows_m[back]
-                if cand.family == 'ISETP' and cand.operands.startswith(f'{pred_name},'):
-                    parts = [p.strip() for p in cand.operands.split(',')]
-                    if len(parts) >= 4:
-                        magic_val = _parse_int_literal(parts[3])
-                        if magic_val == expected_magic or (magic_val is not None and (magic_val & 0xFFFFFFFF) == expected_magic):
-                            span_indices.append(back)
-                            src_m = GPR_RE.fullmatch(parts[2].replace('.reuse', ''))
-                            if src_m is not None:
-                                payload_reg_m = int(src_m.group(1))
-                                base_r, addend, def_idx = _trace_affine_payload(rows_m, payload_reg_m, back)
-                                payload_base_reg_m = base_r
-                                payload_addend = addend
-                                if def_idx is not None and not _reg_read_after(rows_m, payload_reg_m, back + 1):
-                                    span_indices.append(def_idx)
-                            break
+                if cand.family != 'ISETP' or not cand.operands.startswith(f'{pred_name},'):
+                    continue
+                parts = [p.strip() for p in cand.operands.split(',')]
+                magic = _parse_int_literal(parts[3]) if len(parts) >= 4 else None
+                if magic is None or (magic & 0xFFFFFFFF) != expected_magic:
+                    continue
+                span_indices.append(back)
+                src = GPR_RE.fullmatch(parts[2].replace('.reuse', ''))
+                if src is not None:
+                    payload_reg_m = int(src[1])
+                    payload_base_reg_m, payload_addend, def_idx = _trace_affine_payload(rows_m, payload_reg_m, back)
+                    if def_idx is not None and not _reg_read_after(rows_m, payload_reg_m, back + 1):
+                        span_indices.append(def_idx)
+                break
         marker_indices.update(span_indices)
         phase, name = meta_by_id.get(marker_id, ('point', f'site_{marker_id}'))
         start_idx = min(span_indices)
         markers.append(DetectedMarker(
-            marker_id=marker_id,
-            name=name,
-            phase=phase,
-            start_index=start_idx,
-            end_index=idx,
-            anchor_after_index=idx + 1,
-            marker_pc_m=rows_m[start_idx].pc,
-            payload_reg_m=payload_reg_m,
-            payload_base_reg_m=payload_base_reg_m,
-            payload_addend=payload_addend,
-            marker_user_stack=row.user_stack,
-            source_kind='aiket_sentinel',
+            marker_id=marker_id, name=name, phase=phase, start_index=start_idx, end_index=idx,
+            anchor_after_index=idx + 1, marker_pc_m=rows_m[start_idx].pc, payload_reg_m=payload_reg_m,
+            payload_base_reg_m=payload_base_reg_m, payload_addend=payload_addend,
+            marker_user_stack=row.user_stack, source_kind='aiket_sentinel',
         ))
-
     return markers, marker_indices
 
 
 def _row_weight(row: LineRow) -> float:
     base = 2.0 if row.family in HIGH_SIGNAL_FAMILIES else 1.0
-    if row.const_offsets:
-        return base + 0.5
-    else:
-        return base
+    return base + 0.5 if row.const_offsets else base
 
 
 def _call_stack_similarity(a: tuple[tuple[str, int], ...], b: tuple[tuple[str, int], ...]) -> float:
@@ -279,16 +235,17 @@ def _call_stack_similarity(a: tuple[tuple[str, int], ...], b: tuple[tuple[str, i
     if a[-1] == b[-1]:
         common = 0
         for fa, fb in zip(reversed(a), reversed(b)):
-            if fa == fb:
-                common += 1
-            else:
+            if fa != fb:
                 break
+            common += 1
         return 0.45 + 0.50 * (common / max(len(a), len(b)))
-    elif a[0][0] == b[0][0]:
-        dist = abs(a[0][1] - b[0][1])
-        return 0.72 * math.exp(-dist / 4.0)
-    else:
-        return 0.0
+    if a[0][0] == b[0][0]:
+        return 0.72 * math.exp(-abs(a[0][1] - b[0][1]) / 4.0)
+    return 0.0
+
+
+# Non-increasing weights keep the first match on ties.
+_SLACK_WEIGHTS = tuple((offset, 1.0 - 0.12 * abs(offset)) for offset in (0, 1, -1, 2, -2, 3))
 
 
 def _window_similarity(
@@ -308,14 +265,15 @@ def _window_similarity(
         total_w += w
         best_local = 0.0
         best_u: int | None = None
-        for slack in (0, 1, -1, 2, -2, 3):
+        for slack, penalty in _SLACK_WEIGHTS:
+            if best_local >= penalty:
+                break
             u_idx = u_start + direction * (step + slack)
             if not (0 <= u_idx < len(u_rows)) or u_idx in used_u:
                 continue
             u_row = u_rows[u_idx]
-            penalty = 1.0 - 0.12 * abs(slack)
             if u_row.structural_sig == m_row.structural_sig:
-                sim = 1.0 * penalty
+                sim = penalty
             elif u_row.opcode == m_row.opcode:
                 sim = 0.78 * penalty
             elif u_row.family == m_row.family:
@@ -325,10 +283,10 @@ def _window_similarity(
             if sim > best_local:
                 best_local = sim
                 best_u = u_idx
-        if best_u is not None and best_local > 0.0:
+        if best_u is not None:
             used_u.add(best_u)
             matched_w += w * best_local
-    return matched_w / total_w if total_w > 0.0 else 0.0
+    return matched_w / total_w
 
 
 def _build_coarse_anchor_map(m_clean: Sequence[LineRow], u_rows: Sequence[LineRow]) -> list[float]:
@@ -395,10 +353,7 @@ def _infer_u_payload_register(
             weight = max(1, int(round(best_sim * 10)))
             for pos in positions:
                 votes[best_u.gpr_operands[pos]] += weight
-    if not votes:
-        return None
-    else:
-        return votes.most_common(1)[0][0]
+    return votes.most_common(1)[0][0] if votes else None
 
 
 def match_sites_between_cubins(
@@ -418,28 +373,16 @@ def match_sites_between_cubins(
     if not markers:
         raise ValueError('No AIKET sentinel markers (PMTRIG 0x101..0x13f) found in M')
 
-    m_clean: list[LineRow] = []
-    m_to_clean: dict[int, int] = {}
-    for orig_idx, row in enumerate(m_rows):
-        if orig_idx not in marker_indices:
-            m_to_clean[orig_idx] = len(m_clean)
-            m_clean.append(row)
-
+    retained = [i for i in range(len(m_rows)) if i not in marker_indices]
+    m_clean = [m_rows[i] for i in retained]
     expected_u_map = _build_coarse_anchor_map(m_clean, u_rows)
     radius = max(32.0, 0.05 * len(u_rows))
 
     matched_sites: list[MatchedSite] = []
     for seq_num, marker in enumerate(markers, start=1):
-        # Find first non-marker instruction at or after marker.anchor_after_index.
-        clean_after: int | None = None
-        for probe_idx in range(marker.anchor_after_index, len(m_rows)):
-            if probe_idx in m_to_clean:
-                clean_after = m_to_clean[probe_idx]
-                break
-        if clean_after is None:
-            clean_after = len(m_clean) - 1
-
-        after_window = m_clean[clean_after:min(len(m_clean), clean_after + 8)]
+        # First non-marker after the sentinel, or the last clean row at the end.
+        clean_after = min(bisect_left(retained, marker.anchor_after_index), len(m_clean) - 1)
+        after_window = m_clean[clean_after:clean_after + 8]
         before_window = list(reversed(m_clean[max(0, clean_after - 8):clean_after]))
         after_stack = after_window[0].user_stack if after_window else ()
         before_stack = before_window[0].user_stack if before_window else ()
@@ -458,9 +401,9 @@ def match_sites_between_cubins(
             boundary_bonus = 0.0
             if marker.marker_user_stack and u_after_stack and u_before_stack:
                 m_file, m_line = marker.marker_user_stack[0]
-                if u_before_stack[0][0] == m_file and u_after_stack[0][0] == m_file:
-                    if u_before_stack[0][1] <= m_line <= u_after_stack[0][1]:
-                        boundary_bonus = 0.08
+                if (u_before_stack[0][0] == m_file == u_after_stack[0][0]
+                        and u_before_stack[0][1] <= m_line <= u_after_stack[0][1]):
+                    boundary_bonus = 0.08
             line_score = min(0.35, 0.20 * stack_after_sim + 0.12 * stack_before_sim + boundary_bonus)
             prox_score = 0.10 * math.exp(-abs(u_idx - expected_u) / radius)
             total = sass_score + line_score + prox_score
@@ -470,15 +413,11 @@ def match_sites_between_cubins(
         best_score, best_u_idx = scored[0]
         second_score = scored[1][0] if len(scored) > 1 else 0.0
         margin = best_score - second_score
-        needs_review = best_score < confidence_threshold or margin < margin_threshold
-
         u_payload_reg: int | None = None
         if marker.payload_base_reg_m is not None:
             u_payload_reg = _infer_u_payload_register(
                 m_clean, clean_after, u_rows, best_u_idx, marker.payload_base_reg_m
             )
-            if u_payload_reg is None:
-                needs_review = True
 
         reason_parts: list[str] = []
         if best_score < confidence_threshold:
@@ -490,73 +429,35 @@ def match_sites_between_cubins(
         reason = '; '.join(reason_parts) if reason_parts else 'deterministic unique match'
 
         top_candidates = tuple(
-            MatchCandidate(
-                original_pc=u_rows[u_i].pc,
-                score=round(sc, 4),
-                opcode=u_rows[u_i].opcode,
-                call_stack=u_rows[u_i].user_stack,
-            )
-            for sc, u_i in scored[:3]
+            MatchCandidate(u_rows[i].pc, round(score, 4), u_rows[i].opcode, u_rows[i].user_stack)
+            for score, i in scored[:3]
         )
         matched_sites.append(MatchedSite(
-            site_id=seq_num,
-            name=marker.name,
-            phase=marker.phase,
-            original_pc=u_rows[best_u_idx].pc,
-            marker_pc_m=marker.marker_pc_m,
-            payload_register=u_payload_reg,
-            payload_addend=marker.payload_addend,
-            confidence=round(best_score, 4),
-            margin=round(margin, 4),
-            needs_review=needs_review,
-            reason=reason,
-            source_kind=marker.source_kind,
-            candidates=top_candidates,
+            site_id=seq_num, name=marker.name, phase=marker.phase, original_pc=u_rows[best_u_idx].pc,
+            marker_pc_m=marker.marker_pc_m, payload_register=u_payload_reg, payload_addend=marker.payload_addend,
+            confidence=round(best_score, 4), margin=round(margin, 4), needs_review=bool(reason_parts),
+            reason=reason, source_kind=marker.source_kind, candidates=top_candidates,
         ))
 
-    review_count = sum(1 for s in matched_sites if s.needs_review)
-    return {
-        'kernel': kernel,
-        'extra_registers': 0,
-        'matching_summary': {
-            'total_sites': len(matched_sites),
-            'auto_resolved': len(matched_sites) - review_count,
-            'needs_review': review_count,
-            'u_instructions': len(u_rows),
-            'm_instructions': len(m_rows),
-            'm_clean_instructions': len(m_clean),
-        },
-        'sites': [
-            {
-                'site_id': s.site_id,
-                'original_pc': s.original_pc,
-                'name': s.name,
-                'phase': s.phase,
-                'meaning': f'{s.name} {s.phase}',
-                'payload_register': s.payload_register,
-                'payload_addend': s.payload_addend,
-                'has_payload': s.payload_register is not None,
-                'matching': {
-                    'marker_pc_m': s.marker_pc_m,
-                    'source_kind': s.source_kind,
-                    'confidence': s.confidence,
-                    'margin': s.margin,
-                    'needs_review': s.needs_review,
-                    'reason': s.reason,
-                    'top_candidates': [
-                        {
-                            'original_pc': c.original_pc,
-                            'score': c.score,
-                            'opcode': c.opcode,
-                            'call_stack': [f'{f}:{ln}' for f, ln in c.call_stack],
-                        }
-                        for c in s.candidates
-                    ],
-                },
-            }
-            for s in matched_sites
-        ],
-    }
+    review_count = sum(s.needs_review for s in matched_sites)
+    return dict(
+        kernel=kernel, extra_registers=0,
+        matching_summary=dict(
+            total_sites=len(matched_sites), auto_resolved=len(matched_sites) - review_count,
+            needs_review=review_count, u_instructions=len(u_rows), m_instructions=len(m_rows),
+            m_clean_instructions=len(m_clean),
+        ),
+        sites=[dict(
+            site_id=s.site_id, original_pc=s.original_pc, name=s.name, phase=s.phase, meaning=f'{s.name} {s.phase}',
+            payload_register=s.payload_register, payload_addend=s.payload_addend, has_payload=s.payload_register is not None,
+            matching=dict(
+                marker_pc_m=s.marker_pc_m, source_kind=s.source_kind, confidence=s.confidence,
+                margin=s.margin, needs_review=s.needs_review, reason=s.reason,
+                top_candidates=[dict(original_pc=c.original_pc, score=c.score, opcode=c.opcode,
+                                     call_stack=[f'{f}:{ln}' for f, ln in c.call_stack]) for c in s.candidates],
+            ),
+        ) for s in matched_sites],
+    )
 
 
 def match_cubin_files(

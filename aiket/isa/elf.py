@@ -129,27 +129,29 @@ class Cubin:
     changed: bool = False
     dropped_debug_sections: list[str] = field(default_factory=list)
 
-    def required_cluster_dims(self) -> tuple[int, int, int] | None:
-        attrs = [a for a in decode_attributes(self.sections[self.info_index].data) if a.kind == 0x3d]
+    def _dimensions(self, kind: int, error: str) -> tuple[int, int, int] | None:
+        attrs = [a for a in decode_attributes(self.sections[self.info_index].data) if a.kind == kind]
         if not attrs:
             return None
-        elif len(attrs) != 1 or attrs[0].format != 4 or not isinstance(attrs[0].value, bytes) or len(attrs[0].value) != 12:
-            raise ValueError('Invalid EIATTR_CTA_PER_CLUSTER')
-        else:
-            x, y, z = struct.unpack('<III', attrs[0].value)
-        if min(x, y, z) == 0:
+        value = attrs[0].value
+        if len(attrs) != 1 or attrs[0].format != 4 or not isinstance(value, bytes) or len(value) != 12:
+            raise ValueError(error)
+        x, y, z = struct.unpack('<III', value)
+        return x, y, z
+
+    def required_cluster_dims(self) -> tuple[int, int, int] | None:
+        dims = self._dimensions(0x3d, 'Invalid EIATTR_CTA_PER_CLUSTER')
+        if dims is not None and min(dims) == 0:
             raise ValueError('Required cluster dimensions must be positive')
-        else:
-            return x, y, z
+        return dims
 
     def has_explicit_cluster(self) -> bool:
         attrs = [a for a in decode_attributes(self.sections[self.info_index].data) if a.kind == 0x3e]
         if not attrs:
             return False
-        elif len(attrs) != 1 or attrs[0].format != 1 or attrs[0].value != 0:
+        if len(attrs) != 1 or attrs[0].format != 1 or attrs[0].value != 0:
             raise ValueError('Invalid EIATTR_EXPLICIT_CLUSTER')
-        else:
-            return True
+        return True
 
     @classmethod
     def parse(cls, image: bytes, kernel: str) -> Cubin:
@@ -228,8 +230,6 @@ class Cubin:
                 return None
             if names[offset:end] == symbol:
                 matches.append(index)
-            else:
-                continue
         if matches != [self.symbol_index] or sum(s.name == '.nv.info' for s in self.sections) != 1:
             return None
         # Reject duplicate owned names, including otherwise admissible empty relocation tables.
@@ -242,8 +242,7 @@ class Cubin:
             prefix = section.name[:-len(suffix)]
             if prefix in seen:
                 return None
-            else:
-                seen.add(prefix)
+            seen.add(prefix)
             if prefix in owned:
                 continue
             if (prefix.startswith(('.rel.', '.rela.')) and prefix[prefix.index('.', 1):] in owned[:3]
@@ -295,14 +294,7 @@ class Cubin:
 
     def required_cta_dims(self) -> tuple[int, int, int] | None:
         """Read the kernel's exact EIATTR_REQNTID block dimensions, when present."""
-        values = [attr.value for attr in decode_attributes(self.sections[self.info_index].data) if attr.kind == 0x10]
-        if not values:
-            return None
-        value = values[0]
-        if len(values) != 1 or not isinstance(value, bytes) or len(value) != 12:
-            raise ValueError('Expected a single 12-byte EIATTR_REQNTID')
-        x, y, z = struct.unpack('<III', value)
-        return x, y, z
+        return self._dimensions(0x10, 'Expected a single 12-byte EIATTR_REQNTID')
 
     def indirect_targets(self) -> dict[int, tuple[int, ...]]:
         targets: dict[int, tuple[int, ...]] = {}

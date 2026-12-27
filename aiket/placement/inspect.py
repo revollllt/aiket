@@ -1,15 +1,17 @@
 """Read-only source-line to SASS semantic mapper (`aiket inspect`) for targeted probing."""
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter, defaultdict, deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 import json
+from operator import itemgetter
 from pathlib import Path
 import re
 from typing import cast
 
 from ..isa.common import split_instruction_guard
-from ..isa.lineinfo import KernelImage, SourceRow, parse_source_rows, pick_caller_frame
+from ..isa.lineinfo import KernelImage, SourceRow, parse_source_rows, pc_pairs, pc_strings, pick_caller_frame
 from ..isa.opcodes import (
     ASYNC_TENSOR_FAMILIES, ORDINARY_ATOMIC_FAMILIES, ORDINARY_CONTROL_FAMILIES,
     ORDINARY_MEM_LOAD_FAMILIES, ORDINARY_RED_FAMILIES, ORDINARY_STORE_FAMILIES,
@@ -111,66 +113,25 @@ def _load_pcsamp_by_pc(pcsamp_path: Path | None, expected_kernel: str | None) ->
 
 def _rows_from_patched_report(report: Mapping[str, object]) -> list[SourceRow]:
     sass_tbl = report.get('sass')
-    if not isinstance(sass_tbl, Mapping):
-        return []
-    raw_insns = sass_tbl.get('instructions')
-    if not isinstance(raw_insns, Mapping):
+    if not isinstance(sass_tbl, Mapping) or not isinstance(sass_tbl.get('instructions'), Mapping):
         return []
     lines_map: dict[int, tuple[str, int]] = {}
     callers_map: dict[int, tuple[str, int]] = {}
-    # Prefer full-path sass.files + sass.file_lines when available so identical basenames never collide.
-    raw_files = sass_tbl.get('files')
-    raw_file_lines = sass_tbl.get('file_lines')
-    raw_caller_lines = sass_tbl.get('caller_lines')
-    if (isinstance(raw_files, Sequence) and not isinstance(raw_files, (str, bytes))
-            and isinstance(raw_file_lines, Mapping)):
-        files = [str(p) for p in raw_files]
-        for k, v in raw_file_lines.items():
-            if not (isinstance(v, Sequence) and not isinstance(v, (str, bytes)) and len(v) == 2):
-                continue
-            try:
-                pc = int(k, 0) if isinstance(k, str) else int(k)
-                f_idx, line_no = int(v[0]), int(v[1])
-            except (TypeError, ValueError):
-                continue
-            if 0 <= f_idx < len(files):
-                lines_map[pc] = (files[f_idx], line_no)
-        if isinstance(raw_caller_lines, Mapping):
-            for k, v in raw_caller_lines.items():
-                if not (isinstance(v, Sequence) and not isinstance(v, (str, bytes)) and len(v) == 2):
-                    continue
-                try:
-                    pc = int(k, 0) if isinstance(k, str) else int(k)
-                    c_idx, c_line = int(v[0]), int(v[1])
-                except (TypeError, ValueError):
-                    continue
-                if 0 <= c_idx < len(files):
-                    callers_map[pc] = (files[c_idx], c_line)
+    # Prefer full paths so identical basenames never collide.
+    files = sass_tbl.get('files')
+    if (isinstance(files, Sequence) and not isinstance(files, (str, bytes))
+            and isinstance(sass_tbl.get('file_lines'), Mapping)):
+        for field, locations in (('file_lines', lines_map), ('caller_lines', callers_map)):
+            for pc, (index, line) in pc_pairs(sass_tbl.get(field)):
+                if 0 <= index < len(files):
+                    locations[pc] = (str(files[index]), line)
     if not lines_map:
-        raw_lines = sass_tbl.get('lines')
-        if isinstance(raw_lines, Mapping):
-            for k, v in raw_lines.items():
-                if not isinstance(v, str):
-                    continue
-                m = _LINE_SPEC_RE.match(v)
-                if not m:
-                    continue
-                try:
-                    pc = int(k, 0) if isinstance(k, str) else int(k)
-                except (TypeError, ValueError):
-                    continue
-                lines_map[pc] = (m.group(1), int(m.group(2)))
+        for pc, location in pc_strings(sass_tbl.get('lines')):
+            match = _LINE_SPEC_RE.match(location)
+            if match:
+                lines_map[pc] = (match[1], int(match[2]))
     rows: list[SourceRow] = []
-    parsed_insns: list[tuple[int, str]] = []
-    for k, v in raw_insns.items():
-        if not isinstance(v, str):
-            continue
-        try:
-            pc = int(k, 0) if isinstance(k, str) else int(k)
-        except (TypeError, ValueError):
-            continue
-        parsed_insns.append((pc, v))
-    parsed_insns.sort(key=lambda item: item[0])
+    parsed_insns = sorted(pc_strings(sass_tbl.get('instructions')), key=itemgetter(0))
     for pc, text in parsed_insns:
         guard, body = split_instruction_guard(text)
         parts = body.split(None, 1)
@@ -178,158 +139,110 @@ def _rows_from_patched_report(report: Mapping[str, object]) -> list[SourceRow]:
         operands = parts[1] if len(parts) > 1 else ''
         frame = lines_map.get(pc)
         caller = callers_map.get(pc)
-        if frame is not None and caller is not None:
-            frames_tuple: tuple[tuple[str, int], ...] = (frame, caller)
-        elif frame is not None:
-            frames_tuple = (frame,)
-        else:
-            frames_tuple = ()
-        rows.append(SourceRow(pc, opcode, guard, operands, frames_tuple))
+        frames = () if frame is None else (frame,) if caller is None else (frame, caller)
+        rows.append(SourceRow(pc, opcode, guard, operands, frames))
     return rows
 
 
-def _site_coverage_spans(report: Mapping[str, object] | None) -> tuple[list[tuple[int, int, str]], dict[int, set[str]]]:
-    """Pair start/end and push/pop sites in declaration order with half-open [start_pc, end_pc) spans."""
-    if not isinstance(report, Mapping):
-        return [], {}
+def _site_coverage(report: Mapping[str, object] | None) -> Callable[[int], Set[str]]:
+    """Pair sites in declaration order, then index half-open PC spans by their boundaries."""
     named_starts: defaultdict[str, deque[int]] = defaultdict(deque)
     push_stack: list[tuple[str, int]] = []
-    half_open_spans: list[tuple[int, int, str]] = []
-    point_marks: dict[int, set[str]] = defaultdict(set)
-    for entry in cast(Sequence[Mapping[str, object]], report.get('sites', ())):
+    changes: dict[int, Counter[str]] = defaultdict(Counter)
+    points: dict[int, set[str]] = defaultdict(set)
+    sites = report.get('sites', ()) if isinstance(report, Mapping) else ()
+    for entry in cast(Sequence[Mapping[str, object]], sites):
         pc = entry.get('original_pc')
         if not isinstance(pc, int):
             continue
         name, phase = infer_phase_and_name(entry)
-        if phase == 'start':
-            named_starts[name].append(pc)
-        elif phase == 'push':
-            push_stack.append((name, pc))
-        elif phase == 'end' and named_starts[name]:
-            start_pc = named_starts[name].popleft()
-            if pc > start_pc:
-                half_open_spans.append((start_pc, pc, name))
+        if phase == 'end' and named_starts[name]:
+            start = named_starts[name].popleft()
         elif phase == 'pop' and push_stack:
-            push_name, start_pc = push_stack.pop()
-            if pc > start_pc:
-                half_open_spans.append((start_pc, pc, push_name))
-        elif phase in ('mark', 'point', 'sync'):
-            point_marks[pc].add(name)
-    return half_open_spans, point_marks
-
-
-def _pc_covering_sites(pc: int, half_open_spans: Sequence[tuple[int, int, str]],
-                       point_marks: Mapping[int, set[str]]) -> set[str]:
-    names = set(point_marks.get(pc, ()))
-    for s_pc, e_pc, name in half_open_spans:
-        if s_pc <= pc < e_pc:
-            names.add(name)
-    return names
-
-
-def _inspect_sass_blocks(
-    rows: Sequence[SourceRow],
-    half_open_spans: Sequence[tuple[int, int, str]],
-    point_marks: Mapping[int, set[str]],
-    stalls_map: Mapping[int, tuple[int, str]],
-    pc_next: Mapping[int, int],
-    *,
-    kind_filter: set[str] | None,
-    uncovered_only: bool,
-) -> list[dict[str, object]]:
-    """Fallback grouping for stripped/no-lineinfo cubins: cluster contiguous semantic SASS islands."""
-    ordered = sorted(rows, key=lambda r: r.pc)
-    plumbing = frozenset({'int_addr', 'control'})
-    raw_islands: list[list[tuple[SourceRow, str, set[str]]]] = []
-    cur: list[tuple[SourceRow, str, set[str]]] = []
-    plumbing_gap: list[tuple[SourceRow, str, set[str]]] = []
-
-    def _flush() -> None:
-        nonlocal cur, plumbing_gap
-        if cur:
-            raw_islands.append(cur)
-        cur = []
-        plumbing_gap = []
-
-    for row in ordered:
-        kind = classify_instruction_kind(row.opcode)
-        cov = _pc_covering_sites(row.pc, half_open_spans, point_marks)
-        if uncovered_only and cov:
-            _flush()
-            continue
-        if kind in plumbing:
-            if cur and len(plumbing_gap) < 2 and row.pc - cur[-1][0].pc <= 64:
-                plumbing_gap.append((row, kind, cov))
-            else:
-                _flush()
-            continue
-        if cur:
-            prev_pc = plumbing_gap[-1][0].pc if plumbing_gap else cur[-1][0].pc
-            cur_kinds = {k for _, k, _ in cur if k not in plumbing}
-            if row.pc - prev_pc <= 64 and (kind in cur_kinds or (kind in ('sfu', 'fp_math', 'reduce') and cur_kinds <= {'sfu', 'fp_math', 'reduce'})):
-                cur.extend(plumbing_gap)
-                plumbing_gap = []
-                cur.append((row, kind, cov))
-            else:
-                _flush()
-                cur = [(row, kind, cov)]
+            name, start = push_stack.pop()
         else:
-            cur = [(row, kind, cov)]
-    _flush()
-
-    blocks: list[dict[str, object]] = []
-    for island in raw_islands:
-        counts: Counter[str] = Counter()
-        sfu_ops: Counter[str] = Counter()
-        op_counts: Counter[str] = Counter()
-        cov_count = 0
-        cov_set: set[str] = set()
-        stalls = 0
-        reasons: Counter[str] = Counter()
-        for row, kind, cov in island:
-            counts[kind] += 1
-            if kind not in plumbing:
-                op_counts[row.opcode] += 1
-            if kind == 'sfu':
-                sfu_ops[row.opcode] += 1
-            if cov:
-                cov_count += 1
-                cov_set.update(cov)
-            if row.pc in stalls_map:
-                s_cnt, s_reason = stalls_map[row.pc]
-                stalls += s_cnt
-                if s_reason:
-                    reasons[s_reason] += s_cnt
-        dom = _dominant_kind(counts)
-        if kind_filter and dom not in kind_filter and not (kind_filter & set(counts)):
+            if phase == 'start':
+                named_starts[name].append(pc)
+            elif phase == 'push':
+                push_stack.append((name, pc))
+            elif phase in ('mark', 'point', 'sync'):
+                points[pc].add(name)
             continue
-        lo_pc = island[0][0].pc
-        hi_pc = island[-1][0].pc
-        end_excl = pc_next.get(hi_pc, hi_pc)
-        slug = f'{dom}_{lo_pc:x}'
-        flag = f'--range {slug}={lo_pc:#x}-{end_excl:#x}' if end_excl > lo_pc else f'--mark {slug}={lo_pc:#x}'
-        blk: dict[str, object] = dict(
-            file=None,
-            short_file='<sass>',
-            start_line=0,
-            end_line=0,
-            dominant_kind=dom,
-            instruction_count=len(island),
-            covered_instructions=cov_count,
-            counts=dict(counts.most_common()),
-            inlined_copies=1,
-            pc_span=[hex(lo_pc), hex(hi_pc)],
-            end_pc_exclusive=hex(end_excl),
-            sample_opcodes=[op for op, _ in op_counts.most_common(3)],
-            covered_by_sites=sorted(cov_set),
-            pc_stalls=stalls,
-            top_stall_reason=reasons.most_common(1)[0][0] if reasons else None,
-            suggested_flag=flag,
-        )
-        if sfu_ops:
-            blk['sfu_opcodes'] = dict(sfu_ops.most_common())
-        blocks.append(blk)
-    return blocks
+        if pc > start:
+            changes[start][name] += 1
+            changes[pc][name] -= 1
+
+    # Overlapping instances of the same name stay active until the last one ends.
+    boundaries = sorted(changes)
+    active: Counter[str] = Counter()
+    regions: list[frozenset[str]] = [frozenset()]
+    for pc in boundaries:
+        active += changes[pc]
+        regions.append(frozenset(active))
+
+    def spanning(pc: int) -> frozenset[str]:
+        return regions[bisect_right(boundaries, pc)]
+
+    if not points:
+        return spanning
+    for pc, names in points.items():
+        names.update(spanning(pc))
+    return lambda pc: points.get(pc) or spanning(pc)
+
+
+_Instruction = tuple[SourceRow, str, Set[str]]
+_PLUMBING = {'int_addr', 'control'}
+
+
+def _sass_islands(rows: Iterable[_Instruction], uncovered_only: bool) -> Iterator[list[_Instruction]]:
+    """Join like operations across at most two nearby address/control instructions."""
+    arithmetic = {'sfu', 'fp_math', 'reduce'}
+    island: list[_Instruction] = []
+    gap: list[_Instruction] = []
+    for item in sorted(rows, key=lambda entry: entry[0].pc):
+        row, kind, coverage = item
+        excluded = uncovered_only and coverage
+        if island and not excluded:
+            if kind in _PLUMBING:
+                if len(gap) < 2 and row.pc - island[-1][0].pc <= 64:
+                    gap.append(item)
+                    continue
+            else:
+                first = island[0][1]
+                previous = (gap or island)[-1][0].pc
+                if row.pc - previous <= 64 and (kind == first or kind in arithmetic and first in arithmetic):
+                    island.extend(gap)
+                    gap.clear()
+                    island.append(item)
+                    continue
+        if island:
+            yield island
+            island = []
+            gap.clear()
+        if not excluded and kind not in _PLUMBING:
+            island.append(item)
+    if island:
+        yield island
+
+
+def _source_blocks(lines: Mapping[tuple[str, int], list[_Instruction]], gap: int) -> Iterator[list[_Instruction]]:
+    block: list[_Instruction] = []
+    for (path, line), items in sorted(lines.items()):
+        if block:
+            previous_path, previous_line = block[-1][0].frames[0]
+            if path != previous_path or line - previous_line > gap:
+                yield block
+                block = []
+        block.extend(items)
+    if block:
+        yield block
+
+
+def _caller(row: SourceRow) -> str | None:
+    caller = pick_caller_frame(row.frames)
+    if caller and Path(caller[0]).name != Path(row.frames[0][0]).name:
+        return f'{Path(caller[0]).name}:{caller[1]}'
+    return None
 
 
 def inspect_rows(
@@ -346,162 +259,115 @@ def inspect_rows(
     by_sass: bool = False,
 ) -> dict[str, object]:
     """Group SASS instructions by source file and contiguous line blocks with semantic summaries."""
-    half_open_spans, point_marks = _site_coverage_spans(report)
+    covering = _site_coverage(report)
     stalls_map = pcsamp_by_pc or {}
 
-    # Aggregate instructions per (file, line) and evaluate coverage per individual PC before grouping.
-    line_pcs: dict[tuple[str, int], list[int]] = defaultdict(list)
-    line_covered_pcs: dict[tuple[str, int], int] = defaultdict(int)
-    line_cov_names: dict[tuple[str, int], set[str]] = defaultdict(set)
-    line_kinds: dict[tuple[str, int], Counter[str]] = defaultdict(Counter)
-    line_sfu_ops: dict[tuple[str, int], Counter[str]] = defaultdict(Counter)
-    line_stalls: dict[tuple[str, int], int] = defaultdict(int)
-    line_stall_reasons: dict[tuple[str, int], Counter[str]] = defaultdict(Counter)
-    line_callers: dict[tuple[str, int], Counter[str]] = defaultdict(Counter)
-    total_kinds: Counter[str] = Counter()
+    lines: dict[tuple[str, int], list[_Instruction]] = defaultdict(list)
+    kinds = [classify_instruction_kind(row.opcode) for row in rows]
     mapped_insns = 0
-
-    for row in rows:
-        kind = classify_instruction_kind(row.opcode)
-        total_kinds[kind] += 1
-        if not row.frames:
+    for row, kind in zip(rows, kinds):
+        if not row.frames or (file_filter and file_filter not in row.frames[0][0]):
             continue
-        # Use the leaf frame (actual inlined operation like softmax.h:85 rather than top-level device_kernel.h wrapper).
-        file_path, line_no = row.frames[0]
-        if file_filter and file_filter not in file_path:
-            continue
-        cov = _pc_covering_sites(row.pc, half_open_spans, point_marks)
-        if uncovered_only and cov:
+        coverage = covering(row.pc)
+        if uncovered_only and coverage:
             continue
         mapped_insns += 1
-        key = (file_path, line_no)
-        line_pcs[key].append(row.pc)
-        if cov:
-            line_covered_pcs[key] += 1
-            line_cov_names[key].update(cov)
-        line_kinds[key][kind] += 1
-        if len(row.frames) > 1:
-            c_frame = pick_caller_frame(row.frames)
-            if c_frame is not None and Path(c_frame[0]).name != Path(file_path).name:
-                line_callers[key][f'{Path(c_frame[0]).name}:{c_frame[1]}'] += 1
-        if kind == 'sfu':
-            line_sfu_ops[key][row.opcode] += 1
-        if row.pc in stalls_map:
-            s_cnt, s_reason = stalls_map[row.pc]
-            line_stalls[key] += s_cnt
-            if s_reason:
-                line_stall_reasons[key][s_reason] += s_cnt
+        if not by_sass:
+            lines[row.frames[0]].append((row, kind, coverage))
 
-    # Merge nearby lines (within gap_lines) inside the same file into semantic blocks.
-    by_file: dict[str, list[int]] = defaultdict(list)
-    for file_path, line_no in line_pcs:
-        by_file[file_path].append(line_no)
+    by_sass = by_sass or (mapped_insns == 0 and not file_filter)
+    if by_sass:
+        instructions = ((row, kind, covering(row.pc)) for row, kind in zip(rows, kinds))
+        groups = _sass_islands(instructions, uncovered_only)
+    else:
+        groups = _source_blocks(lines, gap_lines)
+    all_pcs = sorted(row.pc for row in rows)
 
-    all_kernel_pcs = sorted({row.pc for row in rows})
-    pc_next: dict[int, int] = {
-        all_kernel_pcs[i]: all_kernel_pcs[i + 1]
-        for i in range(len(all_kernel_pcs) - 1)
-    }
+    def next_pc(pc: int) -> int:
+        index = bisect_right(all_pcs, pc)
+        return all_pcs[index] if index < len(all_pcs) else pc
 
     blocks: list[dict[str, object]] = []
-    for file_path, lines in sorted(by_file.items()):
-        lines.sort()
-        clusters: list[list[int]] = []
-        for ln in lines:
-            if not clusters or ln - clusters[-1][-1] > gap_lines:
-                clusters.append([ln])
-            else:
-                clusters[-1].append(ln)
-        short_file = Path(file_path).name
-        for cluster in clusters:
-            lo_line, hi_line = cluster[0], cluster[-1]
-            counts: Counter[str] = Counter()
-            sfu_ops: Counter[str] = Counter()
-            pcs: list[int] = []
-            cov_count = 0
-            cov_set: set[str] = set()
-            stalls = 0
-            reasons: Counter[str] = Counter()
-            callers: Counter[str] = Counter()
-            for ln in cluster:
-                k = (file_path, ln)
-                counts.update(line_kinds[k])
-                sfu_ops.update(line_sfu_ops[k])
-                pcs.extend(line_pcs[k])
-                cov_count += line_covered_pcs[k]
-                cov_set.update(line_cov_names[k])
-                stalls += line_stalls[k]
-                reasons.update(line_stall_reasons[k])
-                callers.update(line_callers[k])
-            pcs.sort()
-            # Group into contiguous PC islands (gap <= 64 B) so unrolled/inlined copies and their stall share are visible.
-            island_groups: list[list[int]] = [[pcs[0]]]
-            for cur_pc in pcs[1:]:
-                if cur_pc - island_groups[-1][-1] > 64:
-                    island_groups.append([cur_pc])
-                else:
-                    island_groups[-1].append(cur_pc)
-            islands = len(island_groups)
-            dom = _dominant_kind(counts)
-            if kind_filter and dom not in kind_filter and not (kind_filter & set(counts)):
-                continue
-            cov_names = sorted(cov_set)
+    for group in groups:
+        counts: Counter[str] = Counter()
+        sfu_ops: Counter[str] = Counter()
+        op_counts: Counter[str] = Counter()
+        reasons: Counter[str] = Counter()
+        callers: Counter[str] = Counter()
+        cov_set: set[str] = set()
+        cov_count = stalls = 0
+        pcs = []
+        for row, kind, coverage in group:
+            pcs.append(row.pc)
+            counts[kind] += 1
+            if kind == 'sfu':
+                sfu_ops[row.opcode] += 1
+            if by_sass:
+                if kind not in _PLUMBING:
+                    op_counts[row.opcode] += 1
+            elif len(row.frames) > 1 and (caller := _caller(row)):
+                callers[caller] += 1
+            if coverage:
+                cov_count += 1
+                cov_set.update(coverage)
+            if row.pc in stalls_map:
+                samples, reason = stalls_map[row.pc]
+                stalls += samples
+                if reason:
+                    reasons[reason] += samples
+        dom = _dominant_kind(counts)
+        if kind_filter and dom not in kind_filter and kind_filter.isdisjoint(counts):
+            continue
+        pcs.sort()
+        lo_pc, hi_pc = pcs[0], pcs[-1]
+        end_excl = next_pc(hi_pc)
+        islands = 1
+        if by_sass:
+            file_path, short_file = None, '<sass>'
+            lo_line = hi_line = 0
+            slug = f'{dom}_{lo_pc:x}'
+            flag = f'--range {slug}={lo_pc:#x}-{end_excl:#x}' if end_excl > lo_pc else f'--mark {slug}={lo_pc:#x}'
+        else:
+            file_path, lo_line = group[0][0].frames[0]
+            hi_line = group[-1][0].frames[0][1]
+            short_file = Path(file_path).name
             slug = f'{dom}_L{lo_line}'
-            ranked_islands = sorted(
-                (
-                    (
-                        sum(stalls_map.get(pc, (0, ''))[0] for pc in grp),
-                        len(grp),
-                        grp[0],
-                        pc_next.get(grp[-1], grp[-1]),
-                    )
-                    for grp in island_groups
-                ),
-                key=lambda item: (item[0], item[1]),
-                reverse=True,
-            )
-            hot_copies = [
-                dict(start_pc=hex(lo_p), end_pc=hex(hi_p), insns=cnt_p, stalls=st_p)
-                for st_p, cnt_p, lo_p, hi_p in ranked_islands[:3]
-            ]
-            if lo_line != hi_line:
-                range_arg = f'--range {slug}={short_file}:{lo_line}-{hi_line}'
-            elif islands > 1 and ranked_islands[0][3] > ranked_islands[0][2]:
-                range_arg = f'--range {slug}={ranked_islands[0][2]:#x}-{ranked_islands[0][3]:#x}'
-            else:
-                range_arg = f'--mark {slug}={short_file}:{lo_line}'
-            block: dict[str, object] = dict(
-                file=file_path,
-                short_file=short_file,
-                start_line=lo_line,
-                end_line=hi_line,
-                dominant_kind=dom,
-                instruction_count=len(pcs),
-                covered_instructions=cov_count,
-                counts=dict(counts.most_common()),
-                inlined_copies=islands,
-                pc_span=[hex(pcs[0]), hex(pcs[-1])],
-                covered_by_sites=cov_names,
-                pc_stalls=stalls,
-                top_stall_reason=reasons.most_common(1)[0][0] if reasons else None,
-                suggested_flag=range_arg,
-            )
+            # Separate unrolled/inlined copies at gaps larger than four instructions.
+            copies: list[list[int]] = []
+            for pc in pcs:
+                if not copies or pc - copies[-1][-1] > 64:
+                    copies.append([])
+                copies[-1].append(pc)
+            islands = len(copies)
             if islands > 1:
-                block['hot_copies'] = hot_copies
-            if callers:
-                block['top_callers'] = [loc for loc, _ in callers.most_common(2)]
-            if sfu_ops:
-                block['sfu_opcodes'] = dict(sfu_ops.most_common())
-            blocks.append(block)
-
-    # Sort: highest PC stalls first, then uncovered high-value compute/sfu/tma/wgmma/sys_mem blocks by instruction count.
-    grouping = 'source_lines'
-    if by_sass or (mapped_insns == 0 and not file_filter):
-        blocks = _inspect_sass_blocks(
-            rows, half_open_spans, point_marks, stalls_map, pc_next,
-            kind_filter=kind_filter, uncovered_only=uncovered_only,
+                ranked = sorted(
+                    ((sum(stalls_map.get(pc, (0, ''))[0] for pc in copy), len(copy),
+                      copy[0], next_pc(copy[-1])) for copy in copies),
+                    key=itemgetter(0, 1), reverse=True,
+                )
+            if lo_line != hi_line:
+                flag = f'--range {slug}={short_file}:{lo_line}-{hi_line}'
+            elif islands > 1 and ranked[0][3] > ranked[0][2]:
+                flag = f'--range {slug}={ranked[0][2]:#x}-{ranked[0][3]:#x}'
+            else:
+                flag = f'--mark {slug}={short_file}:{lo_line}'
+        block: dict[str, object] = dict(
+            file=file_path, short_file=short_file, start_line=lo_line, end_line=hi_line,
+            dominant_kind=dom, instruction_count=len(pcs), covered_instructions=cov_count,
+            counts=dict(counts.most_common()), inlined_copies=islands, pc_span=[hex(lo_pc), hex(hi_pc)],
         )
-        grouping = 'sass_blocks'
+        if by_sass:
+            block.update(end_pc_exclusive=hex(end_excl), sample_opcodes=[op for op, _ in op_counts.most_common(3)])
+        block.update(covered_by_sites=sorted(cov_set), pc_stalls=stalls,
+                     top_stall_reason=reasons.most_common(1)[0][0] if reasons else None, suggested_flag=flag)
+        if islands > 1:
+            block['hot_copies'] = [dict(start_pc=hex(lo), end_pc=hex(hi), insns=size, stalls=count)
+                                   for count, size, lo, hi in ranked[:3]]
+        if callers:
+            block['top_callers'] = [loc for loc, _ in callers.most_common(2)]
+        if sfu_ops:
+            block['sfu_opcodes'] = dict(sfu_ops.most_common())
+        blocks.append(block)
 
     def _rank_key(b: Mapping[str, object]) -> tuple[int, int, int, int]:
         stalls_val = int(cast(int, b['pc_stalls']))
@@ -515,10 +381,10 @@ def inspect_rows(
     return dict(
         version=1,
         kernel=kernel,
-        grouping=grouping,
+        grouping='sass_blocks' if by_sass else 'source_lines',
         total_instructions=len(rows),
         mapped_instructions=mapped_insns,
-        instruction_mix=dict(total_kinds.most_common()),
+        instruction_mix=dict(Counter(kinds).most_common()),
         total_blocks=len(blocks),
         blocks=blocks[:top] if top > 0 else blocks,
     )
@@ -537,6 +403,15 @@ def inspect_target(
     by_sass: bool = False,
 ) -> dict[str, object]:
     """Inspect either a compiled .cubin or an AIKET capture directory."""
+    rows, symbol, report, stalls = _inspect_input(target, kernel, pcsamp_path, hint=' to `aiket inspect U.cubin`')
+    return inspect_rows(rows, symbol, report=report, pcsamp_by_pc=stalls, file_filter=file_filter,
+                        kind_filter=kind_filter, uncovered_only=uncovered_only, gap_lines=gap_lines,
+                        top=top, by_sass=by_sass)
+
+
+def _inspect_input(
+    target: Path, kernel: str | None, pcsamp_path: Path | None, *, hint: str = '',
+) -> tuple[list[SourceRow], str, Mapping[str, object] | None, dict[int, tuple[int, str]]]:
     if target.is_dir():
         meta_path = target / 'patched.json'
         if not meta_path.is_file():
@@ -544,30 +419,19 @@ def inspect_target(
         report = json.loads(meta_path.read_text())
         symbol = kernel or str(report.get('kernel', ''))
         rows = _rows_from_patched_report(report)
-        if not rows:
-            orig_cubin = target / 'original.cubin'
-            if not orig_cubin.is_file():
-                raise ValueError(
-                    f'No embedded original SASS table or original.cubin found in {target}; '
-                    'pass the uninstrumented cubin directly to `aiket inspect U.cubin`'
-                )
-            image = KernelImage(orig_cubin, symbol or None)
-            rows = parse_source_rows(image.listing, image.symbol)
-            symbol = image.symbol
-        effective_pcsamp = pcsamp_path if pcsamp_path is not None else (target / 'pcsamp.json')
-        pcsamp_by_pc = _load_pcsamp_by_pc(effective_pcsamp, symbol)
-        return inspect_rows(
-            rows, symbol, report=report, pcsamp_by_pc=pcsamp_by_pc,
-            file_filter=file_filter, kind_filter=kind_filter,
-            uncovered_only=uncovered_only, gap_lines=gap_lines, top=top, by_sass=by_sass,
-        )
-    image = KernelImage(target, kernel)
+        pcsamp_path = pcsamp_path or target / 'pcsamp.json'
+        if rows:
+            return rows, symbol, report, _load_pcsamp_by_pc(pcsamp_path, symbol)
+        cubin = target / 'original.cubin'
+        if not cubin.is_file():
+            raise ValueError(f'No embedded original SASS table or original.cubin found in {target}; '
+                             f'pass the uninstrumented cubin directly{hint}')
+        image = KernelImage(cubin, symbol or None)
+    else:
+        report = None
+        image = KernelImage(target, kernel)
     rows = parse_source_rows(image.listing, image.symbol)
-    pcsamp_by_pc = _load_pcsamp_by_pc(pcsamp_path, image.symbol) if pcsamp_path is not None else None
-    return inspect_rows(
-        rows, image.symbol, pcsamp_by_pc=pcsamp_by_pc, file_filter=file_filter, kind_filter=kind_filter,
-        uncovered_only=uncovered_only, gap_lines=gap_lines, top=top, by_sass=by_sass,
-    )
+    return rows, image.symbol, report, _load_pcsamp_by_pc(pcsamp_path, image.symbol)
 
 
 def format_inspect_table(result: Mapping[str, object]) -> str:
@@ -636,32 +500,8 @@ def inspect_pc_window(
         raise ValueError('Provide exactly one of --pc START-END or --around PC')
     if window < 0:
         raise ValueError('--window cannot be negative')
-    report: Mapping[str, object] | None = None
-    if target.is_dir():
-        meta_path = target / 'patched.json'
-        if not meta_path.is_file():
-            raise ValueError(f'Capture directory missing patched.json: {target}')
-        report = json.loads(meta_path.read_text())
-        symbol = kernel or str(report.get('kernel', ''))
-        rows = _rows_from_patched_report(report)
-        if not rows:
-            orig_cubin = target / 'original.cubin'
-            if not orig_cubin.is_file():
-                raise ValueError(
-                    f'No embedded original SASS table or original.cubin found in {target}; '
-                    'pass the uninstrumented cubin directly'
-                )
-            image = KernelImage(orig_cubin, symbol or None)
-            rows = parse_source_rows(image.listing, image.symbol)
-            symbol = image.symbol
-        effective_pcsamp = pcsamp_path if pcsamp_path is not None else (target / 'pcsamp.json')
-    else:
-        image = KernelImage(target, kernel)
-        rows = parse_source_rows(image.listing, image.symbol)
-        symbol = image.symbol
-        effective_pcsamp = pcsamp_path
-    stalls_map = _load_pcsamp_by_pc(effective_pcsamp, symbol)
-    half_open_spans, point_marks = _site_coverage_spans(report)
+    rows, symbol, report, stalls_map = _inspect_input(target, kernel, pcsamp_path)
+    covering = _site_coverage(report)
     ordered = sorted(rows, key=lambda r: r.pc)
     if pc_range is not None:
         lo_pc, hi_pc = pc_range
@@ -678,7 +518,7 @@ def inspect_pc_window(
             selected = ordered[lo_idx:hi_idx]
     insn_rows: list[dict[str, object]] = []
     for row in selected:
-        cov = sorted(_pc_covering_sites(row.pc, half_open_spans, point_marks))
+        cov = sorted(covering(row.pc))
         item: dict[str, object] = dict(
             pc=hex(row.pc),
             kind=classify_instruction_kind(row.opcode),
@@ -687,10 +527,8 @@ def inspect_pc_window(
         if row.frames:
             leaf_file, leaf_line = row.frames[0]
             item['line'] = f'{Path(leaf_file).name}:{leaf_line}'
-            if len(row.frames) > 1:
-                caller = pick_caller_frame(row.frames)
-                if caller is not None and Path(caller[0]).name != Path(leaf_file).name:
-                    item['caller'] = f'{Path(caller[0]).name}:{caller[1]}'
+            if caller := _caller(row):
+                item['caller'] = caller
         if cov:
             item['sites'] = cov
         if row.pc in stalls_map:

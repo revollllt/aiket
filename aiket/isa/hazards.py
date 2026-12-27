@@ -57,7 +57,7 @@ def pending_tensor_holds(
     """
     cfg = control_flow(instructions) if successors is None else successors
     by_pc = {instruction.pc: instruction for instruction in instructions}
-    pending = {pc: TensorHolds() for pc in cfg}
+    pending = dict.fromkeys(cfg, TensorHolds())
     queue = deque([instructions[0].pc])
     queued = {instructions[0].pc}
     visited: set[int] = set()
@@ -84,13 +84,14 @@ def pending_tensor_holds(
                 committed = frozenset()
         visited.add(pc)
         for target in cfg[pc]:
-            merged = TensorHolds(pending[target].open | open_operands,
-                                 pending[target].committed | committed)
-            if target not in visited or merged != pending[target]:
-                pending[target] = merged
-                if target not in queued:
-                    queue.append(target)
-                    queued.add(target)
+            prior = pending[target]
+            if not (open_operands <= prior.open and committed <= prior.committed):
+                pending[target] = TensorHolds(prior.open | open_operands, prior.committed | committed)
+            elif target in visited:
+                continue
+            if target not in queued:
+                queue.append(target)
+                queued.add(target)
     return pending
 
 
@@ -153,8 +154,6 @@ def pending_register_holds(
         control = instruction.control
         if opcode in ASYNC_TENSOR_FAMILIES and (control.read_barrier < 6 or control.write_barrier < 6):
             raise ValueError('Tensor operands in ordinary scoreboard slots need separate qualification')
-        else:
-            continue
     return scoreboard_holds(instructions, successors=successors)
 
 

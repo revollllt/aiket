@@ -112,6 +112,12 @@ def parse_payload_override(spec: str, *, arch: int = 90) -> PayloadOverride:
     return override
 
 
+def _payload_note(kind: str, reg: int, addend: int, width: int, origin: str) -> str:
+    pair = f':{kind}{reg + 1}' if width == 64 else ''
+    offset = f' {addend:+d}' if addend else ''
+    return f'{kind}{reg}{pair}{offset} ({origin})'
+
+
 def resolve_explicit_payload_expr(
     expr: str,
     insn_text: str,
@@ -122,17 +128,12 @@ def resolve_explicit_payload_expr(
     override = parse_payload_override(f'_={expr.strip()}', arch=arch)
     if override.reg_kind == 'MEM_ADDR':
         kind, reg_num, addend, width = resolve_mem_addr_operand(insn_text, arch=arch)
-        add_str = f' {addend:+d}' if addend else ''
-        pair_str = f'{kind}{reg_num}:{kind}{reg_num + 1}' if width == 64 else f'{kind}{reg_num}'
-        note = f'{pair_str}{add_str} (mem_addr from {insn_text.strip()})'
-        return (reg_num if kind == 'R' else None, reg_num if kind == 'UR' else None, addend, width, note)
-    add_str = f' {override.addend:+d}' if override.addend else ''
-    pair_str = (f'{override.reg_kind}{override.reg_num}:{override.reg_kind}{override.reg_num + 1}'
-                if override.width == 64 else f'{override.reg_kind}{override.reg_num}')
-    note = f'{pair_str}{add_str} (explicit payload_expr)'
-    return (override.reg_num if override.reg_kind == 'R' else None,
-            override.reg_num if override.reg_kind == 'UR' else None,
-            override.addend, override.width, note)
+        origin = f'mem_addr from {insn_text.strip()}'
+    else:
+        kind, reg_num, addend, width = override.reg_kind, override.reg_num, override.addend, override.width
+        origin = 'explicit payload_expr'
+    note = _payload_note(kind, reg_num, addend, width, origin)
+    return reg_num if kind == 'R' else None, reg_num if kind == 'UR' else None, addend, width, note
 
 
 UIADD3_SELF_INC_RE = re.compile(
@@ -149,6 +150,7 @@ MOV_INIT_RE = re.compile(r'^R(\d+),\s*(RZ|-?(?:0x[0-9a-fA-F]+|\d+))$')
 IMAD_MOV_INIT_RE = re.compile(r'^R(\d+),\s*RZ,\s*RZ,\s*(RZ|-?(?:0x[0-9a-fA-F]+|\d+))$')
 
 
+_INCREMENTS = {'UIADD3': ('UR', UIADD3_SELF_INC_RE), 'IADD3': ('R', IADD3_SELF_INC_RE), 'VIADD': ('R', VIADD_SELF_INC_RE)}
 ANY_FOR_VAR_RE = re.compile(r'\bfor\s*\([^;]*\b([A-Za-z_]\w*)\s*=')
 
 
@@ -242,21 +244,17 @@ def infer_single_loop_payload_register(
             # Unqualified CS2R reads a 64-bit zero into a register pair.
             base = int(zero[1])
             preheader_inits['R', base] = preheader_inits['R', base + 1] = 0
-        elif row.opcode == 'UMOV':
-            m = UMOV_INIT_RE.fullmatch(row.operands)
-            if m is not None:
-                val = 0 if m.group(2) == 'URZ' else int(m.group(2), 0)
-                preheader_inits[('UR', int(m.group(1)))] = val
+            continue
+        if row.opcode == 'UMOV':
+            bank, pattern = 'UR', UMOV_INIT_RE
         elif row.opcode == 'MOV':
-            m = MOV_INIT_RE.fullmatch(row.operands)
-            if m is not None:
-                val = 0 if m.group(2) == 'RZ' else int(m.group(2), 0)
-                preheader_inits[('R', int(m.group(1)))] = val
+            bank, pattern = 'R', MOV_INIT_RE
         elif row.opcode.startswith('IMAD.MOV'):
-            m = IMAD_MOV_INIT_RE.fullmatch(row.operands)
-            if m is not None:
-                val = 0 if m.group(2) == 'RZ' else int(m.group(2), 0)
-                preheader_inits[('R', int(m.group(1)))] = val
+            bank, pattern = 'R', IMAD_MOV_INIT_RE
+        else:
+            continue
+        if match := pattern.fullmatch(row.operands):
+            preheader_inits[bank, int(match[1])] = 0 if match[2] == bank + 'Z' else int(match[2], 0)
 
     # Candidate constant-step self-increments inside [loop_head .. loop_tail],
     # excluding increments belonging strictly to nested inner loops or other for-loops.
@@ -269,23 +267,13 @@ def infer_single_loop_payload_register(
             continue
         if row_belongs_to_other_for_var(row, payload_expr, file_cache):
             continue
-        cand: tuple[str, int, int, int] | None = None
-        if row.opcode == 'UIADD3':
-            m = UIADD3_SELF_INC_RE.fullmatch(row.operands)
-            if m is not None:
-                cand = ('UR', int(m.group(1)), row.pc, int(m.group(2), 0))
-        elif row.opcode == 'IADD3':
-            m = IADD3_SELF_INC_RE.fullmatch(row.operands)
-            if m is not None:
-                cand = ('R', int(m.group(1)), row.pc, int(m.group(2), 0))
-        elif row.opcode == 'VIADD':
-            m = VIADD_SELF_INC_RE.fullmatch(row.operands)
-            if m is not None:
-                cand = ('R', int(m.group(1)), row.pc, int(m.group(2), 0))
-        if cand is None or cand[3] == 0:
+        inc = _INCREMENTS.get(row.opcode)
+        if inc is None or not (match := inc[1].fullmatch(row.operands)):
             continue
-        if preheader_inits.get((cand[0], cand[1])) != init_val:
+        register, step = int(match[1]), int(match[2], 0)
+        if not step or preheader_inits.get((inc[0], register)) != init_val:
             continue
+        cand = inc[0], register, row.pc, step
         any_in_loop.append(cand)
         if any(fp == for_path and ln == for_line for fp, ln in row.frames):
             on_for_line.append(cand)
@@ -353,42 +341,34 @@ def apply_payload_binding(
     if override is not None:
         if override.reg_kind == 'MEM_ADDR':
             pc = int(cast(int | str, site['original_pc']))
-            row_map = {row.pc: row.text for row in rows}
-            if pc not in row_map:
+            row = next((r for r in reversed(rows) if r.pc == pc), None)
+            if row is None:
                 raise ValueError(f'Cannot resolve mem_addr at unknown PC {pc:#x}')
-            kind, reg_num, addend, width = resolve_mem_addr_operand(row_map[pc])
-            site['payload_register'] = reg_num if kind == 'R' else None
-            site['payload_ur'] = reg_num if kind == 'UR' else None
-            site['payload_addend'] = addend
-            site['payload_width'] = width
-            add_str = f' {addend:+d}' if addend else ''
-            pair_str = f'{kind}{reg_num}:{kind}{reg_num + 1}' if width == 64 else f'{kind}{reg_num}'
-            res['payload_resolution'] = f'{pair_str}{add_str} (CLI --payload mem_addr)'
-            return
-        if override.reg_kind == 'UR':
-            site['payload_ur'] = override.reg_num
-            site['payload_register'] = None
+            kind, reg_num, addend, width = resolve_mem_addr_operand(row.text)
+            origin = 'CLI --payload mem_addr'
         else:
-            site['payload_register'] = override.reg_num
-            site['payload_ur'] = None
-        site['payload_addend'] = override.addend
-        if override.width != 32:
-            site['payload_width'] = override.width
-        add_str = f' {override.addend:+d}' if override.addend else ''
-        pair_str = (f'{override.reg_kind}{override.reg_num}:{override.reg_kind}{override.reg_num + 1}'
-                    if override.width == 64 else f'{override.reg_kind}{override.reg_num}')
-        res['payload_resolution'] = f'{pair_str}{add_str} (CLI --payload override)'
+            kind, reg_num, addend, width = override.reg_kind, override.reg_num, override.addend, override.width
+            origin = 'CLI --payload override'
+        if override.reg_kind == 'UR':
+            site['payload_ur'], site['payload_register'] = reg_num, None
+        else:
+            site['payload_register'] = None if kind == 'UR' else reg_num
+            site['payload_ur'] = reg_num if kind == 'UR' else None
+        site['payload_addend'] = addend
+        if width != 32 or override.reg_kind == 'MEM_ADDR':
+            site['payload_width'] = width
+        res['payload_resolution'] = _payload_note(kind, reg_num, addend, width, origin)
         return
     if not payload_expr:
         return
     stripped_expr = payload_expr.strip()
     if stripped_expr == 'mem_addr' or PAYLOAD_OVERRIDE_RE.fullmatch(f'_={stripped_expr}') is not None:
         pc = int(cast(int | str, site['original_pc']))
-        row_map = {row.pc: row.text for row in rows}
-        if pc not in row_map:
+        row = next((r for r in reversed(rows) if r.pc == pc), None)
+        if row is None:
             raise ValueError(f'Cannot resolve payload {stripped_expr!r} at unknown PC {pc:#x}')
-        reg_num, ur_num, addend, width, note = resolve_explicit_payload_expr(stripped_expr, row_map[pc])
-        site['payload_register'] = reg_num
+        gpr, ur_num, addend, width, note = resolve_explicit_payload_expr(stripped_expr, row.text)
+        site['payload_register'] = gpr
         site['payload_ur'] = ur_num
         site['payload_addend'] = addend
         if width != 32:
@@ -414,8 +394,7 @@ def apply_payload_binding(
             site['payload_register'] = reg_num
             site['payload_ur'] = None
         site['payload_addend'] = addend
-        add_str = f' {addend:+d}' if addend else ''
-        res['payload_resolution'] = f'{kind}{reg_num}{add_str} ({note})'
+        res['payload_resolution'] = _payload_note(kind, reg_num, addend, 32, note)
     else:
         raise ValueError(f'{res["file_name"]}:{res["requested_line"]}: cannot bind payload {payload_expr!r} '
                          f'from -lineinfo. Use --payload {site["name"]}=R<n>|UR<n>, --marked M.cubin '

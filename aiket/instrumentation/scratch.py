@@ -18,24 +18,38 @@ from ..placement.sites import WARP_HEADER_BYTES, WARP_RECORD_BYTES, StandaloneSi
 RESERVED_TAIL_GPRS = 2  # SM90/SM120 reserve the top 2 registers of nominal allocation
 
 
+def used_uniform_registers(rows: Sequence[Instruction], sites: Sequence[StandaloneSite] = ()) -> set[str]:
+    used = {reg for row in rows for reg in row.reads | row.writes if reg.startswith('U')}
+    for site in sites:
+        if site.payload_ur is not None:
+            used.add(f'UR{site.payload_ur}')
+            if site.payload_width == 64:
+                used.add(f'UR{site.payload_ur + 1}')
+    # Reserve descriptor pairs even when nvdisasm omits a half from its life table.
+    for row in rows:
+        for match in re.finditer(r'g?desc\[UR(\d+)\]', row.text):
+            base = int(match[1])
+            used.update((f'UR{base}', f'UR{base + 1}'))
+    return used
+
+
+def unused_ur_pairs(used: Set[str], max_scratch_ur: int) -> list[int]:
+    return [reg for reg in range(0, max_scratch_ur, 2)
+            if f'UR{reg}' not in used and f'UR{reg + 1}' not in used]
+
+
 def select_unused_ur_pairs(
     used_registers: set[str],
     entry_live_registers: frozenset[str] = frozenset(),
     *, max_scratch_ur: int = arch_spec(90).max_scratch_ur,
 ) -> tuple[int, int, int]:
     """Return base, cursor and INIT temporary. Only INIT may borrow a register dead at entry."""
-    pairs = [reg for reg in range(0, max_scratch_ur, 2)
-             if f'UR{reg}' not in used_registers and f'UR{reg + 1}' not in used_registers]
+    pairs = unused_ur_pairs(used_registers, max_scratch_ur)
     if len(pairs) < 2:
         raise ValueError(f'Standalone splicer requires two untouched even UR pairs; found {pairs}')
     cursor_pair, base_pair = pairs[:2]
     reserved = {cursor_pair, cursor_pair + 1, base_pair, base_pair + 1}
-    singles = [reg for reg in range(max_scratch_ur, -1, -1) if reg not in reserved]
-    for unavailable in (used_registers, entry_live_registers):
-        for reg in singles:
-            if f'UR{reg}' not in unavailable:
-                return base_pair, cursor_pair, reg
-    raise ValueError('Standalone splicer requires one temporary UR dead at kernel entry for INIT')
+    return base_pair, cursor_pair, select_init_ur(reserved, used_registers, entry_live_registers, max_scratch_ur)
 
 
 class CursorBounds(NamedTuple):
@@ -70,11 +84,11 @@ class WarpSlab:
     effective_capacity: int = 0
 
 
-def _select_init_ur(
+def select_init_ur(
     reserved: set[int],
     used_registers: set[str],
     entry_live_registers: frozenset[str],
-    max_scratch_ur: int,
+    max_scratch_ur: int, *, owner: str = 'Standalone splicer',
 ) -> int:
     """Pick an untouched UR if available, otherwise an entry-dead UR for INIT."""
     singles = [reg for reg in range(max_scratch_ur, -1, -1) if reg not in reserved]
@@ -82,7 +96,7 @@ def _select_init_ur(
         for reg in singles:
             if f'UR{reg}' not in unavailable:
                 return reg
-    raise ValueError('Standalone splicer requires one temporary UR dead at kernel entry for INIT')
+    raise ValueError(f'{owner} requires one temporary UR dead at kernel entry for INIT')
 
 
 def compact_fitted_capacity(capacity: int, *, overflow_mode: str, has_wide: bool) -> int:
@@ -135,27 +149,15 @@ def allocate_warp_slab(
     if raw_size >= 1 << 31:
         raise ValueError(f'{overflow_mode} mode warp slab size must be less than 2^31 bytes; got {raw_size}')
 
-    used = {reg for row in rows for reg in row.reads | row.writes if reg.startswith('U')}
-    for site in sites:
-        if site.payload_ur is not None:
-            used.add(f'UR{site.payload_ur}')
-            if site.payload_width == 64:
-                used.add(f'UR{site.payload_ur + 1}')
-    # Reserve descriptor pairs even when nvdisasm omits a half from its life table.
-    for row in rows:
-        for match in re.finditer(r'g?desc\[UR(\d+)\]', row.text):
-            base = int(match[1])
-            used.update((f'UR{base}', f'UR{base + 1}'))
-
-    pairs = [reg for reg in range(0, max_scratch_ur, 2)
-             if f'UR{reg}' not in used and f'UR{reg + 1}' not in used]
+    used = used_uniform_registers(rows, sites)
+    pairs = unused_ur_pairs(used, max_scratch_ur)
     if not pairs:
         raise ValueError(f'Standalone splicer requires at least one untouched even UR pair; found {pairs}')
 
     # Fast 5-UR + 1-UP path (or 2-pair header-only path).
     if not force_compact and len(pairs) >= 2:
         cursor_pair, base_pair = pairs[:2]
-        init_ur = _select_init_ur({cursor_pair, cursor_pair + 1, base_pair, base_pair + 1},
+        init_ur = select_init_ur({cursor_pair, cursor_pair + 1, base_pair, base_pair + 1},
                                   used, entry_live, max_scratch_ur)
         if not sites:
             return WarpSlab(base_pair, cursor_pair, init_ur, raw_size)
@@ -170,7 +172,7 @@ def allocate_warp_slab(
 
     # Compact 2-UR + 0-UP power-of-2 aligned slab path.
     cursor_pair = pairs[0]
-    init_ur = _select_init_ur({cursor_pair, cursor_pair + 1}, used, entry_live, max_scratch_ur)
+    init_ur = select_init_ur({cursor_pair, cursor_pair + 1}, used, entry_live, max_scratch_ur)
     if not sites:
         return WarpSlab(cursor_pair, cursor_pair, init_ur, WARP_HEADER_BYTES, compact=True)
     # Compact stop mode needs max_cursor_offset < size and max_written <= size (raw_size <= size).

@@ -78,28 +78,30 @@ def control_flow(instructions: Sequence[Instruction | PredicateInstruction]) -> 
                 raise ValueError(f'Indirect branch at {instruction.pc:#x} is unsupported')
             if instruction.predicate is not None or '.DIV' in instruction.opcode:
                 targets |= fallthrough
-        elif instruction.flow == 'call_rel':
-            if instruction.target is None or next_pc not in by_pc:
-                raise ValueError(f'Unsupported CALL.REL at {instruction.pc:#x}')
-            if instruction.target not in by_pc:
-                raise ValueError(f'Control flow leaves selected text at {instruction.pc:#x}')
-            calls[instruction.pc] = instruction.target
+        elif instruction.flow in ('call_rel', 'ret_rel', 'exit'):
+            # A skipped transfer falls through. Call and return edges are resolved below.
             targets = fallthrough if instruction.predicate is not None else set()
-        elif instruction.flow == 'ret_rel':
-            targets = fallthrough if instruction.predicate is not None else set()
-            ret_pcs.add(instruction.pc)
+            if instruction.flow == 'call_rel':
+                if instruction.target is None or next_pc not in by_pc:
+                    raise ValueError(f'Unsupported CALL.REL at {instruction.pc:#x}')
+                if instruction.target not in by_pc:
+                    raise ValueError(f'Control flow leaves selected text at {instruction.pc:#x}')
+                calls[instruction.pc] = instruction.target
+            elif instruction.flow == 'ret_rel':
+                ret_pcs.add(instruction.pc)
         elif instruction.flow == 'warpsync':
             if instruction.target is None:
                 raise ValueError(f'Indirect WARPSYNC at {instruction.pc:#x} is unsupported')
             targets = fallthrough | {instruction.target}
-        elif instruction.flow == 'exit':
-            targets = fallthrough if instruction.predicate is not None else set()
         else:
             targets = fallthrough
         if not targets.issubset(known_pcs):
             raise ValueError(f'Control flow leaves selected text at {instruction.pc:#x}')
         successors[instruction.pc] = targets
 
+    entry = instructions[0].pc
+    if not (barriers or calls or ret_pcs):
+        return successors
     initial = frozenset((barrier, -1) for barrier in barriers.values())
     bsync_fallthroughs = {pc: successors[pc] for pc in barriers if by_pc[pc].family == 'BSYNC'}
     returns, callee_barriers = callee_effects(successors, calls, ret_pcs, barriers)
@@ -114,15 +116,15 @@ def control_flow(instructions: Sequence[Instruction | PredicateInstruction]) -> 
                 continuations[pc][call + 16] = callee_barriers[target]
 
         bindings: dict[int, frozenset[tuple[int, int]]] = {}
-        queue = deque([(instructions[0].pc, initial)])
+        queue = deque([(entry, initial)])
         while queue:
             pc, incoming = queue.popleft()
-            if pc in bindings and incoming <= bindings[pc]:
+            previous = bindings.get(pc)
+            if previous is not None and incoming <= previous:
                 continue
-            outgoing = bindings.get(pc, frozenset()) | incoming
+            outgoing = incoming if previous is None else previous | incoming
             bindings[pc] = outgoing
-            instruction = by_pc[pc]
-            if pc in barriers and instruction.family == 'BSSY':
+            if pc in barriers and (instruction := by_pc[pc]).family == 'BSSY':
                 if instruction.target is None:
                     raise ValueError('BSSY requires an explicit barrier and direct target')
                 retained = outgoing if instruction.predicate is not None else frozenset(
@@ -282,6 +284,7 @@ class ScoreboardHolds:
     reads: frozenset[tuple[int, str]] = frozenset()
     writes: frozenset[tuple[int, str]] = frozenset()
 
+
 def scoreboard_holds(
     instructions: Sequence[Instruction | PredicateInstruction],
     *,
@@ -296,7 +299,7 @@ def scoreboard_holds(
     """
     cfg = control_flow(instructions) if successors is None else successors
     by_pc = {instruction.pc: instruction for instruction in instructions}
-    pending = {pc: ScoreboardHolds() for pc in cfg}
+    pending = dict.fromkeys(cfg, ScoreboardHolds())
     queue = deque([instructions[0].pc])
     queued = {instructions[0].pc}
     visited: set[int] = set()
@@ -317,19 +320,17 @@ def scoreboard_holds(
                 _, body = split_instruction_guard(instruction.text)
                 if re.search(rf'\b{guard}\b', body):
                     guard = None
-            reads.update(
-                (control.read_barrier, register)
-                for register in instruction.reads
-                if register != guard
-            )
+            reads.update((control.read_barrier, reg) for reg in instruction.reads if reg != guard)
         if control.write_barrier < 6:
             writes.update((control.write_barrier, register) for register in instruction.writes)
         visited.add(pc)
         for target in cfg[pc]:
-            merged = ScoreboardHolds(pending[target].reads | reads, pending[target].writes | writes)
-            if target not in visited or merged != pending[target]:
-                pending[target] = merged
-                if target not in queued:
-                    queue.append(target)
-                    queued.add(target)
+            prior = pending[target]
+            if not (reads <= prior.reads and writes <= prior.writes):
+                pending[target] = ScoreboardHolds(prior.reads | reads, prior.writes | writes)
+            elif target in visited:
+                continue
+            if target not in queued:
+                queue.append(target)
+                queued.add(target)
     return pending

@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-from typing import cast
+from typing import TypedDict, cast
 
 from .analysis.async_trace import Plan, select_cta, summarize_async_waits
 from .timeline.calibration import DEFAULT_SM_CLOCK_MHZ
@@ -198,11 +198,62 @@ def parse_extra_registers(value: str) -> int | str:
     return parsed
 
 
+def _overview(options: argparse.Namespace) -> dict[str, object]:
+    path = run_overview_pass(options.target_cmd, out_dir=options.out_dir, cache_dir=options.cache_dir,
+                             redirect_stdout_to_stderr=options.agent)
+    summary = summarize_overview(json.loads(path.read_text()))
+    write_json(options.out_dir / 'overview_summary.json', summary)
+    return summary
+
+
+class _ProfileOptions(TypedDict, total=False):
+    pm_enabled: bool
+    pm_interval_ns: int
+    pm_metrics: list[str] | None
+    pm_preset: str
+    skip_launches: int
+    redirect_stdout_to_stderr: bool
+
+
+class _TraceOptions(_ProfileOptions, total=False):
+    pcsamp_enabled: bool
+    pcsamp_period_log2: int
+    pcsamp_continuous: bool
+
+
+def _pm_options(options: argparse.Namespace) -> _ProfileOptions:
+    if not options.pm:
+        return {}
+    metrics = [m.strip() for m in options.pm_metrics.split(',') if m.strip()] if options.pm_metrics else None
+    return _ProfileOptions(pm_enabled=True, pm_interval_ns=options.pm_interval_ns,
+                           pm_metrics=metrics, pm_preset=options.pm_preset)
+
+
+def _profile_options(options: argparse.Namespace) -> _ProfileOptions:
+    flags = _pm_options(options)
+    if options.skip_launches:
+        flags['skip_launches'] = options.skip_launches
+    if options.agent and options.command == 'profile':
+        flags['redirect_stdout_to_stderr'] = True
+    return flags
+
+
+def _write_outputs(options: argparse.Namespace) -> None:
+    flags = {'emit_pftrace': options.pftrace}
+    if options.agent:
+        flags['agent_output'] = True
+    if options.quiet or options.agent:
+        flags['quiet'] = True
+    collect_and_write_outputs(options.out_dir, **flags)
+
+
 def instrument(options: argparse.Namespace) -> None:
     """Dispatch splice and trace after parsing the recorder options once."""
-    pcsamp_enabled = bool(getattr(options, 'pcsamp', False) or getattr(options, 'auto', None) == 'pcsamp')
-    auto_mode = ('pcsamp' if (pcsamp_enabled and getattr(options, 'auto', None) in (None, 'skeleton', 'pcsamp'))
-                 else getattr(options, 'auto', None))
+    # Splice shares the recorder options but has no trace-only switches.
+    defaults = dict(pcsamp=False, auto=None, agent=False, quiet=False)
+    options = argparse.Namespace(**(defaults | vars(options)))
+    pcsamp_enabled = options.pcsamp or options.auto == 'pcsamp'
+    auto_mode = 'pcsamp' if pcsamp_enabled and options.auto in (None, 'skeleton') else options.auto
     resolved_sites_opt = resolve_sites_path(options.sites).resolve() if options.sites is not None else None
     if options.capacity is not None:
         capacity = options.capacity
@@ -216,7 +267,7 @@ def instrument(options: argparse.Namespace) -> None:
     if extra_regs is None:
         extra_regs = 'auto' if (options.record_mode != 'timeline'
                                 or options.probe_schedule in ('immediate', 'sink')) else 0
-    quiet = bool(getattr(options, 'quiet', False) or getattr(options, 'agent', False))
+    quiet = options.quiet or options.agent
     config: SpliceConfig = dict(
         capacity=capacity, auto_capacity=options.capacity is None,
         overflow_mode=options.overflow_mode, extra_registers=extra_regs,
@@ -229,17 +280,12 @@ def instrument(options: argparse.Namespace) -> None:
     if options.command == 'splice':
         image, plan = resolve_sites(options.original, None, config)
         report = splice_plan(image, plan, config, options.output, options.output.with_suffix('.json'))
-        print(json.dumps({
-            'backend': 'standalone',
-            'output': str(options.output),
-            'original_slots': report['original_slots'],
-            'new_slots': report['new_slots'],
-            'original_register_count': report['original_register_count'],
-            'candidate_register_count': report['candidate_register_count'],
-            'warp_slab_bytes': report['warp_slab_bytes'],
-            'cold_exit_stub_count': report['cold_exit_stub_count'],
-            **({'probe_schedule': report['probe_schedule']} if 'probe_schedule' in report else {}),
-        }))
+        fields = ('original_slots', 'new_slots', 'original_register_count', 'candidate_register_count',
+                  'warp_slab_bytes', 'cold_exit_stub_count')
+        result = {'backend': 'standalone', 'output': str(options.output), **{key: report[key] for key in fields}}
+        if 'probe_schedule' in report:
+            result['probe_schedule'] = report['probe_schedule']
+        print(json.dumps(result))
         return
 
     if options.overview:
@@ -247,15 +293,7 @@ def instrument(options: argparse.Namespace) -> None:
             raise SystemExit('--overview requires runtime mode (omit --cubin and --backend source)')
         if not options.target_cmd:
             raise SystemExit('Provide a target command after --')
-        ov_path = run_overview_pass(
-            options.target_cmd,
-            out_dir=options.out_dir,
-            cache_dir=options.cache_dir,
-            redirect_stdout_to_stderr=bool(options.agent),
-        )
-        raw_ov = json.loads(ov_path.read_text())
-        ov_summary = summarize_overview(raw_ov)
-        write_json(options.out_dir / 'overview_summary.json', ov_summary)
+        ov_summary = _overview(options)
         if options.agent:
             print(format_overview_agent(ov_summary))
         elif not quiet:
@@ -325,45 +363,26 @@ def instrument(options: argparse.Namespace) -> None:
             if not options.target_cmd:
                 raise SystemExit('Provide a target command after --')
             config['sources'] = [str(path.resolve()) for path in options.sources]
-            pm_kwargs: dict[str, object] = {}
-            if options.pm:
-                pm_metrics = [m.strip() for m in options.pm_metrics.split(',') if m.strip()] if options.pm_metrics else None
-                pm_kwargs = dict(pm_enabled=True, pm_interval_ns=options.pm_interval_ns,
-                                 pm_metrics=pm_metrics, pm_preset=options.pm_preset)
+            flags: _TraceOptions = {**_pm_options(options)}
             if pcsamp_enabled:
-                pm_kwargs.update(
-                    pcsamp_enabled=True,
-                    pcsamp_period_log2=options.pcsamp_period,
-                    pcsamp_continuous=options.pcsamp_continuous,
-                )
+                flags['pcsamp_enabled'] = True
+                flags['pcsamp_period_log2'] = options.pcsamp_period
+                flags['pcsamp_continuous'] = options.pcsamp_continuous
             if options.skip_launches:
-                pm_kwargs['skip_launches'] = options.skip_launches
+                flags['skip_launches'] = options.skip_launches
             if options.agent:
-                pm_kwargs['redirect_stdout_to_stderr'] = True
+                flags['redirect_stdout_to_stderr'] = True
             target_kernel = options.kernel
             if target_kernel == 'auto':
-                ov_path = run_overview_pass(
-                    options.target_cmd,
-                    out_dir=options.out_dir,
-                    cache_dir=options.cache_dir,
-                    redirect_stdout_to_stderr=bool(options.agent),
-                )
-                ov_summary = summarize_overview(json.loads(ov_path.read_text()))
-                write_json(options.out_dir / 'overview_summary.json', ov_summary)
-                picked = ov_summary.get('top_kernel')
+                picked = _overview(options).get('top_kernel')
                 if not isinstance(picked, str) or not picked:
                     raise SystemExit('CUPTI Activity overview found no CUDA kernels to target for --kernel auto')
                 target_kernel = picked
                 if not quiet:
                     print(f'Auto-selected top kernel from overview: {target_kernel}', file=sys.stderr)
             run_runtime_trace(target_kernel, options.target_cmd, splice_config=config, out_dir=options.out_dir,
-                              cache_dir=options.cache_dir, **pm_kwargs)  # type: ignore[arg-type]
-            out_kwargs: dict[str, bool] = {'emit_pftrace': options.pftrace}
-            if options.agent:
-                out_kwargs['agent_output'] = True
-            if quiet:
-                out_kwargs['quiet'] = True
-            collect_and_write_outputs(options.out_dir, **out_kwargs)
+                              cache_dir=options.cache_dir, **flags)
+            _write_outputs(options)
             return
 
         if resolved_sites_opt is not None and not options.dry_run:
@@ -411,28 +430,29 @@ def instrument(options: argparse.Namespace) -> None:
         if not options.target_cmd:
             raise SystemExit('Provide a target command after -- (or pass --dry-run to inspect placement only)')
 
-    pm_kwargs_p: dict[str, object] = {}
-    if options.pm:
-        pm_metrics = [m.strip() for m in options.pm_metrics.split(',') if m.strip()] if options.pm_metrics else None
-        pm_kwargs_p = dict(pm_enabled=True, pm_interval_ns=options.pm_interval_ns,
-                           pm_metrics=pm_metrics, pm_preset=options.pm_preset)
-    if options.skip_launches:
-        pm_kwargs_p['skip_launches'] = options.skip_launches
     run_standalone_profile(output, metadata_path, options.target_cmd, out_dir=options.out_dir,
-                           cache_dir=options.cache_dir, **pm_kwargs_p)  # type: ignore[arg-type]
-    out_kwargs_p: dict[str, bool] = {'emit_pftrace': options.pftrace}
-    if options.agent:
-        out_kwargs_p['agent_output'] = True
-    if quiet:
-        out_kwargs_p['quiet'] = True
-    collect_and_write_outputs(options.out_dir, **out_kwargs_p)
+                           cache_dir=options.cache_dir, **_profile_options(options))
+    _write_outputs(options)
+
+
+def _comparison_metadata(
+    path: Path, summary: Mapping[str, object], rank: int | None, device: int | None, multi_rank: bool,
+) -> tuple[dict[str, object] | None, dict[str, object] | None]:
+    if not path.is_dir():
+        return None, None
+    patched = path / 'patched.json'
+    raw = json.loads(patched.read_text()) if patched.is_file() else {}
+    report = raw if isinstance(raw, dict) else None
+    kernel = summary.get('kernel')
+    return report, summarize_pc_stalls(
+        path, report or {}, expected_kernel=kernel if isinstance(kernel, str) else None,
+        expected_rank=rank, expected_device=device, is_multi_rank=multi_rank,
+    )
 
 
 def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
-    parser = argparse.ArgumentParser(
-        prog='aiket', description=__doc__,
-    )
+    parser = argparse.ArgumentParser(prog='aiket', description=__doc__)
     try:
         release = metadata.version('aiket')
     except metadata.PackageNotFoundError:
@@ -450,7 +470,7 @@ def main(argv: list[str] | None = None) -> None:
     p_match.add_argument('original', type=Path, help='Unmarked clean cubin U')
     p_match.add_argument('marked', type=Path, help='Marked cubin M (aiket_markers.cuh)')
     p_match.add_argument('-o', '--output', type=Path, required=True, help='Output sites.json')
-    p_match.add_argument('--kernel', type=str, default=None, help='Kernel name (auto-detected if single)')
+    p_match.add_argument('--kernel', help='Kernel name (auto-detected if single)')
 
     p_decode = sub.add_parser('decode', help='Decode binary standalone trace buffer and calibrate SM clocks')
     p_decode.add_argument('trace', type=Path, help='Trace directory or raw .bin/.bin.gz')
@@ -515,7 +535,7 @@ def main(argv: list[str] | None = None) -> None:
     p_compare.add_argument('candidate', type=Path)
     p_compare.add_argument('--label-a', default='baseline')
     p_compare.add_argument('--label-b', default='candidate')
-    p_compare.add_argument('--rank', type=int, default=None,
+    p_compare.add_argument('--rank', type=int,
                            help='Select a specific rank index on multi-GPU captures (default: slowest rank)')
     p_compare.add_argument('--same-kernel', action='store_true',
                            help='State that both captures are versions of one kernel and show deltas although the symbols differ')
@@ -531,18 +551,18 @@ def main(argv: list[str] | None = None) -> None:
                         help='Print full phase_stats latency table sorted by total_ns')
     p_show.add_argument('--tail', action='store_true',
                         help='Print full launch_tail, work_groups tail/last_exit_ctas, and straggler info')
-    p_show.add_argument('--pm-window', metavar='START_US:END_US|tail', default=None,
+    p_show.add_argument('--pm-window', metavar='START_US:END_US|tail',
                         help='Slice aligned pm.json samples over START_US:END_US relative to kernel start, or tail')
     p_show.add_argument('--json', action='store_true',
                         help='Print structured JSON for --stalls, --phases, --tail, or --pm-window')
-    p_show.add_argument('--rank', type=int, default=None,
+    p_show.add_argument('--rank', type=int,
                         help='Select a specific rank index for --agent, --pipeline or --async on multi-GPU captures (default: slowest rank)')
     p_show.add_argument('--work-sites', metavar='IDS', help='Group CTAs by hits at these comma-separated ordinary site IDs')
     p_show.add_argument('trace', type=Path, help='Capture directory, decoded .json or raw .bin/.bin.gz trace')
-    p_show.add_argument('--meta', type=Path, default=None, help='Metadata JSON (required if trace is raw)')
-    p_show.add_argument('--grid', type=int, nargs=3, default=None, metavar=('GX', 'GY', 'GZ'))
+    p_show.add_argument('--meta', type=Path, help='Metadata JSON (required if trace is raw)')
+    p_show.add_argument('--grid', type=int, nargs=3, metavar=('GX', 'GY', 'GZ'))
     p_show.add_argument('--cluster', type=int, nargs=3, metavar=('CX', 'CY', 'CZ'))
-    p_show.add_argument('--block', type=int, nargs=3, default=None, metavar=('BX', 'BY', 'BZ'))
+    p_show.add_argument('--block', type=int, nargs=3, metavar=('BX', 'BY', 'BZ'))
     p_show.add_argument('--peers', type=int, metavar='WARP', help='Compare the selected interval with its warpgroup')
     p_show.add_argument('--select', help='Read the warp rows and time window copied from a report (capture directory)')
     for command in (p_show, p_report, p_export, p_ui):
@@ -578,18 +598,18 @@ def main(argv: list[str] | None = None) -> None:
         'trace', allow_abbrev=False,
         help='Unified one-command workflow: resolve automatic or explicit sites -> splice -> profile',
     )
-    p_trace.add_argument('--cubin', type=Path, default=None,
+    p_trace.add_argument('--cubin', type=Path,
                          help='Unmarked clean cubin U (omit to intercept and auto-splice JIT/loaded cubins at runtime)')
     p_trace.add_argument('--backend', choices=('sass', 'source'), default='sass',
                          help='Insert probes after compilation (default) or build a temporary CUDA source copy')
     build = p_trace.add_mutually_exclusive_group()
     build.add_argument('--nvcc-command', help='Original nvcc command for the source backend, passed as one string')
     build.add_argument('--compile-commands', type=Path, help='Path to compile_commands.json for the source backend')
-    p_trace.add_argument('--kernel', type=str, default=None,
+    p_trace.add_argument('--kernel',
                          help='Kernel name (exact/substring in runtime auto-splice mode, or auto to pick top kernel via overview)')
     p_trace.add_argument('--overview', action='store_true',
                          help='Run a zero-patching CUPTI Activity API pass to break down all kernels and inter-kernel gaps')
-    p_trace.add_argument('--auto', nargs='?', choices=('cta', 'skeleton', 'async', 'pcsamp'), const='skeleton', default=None,
+    p_trace.add_argument('--auto', nargs='?', choices=('cta', 'skeleton', 'async', 'pcsamp'), const='skeleton',
                          help='Force SASS discovery (cta lifetimes, skeleton ranges, pcsamp-guided ranges, or async boundaries). '
                               'Default: discover AIKET markers, otherwise select safe skeleton sites')
     p_trace.add_argument('--max-auto-ranges', type=int, metavar='N',
@@ -610,12 +630,12 @@ def main(argv: list[str] | None = None) -> None:
                          help='Mid-kernel sync anchor: NAME=[FILE:]LINE[@OCC] or NAME=0xPC (repeatable)')
     p_trace.add_argument('--payload', dest='payloads', action='append', default=[],
                          help='Explicit payload override: NAME=R<n>[±A], NAME=R<e>:R<o>[±A], NAME=UR<n>[:UR<o>][±A], or NAME=mem_addr (repeatable)')
-    p_trace.add_argument('--marked', type=Path, default=None, help='Optional marked cubin M for AIKET sentinel matching')
+    p_trace.add_argument('--marked', type=Path, help='Optional marked cubin M for AIKET sentinel matching')
     p_trace.add_argument('--allow-review', action='store_true', help='Splice even if marked sites need review')
-    p_trace.add_argument('--sites', type=Path, default=None, help='Existing sites.json plan')
-    p_trace.add_argument('--capacity', type=int, default=None,
+    p_trace.add_argument('--sites', type=Path, help='Existing sites.json plan')
+    p_trace.add_argument('--capacity', type=int,
                          help='Records per warp (default: 1024 for implicit skeleton or --auto skeleton/async, 128 otherwise)')
-    p_trace.add_argument('--cache-dir', type=Path, default=None,
+    p_trace.add_argument('--cache-dir', type=Path,
                          help='Optional cache directory for libaiket_inject.so and runtime auto-spliced cubins')
     p_trace.add_argument('--out-dir', '--out', '-o', dest='out_dir', type=Path,
                          default=Path('aiket_trace_out'), help='Output directory')
@@ -624,7 +644,7 @@ def main(argv: list[str] | None = None) -> None:
     for command in (p_trace, p_splice):
         command.add_argument('--overflow-mode', choices=('stop', 'ring'), default='stop',
                              help='Slab overflow policy: stop (linear) or ring (circular tail buffer)')
-        command.add_argument('--extra-registers', type=parse_extra_registers, default=None,
+        command.add_argument('--extra-registers', type=parse_extra_registers,
                              help="Static GPR headroom: 'auto' (0-occupancy-loss plateau, default for immediate/sink/reg-*) or integer")
         command.add_argument('--record-mode', choices=RECORD_MODES, default='timeline',
                              help='Recording mode: timeline (default), reg-sum (0 in-loop STGs, sum_cycles+count at EXIT), or reg-last (last start/end at EXIT)')
@@ -650,7 +670,7 @@ def main(argv: list[str] | None = None) -> None:
                              help='CUPTI PM metric preset: default (single-pass hardware-maximized), minimal (4-pipe), or full (multi-launch pass rotation)')
         command.add_argument('--pm-interval-ns', type=int, default=1000, metavar='NS',
                              help='CUPTI PM Sampling interval in nanoseconds (default 1000 = 1 MHz)')
-        command.add_argument('--pm-metrics', type=str, default=None, metavar='M1,M2,...',
+        command.add_argument('--pm-metrics', metavar='M1,M2,...',
                              help='Override comma-separated single-pass CUPTI PM metric names (overrides --pm-preset)')
         command.add_argument('--skip-launches', type=int, default=0, metavar='N',
                              help='Skip capturing/sampling the first N launches of the target kernel (lets one-time splice/CUPTI init finish on warmup)')
@@ -665,9 +685,9 @@ def main(argv: list[str] | None = None) -> None:
     p_inspect.add_argument('--gap-lines', type=int, default=3, help='Max source line gap merged into one block (default 3)')
     p_inspect.add_argument('--top', type=int, default=20, help='Maximum number of source blocks to show (0 = all)')
     p_inspect.add_argument('--by-sass', action='store_true', help='Group by contiguous SASS semantic blocks instead of source lines (automatic when no -lineinfo is present)')
-    p_inspect.add_argument('--pc', metavar='START-END', default=None,
+    p_inspect.add_argument('--pc', metavar='START-END',
                            help='Inspect SASS instructions inside a PC range (e.g. 0x21500-0x21910)')
-    p_inspect.add_argument('--around', metavar='PC', default=None,
+    p_inspect.add_argument('--around', metavar='PC',
                            help='Inspect SASS instructions around a single PC (e.g. 0x21600)')
     p_inspect.add_argument('--window', type=int, default=20, metavar='N',
                            help='Number of instructions before/after --around PC (default 20)')
@@ -675,7 +695,7 @@ def main(argv: list[str] | None = None) -> None:
 
     p_rt = sub.add_parser('_runtime_splice')
     p_rt.add_argument('--cubin', type=Path, required=True)
-    p_rt.add_argument('--kernel', type=str, required=True)
+    p_rt.add_argument('--kernel', required=True)
     p_rt.add_argument('--config', type=Path, required=True)
     p_rt.add_argument('--out-cubin', type=Path, required=True)
     p_rt.add_argument('--out-meta', type=Path, required=True)
@@ -704,98 +724,66 @@ def main(argv: list[str] | None = None) -> None:
     if options.command == 'show':
         if options.top < 0:
             parser.error('--top cannot be negative')
-        postmortem_flags = [options.stalls, options.phases, options.tail, options.pm_window is not None]
-        if sum(bool(f) for f in postmortem_flags) > 1:
+        queries = [(query, formatter) for enabled, query, formatter in (
+            (options.stalls, build_stalls_query, format_stalls_query),
+            (options.phases, build_phases_query, format_phases_query),
+            (options.tail, build_tail_query, format_tail_query),
+        ) if enabled]
+        postmortem = len(queries) + (options.pm_window is not None)
+        if postmortem > 1:
             parser.error('Use only one of --stalls, --phases, --tail, or --pm-window at a time')
-        if any(postmortem_flags) and (options.agent or options.brief or options.pipeline or options.select
-                                      or options.visit is not None or options.peers is not None
-                                      or options.infer_async or options.async_plan or options.work_sites is not None):
+        detail = options.pipeline or options.select or options.visit is not None or options.peers is not None
+        async_query = options.infer_async or options.async_plan
+        other_query = options.brief or options.work_sites is not None or detail or async_query
+        if postmortem and (options.agent or other_query):
             parser.error('Use --stalls, --phases, --tail, or --pm-window as a standalone show query')
-        if options.agent and (options.brief or options.pipeline or options.select or options.visit is not None
-                              or options.peers is not None or options.infer_async or options.async_plan
-                              or options.work_sites is not None):
+        if options.agent and other_query:
             parser.error('Use --agent as a standalone show query (optionally with --rank and --top)')
-        if (options.brief or options.work_sites is not None) and (
-                options.pipeline or options.select or options.visit is not None or options.peers is not None):
+        if (options.brief or options.work_sites is not None) and detail:
             parser.error('Use --brief or --work-sites separately from pipeline, selection and visit detail')
-        if options.work_sites is not None and (options.infer_async or options.async_plan):
+        if options.work_sites is not None and async_query:
             parser.error('--work-sites selects a launch, not an async visit')
-    if options.command in ('trace', 'profile') and options.target_cmd[:1] == ['--']:
-        options.target_cmd = options.target_cmd[1:]
-    if options.command in ('trace', 'profile') and options.skip_launches < 0:
-        parser.error('--skip-launches cannot be negative')
+        if postmortem or options.agent:
+            try:
+                if options.agent:
+                    print(format_agent_summary(build_agent_summary(options.trace, rank=options.rank, top=options.top)))
+                    return
+                if options.pm_window is not None:
+                    data = build_pm_window_query(options.trace, options.pm_window, rank=options.rank)
+                    render = format_pm_window_query
+                else:
+                    query, render = queries[0]
+                    # The CLI's --top 5 uses each query's own default.
+                    if options.top == 5:
+                        data = query(options.trace, rank=options.rank)
+                    else:
+                        data = query(options.trace, rank=options.rank, top=options.top)
+            except (OSError, ValueError) as error:
+                parser.error(str(error))
+            print(json.dumps(data, indent=2) if options.json else render(data))
+            return
+    if options.command in ('trace', 'profile'):
+        if options.target_cmd[:1] == ['--']:
+            options.target_cmd = options.target_cmd[1:]
+        if options.skip_launches < 0:
+            parser.error('--skip-launches cannot be negative')
     if options.command == 'compare':
         try:
             summary_a = load_decoded_or_raw(options.baseline)
             summary_b = load_decoded_or_raw(options.candidate)
             resolved_a, rank_a, dev_a, multi_a = resolve_rank_summary(summary_a, options.label_a, rank=options.rank)
             resolved_b, rank_b, dev_b, multi_b = resolve_rank_summary(summary_b, options.label_b, rank=options.rank)
-            pc_stalls_a = pc_stalls_b = None
-            reports: dict[str, Mapping[str, object] | None] = dict(a=None, b=None)
-            for side_path, resolved, sel_rank, sel_dev, is_multi, slot in (
-                (options.baseline, resolved_a, rank_a, dev_a, multi_a, 'a'),
-                (options.candidate, resolved_b, rank_b, dev_b, multi_b, 'b'),
-            ):
-                if side_path.is_dir():
-                    patched_meta = side_path / 'patched.json'
-                    report = json.loads(patched_meta.read_text()) if patched_meta.is_file() else {}
-                    reports[slot] = report if isinstance(report, dict) else None
-                    stalls = summarize_pc_stalls(
-                        side_path,
-                        report if isinstance(report, dict) else {},
-                        top=5,
-                        expected_kernel=str(resolved.get('kernel')) if isinstance(resolved.get('kernel'), str) else None,
-                        expected_rank=sel_rank,
-                        expected_device=sel_dev,
-                        is_multi_rank=is_multi,
-                    )
-                    if slot == 'a':
-                        pc_stalls_a = stalls
-                    else:
-                        pc_stalls_b = stalls
+            report_a, pc_stalls_a = _comparison_metadata(options.baseline, resolved_a, rank_a, dev_a, multi_a)
+            report_b, pc_stalls_b = _comparison_metadata(options.candidate, resolved_b, rank_b, dev_b, multi_b)
             sel_ranks = dict(a=rank_a, b=rank_b) if (multi_a or multi_b or options.rank is not None) else None
             diff = compare_traces(
                 resolved_a, resolved_b, options.label_a, options.label_b,
                 selected_ranks=sel_ranks, pc_stalls_a=pc_stalls_a, pc_stalls_b=pc_stalls_b,
-                report_a=reports['a'], report_b=reports['b'], same_kernel=options.same_kernel,
+                report_a=report_a, report_b=report_b, same_kernel=options.same_kernel,
             )
         except (OSError, ValueError) as error:
             parser.error(str(error))
         print(json.dumps(diff, indent=2) if options.json else format_comparison(diff))
-        return
-    if options.command == 'show' and options.agent:
-        try:
-            print(format_agent_summary(build_agent_summary(options.trace, rank=options.rank, top=options.top)))
-        except (OSError, ValueError) as error:
-            parser.error(str(error))
-        return
-    if options.command == 'show' and options.stalls:
-        try:
-            stalls_data = build_stalls_query(options.trace, rank=options.rank, top=options.top if options.top != 5 else 15)
-        except (OSError, ValueError) as error:
-            parser.error(str(error))
-        print(json.dumps(stalls_data, indent=2) if options.json else format_stalls_query(stalls_data))
-        return
-    if options.command == 'show' and options.phases:
-        try:
-            phases_data = build_phases_query(options.trace, rank=options.rank, top=0 if options.top == 5 else options.top)
-        except (OSError, ValueError) as error:
-            parser.error(str(error))
-        print(json.dumps(phases_data, indent=2) if options.json else format_phases_query(phases_data))
-        return
-    if options.command == 'show' and options.tail:
-        try:
-            tail_data = build_tail_query(options.trace, rank=options.rank, top=10 if options.top == 5 else options.top)
-        except (OSError, ValueError) as error:
-            parser.error(str(error))
-        print(json.dumps(tail_data, indent=2) if options.json else format_tail_query(tail_data))
-        return
-    if options.command == 'show' and options.pm_window is not None:
-        try:
-            pm_win_data = build_pm_window_query(options.trace, options.pm_window, rank=options.rank)
-        except (OSError, ValueError) as error:
-            parser.error(str(error))
-        print(json.dumps(pm_win_data, indent=2) if options.json else format_pm_window_query(pm_win_data))
         return
     if options.command == 'show' and options.pipeline:
         if options.select or options.peers is not None or options.async_plan or options.infer_async or options.visit is not None:
@@ -878,7 +866,7 @@ def main(argv: list[str] | None = None) -> None:
                 merged_cached = json.loads(saved.read_text()) if saved.is_file() else None
                 if not isinstance(merged_cached, Mapping) or merged_cached.get('kind') != 'merged_multi_gpu_trace':
                     merged_cached = None
-                _, chosen_capture = select_target_capture(selected, rank=getattr(options, 'rank', None),
+                _, chosen_capture = select_target_capture(selected, rank=options.rank if options.command == 'show' else None,
                                                           merged=merged_cached)
             else:
                 chosen_capture = selected[0]
@@ -910,17 +898,15 @@ def main(argv: list[str] | None = None) -> None:
                     else:
                         parser.error(f'Expected a zero-based visit among {len(analysis.visits)} resolved visits')
                     return
-                if options.pftrace is None:
-                    if options.json is None:
-                        parser.error('export requires -o FILE or --json FILE')
-                else:
+                if options.pftrace is None and options.json is None:
+                    parser.error('export requires -o FILE or --json FILE')
+                if options.pftrace is not None:
                     with packet_stream(options.pftrace) as stream:
                         writer = TrackWriter(stream)
                         writer.scan(scan, analysis.cta, None, None, 0, None)
                         writer.async_tracks(analysis)
-                if options.json is None:
-                    return
-                write_json(options.json, asdict(analysis))
+                if options.json is not None:
+                    write_json(options.json, asdict(analysis))
         except (OSError, ValueError) as error:
             parser.error(str(error))
     elif options.command == 'show' and (options.cta is not None or options.visit is not None):
@@ -970,77 +956,40 @@ def main(argv: list[str] | None = None) -> None:
         for path in options.traces:
             if not path.is_dir():
                 parser.error(f'expected a binary capture directory: {path}')
-            else:
-                captures.extend(captures_from_dir(path))
+            captures.extend(captures_from_dir(path))
         merge_outputs(captures, options.align, options.pftrace, options.summary)
     elif options.command == 'profile':
-        prof_kwargs: dict[str, object] = {}
-        if options.pm:
-            pm_metrics = [m.strip() for m in options.pm_metrics.split(',') if m.strip()] if options.pm_metrics else None
-            prof_kwargs.update(pm_enabled=True, pm_interval_ns=options.pm_interval_ns,
-                               pm_metrics=pm_metrics, pm_preset=options.pm_preset)
-        if options.skip_launches:
-            prof_kwargs['skip_launches'] = options.skip_launches
-        if options.agent:
-            prof_kwargs['redirect_stdout_to_stderr'] = True
         run_standalone_profile(options.cubin, options.meta, options.target_cmd, out_dir=options.out_dir,
-                               **prof_kwargs)  # type: ignore[arg-type]
-        prof_out_kwargs: dict[str, bool] = {'emit_pftrace': options.pftrace}
-        if options.agent:
-            prof_out_kwargs['agent_output'] = True
-        if options.quiet or options.agent:
-            prof_out_kwargs['quiet'] = True
-        collect_and_write_outputs(options.out_dir, **prof_out_kwargs)
+                               **_profile_options(options))
+        _write_outputs(options)
     elif options.command == 'inspect':
-        if options.pc is not None or options.around is not None:
-            if options.pc is not None and options.around is not None:
-                parser.error('Use only one of --pc or --around')
-            try:
-                pc_range = parse_pc_range_spec(options.pc) if options.pc is not None else None
-                around_pc = int(options.around, 0) if options.around is not None else None
-                win = inspect_pc_window(
-                    options.target,
-                    pc_range=pc_range,
-                    around_pc=around_pc,
-                    window=options.window,
-                    kernel=options.kernel,
-                )
-            except (OSError, ValueError, subprocess.CalledProcessError) as error:
-                parser.error(str(error))
-            print(json.dumps(win, indent=2) if options.json else format_pc_window(win))
-            return
-        kind_filter: set[str] | None = None
-        if options.kind:
-            raw_kinds = {k.strip() for k in options.kind.split(',') if k.strip()}
-            unknown = raw_kinds - set(INSPECT_KINDS)
-            if unknown:
-                parser.error(f'Unknown --kind values {sorted(unknown)}; expected subset of {", ".join(INSPECT_KINDS)}')
-            kind_filter = raw_kinds
         try:
-            inspected = inspect_target(
-                options.target,
-                kernel=options.kernel,
-                file_filter=options.file_filter,
-                kind_filter=kind_filter,
-                uncovered_only=options.uncovered,
-                gap_lines=options.gap_lines,
-                top=options.top,
-                by_sass=options.by_sass,
-            )
+            if options.pc is not None or options.around is not None:
+                if options.pc is not None and options.around is not None:
+                    parser.error('Use only one of --pc or --around')
+                inspected = inspect_pc_window(
+                    options.target, kernel=options.kernel, window=options.window,
+                    pc_range=parse_pc_range_spec(options.pc) if options.pc is not None else None,
+                    around_pc=int(options.around, 0) if options.around is not None else None,
+                )
+                format_result = format_pc_window
+            else:
+                kind_filter = None
+                if options.kind:
+                    kind_filter = {k.strip() for k in options.kind.split(',') if k.strip()}
+                    unknown = kind_filter - set(INSPECT_KINDS)
+                    if unknown:
+                        parser.error(f'Unknown --kind values {sorted(unknown)}; expected subset of {", ".join(INSPECT_KINDS)}')
+                inspected = inspect_target(
+                    options.target, kernel=options.kernel, file_filter=options.file_filter, kind_filter=kind_filter,
+                    uncovered_only=options.uncovered, gap_lines=options.gap_lines, top=options.top, by_sass=options.by_sass,
+                )
+                format_result = format_inspect_table
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             parser.error(str(error))
-        if options.json:
-            print(json.dumps(inspected, indent=2))
-        else:
-            print(format_inspect_table(inspected))
+        print(json.dumps(inspected, indent=2) if options.json else format_result(inspected))
     elif options.command == '_runtime_splice':
-        execute_runtime_splice(
-            options.cubin,
-            options.kernel,
-            options.config,
-            options.out_cubin,
-            options.out_meta,
-        )
+        execute_runtime_splice(options.cubin, options.kernel, options.config, options.out_cubin, options.out_meta)
     else:
         raise SystemExit(f'Unknown subcommand: {options.command}')
 

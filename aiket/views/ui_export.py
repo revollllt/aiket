@@ -2,54 +2,25 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
-from itertools import groupby
+from collections.abc import Iterable, Mapping, Sequence
+from itertools import chain, groupby, islice
 from pathlib import Path
 from typing import cast
 
-from ..analysis.agent_summary import summarize_pc_stalls
+from ..analysis.agent_summary import capture_pc_stalls
 from ..analysis.decode import collect_trace, write_json
 from ..analysis.pm import (
-    fit_pm_clock, metric_alias, metric_group, metric_unit, sample_windows,
+    launch_samples, metric_alias, metric_group, metric_unit,
 )
 from ..isa.common import split_instruction_guard
+from ..isa.lineinfo import pc_pairs, pc_strings
 from ..isa.opcodes import FALLTHROUGH_FAMILIES, MMA_FAMILIES, TMA_TRANSFER_FAMILIES
-from ..timeline.capture import Capture, captures_from_dir
+from ..timeline.capture import captures_from_dir
 from ..timeline.scan import StandaloneScan
 from ..timeline.trace_format import Dimensions
 
 UI_TRACE_SCHEMA = 'aiket_ui_trace'
 UI_TRACE_VERSION = 1
-
-
-def _int_keyed_instructions(raw: object) -> dict[int, str]:
-    if not isinstance(raw, Mapping):
-        return {}
-    out: dict[int, str] = {}
-    for key, val in raw.items():
-        if not isinstance(val, str):
-            continue
-        try:
-            pc = int(key, 0) if isinstance(key, str) else int(key)
-        except (TypeError, ValueError):
-            continue
-        out[pc] = val
-    return out
-
-
-def _int_keyed_spans(raw: object) -> dict[int, tuple[int, int]]:
-    if not isinstance(raw, Mapping):
-        return {}
-    out: dict[int, tuple[int, int]] = {}
-    for key, val in raw.items():
-        if not (isinstance(val, Sequence) and not isinstance(val, (str, bytes)) and len(val) == 2):
-            continue
-        try:
-            k = int(key, 0) if isinstance(key, str) else int(key)
-            out[k] = (int(val[0]), int(val[1]))
-        except (TypeError, ValueError):
-            continue
-    return out
 
 
 def _classify_original_sass(region: Sequence[tuple[str | None, str]], complete: bool,
@@ -79,30 +50,24 @@ def _classify_original_sass(region: Sequence[tuple[str | None, str]], complete: 
     return 'other'
 
 
+def _schedule_mode(schedule: object) -> str:
+    if isinstance(schedule, Mapping):
+        return str(schedule.get('requested') or schedule.get('mode') or 'immediate')
+    return 'immediate'
+
+
 def _extract_site_probe_details(
     report: Mapping[str, object],
 ) -> tuple[dict[str, dict[str, object]], dict[int, str], dict[int, str], dict[int, str]]:
     """Build normalized per-site probe metadata including CS2R clock PC and STG store PCs."""
     sass_tbl = report.get('sass')
-    orig_insns = (
-        _int_keyed_instructions(sass_tbl.get('instructions'))
-        if isinstance(sass_tbl, Mapping) else {}
-    )
-    orig_lines = (
-        _int_keyed_instructions(sass_tbl.get('lines'))
-        if isinstance(sass_tbl, Mapping) else {}
-    )
     layout = report.get('probe_layout')
-    patched_insns = (
-        _int_keyed_instructions(layout.get('instructions'))
-        if isinstance(layout, Mapping) else {}
-    )
-    spans = _int_keyed_spans(layout.get('spans')) if isinstance(layout, Mapping) else {}
+    orig_insns = dict(pc_strings(sass_tbl.get('instructions'))) if isinstance(sass_tbl, Mapping) else {}
+    orig_lines = dict(pc_strings(sass_tbl.get('lines'))) if isinstance(sass_tbl, Mapping) else {}
+    patched_insns = dict(pc_strings(layout.get('instructions'))) if isinstance(layout, Mapping) else {}
+    spans = dict(pc_pairs(layout.get('spans'))) if isinstance(layout, Mapping) else {}
     schedule_meta = report.get('probe_schedule')
-    default_schedule = (
-        str(schedule_meta.get('requested') or schedule_meta.get('mode') or 'immediate')
-        if isinstance(schedule_meta, Mapping) else 'immediate'
-    )
+    default_schedule = _schedule_mode(schedule_meta)
     pair_site_ids: set[int] = set()
     sunk_site_ids: set[int] = set()
     fallback_site_ids: set[int] = set()
@@ -113,21 +78,20 @@ def _extract_site_probe_details(
             sids = [int(sid) for sid in cast(Sequence[int], pair.get('site_ids', ()))]
             c_pcs = [int(pc) for pc in cast(Sequence[int], pair.get('clock_pcs', ()))]
             s_pcs = [int(pc) for pc in cast(Sequence[int], pair.get('store_pcs', ()))]
-            for idx, sid in enumerate(sids):
-                pair_site_ids.add(sid)
-                if idx < len(c_pcs):
-                    explicit_clock_pc[sid] = c_pcs[idx]
-                if idx < len(s_pcs):
-                    explicit_store_pcs.setdefault(sid, []).append(s_pcs[idx])
+            pair_site_ids.update(sids)
+            explicit_clock_pc.update(zip(sids, c_pcs))
+            for sid, store in zip(sids, s_pcs):
+                explicit_store_pcs.setdefault(sid, []).append(store)
         for item in cast(Sequence[Mapping[str, object]], schedule_meta.get('sunk', ())):
-            sid = item.get('site_id')
-            if not isinstance(sid, int):
+            sunk_id = item.get('site_id')
+            if not isinstance(sunk_id, int):
                 continue
-            sunk_site_ids.add(sid)
-            if isinstance(item.get('clock_pc'), int):
-                explicit_clock_pc[sid] = int(cast(int, item['clock_pc']))
-            if isinstance(item.get('store_pc'), int):
-                explicit_store_pcs.setdefault(sid, []).append(int(cast(int, item['store_pc'])))
+            sunk_site_ids.add(sunk_id)
+            clock_pc_raw, store_pc_raw = item.get('clock_pc'), item.get('store_pc')
+            if isinstance(clock_pc_raw, int):
+                explicit_clock_pc[sunk_id] = int(clock_pc_raw)
+            if isinstance(store_pc_raw, int):
+                explicit_store_pcs.setdefault(sunk_id, []).append(int(store_pc_raw))
         raw_fb = schedule_meta.get('fallback')
         if isinstance(raw_fb, Mapping):
             for k in raw_fb:
@@ -147,7 +111,7 @@ def _extract_site_probe_details(
         store_pcs: list[int] = list(explicit_store_pcs.get(site_id, ()))
         if span is not None:
             span_start, word_count = span
-            for pc in (span_start + i * 16 for i in range(word_count)):
+            for pc in range(span_start, span_start + word_count * 16, 16):
                 text = patched_insns.get(pc)
                 if not text:
                     continue
@@ -197,11 +161,8 @@ def _build_interval_sass(
 ) -> dict[str, dict[str, object]]:
     """Build deduplicated original + patched SASS windows with SM clock & store highlights."""
     layout = report.get('probe_layout')
-    insertions = _int_keyed_spans(layout.get('insertions')) if isinstance(layout, Mapping) else {}
-    probe_pc_set: set[int] = set()
-    for start_pc, count in insertions.values():
-        for i in range(count):
-            probe_pc_set.add(start_pc + i * 16)
+    insertions = dict(pc_pairs(layout.get('insertions'))) if isinstance(layout, Mapping) else {}
+    probe_pc_set = {start + i * 16 for start, count in insertions.values() for i in range(count)}
 
     out: dict[str, dict[str, object]] = {}
     for start_id, end_id in sorted(observed_pairs):
@@ -218,10 +179,9 @@ def _build_interval_sass(
         region_pairs: list[tuple[str | None, str]] = []
         complete = False
         if orig_start is not None and orig_end is not None and orig_end >= orig_start:
-            pcs = list(range(orig_start, orig_end + 16, 16))
-            present = [pc for pc in pcs if pc in orig_insns]
+            present = (pc for pc in range(orig_start, orig_end + 16, 16) if pc in orig_insns)
             complete = (orig_end > orig_start) and all(pc in orig_insns for pc in range(orig_start, orig_end, 16))
-            for pc in present[:max_patched_insns]:
+            for pc in islice(present, max_patched_insns):
                 text = orig_insns[pc]
                 if pc < orig_end:
                     region_pairs.append(split_instruction_guard(text))
@@ -238,28 +198,18 @@ def _build_interval_sass(
         e_span = cast(list[int] | None, e_info.get('patched_span'))
         store_pc_set = set(cast(list[int], s_info.get('store_pcs', ()))) | set(cast(list[int], e_info.get('store_pcs', ())))
 
-        # Scan all inserted probe instructions strictly inside (start_clock, end_clock) so
-        # relocated/sunk writebacks landing between the two clock reads are always caught.
+        # Include sunk writebacks between the clock reads, even outside both site spans.
+        store_inside = None
         if start_clock is not None and end_clock is not None and end_clock > start_clock and patched_insns:
             for pc in range(start_clock + 16, end_clock, 16):
-                if pc not in probe_pc_set:
-                    continue
-                text = patched_insns.get(pc)
-                if not text:
-                    continue
-                _, body = split_instruction_guard(text)
-                if body and body.split()[0].partition('.')[0] == 'STG':
-                    store_pc_set.add(pc)
+                if pc in probe_pc_set and (probe := patched_insns.get(pc)):
+                    _, body = split_instruction_guard(probe)
+                    if body and body.split()[0].partition('.')[0] == 'STG':
+                        store_pc_set.add(pc)
+            store_inside = any(start_clock < stg < end_clock for stg in store_pc_set)
         store_pcs = sorted(store_pc_set)
 
-        store_inside: bool | None
-        if start_clock is None or end_clock is None or end_clock <= start_clock or not patched_insns:
-            store_inside = None
-        else:
-            store_inside = any(start_clock < stg < end_clock for stg in store_pcs)
-
         patched_sass: list[dict[str, object]] = []
-        window_pcs: list[int] = []
         if start_clock is not None and end_clock is not None and end_clock >= start_clock and patched_insns:
             lo = min(start_clock, s_span[0] if s_span else start_clock)
             hi = max(
@@ -267,31 +217,27 @@ def _build_interval_sass(
                 (e_span[0] + (e_span[1] - 1) * 16) if e_span and e_span[1] > 0 else end_clock,
                 max(store_pcs) if store_pcs else end_clock,
             )
-            if (hi - lo) // 16 + 1 <= max_patched_insns:
-                window_pcs = [pc for pc in range(lo, hi + 16, 16) if pc in patched_insns]
-            else:
-                # Large interval: show head around start_clock and tail around end_clock + store.
-                head_hi = min(hi, lo + (max_patched_insns // 2) * 16)
-                tail_lo = max(head_hi + 16, hi - (max_patched_insns // 2) * 16)
-                window_pcs = (
-                    [pc for pc in range(lo, head_hi + 16, 16) if pc in patched_insns]
-                    + [pc for pc in range(tail_lo, hi + 16, 16) if pc in patched_insns]
-                )
-        for pc in window_pcs:
-            text = patched_insns[pc]
-            if pc == start_clock:
-                role = 'start_clock'
-            elif pc == end_clock:
-                role = 'end_clock'
-            elif pc in store_pcs:
-                role = 'store'
-            elif pc in probe_pc_set:
-                role = 'probe_overhead'
-            elif start_clock is not None and end_clock is not None and start_clock < pc < end_clock:
-                role = 'measured'
-            else:
-                role = 'context'
-            patched_sass.append(dict(pc=pc, text=text, role=role))
+            window_pcs: Iterable[int] = range(lo, hi + 16, 16)
+            if (hi - lo) // 16 + 1 > max_patched_insns:
+                # Large intervals retain both clock boundaries and the trailing stores.
+                half_span = (max_patched_insns // 2) * 16
+                head_hi = min(hi, lo + half_span)
+                tail_lo = max(head_hi + 16, hi - half_span)
+                window_pcs = chain(range(lo, head_hi + 16, 16), range(tail_lo, hi + 16, 16))
+            for pc in window_pcs:
+                if pc not in patched_insns:
+                    continue
+                if pc == start_clock:
+                    role = 'start_clock'
+                elif pc == end_clock:
+                    role = 'end_clock'
+                elif pc in store_pc_set:
+                    role = 'store'
+                elif pc in probe_pc_set:
+                    role = 'probe_overhead'
+                else:
+                    role = 'measured' if start_clock < pc < end_clock else 'context'
+                patched_sass.append(dict(pc=pc, text=patched_insns[pc], role=role))
 
         schedule_mode = str(e_info.get('schedule_mode') or s_info.get('schedule_mode') or 'immediate')
         out[key] = dict(
@@ -320,16 +266,10 @@ def _expand_warp_role_map(warp_roles: Sequence[Mapping[str, object]]) -> dict[in
         top_phases = cast(Sequence[Mapping[str, object]], group.get('top_phases', ()))
         label = str(top_phases[0].get('phase', 'unmarked')) if top_phases else 'unmarked'
         for part in spec.split(','):
-            part = part.strip()
-            if not part:
-                continue
-            if '-' in part:
-                lo_s, hi_s = part.split('-', 1)
-                if lo_s.isdigit() and hi_s.isdigit():
-                    for w in range(int(lo_s), int(hi_s) + 1):
-                        roles[w] = label
-            elif part.isdigit():
-                roles[int(part)] = label
+            first, sep, last = part.strip().partition('-')
+            if first.isdigit() and (not sep or last.isdigit()):
+                for warp in range(int(first), int(last or first) + 1):
+                    roles[warp] = label
     return roles
 
 
@@ -341,44 +281,32 @@ def _pack_sm_lanes(ctas: list[dict[str, object]]) -> int:
         entry_ns = int(cast(int, cta['entry_ns']))
         raw_exit = cta.get('exit_ns')
         exit_ns = int(raw_exit) if isinstance(raw_exit, int) else (1 << 62)
-        chosen = -1
-        for idx, release_ns in enumerate(lane_releases):
+        for chosen, release_ns in enumerate(lane_releases):
             if release_ns <= entry_ns:
-                chosen = idx
+                lane_releases[chosen] = exit_ns
                 break
-        if chosen < 0:
+        else:
             chosen = len(lane_releases)
             lane_releases.append(exit_ns)
-        else:
-            lane_releases[chosen] = exit_ns
         cta['resident_lane'] = chosen
     return len(lane_releases)
 
 
-def _export_rank_pm(capture: Capture, scan: StandaloneScan, hw_summary: Mapping[str, object] | None) -> dict[str, object] | None:
-    pm = capture.load_pm()
+def _export_rank_pm(
+    pm: Mapping[str, object] | None, scan: StandaloneScan, hw_summary: Mapping[str, object] | None,
+) -> dict[str, object] | None:
     if pm is None:
         return None
-    clock = fit_pm_clock(pm)
-    if clock is None:
-        return dict(reason='No PM clock anchors')
-    origin = scan.time_origin
-    last = max((end for start, _, _, end, *_ in scan.headers if start and end >= start), default=origin)
-    samples = sample_windows(pm, clock, origin, last)
-    if not samples:
-        return dict(reason='No PM samples overlap the launch')
-    raw_names = list(dict.fromkeys(name for s in samples for name in s.values))
+    aligned = launch_samples(pm, scan)
+    if isinstance(aligned, str):
+        return dict(reason=aligned)
+    clock, origin, samples, raw_names = aligned
     series: list[dict[str, object]] = []
     groups: dict[str, list[str]] = defaultdict(list)
     for raw_name in raw_names:
         alias = metric_alias(raw_name)
         grp = metric_group(alias)
-        series.append(dict(
-            alias=alias,
-            metric=raw_name,
-            group=grp,
-            unit=metric_unit(raw_name),
-        ))
+        series.append(dict(alias=alias, metric=raw_name, group=grp, unit=metric_unit(raw_name)))
         groups[grp].append(alias)
     out: dict[str, object] = dict(
         chip=str(pm.get('chip', 'unknown')),
@@ -429,13 +357,10 @@ def build_ui_trace(
 
             for coords, group in groupby(scan.warps(cta_filter, sm_filter, include_events=True), key=lambda w: w.cta):
                 members = list(group)
-                if not members:
-                    continue
                 mixed_sm = coords in scan.mixed_sm_ctas
                 cta_sm: int | None = None if mixed_sm else members[0].sm
                 cta_entry = min(w.entry for w in members) - origin
-                exits = [w.exit - origin for w in members if w.exit >= w.entry]
-                cta_exit = max(exits) if exits else None
+                cta_exit = max((w.exit - origin for w in members if w.exit >= w.entry), default=None)
                 if cta_exit is not None and cta_exit > max_rel_ns:
                     max_rel_ns = cta_exit
 
@@ -473,13 +398,11 @@ def build_ui_trace(
                                     clock=ev.clock,
                                     payload=ev.payload if site.has_payload else None,
                                 ))
-                    w_entry = warp.entry - origin
-                    w_exit = warp.exit - origin if warp.exit >= warp.entry else None
                     warps_out.append(dict(
                         warp_id=warp.local,
                         role=role_map.get(warp.local, 'unmarked'),
-                        entry_ns=w_entry,
-                        exit_ns=w_exit,
+                        entry_ns=warp.entry - origin,
+                        exit_ns=None if missing_exit else warp.exit - origin,
                         partial=w_partial,
                         intervals=intervals_out,
                         marks=marks_out,
@@ -501,13 +424,7 @@ def build_ui_trace(
             hw_summary = cast(Mapping[str, object] | None, summary.get('hardware_utilization'))
             rank_val = capture.launch.get('rank')
             dev_val = capture.launch.get('device')
-            pc_stalls = summarize_pc_stalls(
-                trace_dir, capture.report, top=10,
-                expected_kernel=scan.kernel,
-                expected_rank=rank_val if isinstance(rank_val, int) else None,
-                expected_device=dev_val if isinstance(dev_val, int) else None,
-                is_multi_rank=len(captures) > 1,
-            )
+            pc_stalls = capture_pc_stalls(trace_dir, capture, scan.kernel, top=10, multi_rank=len(captures) > 1)
             clock_summary = cast(Mapping[str, object], summary.get('clock_summary', {}))
             eff_mhz = summary.get('effective_sm_clock_mhz')
             if eff_mhz is None:
@@ -522,7 +439,7 @@ def build_ui_trace(
                 warps_per_cta=scan.warps_per_cta,
                 effective_sm_clock_mhz=eff_mhz,
                 warp_roles=summary.get('warp_roles', []),
-                pm=_export_rank_pm(capture, scan, hw_summary),
+                pm=_export_rank_pm(pm_data, scan, hw_summary),
                 pc_stalls=pc_stalls,
                 sms=sms_out,
             ))
@@ -548,7 +465,7 @@ def build_ui_trace(
         arch=base_report.get('arch'),
         backend=str(base_report.get('backend', 'unknown')),
         slab_mode=str(base_report.get('slab_mode', 'standard')),
-        probe_schedule=str(schedule_meta.get('requested') or schedule_meta.get('mode') or 'immediate') if isinstance(schedule_meta, Mapping) else 'immediate',
+        probe_schedule=_schedule_mode(schedule_meta),
         device=device_info,
         sites=site_index,
         interval_sass=interval_sass,

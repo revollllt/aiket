@@ -15,7 +15,7 @@ SASS between its two probes. compare_view.html applies the same rules in the bro
 """
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from functools import partial
 from math import isfinite, prod
 import re
@@ -24,6 +24,7 @@ from typing import Literal, TypedDict, cast
 from ..analysis.fidelity import observation_filters
 from ..analysis.trust import SiteTrust, interval_grade, site_trust
 from ..isa.common import split_instruction_guard
+from ..timeline.trace_format import is_array
 
 Number = int | float
 
@@ -201,7 +202,7 @@ def resolve_rank_summary(
         return summary, rec_rank, rec_device, False
 
     raw_ranks = summary.get('ranks')
-    if not isinstance(raw_ranks, Sequence) or isinstance(raw_ranks, (str, bytes)) or not raw_ranks:
+    if not is_array(raw_ranks) or not raw_ranks:
         raise ValueError('Compare single captures or merged multi-GPU summaries with non-empty ranks')
     ranks = [entry for entry in raw_ranks if isinstance(entry, Mapping)]
     if len(ranks) != len(raw_ranks):
@@ -368,20 +369,16 @@ def compare_traces(
             hb = cast(Number | None, sb.get('hw_headroom_us'))
             if ha is not None or hb is not None:
                 hw_delta['hw_headroom_us'] = change(ha, hb)
-            ta = cast(Mapping[str, Number], sa.get('timeline_us', {}))
-            tb = cast(Mapping[str, Number], sb.get('timeline_us', {}))
-            for seg in ('prologue_ramp', 'steady_active', 'mid_dips', 'epilogue_drain'):
-                va = ta.get(seg) if isinstance(ta, Mapping) else None
-                vb = tb.get(seg) if isinstance(tb, Mapping) else None
-                if va is not None or vb is not None:
-                    hw_delta[f'{seg}_us'] = change(va, vb)
-            la = cast(Mapping[str, Number], sa.get('loss_breakdown_us', {}))
-            lb = cast(Mapping[str, Number], sb.get('loss_breakdown_us', {}))
-            for seg in ('ramp', 'steady_underutil', 'mid_dips', 'drain'):
-                va = la.get(seg) if isinstance(la, Mapping) else None
-                vb = lb.get(seg) if isinstance(lb, Mapping) else None
-                if va is not None or vb is not None:
-                    hw_delta[f'loss_{seg}_us'] = change(va, vb)
+            for field, prefix, segments in (
+                ('timeline_us', '', ('prologue_ramp', 'steady_active', 'mid_dips', 'epilogue_drain')),
+                ('loss_breakdown_us', 'loss_', ('ramp', 'steady_underutil', 'mid_dips', 'drain')),
+            ):
+                left, right = sa.get(field), sb.get(field)
+                for seg in segments:
+                    va = left.get(seg) if isinstance(left, Mapping) else None
+                    vb = right.get(seg) if isinstance(right, Mapping) else None
+                    if va is not None or vb is not None:
+                        hw_delta[f'{prefix}{seg}_us'] = change(va, vb)
         if hw_delta:
             comp['hw_sol_delta'] = hw_delta
     if pc_stalls_a is not None or pc_stalls_b is not None:
@@ -470,7 +467,7 @@ def format_comparison(diff: Comparison) -> str:
                 lines.append(f'  {side_label}: unavailable')
                 continue
             top_pcs = info.get('top_pcs')
-            if not isinstance(top_pcs, Sequence) or isinstance(top_pcs, (str, bytes)) or not top_pcs:
+            if not is_array(top_pcs) or not top_pcs:
                 lines.append(f'  {side_label}: 0 stalled samples')
                 continue
             stalled_total = info.get('stalled_samples', 0)

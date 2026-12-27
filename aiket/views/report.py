@@ -24,11 +24,11 @@ from types import FrameType
 from typing import IO, NamedTuple, cast
 import warnings
 
-from ..analysis.agent_summary import summarize_pc_stalls
+from ..analysis.agent_summary import capture_pc_stalls
 from ..analysis.async_trace import Analysis, Plan, Wait, WarpEvent
 from ..analysis.fidelity import paired_timings as paired_timings
 from ..analysis.findings import LaunchFindings
-from ..analysis.pm import fit_pm_clock, metric_alias, sample_windows
+from ..analysis.pm import launch_samples, metric_alias
 from ..analysis.selection import read_selection as read_selection
 from ..timeline.trace_format import Dimensions
 from ..timeline.capture import Capture, captures_from_dir
@@ -88,15 +88,10 @@ def hardware_tracks(capture: Capture, scan: StandaloneScan) -> dict[str, object]
     device = capture.launch.get('device_uuid')
     if device and pm.get('device_uuid') and pm['device_uuid'] != device:
         return dict(reason='PM samples and trace belong to different devices')
-    clock = fit_pm_clock(pm)
-    if clock is None:
-        return dict(reason='No PM clock anchors')
-    origin = scan.time_origin
-    last = max((end for start, _, _, end, *_ in scan.headers if start and end >= start), default=origin)
-    samples = sample_windows(pm, clock, origin, last)
-    if not samples:
-        return dict(reason='No PM samples overlap the launch')
-    names = list(dict.fromkeys(name for sample in samples for name in sample.values))
+    aligned = launch_samples(pm, scan)
+    if isinstance(aligned, str):
+        return dict(reason=aligned)
+    clock, origin, samples, names = aligned
     passes = pm.get('pass_captures')
     replayed = (pm.get('replay', 'none') != 'none' or pm.get('passes', 1) != 1 or
                 pm.get('passes_collected', 1) != 1 or isinstance(passes, list) and len(passes) > 1)
@@ -402,57 +397,6 @@ def viewer_page(*, interactive: bool) -> str:
     return template.replace('<!--START-->', script)
 
 
-def _write_compare_candidate(stream: IO[str], candidate: Path, *, json_lines: bool, cta: Dimensions | None,
-                             infer_async: bool, async_plan: Path | None,
-                             labels: Mapping[tuple[int, int], str]) -> None:
-    """Stream an independent candidate capture for aligned A/B comparison."""
-    captures = captures_from_dir(candidate)
-    for capture in captures:
-        if not isinstance(capture.report, Mapping) or not isinstance(capture.launch, Mapping):
-            raise ValueError('Expected JSON objects in candidate patched.json and launch metadata')
-    report = captures[0].report
-    table = cast(Mapping[str, object] | None, report.get('sass'))
-    entries = cast(list[dict[str, object]], report['sites'])
-    pcs = {cast(int, entry['site_id']): cast(int, entry['original_pc']) for entry in entries
-           if entry.get('original_pc') is not None}
-    code_id = 'cmp-code-data'
-    index = []
-    for rank_index, capture in enumerate(captures):
-        with capture.scan() as scan:
-            try:
-                enabled = infer_async or async_plan is not None or 'async_bindings' in scan.report
-                plan = Plan(scan, async_plan) if enabled else None
-            except (KeyError, TypeError) as error:
-                raise ValueError(f'Invalid async bindings in {async_plan or candidate}: {error}') from error
-            layout = TensorLayout(plan, scan.report, table) if plan and plan.actions else None
-            pm = hardware_tracks(capture, scan)
-            launch = write_cta_blocks(stream, scan, rank_index, cta, plan, layout,
-                                      table=table, labels=labels, json_lines=json_lines, pm=pm,
-                                      block_prefix='cmp-cta')
-            rank_val = capture.launch.get('rank')
-            dev_val = capture.launch.get('device')
-            pc_stalls = summarize_pc_stalls(
-                candidate, capture.report, top=10,
-                expected_kernel=scan.kernel,
-                expected_rank=rank_val if isinstance(rank_val, int) else None,
-                expected_device=dev_val if isinstance(dev_val, int) else None,
-                is_multi_rank=len(captures) > 1,
-            )
-            launch.update(rank=rank_val, device=dev_val, timings=None, title=None, pm=pm,
-                          roles=plan.roles if plan else {}, passIndex=0, rankIndex=rank_index,
-                          passName=candidate.name or candidate.resolve().name,
-                          codeId=code_id, pcs=pcs, image=report.get('original_kernel_sha256'))
-            if pc_stalls is not None:
-                launch['pc_stalls'] = pc_stalls
-            index.append(launch)
-    code = dict(sites={entry['site_id']: entry for entry in entries}, sass=table,
-                arch=report.get('arch'), barriers=report.get('probe_barriers'),
-                machine=captures[0].machine_fields(table), schedule=report.get('probe_schedule'),
-                layout=report.get('probe_layout'))
-    write_block(stream, code_id, embedded_json(code), json_lines=json_lines)
-    write_block(stream, 'compare-data', embedded_json(index), json_lines=json_lines)
-
-
 class DecodedLaunch(NamedTuple):
     """What the launch index needs once the CTA blocks are written."""
     launch: dict[str, object]
@@ -491,6 +435,15 @@ def decode_launch(stream: IO[str], folder: Path, capture: Capture, number: int, 
                   labels: Mapping[tuple[int, int], str], task_keys: Sequence[str], task_ends: Sequence[int],
                   json_lines: bool, multi_rank: bool) -> DecodedLaunch:
     """Write the CTA blocks of one launch. Nothing here depends on another pass or rank."""
+    return _decode_launch(stream, folder, capture, number, cta=cta, infer_async=infer_async, async_plan=async_plan,
+                          table=table, labels=labels, task_keys=task_keys, task_ends=task_ends,
+                          json_lines=json_lines, multi_rank=multi_rank, block_prefix='cta')
+
+
+def _decode_launch(stream: IO[str], folder: Path, capture: Capture, number: int, *, cta: Dimensions | None,
+                   infer_async: bool, async_plan: Path | None, table: Mapping[str, object] | None,
+                   labels: Mapping[tuple[int, int], str], task_keys: Sequence[str], task_ends: Sequence[int],
+                   json_lines: bool, multi_rank: bool, block_prefix: str) -> DecodedLaunch:
     with capture.scan() as scan:
         try:
             enabled = infer_async or async_plan is not None or 'async_bindings' in scan.report
@@ -501,16 +454,8 @@ def decode_launch(stream: IO[str], folder: Path, capture: Capture, number: int, 
         pm = hardware_tracks(capture, scan)
         launch = write_cta_blocks(stream, scan, number, cta, plan, layout,
                                   table=table, labels=labels, task_keys=task_keys, task_ends=task_ends,
-                                  json_lines=json_lines, pm=pm)
-        rank_val = capture.launch.get('rank')
-        dev_val = capture.launch.get('device')
-        pc_stalls = summarize_pc_stalls(
-            folder, capture.report, top=10,
-            expected_kernel=scan.kernel,
-            expected_rank=rank_val if isinstance(rank_val, int) else None,
-            expected_device=dev_val if isinstance(dev_val, int) else None,
-            is_multi_rank=multi_rank,
-        )
+                                  json_lines=json_lines, pm=pm, block_prefix=block_prefix)
+        pc_stalls = capture_pc_stalls(folder, capture, scan.kernel, top=10, multi_rank=multi_rank)
         return DecodedLaunch(launch, pm, plan.roles if plan else {}, pc_stalls)
 
 
@@ -578,6 +523,39 @@ def read_layouts(folders: Sequence[Path]) -> list[list[Capture]]:
     return layouts
 
 
+def _write_pass(
+    stream: IO[str], folder: Path, captures: Sequence[Capture], table: Mapping[str, object] | None,
+    decoded: Iterator[DecodedLaunch], index: list[dict[str, object]], *,
+    json_lines: bool, code_id: str, pass_index: int, timings: Mapping[str, object] | None,
+    title: str | None, unused: set[tuple[int, int]],
+) -> None:
+    """Consume one pass in rank order, append its launches and write its local code table."""
+    report = captures[0].report
+    entries = cast(list[dict[str, object]], report['sites'])
+    pcs = {cast(int, entry['site_id']): cast(int, entry['original_pc']) for entry in entries
+           if entry.get('original_pc') is not None}
+    for rank_index, capture in enumerate(captures):
+        launch, pm, roles, pc_stalls = next(decoded)
+        for transition in cast(dict[str, object], launch['tasks']) if unused else ():
+            begin, end = map(int, transition.split(':'))
+            if begin in pcs and end in pcs:
+                unused.discard((pcs[begin], pcs[end]))
+        launch.update(rank=capture.launch.get('rank'), device=capture.launch.get('device'),
+                      timings=None if pass_index else timings, title=title, pm=pm,
+                      roles=index[rank_index]['roles'] if pass_index else roles,
+                      passIndex=pass_index, rankIndex=rank_index, passName=folder.name or folder.resolve().name,
+                      codeId=code_id, pcs=pcs, image=report.get('original_kernel_sha256'))
+        if pc_stalls is not None:
+            launch['pc_stalls'] = pc_stalls
+        index.append(launch)
+    # Site IDs, clock locations and writeback layouts are local to a profiling pass.
+    code = dict(sites={entry['site_id']: entry for entry in entries}, sass=table,
+                arch=report.get('arch'), barriers=report.get('probe_barriers'),
+                machine=captures[0].machine_fields(table), schedule=report.get('probe_schedule'),
+                layout=report.get('probe_layout'))
+    write_block(stream, code_id, embedded_json(code), json_lines=json_lines)
+
+
 def write_report_data(stream: IO[str], directory: Path, *, json_lines: bool, cta: Dimensions | None = None,
                       infer_async: bool = False, async_plan: Path | None = None,
                       timings: Mapping[str, object] | None = None, sass: Mapping[str, object] | None = None,
@@ -631,40 +609,32 @@ def write_report_data(stream: IO[str], directory: Path, *, json_lines: bool, cta
                 async_plan=None if pass_index else async_plan, table=table, labels=labels,
                 task_keys=task_keys, task_ends=task_ends, json_lines=json_lines, multi_rank=len(captures) > 1))
     decoded = _decode_in_processes(stream, jobs, processes) if processes else (job(stream) for job in jobs)
-    index = []
+    index: list[dict[str, object]] = []
     for pass_index, (folder, captures, table) in enumerate(zip((directory, *passes), layouts, tables, strict=True)):
-        report = captures[0].report
         code_id = f'code-data-{pass_index}' if pass_index else 'code-data'
-        entries = cast(list[dict[str, object]], report['sites'])
-        pcs = {cast(int, entry['site_id']): cast(int, entry['original_pc']) for entry in entries
-               if entry.get('original_pc') is not None}
-        for rank_index, capture in enumerate(captures):
-            launch, pm, roles, pc_stalls = next(decoded)
-            for transition in cast(dict[str, object], launch['tasks']) if unused else ():
-                begin, end = map(int, transition.split(':'))
-                if begin in pcs and end in pcs:
-                    unused.discard((pcs[begin], pcs[end]))
-            launch.update(rank=capture.launch.get('rank'), device=capture.launch.get('device'),
-                          timings=None if pass_index else timings, title=title, pm=pm,
-                          roles=index[rank_index]['roles'] if pass_index else roles,
-                          passIndex=pass_index, rankIndex=rank_index, passName=folder.name or folder.resolve().name,
-                          codeId=code_id, pcs=pcs, image=report.get('original_kernel_sha256'))
-            if pc_stalls is not None:
-                launch['pc_stalls'] = pc_stalls
-            index.append(launch)
-        # Site IDs, clock locations and writeback layouts are local to a profiling pass.
-        code = dict(sites={entry['site_id']: entry for entry in entries}, sass=table,
-                    arch=report.get('arch'), barriers=report.get('probe_barriers'),
-                    machine=captures[0].machine_fields(table), schedule=report.get('probe_schedule'),
-                    layout=report.get('probe_layout'))
-        write_block(stream, code_id, embedded_json(code), json_lines=json_lines)
+        _write_pass(stream, folder, captures, table, decoded, index, json_lines=json_lines,
+                    code_id=code_id, pass_index=pass_index, timings=timings, title=title, unused=unused)
     if unused:
         missing = ', '.join(f'{labels[pair]}={pair[0]:#x}-{pair[1]:#x}' for pair in sorted(unused))
         warnings.warn(f'No adjacent recorded probes matched --task {missing}', stacklevel=2)
     write_block(stream, 'capture-data', embedded_json(index), json_lines=json_lines)
     if compare is not None:
-        _write_compare_candidate(stream, compare, json_lines=json_lines, cta=cta, infer_async=infer_async,
-                                 async_plan=async_plan, labels=labels)
+        # The candidate is independent of the primary passes and their task keys.
+        candidates = captures_from_dir(compare)
+        for capture in candidates:
+            if not isinstance(capture.report, Mapping) or not isinstance(capture.launch, Mapping):
+                raise ValueError('Expected JSON objects in candidate patched.json and launch metadata')
+        candidate_table = cast(Mapping[str, object] | None, candidates[0].report.get('sass'))
+        launches = (
+            _decode_launch(stream, compare, capture, rank, cta=cta, infer_async=infer_async, async_plan=async_plan,
+                          table=candidate_table, labels=labels, task_keys=(), task_ends=(), json_lines=json_lines,
+                          multi_rank=len(candidates) > 1, block_prefix='cmp-cta')
+            for rank, capture in enumerate(candidates)
+        )
+        candidate_index: list[dict[str, object]] = []
+        _write_pass(stream, compare, candidates, candidate_table, launches, candidate_index, json_lines=json_lines,
+                    code_id='cmp-code-data', pass_index=0, timings=None, title=None, unused=set())
+        write_block(stream, 'compare-data', embedded_json(candidate_index), json_lines=json_lines)
 
 
 def export_report(directory: Path, output: Path, *, cta: Dimensions | None = None,

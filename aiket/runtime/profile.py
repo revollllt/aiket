@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from typing import Literal
 
 from ..isa.elf import Cubin
 from ..placement.markers import source_report
@@ -111,52 +112,53 @@ def build_injector_library(cache_dir: Path | None = None) -> Path:
 
 PM_PRESETS = ('default', 'minimal', 'full')
 
-MINIMAL_PM_METRICS = (
-    'TPC.TriageCompute.sm__cycles_active.avg.pct_of_peak_sustained_elapsed|sm__cycles_active.avg.pct_of_peak_sustained_elapsed',
-    'TPC.TriageCompute.sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed|sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed',
-    'LTS.TriageCompute.lts__throughput.avg.pct_of_peak_sustained_elapsed|lts__t_sectors.avg.pct_of_peak_sustained_elapsed',
-    'FBSP.TriageCompute.dramc__throughput.avg.pct_of_peak_sustained_elapsed|dram__throughput.avg.pct_of_peak_sustained_elapsed',
-)
+def _peak(group: str, metric: str, fallback: str = '') -> str:
+    suffix = '.avg.pct_of_peak_sustained_elapsed'
+    primary = f'{group}.TriageCompute.{metric}{suffix}'
+    return f'{primary}|{fallback}{suffix}' if fallback else primary
+
+
+_SM_ACTIVE = _peak('TPC', 'sm__cycles_active', 'sm__cycles_active')
+_TENSOR = _peak('TPC', 'sm__pipe_tensor_cycles_active_realtime', 'sm__pipe_tensor_cycles_active')
+_L2 = _peak('LTS', 'lts__throughput', 'lts__t_sectors')
+_DRAM = _peak('FBSP', 'dramc__throughput', 'dram__throughput')
+MINIMAL_PM_METRICS = (_SM_ACTIVE, _TENSOR, _L2, _DRAM)
 
 DEFAULT_PM_METRICS = (
     # Compute & Scheduler (TriageCompute TPC + SM_A, 1 pass on GH100 CUDA 12.8 & 13.3)
-    'TPC.TriageCompute.sm__cycles_active.avg.pct_of_peak_sustained_elapsed|sm__cycles_active.avg.pct_of_peak_sustained_elapsed',
-    'TPC.TriageCompute.sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed|sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed',
-    'TPC.TriageCompute.sm__inst_executed_realtime.avg.pct_of_peak_sustained_elapsed|smsp__issue_active.avg.pct_of_peak_sustained_elapsed',
-    'TPC.TriageCompute.sm__inst_executed_pipe_fma_realtime.avg.pct_of_peak_sustained_elapsed|sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_elapsed',
-    'TPC.TriageCompute.sm__inst_executed_pipe_alu_realtime.avg.pct_of_peak_sustained_elapsed|sm__pipe_alu_cycles_active.avg.pct_of_peak_sustained_elapsed',
-    'SM_A.TriageCompute.sm__inst_executed_pipe_xu_realtime.avg.pct_of_peak_sustained_elapsed',
-    'SM_A.TriageCompute.sm__inst_executed_pipe_uniform_realtime.avg.pct_of_peak_sustained_elapsed',
+    _SM_ACTIVE, _TENSOR,
+    _peak('TPC', 'sm__inst_executed_realtime', 'smsp__issue_active'),
+    _peak('TPC', 'sm__inst_executed_pipe_fma_realtime', 'sm__pipe_fma_cycles_active'),
+    _peak('TPC', 'sm__inst_executed_pipe_alu_realtime', 'sm__pipe_alu_cycles_active'),
+    _peak('SM_A', 'sm__inst_executed_pipe_xu_realtime'),
+    _peak('SM_A', 'sm__inst_executed_pipe_uniform_realtime'),
     # Memory System & TMA
-    'SM_A.TriageCompute.l1tex__throughput.avg.pct_of_peak_sustained_elapsed',
-    'SM_A.TriageCompute.l1tex__data_pipe_lsu_wavefronts_mem_shared.avg.pct_of_peak_sustained_elapsed|l1tex__data_pipe_lsu_wavefronts_mem_shared.avg.pct_of_peak_sustained_elapsed',
-    'SM_A.TriageCompute.l1tex__m_l1tex2xbar_req_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed',
-    'LTS.TriageCompute.lts__throughput.avg.pct_of_peak_sustained_elapsed|lts__t_sectors.avg.pct_of_peak_sustained_elapsed',
-    'LTS.TriageCompute.lts__average_t_sector_hit_rate_realtime.pct',
-    'FBSP.TriageCompute.dramc__throughput.avg.pct_of_peak_sustained_elapsed|dram__throughput.avg.pct_of_peak_sustained_elapsed',
-    'FBSP.TriageCompute.dramc__read_throughput.avg.pct_of_peak_sustained_elapsed',
-    'FBSP.TriageCompute.dramc__write_throughput.avg.pct_of_peak_sustained_elapsed',
+    _peak('SM_A', 'l1tex__throughput'),
+    _peak('SM_A', 'l1tex__data_pipe_lsu_wavefronts_mem_shared', 'l1tex__data_pipe_lsu_wavefronts_mem_shared'),
+    _peak('SM_A', 'l1tex__m_l1tex2xbar_req_cycles_active_realtime'),
+    _L2, 'LTS.TriageCompute.lts__average_t_sector_hit_rate_realtime.pct',
+    _DRAM, _peak('FBSP', 'dramc__read_throughput'), _peak('FBSP', 'dramc__write_throughput'),
     # Occupancy & Runtime Resources
-    'TPC.TriageCompute.tpc__warps_active_shader_cs_realtime.avg.pct_of_peak_sustained_elapsed',
-    'TPC.TriageCompute.tpc__sm_rf_registers_allocated_shader_cs_realtime.avg.pct_of_peak_sustained_elapsed',
-    'TPC.TriageCompute.tpc__l1tex_sram_bytes_mem_untagged_data_shared_allocated_compute_realtime.avg.pct_of_peak_sustained_elapsed',
+    _peak('TPC', 'tpc__warps_active_shader_cs_realtime'),
+    _peak('TPC', 'tpc__sm_rf_registers_allocated_shader_cs_realtime'),
+    _peak('TPC', 'tpc__l1tex_sram_bytes_mem_untagged_data_shared_allocated_compute_realtime'),
     # Interconnect (auto-skipped on PCIe/non-NVLink GPUs)
     'NVLTX.TriageCompute.nvltx__bytes_packet_request_data_user.sum.per_second',
     'NVLRX.TriageCompute.nvlrx__bytes_packet_request_data_user.sum.per_second',
-    # Bonus SM_B / SM_C metrics (packed into the SAME 1 pass on CUDA 13.3+; skipped in 1-pass default on CUDA 12.8)
+    # Bonus SM_B / SM_C metrics (packed into the same pass on CUDA 13.3+, skipped on CUDA 12.8)
     'SM_B.TriageCompute.l1tex__t_sector_hit_rate.pct',
-    'SM_B.TriageCompute.sm__ctas_active.avg.pct_of_peak_sustained_elapsed',
-    'SM_B.TriageCompute.l1tex__m_l1tex2xbar_req_cycles_active_mem_dshared.avg.pct_of_peak_sustained_elapsed',
-    'SM_C.TriageCompute.smsp__warps_issue_stalled_long_scoreboard.avg.pct_of_peak_sustained_elapsed',
-    'SM_C.TriageCompute.smsp__warps_issue_stalled_short_scoreboard.avg.pct_of_peak_sustained_elapsed',
+    _peak('SM_B', 'sm__ctas_active'),
+    _peak('SM_B', 'l1tex__m_l1tex2xbar_req_cycles_active_mem_dshared'),
+    _peak('SM_C', 'smsp__warps_issue_stalled_long_scoreboard'),
+    _peak('SM_C', 'smsp__warps_issue_stalled_short_scoreboard'),
 )
 
 FULL_PM_METRICS = DEFAULT_PM_METRICS + (
     'smsp__issue_active.avg.pct_of_peak_sustained_elapsed',
     'l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum.per_cycle_elapsed',
     'l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_gmma.sum.per_cycle_elapsed',
-    'TPC.TriageCompute.sm__pipe_fp64_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed|sm__pipe_fp64_cycles_active.avg.pct_of_peak_sustained_elapsed',
-    'SM_A.TriageCompute.l1tex__data_pipe_lsu_wavefronts_mem_lgds.avg.pct_of_peak_sustained_elapsed',
+    _peak('TPC', 'sm__pipe_fp64_cycles_active_realtime', 'sm__pipe_fp64_cycles_active'),
+    _peak('SM_A', 'l1tex__data_pipe_lsu_wavefronts_mem_lgds'),
 )
 
 PM_PRESET_SPECS: dict[str, tuple[tuple[str, ...], int]] = {
@@ -177,18 +179,20 @@ def _prepend_cupti_preload(env: dict[str, str]) -> None:
     lib_file = (cupti_lib / 'libcupti.so').resolve()
     if not lib_file.is_file():
         return
-    existing = env.get('LD_PRELOAD', '')
-    parts = [p for p in existing.replace(':', ' ').split() if p]
+    parts = env.get('LD_PRELOAD', '').replace(':', ' ').split()
     if str(lib_file) not in parts:
-        env['LD_PRELOAD'] = ':'.join([str(lib_file), *parts]) if parts else str(lib_file)
+        env['LD_PRELOAD'] = ':'.join([str(lib_file), *parts])
+
+
+_PM_KEYS = ('AIKET_PM_ENABLE', 'AIKET_PM_INTERVAL_NS', 'AIKET_PM_METRICS', 'AIKET_PM_OUT',
+            'AIKET_PM_PRESET', 'AIKET_PM_ADAPTIVE', 'AIKET_PM_MAX_PASSES')
 
 
 def _apply_pm_env(env: dict[str, str], out_dir: Path, *, pm_enabled: bool,
                   pm_interval_ns: int, pm_metrics: Sequence[str] | None,
                   pm_preset: str = 'default') -> None:
     if not pm_enabled:
-        for key in ('AIKET_PM_ENABLE', 'AIKET_PM_INTERVAL_NS', 'AIKET_PM_METRICS', 'AIKET_PM_OUT',
-                    'AIKET_PM_PRESET', 'AIKET_PM_ADAPTIVE', 'AIKET_PM_MAX_PASSES'):
+        for key in _PM_KEYS:
             env.pop(key, None)
         return
     if pm_interval_ns <= 0:
@@ -212,6 +216,27 @@ def _apply_pm_env(env: dict[str, str], out_dir: Path, *, pm_enabled: bool,
     env['AIKET_PM_MAX_PASSES'] = str(max_passes)
     env['AIKET_PM_OUT'] = str(out_dir.resolve() / 'pm.json')
     _prepend_cupti_preload(env)
+
+
+def _validate_command(command: Sequence[str], skip_launches: int) -> None:
+    if not command:
+        raise ValueError('A target command is required after --')
+    if skip_launches < 0:
+        raise ValueError(f'skip_launches must be non-negative; got {skip_launches}')
+
+
+def _set_skip_launches(env: dict[str, str], skip_launches: int) -> None:
+    if skip_launches > 0:
+        env['AIKET_SKIP_LAUNCHES'] = str(skip_launches)
+    else:
+        env.pop('AIKET_SKIP_LAUNCHES', None)
+
+
+def _run_target(command: Sequence[str], env: dict[str, str], redirect: bool) -> None:
+    if redirect:
+        subprocess.run(list(command), env=env, check=True, stdout=sys.stderr)
+    else:
+        subprocess.run(list(command), env=env, check=True)
 
 
 def run_injected(
@@ -249,10 +274,7 @@ def run_injected(
     env.update(CUDA_INJECTION64_PATH=str(library.resolve()), AIKET_TARGET_KERNEL=kernel,
                AIKET_TRACE_OUT=str(trace.resolve()), AIKET_LAUNCH_META_OUT=str(launch.resolve()),
                AIKET_TRACE_DIR=str(ranks.resolve()))
-    run_kwargs: dict[str, object] = {'env': env, 'check': True}
-    if redirect_stdout_to_stderr:
-        run_kwargs['stdout'] = sys.stderr
-    subprocess.run(list(command), **run_kwargs)  # type: ignore[arg-type]
+    _run_target(command, env, redirect_stdout_to_stderr)
     return any(ranks.glob('launch_*.json')) or (trace.is_file() and launch.is_file())
 
 
@@ -271,10 +293,7 @@ def run_standalone_profile(
     redirect_stdout_to_stderr: bool = False,
 ) -> None:
     """Run the target under libaiket_inject.so and capture raw warp slabs."""
-    if not command:
-        raise ValueError('A target command is required after --')
-    if skip_launches < 0:
-        raise ValueError(f'skip_launches must be non-negative; got {skip_launches}')
+    _validate_command(command, skip_launches)
     meta_obj = json.loads(meta.read_text())
     env = dict(os.environ)
     kernel_digest = meta_obj.get('original_kernel_sha256')
@@ -331,10 +350,7 @@ def run_standalone_profile(
         env['AIKET_APPENDED_PARAM_OFFSET'] = str(int(meta_obj['appended_param_offset']))
     _apply_pm_env(env, out_dir, pm_enabled=pm_enabled, pm_interval_ns=pm_interval_ns,
                   pm_metrics=pm_metrics, pm_preset=pm_preset)
-    if skip_launches > 0:
-        env['AIKET_SKIP_LAUNCHES'] = str(skip_launches)
-    else:
-        env.pop('AIKET_SKIP_LAUNCHES', None)
+    _set_skip_launches(env, skip_launches)
     if not run_injected(command, env, lib_path, kernel, out_dir,
                         redirect_stdout_to_stderr=redirect_stdout_to_stderr):
         raise RuntimeError(
@@ -363,6 +379,29 @@ def execute_runtime_splice(
     return splice_plan(image, plan, config, out_cubin, out_meta)
 
 
+def _prepare_sampling_pass(
+    out_dir: Path, cache_dir: Path | None, kind: Literal['pcsamp', 'overview'],
+) -> tuple[Path, Path, dict[str, str]]:
+    """Clean only this pass's files and disable trace and PM injection."""
+    library = build_injector_library(cache_dir=cache_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    root = out_dir.resolve()
+    output = root / f'{kind}.json'
+    if output.is_symlink() or output.exists():
+        output.unlink()  # Unlink the entry, never a symlink target.
+    ranks = root / 'ranks'
+    ranks.mkdir(parents=True, exist_ok=True)
+    for stale in ranks.glob(f'{kind}_*.json'):
+        if stale.is_symlink() or stale.is_file():
+            stale.unlink()
+    env = dict(os.environ)
+    for key in (*_PM_KEYS, 'AIKET_AUTO_SPLICE', 'AIKET_PATCHED_CUBIN', 'AIKET_TRACE_OUT',
+                'AIKET_LAUNCH_META_OUT', 'AIKET_SOURCE_RECORDER', 'AIKET_PCSAMP_ONLY', 'AIKET_PCSAMP_OUT'):
+        env.pop(key, None)
+    env.update(CUDA_INJECTION64_PATH=str(library.resolve()), AIKET_TRACE_DIR=str(ranks))
+    return output, ranks, env
+
+
 def run_pcsamp_prepass(
     kernel: str,
     command: Sequence[str],
@@ -379,53 +418,21 @@ def run_pcsamp_prepass(
     """Run an uninstrumented CUPTI PC Sampling pre-pass to collect per-PC stall weights."""
     if not kernel:
         raise ValueError('A target --kernel name is required for PC sampling')
-    if not command:
-        raise ValueError('A target command is required after --')
-    if skip_launches < 0:
-        raise ValueError(f'skip_launches must be non-negative; got {skip_launches}')
-    lib_path = build_injector_library(cache_dir=cache_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_dir_resolved = out_dir.resolve()
-    pcsamp_path = out_dir_resolved / 'pcsamp.json'
-    # Unlink only the directory entry itself; never follow a symlink to delete external files.
-    if pcsamp_path.is_symlink() or pcsamp_path.exists():
-        pcsamp_path.unlink()
-    ranks_dir = out_dir_resolved / 'ranks'
-    ranks_dir.mkdir(parents=True, exist_ok=True)
-    for stale in ranks_dir.glob('pcsamp_*.json'):
-        if stale.is_symlink() or stale.is_file():
-            stale.unlink()
-    env = dict(os.environ)
-    for key in (
-        'AIKET_PM_ENABLE', 'AIKET_PM_INTERVAL_NS', 'AIKET_PM_METRICS', 'AIKET_PM_OUT',
-        'AIKET_PM_PRESET', 'AIKET_PM_ADAPTIVE', 'AIKET_PM_MAX_PASSES',
-        'AIKET_AUTO_SPLICE', 'AIKET_PATCHED_CUBIN', 'AIKET_TRACE_OUT', 'AIKET_LAUNCH_META_OUT',
-        'AIKET_SOURCE_RECORDER',
-    ):
-        env.pop(key, None)
+    _validate_command(command, skip_launches)
+    pcsamp_path, _, env = _prepare_sampling_pass(out_dir, cache_dir, 'pcsamp')
     env.update(
-        CUDA_INJECTION64_PATH=str(lib_path.resolve()),
         AIKET_TARGET_KERNEL=kernel,
         AIKET_KERNEL_MATCH_SUBSTR='1' if match_substr else '0',
         AIKET_PCSAMP_ONLY='1',
         AIKET_PCSAMP_OUT=str(pcsamp_path),
-        AIKET_TRACE_DIR=str(ranks_dir),
         AIKET_PCSAMP_PERIOD=str(period_log2),
         AIKET_PCSAMP_MAX_LAUNCHES=str(max_launches),
         AIKET_PCSAMP_CONTINUOUS='1' if continuous else '0',
     )
-    if skip_launches > 0:
-        env['AIKET_SKIP_LAUNCHES'] = str(skip_launches)
-    else:
-        env.pop('AIKET_SKIP_LAUNCHES', None)
+    _set_skip_launches(env, skip_launches)
     _prepend_cupti_preload(env)
-    pc_kwargs: dict[str, object] = {'env': env, 'check': True}
-    if redirect_stdout_to_stderr:
-        pc_kwargs['stdout'] = sys.stderr
-    subprocess.run(list(command), **pc_kwargs)  # type: ignore[arg-type]
-    if pcsamp_path.is_file():
-        return pcsamp_path
-    return None
+    _run_target(command, env, redirect_stdout_to_stderr)
+    return pcsamp_path if pcsamp_path.is_file() else None
 
 
 def run_overview_pass(
@@ -436,39 +443,11 @@ def run_overview_pass(
     redirect_stdout_to_stderr: bool = False,
 ) -> Path:
     """Run a zero-patching CUPTI Activity API multi-kernel overview pass."""
-    if not command:
-        raise ValueError('A target command is required after --')
-    lib_path = build_injector_library(cache_dir=cache_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_dir_resolved = out_dir.resolve()
-    overview_path = out_dir_resolved / 'overview.json'
-    if overview_path.is_symlink() or overview_path.exists():
-        overview_path.unlink()
-    ranks_dir = out_dir_resolved / 'ranks'
-    ranks_dir.mkdir(parents=True, exist_ok=True)
-    for stale in ranks_dir.glob('overview_*.json'):
-        if stale.is_symlink() or stale.is_file():
-            stale.unlink()
-    env = dict(os.environ)
-    for key in (
-        'AIKET_PM_ENABLE', 'AIKET_PM_INTERVAL_NS', 'AIKET_PM_METRICS', 'AIKET_PM_OUT',
-        'AIKET_PM_PRESET', 'AIKET_PM_ADAPTIVE', 'AIKET_PM_MAX_PASSES',
-        'AIKET_AUTO_SPLICE', 'AIKET_PCSAMP_ONLY', 'AIKET_PCSAMP_OUT',
-        'AIKET_PATCHED_CUBIN', 'AIKET_TRACE_OUT', 'AIKET_LAUNCH_META_OUT',
-        'AIKET_SOURCE_RECORDER',
-    ):
-        env.pop(key, None)
-    env.update(
-        CUDA_INJECTION64_PATH=str(lib_path.resolve()),
-        AIKET_OVERVIEW_ONLY='1',
-        AIKET_OVERVIEW_OUT=str(overview_path),
-        AIKET_TRACE_DIR=str(ranks_dir),
-    )
+    _validate_command(command, 0)
+    overview_path, ranks_dir, env = _prepare_sampling_pass(out_dir, cache_dir, 'overview')
+    env.update(AIKET_OVERVIEW_ONLY='1', AIKET_OVERVIEW_OUT=str(overview_path))
     _prepend_cupti_preload(env)
-    run_kwargs: dict[str, object] = {'env': env, 'check': True}
-    if redirect_stdout_to_stderr:
-        run_kwargs['stdout'] = sys.stderr
-    subprocess.run(list(command), **run_kwargs)  # type: ignore[arg-type]
+    _run_target(command, env, redirect_stdout_to_stderr)
     if not overview_path.is_file():
         rank_files = sorted(ranks_dir.glob('overview_*.json'))
         if rank_files:
@@ -502,12 +481,9 @@ def run_runtime_trace(
     """Run command with runtime CUPTI module interception + content-hashed auto-splice cache."""
     if not kernel:
         raise ValueError('A target --kernel name (exact or substring) is required when --cubin is omitted')
-    if not command:
-        raise ValueError('A target command is required after --')
-    if skip_launches < 0:
-        raise ValueError(f'skip_launches must be non-negative; got {skip_launches}')
+    _validate_command(command, skip_launches)
     validate_sources(splice_config)
-    effective_config: SpliceConfig = dict(splice_config)
+    effective_config = splice_config.copy()
     if pcsamp_enabled:
         pcsamp_file = run_pcsamp_prepass(
             kernel, command, out_dir=out_dir, cache_dir=cache_dir, match_substr=match_substr,
@@ -567,10 +543,7 @@ def run_runtime_trace(
     env['AIKET_PATCHED_CUBIN_OUT'] = str(patched_cubin.resolve())
     _apply_pm_env(env, out_dir, pm_enabled=pm_enabled, pm_interval_ns=pm_interval_ns,
                   pm_metrics=pm_metrics, pm_preset=pm_preset)
-    if skip_launches > 0:
-        env['AIKET_SKIP_LAUNCHES'] = str(skip_launches)
-    else:
-        env.pop('AIKET_SKIP_LAUNCHES', None)
+    _set_skip_launches(env, skip_launches)
     with cache as directory:
         config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
         patched_meta.unlink(missing_ok=True)

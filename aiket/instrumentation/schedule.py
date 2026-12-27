@@ -679,6 +679,11 @@ def schedule_packed(
     )
 
 
+def _store_offset(words: Sequence[int], slot: int) -> int:
+    """Byte offset of the first store taking this scoreboard slot."""
+    return 16 * next(i for i, word in enumerate(words) if Control.from_word(word).read_barrier == slot)
+
+
 def encode_records(
     records: Sequence[RecordProbe], pairs: Sequence[Writeback], insertion: dict[int, list[int]], *,
     arch: int, slab: WarpSlab, interleaved: bool, sunk: Sequence[SunkWriteback] = (),
@@ -687,14 +692,14 @@ def encode_records(
 ) -> None:
     """Encode each final allocation once. Keep insertion offsets relative to their original PCs."""
     skipped_followers = {member.site_id for sb in shared_boundaries for member in sb.members[1:]}
-    packed_by_first = {pair.first.site_id: pair for pair in packed_pairs}
+    packed_first = {pair.first.site_id for pair in packed_pairs}
     packed_by_second = {pair.second.site_id: pair for pair in packed_pairs}
 
     for record in records:
         if record.site_id in skipped_followers:
             record.words = []
             continue
-        if record.site_id in packed_by_first or record.site_id in packed_by_second:
+        if record.site_id in packed_first or record.site_id in packed_by_second:
             continue
         site, regs = record.site, record.resources
         wait = 1 << regs.scoreboard_slot if regs.reclaimed_scoreboard else 0
@@ -726,12 +731,10 @@ def encode_records(
 
     for pair in packed_pairs:
         assert slab.stop_clamp is not None
-        words_a, words_b = build_packed_pair_words(
+        pair.first.words, pair.second.words = build_packed_pair_words(
             pair.first.site_id, pair.second.site_id, slab.cursor_pair, pair.pair_gpr,
             pair.guard_predicate, pair.scoreboard_slot, stop_clamp=slab.stop_clamp, arch=arch,
         )
-        pair.first.words = words_a
-        pair.second.words = words_b
 
     for item in sunk:
         record = item.record
@@ -744,24 +747,22 @@ def encode_records(
         elect_ctrl = Control.from_word(record.words[0])
         cs2r_ctrl = Control.from_word(record.words[1])
         cs2r_word = replace(cs2r_ctrl, stall=item.sample_stall).apply(record.words[1])
-        sb = record.resources.scoreboard_slot
         if elect_pc < item.pc:
             elect_word = replace(elect_ctrl, stall=item.elect_stall).apply(record.words[0])
             insertion.setdefault(elect_pc, []).append(elect_word)
-            suffix = list(record.words[2:])
+            suffix = record.words[2:]
         else:
             # Keep unconditional STG wait intact; fold the missing 6 cycles into ELECT (stall=8).
             elect_word = replace(elect_ctrl, stall=max(elect_ctrl.stall, 8)).apply(record.words[0])
             suffix = [elect_word, *record.words[2:]]
         record.words = [cs2r_word]
         wb_prefix = insertion.setdefault(item.pc, [])
-        first_stg_idx = next(i for i, w in enumerate(suffix) if Control.from_word(w).read_barrier == sb)
-        record.store_offset = 16 * (len(wb_prefix) + first_stg_idx)
+        record.store_offset = 16 * len(wb_prefix) + _store_offset(suffix, record.resources.scoreboard_slot)
         wb_prefix.extend(suffix)
 
-    for pair in pairs:
+    for writeback in pairs:
         # The only eligible template starts with ELECT and CS2R. Both stay at the sample PC.
-        first, second = pair.first, pair.second
+        first, second = writeback.first, writeback.second
         tag_a, offset_a, store_a, wait_a, advance_a = first.words[2:]
         tag_b, offset_b, store_b, wait_b, advance_b = second.words[2:]
         if interleaved:
@@ -771,7 +772,7 @@ def encode_records(
             writes = first.words[2:] + second.words[2:]
         del first.words[2:], second.words[2:]
         # The second sample is first at its PC. A later writeback PC has no other site.
-        prefix = second.words if pair.pc == second.pc else insertion.setdefault(pair.pc, [])
+        prefix = second.words if writeback.pc == second.pc else insertion.setdefault(writeback.pc, [])
         first.store_offset = 16 * (len(prefix) + writes.index(store_a))
         second.store_offset = 16 * (len(prefix) + writes.index(store_b))
         prefix.extend(writes)
@@ -781,18 +782,13 @@ def encode_records(
             continue
         prefix = insertion.setdefault(record.pc, [])
         record.offset = 16 * len(prefix)
-        if record.site_id in packed_by_first:
+        if record.site_id in packed_first:
             record.clock_offset = record.offset
         elif record.site_id in packed_by_second:
             pair = packed_by_second[record.site_id]
             record.clock_offset = record.offset + 16
-            stg_idx = next(
-                i for i, w in enumerate(record.words)
-                if Control.from_word(w).read_barrier == pair.scoreboard_slot
-            )
-            shared_store_off = record.offset + 16 * stg_idx
-            pair.first.store_offset = shared_store_off
-            pair.second.store_offset = shared_store_off
+            offset = record.offset + _store_offset(record.words, pair.scoreboard_slot)
+            pair.first.store_offset = pair.second.store_offset = offset
         else:
             record.clock_offset = record.offset + (32 if record.resources.predicate_save_gpr is not None else 16)
         prefix.extend(record.words)
