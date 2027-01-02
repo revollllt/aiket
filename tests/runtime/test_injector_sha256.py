@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 from aiket.isa.elf import kernel_identity_sha256, kernel_identity_stream
+from aiket.runtime.profile import _locate_cupti_paths
 from tests.fixtures.cubin import identity_fixture, spliced_fixture
 
 
@@ -26,8 +27,18 @@ class InjectorDigestTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / 'resolver'
             flags = [flag for path in includes if path.is_dir() for flag in ('-isystem', str(path))]
+            libraries: list[str] = []
+            if sys.platform == 'linux':
+                # Sampling callbacks retain CUPTI references even with section GC.
+                # The host harness runs without an installed driver on build nodes.
+                _, cupti = _locate_cupti_paths(cuda)
+                stub = (cuda / 'lib64/stubs/libcuda.so').resolve(strict=True)
+                (binary.parent / 'libcuda.so.1').symlink_to(stub)
+                libraries = [str(stub), str(cupti / 'libcupti.so'), f'-Wl,-rpath,$ORIGIN:{cupti}']
+                # CUPTI parameter aggregates initialize structSize and zero the remaining fields.
+                flags.append('-Wno-missing-field-initializers')
             subprocess.run([compiler, '-std=c++17', '-O2', '-pthread', '-Wall', '-Wextra', '-Werror',
-                            '-ffunction-sections', '-fdata-sections', *flags, str(source), strip_unused,
+                            '-ffunction-sections', '-fdata-sections', *flags, str(source), strip_unused, *libraries,
                             '-o', str(binary)], check=True)
             cubin = Path(directory) / 'lazy.cubin'
             cubin.write_bytes(identity_fixture(0x47, 'sibling'))

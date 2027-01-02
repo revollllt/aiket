@@ -1,0 +1,123 @@
+diff --git a/demos/low-latency-llama/matvec_pipeline.cuh b/demos/low-latency-llama/matvec_pipeline.cuh
+--- a/demos/low-latency-llama/matvec_pipeline.cuh
++++ b/demos/low-latency-llama/matvec_pipeline.cuh
+@@ -1,6 +1,6 @@
+ #pragma once
+-
++#include "aiket_markers.cuh"
+ #include "llama.cuh"
+-
++enum class Event { MatvecTile, StoreTile, RmsInputPrep };
+ template <typename Config, typename Globals, typename parsed_instruction,
+           typename pipeline_specifics>
+@@ -174,5 +174,5 @@
+         int input_stage = 0, output_stage = 0;
+         for (int i = 0; i < inst.iters; i++) {
+-            int weight_page = get_weight_page(s, input_stage, page_index);
++            AIKET_BEGIN(Event::MatvecTile); int weight_page = get_weight_page(s, input_stage, page_index);
+             kittens::wait(weights_arrived(s, input_stage),
+                  (i % (2 * INPUT_PIPELINE_STAGES)) >= INPUT_PIPELINE_STAGES);
+@@ -196,5 +196,5 @@
+
+             kittens::warp::sync();
+-            kittens::warp::arrive(outputs_arrived(s, output_stage));
++            kittens::warp::arrive(outputs_arrived(s, output_stage)); AIKET_END(Event::MatvecTile);
+             kittens::warp::arrive(weights_finished(s, input_stage));
+
+@@ -223,5 +223,5 @@
+                 (i % (2 * OUTPUT_PIPELINE_STAGES)) >= OUTPUT_PIPELINE_STAGES;
+
+-            kittens::wait(sem, bit);
++            AIKET_BEGIN(Event::StoreTile); kittens::wait(sem, bit);
+
+             if (i == 0) {
+@@ -239,5 +239,5 @@
+                 }
+             }
+-            output_stage = (output_stage + 1) % OUTPUT_PIPELINE_STAGES;
++            output_stage = (output_stage + 1) % OUTPUT_PIPELINE_STAGES; AIKET_END(Event::StoreTile);
+         }
+     }
+@@ -310,5 +310,5 @@
+             reinterpret_cast<sv_t *>(&get_activations(s))[kittens::warpid()];
+
+-        if (kittens::laneid() == 0 && kittens::warpid() == 0) {
++        AIKET_BEGIN(Event::RmsInputPrep); if (kittens::laneid() == 0 && kittens::warpid() == 0) {
+             parsed_instruction inst{s};
+
+@@ -336,5 +336,5 @@
+         auto activation_page = get_activation_page(s);
+
+-        kittens::wait(rms_scale_arrived(s), 0);
++        kittens::wait(rms_scale_arrived(s), 0); AIKET_END(Event::RmsInputPrep);
+
+         auto activations_vec = rms_norm<Config>(
+diff --git a/demos/low-latency-llama/rms_matvec_rope_append.cu b/demos/low-latency-llama/rms_matvec_rope_append.cu
+--- a/demos/low-latency-llama/rms_matvec_rope_append.cu
++++ b/demos/low-latency-llama/rms_matvec_rope_append.cu
+@@ -2,5 +2,5 @@
+ #include "utils.cuh"
+ #include "matvec_pipeline.cuh"
+-
++#include "aiket_markers.cuh"
+ using namespace kittens;
+ using namespace megakernel;
+@@ -16,5 +16,5 @@
+     static constexpr int V_BLK_START = 2560 / Globals::matvec_block_size;
+     static constexpr int EXPECTED_ARRIVAL_COUNT = 512;
+-
++    enum class Event { QkvStore, QkvStoreWait };
+     using rope_t = kittens::sv_fl<Globals::head_dim>;
+
+@@ -125,5 +125,5 @@
+             kittens::warp::sync();
+
+-            if (kittens::laneid() == 0) {
++            AIKET_BEGIN(Event::QkvStore); if (kittens::laneid() == 0) {
+
+                 if (block_idx < K_BLK_START) { // Q
+@@ -154,5 +154,5 @@
+                 s.record(megakernel::TEVENT_AT_GMEM_STORE);
+
+-                kittens::tma::store_async_wait(); // not just read wait! full wait! must
++                AIKET_BEGIN(Event::QkvStoreWait); kittens::tma::store_async_wait(); AIKET_END(Event::QkvStoreWait); // not just read wait! full wait! must
+                                          // be visible in global!
+                 // asm volatile("fence.acq_rel.gpu;\n"); // possible we need sc
+@@ -164,5 +164,5 @@
+             }
+
+-            kittens::warp::sync();
++            kittens::warp::sync(); AIKET_END(Event::QkvStore);
+         }
+     };
+diff --git a/demos/low-latency-llama/rms_lm_head.cu b/demos/low-latency-llama/rms_lm_head.cu
+--- a/demos/low-latency-llama/rms_lm_head.cu
++++ b/demos/low-latency-llama/rms_lm_head.cu
+@@ -2,5 +2,5 @@
+ #include "utils.cuh"
+ #include "matvec_pipeline.cuh"
+-
++#include "aiket_markers.cuh"
+ using namespace kittens;
+ using namespace megakernel;
+@@ -13,5 +13,5 @@
+                             // barrier to listen to.
+     static constexpr int EXPECTED_ARRIVAL_COUNT = 512;
+-
++    enum class Event { LogitsSourceRelease };
+     struct parsed_instruction {
+         int start_block_idx, end_block_idx, iters;
+@@ -66,5 +66,5 @@
+             kittens::warp::sync();
+
+-            if (kittens::warp::laneid() == 0) {
++            AIKET_BEGIN(Event::LogitsSourceRelease); if (kittens::warp::laneid() == 0) {
+                 s.record(megakernel::TEVENT_OUTPUT_READY);
+
+@@ -74,5 +74,5 @@
+             }
+
+-            kittens::warp::sync();
++            kittens::warp::sync(); AIKET_END(Event::LogitsSourceRelease);
+         }
+     };

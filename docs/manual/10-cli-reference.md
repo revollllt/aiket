@@ -25,8 +25,8 @@ Place all profiler flags before `--`. The remaining arguments belong to the work
 | `--cache-dir DIR` | Choose a local injector build and runtime splice cache location. |
 | `--dry-run` | Require an offline image. Resolve and preview without executing the workload. Binary placement normally splices a candidate. Marked matching can return earlier. |
 | `--backend sass` or `source` | SASS is the default. Source requires `--cubin` and one `--source FILE`. Use `--nvcc-command CMD` or `--compile-commands FILE` to supply compilation details. |
-| `--auto [MODE]` | Force `skeleton` by default. Other modes are `cta`, `async` and `pcsamp`. |
-| `--max-auto-ranges N` | Range budget for skeleton or PC-guided discovery, 1–31, default 8. |
+| `--auto [MODE]` | Force `skeleton` by default. Use `ranges` for paired intervals without point events. Other modes are `cta`, `async` and `pcsamp`. |
+| `--max-auto-ranges N` | Range budget for `skeleton`, `ranges` or `pcsamp`, 1–31, default 8. |
 | `--pcsamp` | Run the PC prepass before runtime tracing. Implied by `--auto pcsamp`. Incompatible with an offline image. |
 | `--pcsamp-period LOG2`, `--pcsamp-continuous` | Request a power-of-two cycle period with exponent 5–31, default 7. Continuous collection is opt-in. |
 
@@ -37,7 +37,7 @@ Choose one source of sites. The exception is extending a previous plan with line
 | Option | Input |
 | --- | --- |
 | `--source FILE` | Source markers. Repeat for multiple files on the binary path. |
-| `--range SPEC` | Repeatable named range, e.g. `mix=kernel.cu:24-31` or `mix=0x80-0xc0`. |
+| `--range SPEC` | Repeatable named range, e.g. `mix=kernel.cu:24-31` or `mix=0x80-0xc0`. A [checked endpoint](06-probe-sites-and-plan-contract.md) such as `24@2/3` selects the second of exactly three regions. |
 | `--mark SPEC`, `--sync SPEC` | Repeatable named point or clock anchor, e.g. `step=kernel.cu:40@2` or `step=0x80`. |
 | `--payload NAME=EXPR` | Repeatable binding to a GPR, UR, adjacent pair or `mem_addr`. Use a compatible marker or selector. |
 | `--marked M.cubin`, `--allow-review` | Match a numbered companion against the offline original. The override accepts matches flagged for review. |

@@ -284,6 +284,22 @@ class AutomaticAsyncTests(unittest.TestCase):
         with Capture.from_dir(self.root).scan() as scan, self.assertRaisesRegex(ValueError, 'async_bindings'):
             Plan(scan)
 
+    def test_range_only_capture_preserves_commit_and_barrier_histories(self) -> None:
+        body = ['@P1 BRA 3', load, 'EXIT', 'NOP', poll, '@P0 BRA 7', 'BRA 4',
+                mma.removesuffix(', gsb0'), mma, 'WARPGROUP.DEPBAR.LE gsb0, 0x0', 'EXIT']
+        consumers = [[0, 3, 4, 5, 7, 8, 9, 10]] * 4
+        result = self.replay(body, [[0, 1, 2], [], [], [], *consumers], {1: 128}, 'ranges', 4)
+        self.assertEqual(result.inference['tma'], 'inferred')
+        self.assertEqual(result.inference['wgmma'], 'inferred')
+        self.assertEqual(result.inference['wgmma_issue'], 'unknown')
+        self.assertEqual(len(result.visits), 2)
+        with Capture.from_dir(self.root).scan() as scan:
+            warps = list(scan.warps(marks_only=True))
+            self.assertFalse(any(w.events or w.unmatched for w in warps))
+            self.assertEqual([r.name for r in warps[0].ranges], ['tma_issue_0'])
+            self.assertEqual([r.name for r in warps[4].ranges],
+                             ['tma_wait_0', 'wgmma_commit_issue_0', 'wgmma_wait_0'])
+
     def test_unsupported_forms_do_not_guess(self) -> None:
         for instruction in ('@P2 ' + load, load.replace('.4D', '.4D.MULTICAST')):
             body = ['@P1 BRA 3', instruction, 'EXIT', 'NOP', poll, '@!P0 BRA 4', 'EXIT']

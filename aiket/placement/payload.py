@@ -142,7 +142,7 @@ UIADD3_SELF_INC_RE = re.compile(
 IADD3_SELF_INC_RE = re.compile(
     r'^R(\d+),\s*(?:(?:P\d+|PT),\s*){0,2}R\1,\s*(-?(?:0x[0-9a-fA-F]+|\d+)),\s*RZ$'
 )
-VIADD_SELF_INC_RE = re.compile(
+IADD_SELF_INC_RE = re.compile(
     r'^R(\d+),\s*R\1,\s*(-?(?:0x[0-9a-fA-F]+|\d+))$'
 )
 UMOV_INIT_RE = re.compile(r'^UR(\d+),\s*(URZ|-?(?:0x[0-9a-fA-F]+|\d+))$')
@@ -150,7 +150,8 @@ MOV_INIT_RE = re.compile(r'^R(\d+),\s*(RZ|-?(?:0x[0-9a-fA-F]+|\d+))$')
 IMAD_MOV_INIT_RE = re.compile(r'^R(\d+),\s*RZ,\s*RZ,\s*(RZ|-?(?:0x[0-9a-fA-F]+|\d+))$')
 
 
-_INCREMENTS = {'UIADD3': ('UR', UIADD3_SELF_INC_RE), 'IADD3': ('R', IADD3_SELF_INC_RE), 'VIADD': ('R', VIADD_SELF_INC_RE)}
+_INCREMENTS = {'UIADD3': ('UR', UIADD3_SELF_INC_RE), 'IADD3': ('R', IADD3_SELF_INC_RE),
+               'IADD': ('R', IADD_SELF_INC_RE), 'VIADD': ('R', IADD_SELF_INC_RE)}
 ANY_FOR_VAR_RE = re.compile(r'\bfor\s*\([^;]*\b([A-Za-z_]\w*)\s*=')
 
 
@@ -268,7 +269,7 @@ def infer_single_loop_payload_register(
         if row_belongs_to_other_for_var(row, payload_expr, file_cache):
             continue
         inc = _INCREMENTS.get(row.opcode)
-        if inc is None or not (match := inc[1].fullmatch(row.operands)):
+        if inc is None or row.predicate is not None or not (match := inc[1].fullmatch(row.operands)):
             continue
         register, step = int(match[1]), int(match[2], 0)
         if not step or preheader_inits.get((inc[0], register)) != init_val:

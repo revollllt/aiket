@@ -176,7 +176,7 @@ def discover_auto_sites_from_listing(
 ) -> dict[str, object]:
     """Select straight-line spans and CFG-verified asynchronous boundaries."""
     arch_spec(arch)
-    if mode not in ('skeleton', 'cta', 'async', 'pcsamp'):
+    if mode not in ('skeleton', 'ranges', 'cta', 'async', 'pcsamp'):
         raise ValueError(f'Unknown --auto mode {mode!r}')
     if not 1 <= max_ranges <= MAX_STANDALONE_SITES // 2:
         raise ValueError(f'--max-auto-ranges must be in 1..{MAX_STANDALONE_SITES // 2}')
@@ -224,7 +224,8 @@ def discover_auto_sites_from_listing(
     full_predecessors = predecessors if loop_cfg is full_cfg else reachable_predecessors(full_cfg, rows[0].pc)
     budget = MAX_STANDALONE_SITES if mode == 'async' else 2 * max_ranges
     if arch == 90:
-        bindings = discover_async_sites(rows, instructions, full_predecessors, convergence, sites, budget)
+        bindings = discover_async_sites(rows, instructions, full_predecessors, convergence, sites, budget,
+                                        ranges_only=mode == 'ranges')
         plan['async_bindings'] = bindings
     else:
         plan['async_bindings'] = dict(version=1, unknown=[f'Automatic async analysis unsupported on SM{arch}'])

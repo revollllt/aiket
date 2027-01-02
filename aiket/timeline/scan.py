@@ -4,7 +4,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterator, Mapping, Sequence
-from itertools import compress, repeat
+from itertools import compress, pairwise, repeat
 from mmap import mmap
 import statistics
 import struct
@@ -45,6 +45,34 @@ UNPACK_RECORDS = 512  # Records read at once. An idle warp in a large slab costs
 def dimensions(values: Sequence[int]) -> Dimensions:
     x, y, z = values
     return int(x), int(y), int(z)
+
+
+def _shared_ends(encoding: Mapping[str, object], rows: Sequence[Mapping[str, object]],
+                 sites: Mapping[int, Site]) -> dict[int, int]:
+    """Validate physical START → logical END mappings against the ordered site table."""
+    groups = encoding.get('shared_boundaries')
+    if not is_array(groups) or not groups or encoding.get('pairs'):
+        raise ValueError('shared_end_start requires shared_boundaries without packed pairs')
+    eligible: dict[int, int] = {}
+    for left, right in pairwise(rows):
+        a, b = int(cast(int, left['site_id'])), int(cast(int, right['site_id']))
+        end, start = sites[a], sites[b]
+        pc = left.get('original_pc')
+        if (end.phase == 'end' and start.phase == 'start' and end.range_name != start.range_name
+                and not end.has_payload and not end.addend and end.payload_width == start.payload_width == 32
+                and type(pc) is int and pc == left.get('requested_pc') == right.get('original_pc')
+                and pc == right.get('requested_pc')):
+            eligible[b] = a
+    result: dict[int, int] = {}
+    for group in groups:
+        if not isinstance(group, Mapping) or type(group.get('physical_site_id')) is not int:
+            raise ValueError(f'Invalid shared_end_start entry: {group!r}')
+        pid, ids = cast(int, group['physical_site_id']), group.get('logical_site_ids')
+        if (pid not in eligible or pid in result or not is_array(ids)
+                or any(type(i) is not int for i in ids) or tuple(ids) != (eligible[pid], pid)):
+            raise ValueError(f'Invalid shared_end_start boundary: {group!r}')
+        result[pid] = eligible[pid]
+    return result
 
 
 class StandaloneScan:
@@ -115,8 +143,14 @@ class StandaloneScan:
         self.tag32_pairs = False
         self.packed_pairs: dict[int, int] = {}
         self.shared_boundaries: dict[int, tuple[int, ...]] = {}
+        self.shared_ends: dict[int, int] = {}
         raw_enc = report.get('record_encoding')
-        if raw_enc is not None:
+        if (isinstance(raw_enc, Mapping) and raw_enc.get('version') == 1
+                and raw_enc.get('kind') == 'shared_end_start'):
+            if self.mode != 'stop' or self.record_mode != 'timeline':
+                raise ValueError('shared_end_start requires a stop mode timeline')
+            self.shared_ends = _shared_ends(raw_enc, sites, self.sites)
+        elif raw_enc is not None:
             if not isinstance(raw_enc, Mapping):
                 raise ValueError('record_encoding must be an object')
             if raw_enc.get('version') != 1 or raw_enc.get('kind') != 'tag32_pairs':
@@ -157,6 +191,7 @@ class StandaloneScan:
                     raise ValueError(f'Duplicate physical_site_id {pid} in shared_boundaries')
                 self.shared_boundaries[pid] = lid_tuple
             self.tag32_pairs = True
+        self.virtual_ends = set(self.shared_ends.values())
         anchors: dict[int, list[ClockAnchor]] = defaultdict(list)
         raw_headers = [HEADER.unpack_from(raw, i * self.slab) for i in range(self.num_warps)]
         if self.header_smid_encoding == 'smid16_warpid16':
@@ -364,7 +399,7 @@ class StandaloneScan:
                 site_ids.extend(logical)
                 clocks.extend(repeat(clock, len(logical)))
             payloads = [0] * len(site_ids)
-        elif self.sync_ids or self.wide_ids:
+        elif self.sync_ids or self.wide_ids or self.shared_ends:
             for word, payload, sync_clock, _ in self.records(index, spans):
                 if sync_clock is not None:
                     used += 2
@@ -373,6 +408,13 @@ class StandaloneScan:
                 site_id = word & SITE_ID_MASK
                 used += 2 if site_id in self.wide_ids else 1
                 clock += ((word >> SITE_ID_BITS) - clock) & MASK26
+                if site_id in self.virtual_ends:
+                    raise ValueError(f'Unexpected physical END site_id {site_id} at warp {index}')
+                if site_id in self.shared_ends:
+                    # One occupied slot and clock. Only START owns its payload.
+                    site_ids.append(self.shared_ends[site_id])
+                    clocks.append(clock)
+                    payloads.append(0)
                 site_ids.append(site_id)
                 clocks.append(clock)
                 payloads.append(payload)

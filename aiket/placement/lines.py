@@ -22,9 +22,11 @@ from .ranges import (
     DISABLED_PREDICATES, RangeAudit as RangeAudit, audit_site_ranges,
     format_line_site_preview as format_line_site_preview, format_loop_nest, sync_family,
 )
+from .sites import MAX_STANDALONE_SITES
 
 RANGE_SPEC_RE = re.compile(
-    r'^([^=]+)=(?:(0x[0-9a-fA-F]+)-(0x[0-9a-fA-F]+)|(?:([^:]+):)?(\d+)(?:@(\d+))?-(\d+)(?:@(\d+))?)$'
+    r'^([^=]+)=(?:(0x[0-9a-fA-F]+)-(0x[0-9a-fA-F]+)|(?:([^:]+):)?'
+    r'(\d+)(?:@(\d+)(?:/(\d+))?)?-(\d+)(?:@(\d+)(?:/(\d+))?)?)$'
 )
 POINT_SPEC_RE = re.compile(
     r'^([^=]+)=(?:(0x[0-9a-fA-F]+)|(?:([^:]+):)?(\d+)(?:@(\d+))?)(?:@(addr|reg=[^@\s]+))?$'
@@ -47,6 +49,16 @@ class LineRangeSpec:
     end_explicit_occ: bool = False
     start_pc: int | None = None
     end_pc: int | None = None
+    start_total: int | None = None
+    end_total: int | None = None
+
+    def __post_init__(self) -> None:
+        for phase, occ, explicit, total in (
+            ('start', self.start_occ, self.start_explicit_occ, self.start_total),
+            ('end', self.end_occ, self.end_explicit_occ, self.end_total),
+        ):
+            if total is not None and (not explicit or not 1 <= occ <= total):
+                raise ValueError(f'{self.name} {phase} requires explicit @OCC/TOTAL with 1 <= OCC <= TOTAL')
 
 
 @dataclass(frozen=True)
@@ -63,14 +75,14 @@ class LinePointSpec:
 
 
 def parse_range_spec(spec: str) -> LineRangeSpec:
-    """Parse `name=[file.cu:]start[@occ]-end[@occ]` or `name=0xSTART-0xEND` into a LineRangeSpec."""
+    """Parse `name=[file.cu:]start[@occ[/total]]-end[@occ[/total]]` or `name=0xSTART-0xEND`."""
     match = RANGE_SPEC_RE.fullmatch(spec.strip())
     if match is None:
         raise ValueError(
-            f'Invalid --range spec {spec!r}; expected NAME=[FILE:]START[-END] or NAME=0xSTART-0xEND '
-            f'(e.g. softmax=kernel.cu:24-31, softmax=24-31, or softmax=0x6f80-0x7520)'
+            f'Invalid --range spec {spec!r}; expected NAME=[FILE:]START[@OCC[/TOTAL]]-END[@OCC[/TOTAL]] '
+            f'or NAME=0xSTART-0xEND (e.g. softmax=kernel.cu:24@1/2-31@1/2, softmax=24-31, or softmax=0x6f80-0x7520)'
         )
-    name, start_hex, end_hex, file_hint, first, first_occ, last, last_occ = match.groups()
+    name, start_hex, end_hex, file_hint, first, first_occ, first_total, last, last_occ, last_total = match.groups()
     name = name.strip()
     if start_hex is not None:
         start_pc, end_pc = int(start_hex, 16), int(end_hex, 16)
@@ -83,7 +95,9 @@ def parse_range_spec(spec: str) -> LineRangeSpec:
     if not name or start_line < 1 or end_line < start_line or start_occ < 1 or end_occ < 1:
         raise ValueError(f'Invalid --range values in {spec!r}: require 1 <= start <= end and occ >= 1')
     return LineRangeSpec(name, file_hint, start_line, end_line, start_occ, end_occ,
-                         start_explicit_occ=first_occ is not None, end_explicit_occ=last_occ is not None)
+                         start_explicit_occ=first_occ is not None, end_explicit_occ=last_occ is not None,
+                         start_total=int(first_total) if first_total else None,
+                         end_total=int(last_total) if last_total else None)
 
 
 def parse_point_spec(spec: str, phase: str) -> LinePointSpec:
@@ -262,12 +276,13 @@ def resolve_single_anchor(
     snap_bounds: tuple[int, int] | None = None,
     snap_direction: int = 1,
     origin: str = 'cli_line',
+    expected_total: int | None = None,
 ) -> dict[str, object]:
     """Resolve one source line anchor to a concrete SASS PC plus full diagnostic metadata."""
     matched_line = requested_line
     indices, resolved_file = matching_indices(rows, file_hint, requested_line)
     warnings: list[str] = []
-    if not indices and snap_bounds is not None:
+    if not indices and snap_bounds is not None and expected_total is None:
         lo, hi = snap_bounds
         # For stripped point/sync macros search forward first, then backward.
         forward = range(requested_line + 1, hi + 1) if snap_direction >= 0 else ()
@@ -287,6 +302,10 @@ def resolve_single_anchor(
             break
         if indices and origin != 'source_macro':
             warnings.append(f'requested line {requested_line} has no SASS instructions; snapped to line {matched_line}')
+    runs = group_runs(indices, rows)
+    if expected_total is not None and len(runs) != expected_total:
+        raise ValueError(f'{name} {phase} at line {requested_line} expected a region count of {expected_total}, '
+                         f'found {len(runs)}')
     if not indices:
         nearby = nearby_line_hints(rows, file_hint, requested_line)
         hint_str = f'{file_hint}:' if file_hint is not None else ''
@@ -294,7 +313,6 @@ def resolve_single_anchor(
             f'No SASS instructions found for {name} {phase} at {hint_str}{requested_line} '
             f'(nearby lines with -lineinfo: {nearby}; verify cubin was compiled with -lineinfo)'
         )
-    runs = group_runs(indices, rows)
     if occ > len(runs):
         run_pcs = [f'{rows[r[0]].pc:#x}' for r in runs]
         raise ValueError(
@@ -386,6 +404,7 @@ def resolve_single_anchor(
             'matched_line': matched_line,
             'occurrence': occ,
             'explicit_occ': explicit_occ,
+            **({'expected_occurrences': expected_total} if expected_total is not None else {}),
             'notes': notes,
             'skipped_barriers': [dict(pc=row.pc, opcode=row.opcode, line=line) for row, line in skipped],
             **({'barrier_hoisted_from_pc': first_pc} if skipped and start_pc is None else {}),
@@ -449,7 +468,7 @@ def _line_pair(
         return resolve_single_anchor(
             rows, loops, name=spec.name, phase='start', file_hint=spec.file_hint,
             requested_line=spec.start_line, occ=occ, explicit_occ=start_explicit,
-            snap_bounds=bounds, snap_direction=1, targets=targets, origin=spec.origin,
+            snap_bounds=bounds, snap_direction=1, targets=targets, origin=spec.origin, expected_total=spec.start_total,
         )
 
     def end_after(start: dict[str, object]) -> dict[str, object]:
@@ -459,7 +478,7 @@ def _line_pair(
             file_hint=spec.file_hint or cast(str | None, meta.get('resolved_file')),
             requested_line=spec.end_line, occ=spec.end_occ, explicit_occ=end_explicit,
             start_pc=cast(int, start['original_pc']), snap_bounds=bounds, snap_direction=-1,
-            targets=targets, origin=spec.origin,
+            targets=targets, origin=spec.origin, expected_total=spec.end_total,
         )
 
     start = start_at(spec.start_occ)
@@ -532,6 +551,8 @@ def resolve_line_sites_from_listing(
         end_res = cast(dict[str, object], end_site['source_resolution'])
         end_warnings = cast(list[str], end_res['warnings'])
         if by_line and end_pc <= start_pc:
+            if rspec.start_total is not None or rspec.end_total is not None:
+                raise ValueError(f'{rspec.name} expected end PC after start PC {start_pc:#x}, found {end_pc:#x}')
             end_warnings.append(
                 f'reordered under -O3: end PC ({end_pc:#x}) <= start PC ({start_pc:#x}); '
                 f'check SASS placement or pick @occ'
@@ -649,11 +670,13 @@ def scan_source_markers(source_paths: Sequence[Path]) -> tuple[list[LineRangeSpe
     # Pass 2: Collect call-site line numbers per file and pair start/end ranges.
     ranges: list[LineRangeSpec] = []
     points: list[LinePointSpec] = []
+    owners: dict[str, tuple[Path, str] | None] = {}
+    site_count = 0
     for path, text, code in stripped_files:
         file_hint = path.name
         open_named: defaultdict[str, deque[tuple[int, str | None]]] = defaultdict(deque)
         calls: dict[int, list[tuple[int, str, str, str | None]]] = defaultdict(list)
-        for marker in named_markers(text, code, path):
+        for marker in named_markers(text, code, path, owners=owners):
             column = marker.start - text.rfind('\n', 0, marker.start) - 1
             calls[marker.line].append((column, marker.phase, marker.name, clean_payload_expr(marker.payload)))
         for line_no, (raw_line, code_line) in enumerate(zip(text.split("\n"), code.split("\n")), start=1):
@@ -672,9 +695,14 @@ def scan_source_markers(source_paths: Sequence[Path]) -> tuple[list[LineRangeSpe
                     action, pexpr = 'sync', None
                 else:
                     name, action = id_to_range_name.get(site_id) or id_to_point_name.get(site_id) or (f'site_{site_id}', 'mark')
+                if owners.setdefault(name, None) is not None:
+                    raise ValueError(f'{path}:{line_no}: ambiguous event label {name!r} shared with a numbered marker')
                 hits.append((m.start(), action, name, pexpr))
             hits.sort(key=lambda item: item[0])
             for _, action, name, pexpr in hits:
+                site_count += 1
+                if site_count > MAX_STANDALONE_SITES:
+                    raise ValueError(f'{path}:{line_no}: more than {MAX_STANDALONE_SITES} static sites')
                 if action == 'start':
                     open_named[name].append((line_no, pexpr))
                 elif action == 'end':
@@ -691,7 +719,7 @@ def scan_source_markers(source_paths: Sequence[Path]) -> tuple[list[LineRangeSpe
     if not ranges and not points:
         names = ', '.join(p.name for p in source_paths)
         raise NoSourceMarkers(
-            f'No AIKET_* macros found in {names}; add AIKET_START/AIKET_END markers '
+            f'No AIKET_* macros found in {names}; add AIKET_BEGIN/AIKET_END or AIKET_INSTANT markers '
             f'or pass explicit --range NAME=FILE:L1-L2'
         )
     return ranges, points

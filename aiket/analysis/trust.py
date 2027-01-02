@@ -115,6 +115,11 @@ def _store_pcs(report: Mapping[str, object]) -> dict[int, int] | None:
     emitted = {site: min(cast(list[int], pair['store_pcs']))
                for pair in schedule.get('pairs', ()) for site in cast(list[int], pair['site_ids'])}
     emitted.update({cast(int, item['site_id']): cast(int, item['store_pc']) for item in schedule.get('sunk', ())})
+    for group in schedule.get('shared_boundaries', ()):
+        physical = group['physical_site_id']
+        if physical in emitted:
+            for member in cast(list[int], group['logical_site_ids']):
+                emitted[member] = emitted[physical]
     if emitted and 'probe_layout' not in report:
         return None
     layout = cast(Mapping[str, Mapping[int | str, tuple[int, int]]], report.get('probe_layout', {'insertions': {}}))
@@ -209,7 +214,8 @@ def site_trust(report: Mapping[str, object]) -> dict[int, SiteTrust]:
                 return _unknown(f'An earlier probe can take the wait for barrier {barrier} out of this interval',
                                 f'An earlier probe can pull the wait for barrier {barrier} into this interval')
             # H100 tests cover the plain ELECT and CS2R prefix. A sunk clock uses its own stall count.
-            elif report['arch'] != 90 or site['phase'] == 'sync' or site_id in sunk or site.get('reclaimed_scoreboard'):
+            elif (report['arch'] != 90 or site['phase'] == 'sync'
+                  or shared.get(site_id, site_id) in sunk or site.get('reclaimed_scoreboard')):
                 return _unknown(f'This clock can run before or after the wait for barrier {barrier}')
             elif probe['store'] is not None and (
                     code.rows[pc].predicate is not None or code.barrier_effect[pc] != 'block'):

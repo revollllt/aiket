@@ -68,12 +68,16 @@ def _extract_site_probe_details(
     spans = dict(pc_pairs(layout.get('spans'))) if isinstance(layout, Mapping) else {}
     schedule_meta = report.get('probe_schedule')
     default_schedule = _schedule_mode(schedule_meta)
+    shared: dict[int, int] = {}
     pair_site_ids: set[int] = set()
     sunk_site_ids: set[int] = set()
     fallback_site_ids: set[int] = set()
     explicit_clock_pc: dict[int, int] = {}
     explicit_store_pcs: dict[int, list[int]] = {}
     if isinstance(schedule_meta, Mapping):
+        for group in cast(Sequence[Mapping[str, object]], schedule_meta.get('shared_boundaries', ())):
+            for member in cast(Sequence[int], group['logical_site_ids']):
+                shared[member] = cast(int, group['physical_site_id'])
         for pair in cast(Sequence[Mapping[str, object]], schedule_meta.get('pairs', ())):
             sids = [int(sid) for sid in cast(Sequence[int], pair.get('site_ids', ()))]
             c_pcs = [int(pc) for pc in cast(Sequence[int], pair.get('clock_pcs', ()))]
@@ -106,9 +110,10 @@ def _extract_site_probe_details(
         site_id = int(cast(int, entry['site_id']))
         orig_pc = entry.get('original_pc')
         orig_pc_int = int(orig_pc) if isinstance(orig_pc, int) else None
-        span = spans.get(site_id)
-        clock_pc: int | None = explicit_clock_pc.get(site_id)
-        store_pcs: list[int] = list(explicit_store_pcs.get(site_id, ()))
+        physical = shared.get(site_id, site_id)
+        span = spans.get(physical)
+        clock_pc: int | None = explicit_clock_pc.get(physical)
+        store_pcs: list[int] = list(explicit_store_pcs.get(physical, ()))
         if span is not None:
             span_start, word_count = span
             for pc in range(span_start, span_start + word_count * 16, 16):
@@ -127,11 +132,11 @@ def _extract_site_probe_details(
             schedule_mode = str(entry['schedule_mode'])
         elif record_mode != 'timeline':
             schedule_mode = record_mode
-        elif site_id in sunk_site_ids:
+        elif physical in sunk_site_ids:
             schedule_mode = 'sink'
-        elif site_id in pair_site_ids:
+        elif physical in pair_site_ids:
             schedule_mode = default_schedule if default_schedule != 'immediate' else 'packed'
-        elif site_id in fallback_site_ids:
+        elif physical in fallback_site_ids:
             schedule_mode = 'immediate'
         else:
             schedule_mode = default_schedule

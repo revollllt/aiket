@@ -165,18 +165,18 @@ class TrackWriter:
         self.track_event(timestamp, body)
 
     def event(self, uuid: int, timestamp: int, kind: int, name: str = '',
-              payload: int = 0, cycles: int | None = None) -> None:
+              payload: int | None = None, cycles: int | None = None) -> None:
         self.write_slice_event(track_field(uuid), timestamp, kind, name, payload, cycles)
 
     def write_slice_event(self, track: bytes, timestamp: int, kind: int, name: str = '',
-                          payload: int = 0, cycles: int | None = None) -> None:
-        if kind == 2 and not payload and cycles is None:
+                          payload: int | None = None, cycles: int | None = None) -> None:
+        if kind == 2 and payload is None and cycles is None:
             self.track_event(timestamp, b'\x48\x02' + track)
             return
         body = b'\x48' + cached_varint(kind) + track
         if kind != 2:
             body += self.name_fields[name]
-        if payload:
+        if payload is not None:
             encoded = cached_varint(payload)
             body += b'\x22' + cached_varint(3 + len(encoded)) + b'\x08\x01\x18' + encoded
         if cycles is not None:
@@ -185,7 +185,8 @@ class TrackWriter:
         self.track_event(timestamp, body)
 
     def warp(self, sm: int, cta: Dimensions, local: int, lifetime: tuple[int, int] | None,
-             ranges: Sequence[Interval], marks: Sequence[tuple[int, str, int]], offset: int) -> None:
+             ranges: Sequence[Interval], marks: Sequence[tuple[int, str, int | None]], offset: int,
+             *, payload_sites: set[int] | None = None) -> None:
         if sm not in self.processes:
             pid = next(self.uuids)
             self.processes[sm] = pid
@@ -200,10 +201,12 @@ class TrackWriter:
 
         # Open longer slices first at equal starts. Each lane has a LIFO stack
         # of end times; only a true crossing needs another track.
-        starts: list[tuple[int, int, str, int, int | None, bool]] = []
+        starts: list[tuple[int, int, str, int | None, int | None, bool]] = []
         if lifetime is not None:
-            starts.append((lifetime[0], lifetime[1], 'warp_lifetime', 0, None, False))
-        starts.extend((r.start, r.end, r.name, r.payload, r.cycles, False) for r in ranges)
+            starts.append((lifetime[0], lifetime[1], 'warp_lifetime', None, None, False))
+        for span in ranges:
+            payload = span.payload if payload_sites is None or span.start_site_id in payload_sites else None
+            starts.append((span.start, span.end, span.name, payload, span.cycles, False))
         starts.extend((ts, ts, name, payload, None, True) for ts, name, payload in marks)
         starts.sort(key=lambda s: (s[0], -s[1]))
         lanes: list[tuple[bytes, list[int]]] = [(track_field(tid), [])]
@@ -233,12 +236,14 @@ class TrackWriter:
              offset: int, rank: str | int | None) -> None:
         self.batch_depth += 1
         try:
-            self.begin_rank([name for site in scan.sites.values() for name in (site.name, site.range_name)], rank)
-            site_table = scan.site_table
-            site_names = [site.name if site is not None else '' for site in site_table]
+            sites = scan.sites
+            self.begin_rank([name for site in sites.values() for name in (site.name, site.range_name)], rank)
+            payload_sites = {sid for sid, site in sites.items() if site.has_payload}
             for warp in scan.warps(cta, sms, warps, marks_only=True):
+                marks = [(e.timestamp, sites[e.site_id].name, e.payload if e.site_id in payload_sites else None)
+                         for e in warp.events]
                 self.warp(warp.sm, warp.cta, warp.local, (warp.entry, warp.exit) if warp.exit else None, warp.ranges,
-                          [(e.timestamp, site_names[e.site_id], e.payload) for e in warp.events], offset)
+                          marks, offset, payload_sites=payload_sites)
         finally:
             self.batch_depth -= 1
             if self.batch_depth == 0:

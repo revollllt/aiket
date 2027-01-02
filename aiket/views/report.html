@@ -2374,7 +2374,8 @@
       let mode = pair ? schedule.requested + ' #' + pair.site_ids.join(' + #') :
         sunk ? 'sink · writeback before original ' + hex(sunk.writeback_pc) :
         fallback ? 'immediate · ' + schedule.requested + ' fallback · ' + fallback :
-        !table.schedule && clock != null && stores.length ? 'immediate' : 'schedule unknown';
+        (!table.schedule || schedule?.requested === 'immediate') && clock != null && stores.length ?
+          'immediate' : 'schedule unknown';
       if (shared) mode += ' · shared clock #' + shared.logical_site_ids.join(' / #');
       if (site.coalesced_record) mode += ' · coalesced';
       const warning = !listing || !span.length ? 'Patched SASS unavailable' :
@@ -2463,8 +2464,12 @@
         card.append(pane);
         const addresses = new Set([span[0] - 16, ...span, span.at(-1) + 16, anchor, ...stores]);
         if (probe.sunk) {
-          const writeback = code.layout.insertions[probe.sunk.writeback_pc];
-          for (let i = 0; i < writeback[1]; i++) addresses.add(writeback[0] + i * 16);
+          const {elect_pc, prepare_before_pc, writeback_pc, wait_before_pc, advance_before_pc} = probe.sunk;
+          for (const boundary of new Set([elect_pc, prepare_before_pc, writeback_pc, wait_before_pc, advance_before_pc])) {
+            if (boundary == null) continue;
+            const [start, count] = code.layout.insertions[boundary];
+            for (let i = 0; i < count; i++) addresses.add(start + i * 16);
+          }
         }
         let previous = null;
         for (const pc of [...addresses].filter(pc => pc != null && listing[pc]).sort((a, b) => a - b)) {

@@ -309,8 +309,8 @@ def instrument(options: argparse.Namespace) -> None:
         raise SystemExit('--pcsamp / --auto pcsamp requires runtime mode (omit --cubin)')
     if options.max_auto_ranges is None:
         config['max_auto_ranges'] = 8
-    elif auto_mode not in ('skeleton', 'pcsamp'):
-        raise SystemExit('--max-auto-ranges requires --auto skeleton or --auto pcsamp')
+    elif auto_mode not in ('skeleton', 'ranges', 'pcsamp'):
+        raise SystemExit('--max-auto-ranges requires --auto skeleton, --auto ranges or --auto pcsamp')
     elif not 1 <= options.max_auto_ranges <= MAX_STANDALONE_SITES // 2:
         raise SystemExit(f'--max-auto-ranges must be in 1..{MAX_STANDALONE_SITES // 2}')
     else:
@@ -609,11 +609,11 @@ def main(argv: list[str] | None = None) -> None:
                          help='Kernel name (exact/substring in runtime auto-splice mode, or auto to pick top kernel via overview)')
     p_trace.add_argument('--overview', action='store_true',
                          help='Run a zero-patching CUPTI Activity API pass to break down all kernels and inter-kernel gaps')
-    p_trace.add_argument('--auto', nargs='?', choices=('cta', 'skeleton', 'async', 'pcsamp'), const='skeleton',
-                         help='Force SASS discovery (cta lifetimes, skeleton ranges, pcsamp-guided ranges, or async boundaries). '
+    p_trace.add_argument('--auto', nargs='?', choices=('cta', 'skeleton', 'ranges', 'async', 'pcsamp'), const='skeleton',
+                         help='Force SASS discovery (cta lifetimes, skeleton, ranges without points, pcsamp-guided ranges, or async boundaries). '
                               'Default: discover AIKET markers, otherwise select safe skeleton sites')
     p_trace.add_argument('--max-auto-ranges', type=int, metavar='N',
-                         help='Range budget for --auto skeleton/pcsamp (default 8)')
+                         help='Range budget for --auto skeleton/ranges/pcsamp (default 8)')
     p_trace.add_argument('--pcsamp', action='store_true',
                          help='Run a single uninstrumented CUPTI PC Sampling pre-pass to weight automatic probe placement by real hardware stalls and include Top-5 PC stall reasons in --agent')
     p_trace.add_argument('--pcsamp-period', type=int, default=7, metavar='LOG2',
@@ -623,7 +623,7 @@ def main(argv: list[str] | None = None) -> None:
     p_trace.add_argument('--source', dest='sources', type=Path, action='append', default=[],
                          help='CUDA source file(s) containing stripped AIKET_* macros (auto-discovered from -lineinfo if omitted)')
     p_trace.add_argument('--range', dest='ranges', action='append', default=[],
-                         help='Source or PC range: NAME=[FILE:]START[@OCC]-END[@OCC] or NAME=0xSTART-0xEND (repeatable)')
+                         help='Source or PC range: NAME=[FILE:]START[@OCC]-END[@OCC] or NAME=0xSTART-0xEND (repeatable). Use @OCC/TOTAL to require an exact line and region count.')
     p_trace.add_argument('--mark', dest='marks', action='append', default=[],
                          help='Point marker: NAME=[FILE:]LINE[@OCC][@addr|@reg=EXPR] or NAME=0xPC[@addr|@reg=EXPR] (repeatable)')
     p_trace.add_argument('--sync', dest='syncs', action='append', default=[],
@@ -634,7 +634,7 @@ def main(argv: list[str] | None = None) -> None:
     p_trace.add_argument('--allow-review', action='store_true', help='Splice even if marked sites need review')
     p_trace.add_argument('--sites', type=Path, help='Existing sites.json plan')
     p_trace.add_argument('--capacity', type=int,
-                         help='Records per warp (default: 1024 for implicit skeleton or --auto skeleton/async, 128 otherwise)')
+                         help='Records per warp (default: 1024 for implicit skeleton or --auto skeleton/ranges/async/pcsamp, 128 otherwise)')
     p_trace.add_argument('--cache-dir', type=Path,
                          help='Optional cache directory for libaiket_inject.so and runtime auto-spliced cubins')
     p_trace.add_argument('--out-dir', '--out', '-o', dest='out_dir', type=Path,
@@ -655,7 +655,7 @@ def main(argv: list[str] | None = None) -> None:
             help='Pack SM90 entry hardware %%warpid (SR_VIRTID) into warp header (+0 GPRs)',
         )
         command.add_argument('--probe-schedule', choices=PROBE_SCHEDULES, default='immediate',
-                             help='Experimental SM90 writeback scheduling for eligible arithmetic and BF16 SS HGMMA intervals')
+                             help='Experimental probe scheduling. Single-site sink supports SM90 and SM120. Paired writeback requires SM90')
         command.add_argument('--compact-slab', action='store_true',
                              help='Force compact 2-UR + 0-UP power-of-2 aligned slab mode (for controlled A/B tests)')
     for command in (p_trace, p_prof):

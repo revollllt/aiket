@@ -7,10 +7,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
 from ..isa import Control
+from ..isa.emit import encode_lea_imm
 from ..isa.opcodes import ARITHMETIC, ASYNC_TENSOR_FAMILIES, OBSERVATION_CUT_FAMILIES
 from ..isa.sm90 import WGMMA_COMMIT, WGMMA_FAMILIES, commit_only, hgmma_f32_n, wgmma_keep
 from ..placement.sites import StandaloneSite
 from .probes import (
+    STOP_ADVANCE_CONTROL, STOP_COMPARE_CONTROL, STOP_OFFSET_CONTROL,
     build_packed_pair_words, build_record_words, build_sync_anchor_words, build_uniform64_single_words,
 )
 from .scratch import (
@@ -29,6 +31,8 @@ LSU_FAMILIES = frozenset({'LD', 'LDG', 'LDL', 'LDS', 'LDSM', 'LDGSTS', 'LDC', 'L
 SINK_STOP_FAMILIES = OBSERVATION_CUT_FAMILIES | frozenset({
     'BAR', 'BSYNC', 'BSSY', 'MEMBAR', 'SYNCS', 'WARPSYNC', 'WARPGROUP', 'USETMAXREG',
 })
+SINK_REGISTER_FAMILIES = ARITHMETIC | {'MOV', 'NOP', 'MUFU', 'F2FP'}
+PAYLOAD_SINK_FAMILIES = SINK_REGISTER_FAMILIES | {'UMOV', 'UIADD3', 'LEA', 'LDC', 'LDCU', 'LDS'}
 MAX_SINK_INSNS = 16
 
 
@@ -60,8 +64,7 @@ class RecordProbe:
             'payload_ur': site.payload_ur,
             'payload_addend': site.payload_addend or 0,
             **({'payload_width': site.payload_width} if site.payload_width != 32 else {}),
-            'has_payload': (site.payload_register is not None or site.payload_ur is not None
-                            or site.payload_addend is not None),
+            'has_payload': site.has_payload,
             'scratch_gpr': allocation.clock_gpr,
             'guard_predicate': allocation.guard_predicate,
             'preserved_predicate': allocation.guard_predicate if allocation.predicate_save_gpr is not None else None,
@@ -112,18 +115,37 @@ class Writeback:
 
 
 @dataclass(frozen=True)
+class CursorSchedule:
+    """Original boundaries for the store-read wait/compare and guarded increment."""
+
+    wait_pc: int
+    advance_pc: int
+    compare_stall: int
+    advance_stall: int
+
+
+@dataclass(frozen=True)
 class SunkWriteback:
     record: RecordProbe
-    pc: int  # Writeback boundary (> record.pc) where tag + STG + advance_cursor execute.
-    sample_stall: int  # Stall cycles kept on the solitary CS2R at record.pc.
-    elect_pc: int = -1  # Original PC where ELECT is placed (<= pc; defaults to pc).
-    elect_stall: int = 8  # Stall cycles on ELECT to keep >= 14 cycles before @P STG.
+    pc: int  # Original STG boundary. Cursor maintenance may follow later.
+    sample_stall: int  # Stall cycles kept on CS2R at record.pc.
+    elect_pc: int
+    prepare_pc: int  # Original boundary for the optional copy, tag and offset.
+    elect_stall: int  # Stall cycles on ELECT to keep >= 14 cycles before @P STG.
+    snapshot_gpr: bool = False  # Save the original lane value before an intervening write.
+    offset_stall: int = STOP_OFFSET_CONTROL.stall
+    cursor: CursorSchedule | None = None
 
 
 @dataclass(frozen=True)
 class SharedBoundary:
     leader: RecordProbe
     members: tuple[RecordProbe, ...]
+
+    @property
+    def followers(self) -> tuple[RecordProbe, ...]:
+        """Members are in logical order. The physical probe can be the second member."""
+        return tuple(member for member in self.members if member is not self.leader)
 
 
 @dataclass(frozen=True)
@@ -144,8 +166,39 @@ class ProbeSchedule:
     growth: int = 0  # Beyond the cap already used for immediate placement.
     sunk: list[SunkWriteback] = field(default_factory=list)
     packed_pairs: list[PackedPair] = field(default_factory=list)
-    shared_boundaries: list[SharedBoundary] = field(default_factory=list)
     uniform64_singles: dict[int, tuple[int, int | None]] = field(default_factory=dict)
+
+
+def share_boundaries(records: list[RecordProbe], *, packed_tags: bool, overflow_mode: str) -> list[SharedBoundary]:
+    """Identify logical aliases before scheduling physical clocks and stores.
+
+    Packed tags retain their first-ID wire format. Ordinary slots keep START's
+    verified allocation and payload, including on a scheduler fallback.
+    """
+    shared: list[SharedBoundary] = []
+    if overflow_mode != 'stop':
+        return shared
+    i = 0
+    while i + 1 < len(records):
+        end, start = records[i:i + 2]
+        left, right = end.site, start.site
+        if packed_tags:
+            j = i + 1
+            while (j < len(records) and records[j].site.original_pc == left.original_pc
+                   and records[j].pc == end.pc
+                   and records[j].resources.predicate_save_gpr == end.resources.predicate_save_gpr):
+                j += 1
+            if j > i + 1:
+                shared.append(SharedBoundary(end, tuple(records[i:j])))
+            i = j
+            continue
+        if (left.phase == 'end' and right.phase == 'start'
+                and (left.name or left.meaning) != (right.name or right.meaning)
+                and left.original_pc == end.pc == start.pc == right.original_pc
+                and left.payload_width == right.payload_width == 32 and not left.has_payload):
+            shared.append(SharedBoundary(start, (end, start)))
+        i += 1
+    return shared
 
 
 def sample_registers(
@@ -338,21 +391,110 @@ def writeback_candidates(
     return list(reversed(choices.values()))
 
 
+def _schedule_preparation(item: SunkWriteback, scratch: Scratch) -> SunkWriteback:
+    """Hide election and tag latency inside the already proven standard stop window."""
+    record = item.record
+    src = record.site.payload_register
+    high = record.resources.clock_gpr + 1
+    late_copy = record.site.payload_ur is not None or (src not in (None, 255, high) and not item.snapshot_gpr)
+    guard = f'P{record.resources.guard_predicate}'
+
+    # Clock and any snapshot already own their registers through STG. A late
+    # copy extends the upper register's lifetime only from preparation onward.
+    earliest_elect = earliest_prepare = record.pc + 16
+    elapsed = {record.pc: 0}
+    for pc in range(record.pc, item.pc, 16):
+        row = scratch.by_pc[pc]
+        if row.scheduling_mark or row.family not in PAYLOAD_SINK_FAMILIES:
+            return item
+        elapsed[pc + 16] = elapsed[pc] + row.control.stall
+        busy = scratch.unavailable_at(pc)[0] | row.reads | row.writes
+        if guard in busy:
+            earliest_elect = pc + 16
+        if late_copy and f'R{high}' in busy:
+            earliest_prepare = pc + 16
+
+    # Search latest boundaries first. Count only encoded stalls, never
+    # estimated scoreboard waits. The tag LEA and optional copy each issue
+    # with stall 1. Keep six cycles from tag to STG and fourteen from ELECT.
+    best = item
+    for prepare in range(item.pc, max(earliest_prepare, earliest_elect) - 1, -16):
+        hidden = elapsed[item.pc] - elapsed[prepare]
+        offset = max(1, STOP_OFFSET_CONTROL.stall - hidden)
+        # Preserve CS2R -> LEA and the immediate probe's spacing before
+        # reading a late payload. An early snapshot stays next to CS2R.
+        ready = (8 if late_copy else 6) - item.sample_stall - elapsed[prepare]
+        for elect in range(prepare, earliest_elect - 1, -16):
+            covered = elapsed[item.pc] - elapsed[elect] + int(late_copy) + 1 + offset
+            stall = max(1, ready, 14 - covered)
+            if stall + offset < best.elect_stall + best.offset_stall:
+                best = replace(item, elect_pc=elect, elect_stall=stall, prepare_pc=prepare, offset_stall=offset)
+                if stall == offset == 1:
+                    return best
+    return best
+
+
+def _schedule_cursor(
+    store_pc: int, regs: ProbeResources, scratch: Scratch, site_pcs: set[int],
+) -> CursorSchedule | None:
+    """Overlap standard stop-mode cursor maintenance with proven independent work.
+
+    The slab owns its URs and UP throughout the kernel. Only the interval
+    before the unconditional wait also needs the STG sources and scoreboard
+    slot. The store itself never moves across an original wait.
+    """
+    sources = {f'R{regs.clock_gpr}', f'P{regs.guard_predicate}'}
+    if regs.coalesced:
+        sources.add(f'R{regs.clock_gpr + 1}')
+    slot = regs.scoreboard_slot
+    elapsed = [0]
+    last_wait = 0
+    for i in range(MAX_SINK_INSNS):
+        pc = store_pc + 16 * i
+        row = scratch.by_pc[pc]
+        nxt = pc + 16
+        if (row.flow != 'fallthrough' or scratch.successors.get(pc) != {nxt}
+                or row.predicate is not None or row.scheduling_mark
+                or row.family not in PAYLOAD_SINK_FAMILIES
+                or nxt in scratch.branch_targets or nxt in site_pcs or nxt not in scratch.caps):
+            break
+        ctrl = row.control
+        if (last_wait == i and not sources.intersection(row.reads | row.writes)
+                and slot not in (ctrl.read_barrier, ctrl.write_barrier) and slot not in ctrl.wait_slots):
+            last_wait += 1
+        elapsed.append(elapsed[-1] + ctrl.stall)
+
+    # Preserve the template's two issue distances, including on the path
+    # where the cursor is clamped. Only count encoded minimum spacing.
+    # Prefer guaranteed savings, then give the store as much time as possible.
+    best = (0, 0)
+    result = None
+    for wait in range(last_wait + 1):
+        for advance in range(wait, len(elapsed)):
+            compare_credit = min(STOP_COMPARE_CONTROL.stall - 1, elapsed[advance] - elapsed[wait])
+            advance_credit = min(STOP_ADVANCE_CONTROL.stall - 1, elapsed[-1] - elapsed[advance])
+            score = (compare_credit + advance_credit, elapsed[wait])
+            if score > best:
+                best = score
+                result = CursorSchedule(store_pc + wait * 16, store_pc + advance * 16,
+                                        STOP_COMPARE_CONTROL.stall - compare_credit,
+                                        STOP_ADVANCE_CONTROL.stall - advance_credit)
+    return result
+
+
 def schedule_single_sinks(
     records: Sequence[RecordProbe], scratch: Scratch, *, arch: int, overflow_mode: str,
-    max_sink_insns: int = MAX_SINK_INSNS,
+    slab: WarpSlab, max_sink_insns: int = MAX_SINK_INSNS,
 ) -> tuple[list[SunkWriteback], dict[int, str]]:
-    """Sink single zero-payload stop-mode stores forward within the same straight-line basic block.
+    """Sink single 32-bit stop-mode records within the same straight-line basic block.
 
-    Leaves only ``CS2R.32 r_clk`` at the sample PC and places ``ELECT + tag + STG + advance_cursor``
-    at the chosen writeback PC, so no guard predicate needs to survive across the sinking window.
+    Leaves CS2R and any required GPR snapshot at the sample PC. The store follows
+    a separate election and the cursor can advance after independent original instructions.
     Supports both standard (5-UR + 1-UP) and compact Plan B (2-UR + 0-UP) slabs.
     """
     by_pc = scratch.by_pc
     fallback: dict[int, str] = {}
     sunk: list[SunkWriteback] = []
-    if arch != 90:
-        return [], {r.site_id: 'requires SM90' for r in records}
     if overflow_mode != 'stop':
         return [], {r.site_id: 'requires stop mode' for r in records}
 
@@ -362,9 +504,10 @@ def schedule_single_sinks(
 
     for idx, record in enumerate(ordered):
         site = record.site
-        if site.phase == 'sync' or site.payload_register is not None or site.payload_ur is not None or site.payload_width != 32:
-            fallback[record.site_id] = 'requires ordinary zero-payload 32-bit record'
+        if site.phase == 'sync' or site.payload_width != 32:
+            fallback[record.site_id] = 'requires a 32-bit non-sync record'
             continue
+        payload = site.payload_name
         sample_pc = record.pc
         # Another probe at the same PC shares the boundary; skip sinking to preserve relative order.
         if any(other.pc == sample_pc and other.site_id != record.site_id for other in ordered):
@@ -373,10 +516,11 @@ def schedule_single_sinks(
         next_site_pc = ordered[idx + 1].pc if idx + 1 < len(ordered) else None
 
         span_busy, _ = scratch.unavailable_at(sample_pc)
-        span_busy = set(span_busy)
+        span_busy = set(span_busy) | set(site.payload_names)
+        snapshot = False
         span_cap = usable_gpr_cap(scratch.caps[sample_pc])
         intervening_stalls = 0
-        best: tuple[int, int, int, ProbeResources, int, int, int] | None = None
+        best: tuple[int, ProbeResources, SunkWriteback] | None = None
         stop_reason = 'no legal sink target in basic block'
 
         cur_pc = sample_pc
@@ -390,6 +534,20 @@ def schedule_single_sinks(
                 break
             if row.flow != 'fallthrough' or scratch.successors.get(cur_pc) != {cur_pc + 16}:
                 stop_reason = 'control flow boundary'
+                break
+            if payload is not None:
+                # Decoded effects include implicit upper halves of wide writes.
+                if payload in row.writes:
+                    if site.payload_ur is not None:
+                        stop_reason = 'uniform payload overwritten in sink window'
+                        break
+                    snapshot = True
+                if row.scheduling_mark or row.family not in PAYLOAD_SINK_FAMILIES:
+                    stop_reason = 'outside payload sink window'
+                    break
+            elif arch == 120 and (row.scheduling_mark or '[' in row.text
+                                  or row.family not in SINK_REGISTER_FAMILIES):
+                stop_reason = 'outside SM120 register arithmetic'
                 break
             if row.family in SINK_STOP_FAMILIES:
                 stop_reason = f'observation or sync cut ({row.family})'
@@ -422,6 +580,26 @@ def schedule_single_sinks(
             if not free_gprs:
                 stop_reason = GPR_SHORTAGE
                 break
+
+            clock = free_gprs[0]
+            if payload is not None:
+                # Prefer an unchanged odd source already adjacent to a free
+                # clock. A snapshot must instead own both halves throughout.
+                src = site.payload_register
+                if snapshot:
+                    pair = next(iter(even_gpr_pairs(free_gprs)), None)
+                elif src is not None and src % 2 and src - 1 in free_gprs:
+                    pair = src - 1
+                else:
+                    pair = next((r for r in free_gprs if r % 2 == 0 and r + 1 < wb_cap
+                                 and f'R{r + 1}' not in unavail_wb), None)
+                if pair is None:
+                    stop_reason = 'no even clock/payload pair at writeback'
+                    if snapshot:
+                        break
+                    cur_pc = nxt_pc
+                    continue
+                clock = pair
 
             # Predicate and scoreboard slot are needed at writeback_pc; optionally hoist ELECT
             # 1..4 original instructions earlier inside (sample_pc, nxt_pc) so ELECT's latency
@@ -464,20 +642,30 @@ def schedule_single_sinks(
                 non_lsu = 1 if wb_row.family not in LSU_FAMILIES else 0
                 hidden_bonus = (8 - chosen_elect_stall) * 4
                 score = non_lsu * 100 + hidden_bonus + step
-                sample_stall = max(1, 6 - intervening_stalls)
-                cand_res = ProbeResources(free_gprs[0], chosen_pred, sb_slot)
+                # ELECT and intervening stalls cover the clock dependency.
+                # A source consumed at the original boundary is already ready.
+                # Otherwise keep the immediate probe's eight cycles before a copy.
+                sample_stall = 1 if payload is not None else max(1, 6 - intervening_stalls)
+                if snapshot and payload not in by_pc[sample_pc].reads:
+                    sample_stall = 8
+                cand_res = ProbeResources(clock, chosen_pred, sb_slot, coalesced=payload is not None)
                 if best is None or score > best[0]:
-                    best = (score, nxt_pc, step, cand_res, sample_stall, chosen_elect_pc, chosen_elect_stall)
+                    best = (score, cand_res, SunkWriteback(record, nxt_pc, sample_stall, chosen_elect_pc,
+                                                          nxt_pc, chosen_elect_stall, snapshot))
 
             cur_pc = nxt_pc
 
         if best is None:
             fallback[record.site_id] = stop_reason
             continue
-        _, wb_pc, _, cand_res, sample_stall, elect_pc, elect_stall = best
+        _, cand_res, writeback = best
         record.resources = cand_res
-        claimed_writebacks.add(wb_pc)
-        sunk.append(SunkWriteback(record, wb_pc, sample_stall, elect_pc, elect_stall))
+        if slab.stop_clamp is not None and slab.stop_clamp.offset_ur is not None:
+            writeback = _schedule_preparation(writeback, scratch)
+            cursor = _schedule_cursor(writeback.pc, cand_res, scratch, site_pcs)
+            writeback = replace(writeback, cursor=cursor)
+        claimed_writebacks.add(writeback.pc)
+        sunk.append(writeback)
 
     return sunk, fallback
 
@@ -526,50 +714,11 @@ def _pick_uniform64_single_gprs(
 
 
 def schedule_packed(
-    records: Sequence[RecordProbe],
-    scratch: Scratch,
-    *,
-    arch: int,
-    overflow_mode: str,
-    barrier_origins: Mapping[int, list[int]],
-    compact: bool = False,
+    physical: list[RecordProbe], scratch: Scratch, *, arch: int,
+    barrier_origins: Mapping[int, list[int]], compact: bool = False,
 ) -> ProbeSchedule:
-    """Schedule Milestone A shared-boundary deduplication and Milestone B SM90 WGMMA packed pairs."""
+    """Pack isolated SM90 WARPGROUP.DEPBAR.LE wait pairs in a payload-free stop plan."""
     fallback: dict[int, str] = {}
-    if overflow_mode != 'stop':
-        return ProbeSchedule(list(records), [], {r.site_id: 'requires stop overflow mode' for r in records})
-    for r in records:
-        s = r.site
-        if (s.phase == 'sync' or s.payload_width != 32 or s.payload_register is not None
-                or s.payload_ur is not None or s.payload_addend is not None):
-            return ProbeSchedule(
-                list(records), [],
-                {rec.site_id: 'requires payload-free 32-bit timeline sites without SYNC' for rec in records},
-            )
-
-    # Milestone A: Deduplicate consecutive sites sharing the exact same requested and resolved PC.
-    shared: list[SharedBoundary] = []
-    physical: list[RecordProbe] = []
-    idx = 0
-    while idx < len(records):
-        leader = records[idx]
-        group = [leader]
-        nxt = idx + 1
-        while nxt < len(records):
-            cand = records[nxt]
-            if (cand.site.original_pc == leader.site.original_pc
-                    and cand.pc == leader.pc
-                    and cand.resources.predicate_save_gpr == leader.resources.predicate_save_gpr):
-                group.append(cand)
-                nxt += 1
-            else:
-                break
-        physical.append(leader)
-        if len(group) > 1:
-            shared.append(SharedBoundary(leader, tuple(group)))
-        idx = nxt
-
-    # Milestone B: Pack isolated SM90 WARPGROUP.DEPBAR.LE wait pairs into fixed 8-byte STG.E.64 slots.
     packed_pairs: list[PackedPair] = []
     paired_ids: set[int] = set()
     ordered = sorted(physical, key=lambda rec: rec.pc)
@@ -674,8 +823,7 @@ def schedule_packed(
                 rec.resources = replace(rec.resources, clock_gpr=pair_lo, predicate_save_gpr=save_gpr)
 
     return ProbeSchedule(
-        list(records), [], fallback,
-        packed_pairs=packed_pairs, shared_boundaries=shared, uniform64_singles=uniform64_singles,
+        physical, [], fallback, packed_pairs=packed_pairs, uniform64_singles=uniform64_singles,
     )
 
 
@@ -688,10 +836,11 @@ def encode_records(
     records: Sequence[RecordProbe], pairs: Sequence[Writeback], insertion: dict[int, list[int]], *,
     arch: int, slab: WarpSlab, interleaved: bool, sunk: Sequence[SunkWriteback] = (),
     packed_pairs: Sequence[PackedPair] = (), shared_boundaries: Sequence[SharedBoundary] = (),
-    uniform64_singles: Mapping[int, tuple[int, int | None]] = (),
+    uniform64_singles: Mapping[int, tuple[int, int | None]] | None = None,
 ) -> None:
     """Encode each final allocation once. Keep insertion offsets relative to their original PCs."""
-    skipped_followers = {member.site_id for sb in shared_boundaries for member in sb.members[1:]}
+    sunk_ids = {item.record.site_id for item in sunk}
+    skipped_followers = {member.site_id for sb in shared_boundaries for member in sb.followers}
     packed_first = {pair.first.site_id for pair in packed_pairs}
     packed_by_second = {pair.second.site_id: pair for pair in packed_pairs}
 
@@ -703,7 +852,7 @@ def encode_records(
             continue
         site, regs = record.site, record.resources
         wait = 1 << regs.scoreboard_slot if regs.reclaimed_scoreboard else 0
-        if record.site_id in uniform64_singles:
+        if uniform64_singles and record.site_id in uniform64_singles:
             assert slab.stop_clamp is not None
             pair_lo, save_gpr = uniform64_singles[record.site_id]
             record.words = build_uniform64_single_words(
@@ -725,6 +874,7 @@ def encode_records(
             record.words = build_record_words(
                 record.site_id, slab.cursor_pair, regs.clock_gpr, payload, regs.guard_predicate, regs.scoreboard_slot,
                 payload_ur=site.payload_ur, payload_width=site.payload_width, coalesced=regs.coalesced,
+                early_ur_move=record.site_id in sunk_ids and site.payload_ur is not None,
                 elide_zero_payload=record.elided, r_save_pred=regs.predicate_save_gpr,
                 reclaim_entry_wait=wait, ring_wrap=slab.ring_wrap, stop_clamp=slab.stop_clamp, arch=arch,
             )
@@ -739,26 +889,49 @@ def encode_records(
     for item in sunk:
         record = item.record
         # build_record_words starts with [ELECT, CS2R, *tag_store_advance].
-        # Keep only CS2R at record.pc. Either hoist ELECT 1..4 original instructions
-        # before writeback_pc (hiding its 8-cycle latency behind original code), or in
-        # standard stop mode move UISETP ahead of @P STG so ELECT stays at stall=2,
-        # otherwise fold the missing 6 cycles into ELECT (stall=8) for 14-cycle spacing.
-        elect_pc = item.pc if item.elect_pc < 0 else item.elect_pc
+        # Keep CS2R at the sample. Hoist ELECT across proven independent
+        # instructions or pay its full stall at the writeback boundary.
         elect_ctrl = Control.from_word(record.words[0])
         cs2r_ctrl = Control.from_word(record.words[1])
         cs2r_word = replace(cs2r_ctrl, stall=item.sample_stall).apply(record.words[1])
-        if elect_pc < item.pc:
-            elect_word = replace(elect_ctrl, stall=item.elect_stall).apply(record.words[0])
-            insertion.setdefault(elect_pc, []).append(elect_word)
-            suffix = record.words[2:]
-        else:
-            # Keep unconditional STG wait intact; fold the missing 6 cycles into ELECT (stall=8).
-            elect_word = replace(elect_ctrl, stall=max(elect_ctrl.stall, 8)).apply(record.words[0])
-            suffix = [elect_word, *record.words[2:]]
-        record.words = [cs2r_word]
+        sample = [cs2r_word]
+        suffix = record.words[2:]
+        src = record.site.payload_register
+        high = record.resources.clock_gpr + 1
+        if src is not None and src != 255 and src != high:
+            # LEA with zero shift and offset preserves every lane's raw bits.
+            # The tag calculation covers the copy-to-store dependency.
+            copy = encode_lea_imm(high, src, 0, 0, Control(stall=1, yield_flag=False))
+            if item.snapshot_gpr:
+                sample.append(copy)
+            else:
+                suffix.insert(0, copy)
+        elect_word = replace(elect_ctrl, stall=item.elect_stall).apply(record.words[0])
+        insertion.setdefault(item.elect_pc, []).append(elect_word)
+        if item.prepare_pc < item.pc:
+            # Standard stop mode ends with STG, UISETP and UIADD3.64.
+            preparation, suffix = suffix[:-3], suffix[-3:]
+            offset = preparation[-1]
+            preparation[-1] = replace(STOP_OFFSET_CONTROL, stall=item.offset_stall).apply(offset)
+            insertion.setdefault(item.prepare_pc, []).extend(preparation)
+        record.words = sample
         wb_prefix = insertion.setdefault(item.pc, [])
         record.store_offset = 16 * len(wb_prefix) + _store_offset(suffix, record.resources.scoreboard_slot)
-        wb_prefix.extend(suffix)
+        cursor = item.cursor
+        if cursor is None:
+            wb_prefix.extend(suffix)
+            continue
+        # Only standard single-store records have this two-word suffix.
+        # Keep the unconditional source-read wait on UISETP and the original
+        # uniform guard on UIADD3.64, even when both land at one boundary.
+        *store_words, compare, advance = suffix
+        cmp_ctrl = Control.from_word(compare)
+        assert cmp_ctrl.wait_mask == 1 << record.resources.scoreboard_slot
+        wb_prefix.extend(store_words)
+        cmp_ctrl = replace(cmp_ctrl, stall=cursor.compare_stall, yield_flag=cursor.compare_stall > 11)
+        inc_ctrl = replace(Control.from_word(advance), stall=cursor.advance_stall)
+        insertion.setdefault(cursor.wait_pc, []).append(cmp_ctrl.apply(compare))
+        insertion.setdefault(cursor.advance_pc, []).append(inc_ctrl.apply(advance))
 
     for writeback in pairs:
         # The only eligible template starts with ELECT and CS2R. Both stay at the sample PC.
@@ -782,7 +955,7 @@ def encode_records(
             continue
         prefix = insertion.setdefault(record.pc, [])
         record.offset = 16 * len(prefix)
-        if record.site_id in packed_first:
+        if record.site_id in packed_first or record.site_id in sunk_ids:
             record.clock_offset = record.offset
         elif record.site_id in packed_by_second:
             pair = packed_by_second[record.site_id]
@@ -794,7 +967,8 @@ def encode_records(
         prefix.extend(record.words)
 
     for sb in shared_boundaries:
-        for member in sb.members[1:]:
+        for member in sb.followers:
+            member.resources = sb.leader.resources
             member.offset = sb.leader.offset
             member.clock_offset = sb.leader.clock_offset
             member.store_offset = sb.leader.store_offset

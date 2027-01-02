@@ -25,6 +25,9 @@ C0_DIM_OFFSETS = {arch: arch_spec(arch).c0_dim_offsets for arch in SUPPORTED_ARC
 _STALL_1 = Control(stall=1, yield_flag=False)
 _STALL_6 = Control(stall=6, yield_flag=False)
 _YIELD_13 = Control(stall=13, yield_flag=True)
+STOP_OFFSET_CONTROL = Control(stall=5, yield_flag=False)
+STOP_COMPARE_CONTROL = _YIELD_13
+STOP_ADVANCE_CONTROL = _STALL_6
 
 
 @lru_cache
@@ -66,7 +69,7 @@ def build_record_tag(
     return [
         encode_lea_imm(tag, clock, site_id, SITE_ID_BITS, _STALL_1),
         encode_uiadd3_sub_ur(stop_clamp.offset_ur, cursor, stop_clamp.base_pair,
-                             Control(stall=5, yield_flag=False), arch=arch),
+                             STOP_OFFSET_CONTROL, arch=arch),
     ]
 
 
@@ -82,8 +85,8 @@ def advance_cursor(
         assert stop_clamp.limit_predicate is not None
         return [
             encode_uisetp_ge_u32_imm(stop_clamp.limit_predicate, stop_clamp.offset_ur,
-                                     stop_clamp.limit_bytes, Control(wait_mask=wait), arch=arch),
-            encode_uiadd3_64_imm(cursor, cursor, record_bytes, _STALL_6,
+                                     stop_clamp.limit_bytes, replace(STOP_COMPARE_CONTROL, wait_mask=wait), arch=arch),
+            encode_uiadd3_64_imm(cursor, cursor, record_bytes, STOP_ADVANCE_CONTROL,
                                  up_guard=stop_clamp.limit_predicate, negated=True, arch=arch),
         ]
     words: list[int] = []
@@ -381,6 +384,7 @@ def build_record_words(
     payload_width: int = 32,
     coalesced: bool = False,
     elide_zero_payload: bool = False,
+    early_ur_move: bool = False,
     r_save_pred: int | None = None,
     reclaim_entry_wait: int = 0,
     ring_wrap: CursorBounds | None = None,
@@ -394,6 +398,11 @@ def build_record_words(
     """
     words = _elect_guard(p_guard, r_save_pred, reclaim_entry_wait, arch)
     words.append(encode_cs2r_clock32(r_clk, _STALL_6))
+    if early_ur_move:
+        # The sink scheduler proves the UR stable and the even pair free.
+        # LEA and the offset calculation provide six cycles before STG.64.
+        assert payload_ur is not None and payload_width == 32 and coalesced
+        words.append(encode_mov_r_ur(r_clk + 1, payload_ur, _STALL_1, arch=arch))
     words.extend(build_record_tag(site_id_1based, r_clk, r_clk, ur_cursor_pair, stop_clamp, arch=arch))
     stg_wait_stall = arch_spec(arch).stg_wait_stall
     store_control = _store_control(sb_slot, 1)
@@ -416,7 +425,7 @@ def build_record_words(
         if ring_wrap is not None:
             words.append(encode_stg_ur(255, ur_cursor_pair, 12, p_guard, 32, wait_store_control, arch=arch))
     elif coalesced:
-        if payload_ur is not None:
+        if payload_ur is not None and not early_ur_move:
             words.append(encode_mov_r_ur(r_clk + 1, payload_ur, _STALL_6, arch=arch))
         words.append(encode_stg_ur(r_clk, ur_cursor_pair, 0, p_guard, 64, wait_store_control, arch=arch))
     else:

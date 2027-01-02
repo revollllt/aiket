@@ -45,7 +45,8 @@ class LoopCounterTests(unittest.TestCase):
             text_bytes = loop_text(7, (0, 0x50, 0x10))
             plan = resolve_line_sites_from_listing(listing, 'k', text_bytes, ranges=ranges, points=points)
             # The counter advances at 0x20, between the two observations.
-            self.assertEqual([(s['original_pc'], s['payload_ur'], s['payload_addend']) for s in plan['sites']],
+            sites = cast(list[dict[str, object]], plan['sites'])
+            self.assertEqual([(s['original_pc'], s['payload_ur'], s['payload_addend']) for s in sites],
                              [(0x10, 4, 0), (0x50, 4, -1)])
             preview = format_line_site_preview(plan)
             self.assertIn("Payload : UR4 (inferred from loop 't'", preview)
@@ -62,6 +63,15 @@ class LoopCounterTests(unittest.TestCase):
                                              ('FMUL R1, R1, 2.0', 'MOV.64 R10, R8')]:
                 with self.subTest(replacement=replacement), self.assertRaisesRegex(ValueError, 'cannot bind payload'):
                     resolve_line_sites_from_listing(paired.replace(instruction, replacement), 'k', text_bytes, ranges=ranges)
+
+            scalar = paired.replace('VIADD ', 'IADD ')
+            plan = resolve_line_sites_from_listing(scalar, 'k', text_bytes, ranges=ranges)
+            sites = cast(list[dict[str, object]], plan['sites'])
+            self.assertEqual([(s['payload_register'], s['payload_addend']) for s in sites],
+                             [(11, 0), (11, -1)])
+            for update in ('@P0 IADD ', 'IADD.64 '):
+                with self.subTest(update=update), self.assertRaisesRegex(ValueError, 'cannot bind payload'):
+                    resolve_line_sites_from_listing(scalar.replace('IADD ', update), 'k', text_bytes, ranges=ranges)
 
             # Both backedges target 0x10. The longer path clobbers the induction register.
             shared = paired.replace('EXIT ;', 'MOV R11, R8 ;\n/*0070*/ @!P1 BRA `(.L_loop) ;\n/*0080*/ EXIT ;')

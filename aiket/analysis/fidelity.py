@@ -28,15 +28,18 @@ def describe_probe_schedule(report: Mapping[str, object]) -> str | None:
         return None
     if not isinstance(schedule, dict) or schedule.get('version') != 1:
         return 'Probe schedule unknown'
+    shared = len(schedule.get('shared_boundaries', ()))
+    suffix = f' · shared boundaries {shared}' if shared else ''
+    if schedule.get('requested') == 'immediate':
+        return f'Requested immediate{suffix}'
     if schedule.get('requested') == 'sink' and isinstance(schedule.get('sunk'), list):
         return (f"Requested sink · sunk sites {len(schedule['sunk'])} · "
-                f"immediate sites {len(schedule['fallback'])}")
+                f"immediate sites {len(schedule['fallback'])}{suffix}")
     if schedule.get('requested') == 'packed':
-        shared = len(schedule.get('shared_boundaries', ()))
         return (f"Requested packed · packed pairs {len(schedule['pairs'])} · "
                 f"shared boundaries {shared} · immediate sites {len(schedule['fallback'])}")
     return (f"Requested {schedule['requested']} · scheduled pairs {len(schedule['pairs'])} · "
-            f"immediate sites {len(schedule['fallback'])}")
+            f"immediate sites {len(schedule['fallback'])}{suffix}")
 
 
 def summarize_fidelity(report: Mapping[str, object], *, missing_warp_lifetimes: int,

@@ -28,6 +28,11 @@ class StandaloneSite:
     payload_width: int = 32  # 32 | 64
 
     @property
+    def has_payload(self) -> bool:
+        """An explicit zero is still a binding, even if no payload store is needed."""
+        return self.payload_register is not None or self.payload_ur is not None or self.payload_addend is not None
+
+    @property
     def payload_name(self) -> str | None:
         if self.payload_ur is not None:
             if self.payload_register is not None:
@@ -85,7 +90,7 @@ class SpliceConfig(TypedDict, total=False):
 
 
 def default_trace_capacity(auto_mode: str | None) -> int:
-    return 1024 if auto_mode in ('skeleton', 'async', 'pcsamp') else 128
+    return 1024 if auto_mode in ('skeleton', 'ranges', 'async', 'pcsamp') else 128
 
 
 def check_plan_output(sites: str | None, *outputs: Path) -> None:

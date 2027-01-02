@@ -33,8 +33,8 @@ from .probes import build_init_words, build_reg_end_words, build_reg_init_words,
 from .probes import init_slab_bytes as init_slab_bytes
 from .relocation import place_exits, plan_brx_jump_tables, plan_call_rel_returns, relocate
 from .schedule import (
-    PENDING_WAIT, PROBE_SCHEDULES, ProbeSchedule, RecordUnavailable, encode_records, place_records,
-    schedule_packed, schedule_single_sinks, writeback_candidates,
+    PENDING_WAIT, PROBE_SCHEDULES, ProbeSchedule, RecordUnavailable, SharedBoundary, encode_records,
+    place_records, schedule_packed, schedule_single_sinks, share_boundaries, writeback_candidates,
 )
 from .scratch import (
     RecordBoundsUnavailable, Scratch, ScratchUnavailable, allocate_warp_slab, even_gpr_pairs, pick_free_gprs,
@@ -178,7 +178,7 @@ def _can_reach(
 _WARPGROUP_COLLECTIVE_OPCODES = frozenset({'WARPGROUP.ARRIVE', 'WARPGROUP.DEPBAR.LE'})
 
 
-def _verify_reg_range_pairing(
+def _verify_range_pairing(
     name: str,
     start_pc: int,
     end_pc: int,
@@ -186,9 +186,8 @@ def _verify_reg_range_pairing(
     exit_pcs: Sequence[int],
     successors: Mapping[int, set[int]],
     record_mode: str,
-    rows_by_pc: Mapping[int, Instruction] | None = None,
 ) -> None:
-    """Prove dynamic start/end pairing and non-divergent participation before splicing register-only counters."""
+    """Prove dynamic pairing on the original CFG before placing either boundary."""
     # 1. Every path from entry to end_pc must first pass through start_pc (start strictly dominates end).
     if _can_reach([entry_pc], end_pc, successors, blocked={start_pc}):
         raise ValueError(
@@ -202,15 +201,28 @@ def _verify_reg_range_pairing(
                 f'{record_mode} mode refuses range {name!r}: {phase} PC {pc:#x} can execute twice '
                 f'without an intervening {partner} PC {other:#x}'
             )
-    # 4. In reg-last, a half-open final iteration (start -> EXIT without end) would pair new start with old end.
-    if record_mode == 'reg-last':
+    # The aggregate counter can discard a trailing start. A timeline cannot.
+    if record_mode != 'reg-sum':
         for epc in exit_pcs:
             if _can_reach(successors.get(start_pc, ()), epc, successors, blocked={end_pc}):
                 raise ValueError(
-                    f'reg-last mode refuses range {name!r}: start PC {start_pc:#x} can reach EXIT {epc:#x} '
+                    f'{record_mode} mode refuses range {name!r}: start PC {start_pc:#x} can reach EXIT {epc:#x} '
                     f'without passing end PC {end_pc:#x}'
                 )
-    # 5. Refuse reconvergent lane-predicated bypasses around the measured range into a shared EXIT:
+
+
+def _verify_reg_range_pairing(
+    name: str,
+    start_pc: int,
+    end_pc: int,
+    entry_pc: int,
+    exit_pcs: Sequence[int],
+    successors: Mapping[int, set[int]],
+    record_mode: str,
+    rows_by_pc: Mapping[int, Instruction] | None = None,
+) -> None:
+    _verify_range_pairing(name, start_pc, end_pc, entry_pc, exit_pcs, successors, record_mode)
+    # Refuse reconvergent lane-predicated bypasses around the measured range into a shared EXIT:
     # if some lanes skip [start, end] and reconverge at EXIT, ELECT can pick a skipping lane (count==0)
     # and silently lose the warp's measurement.
     # Exception (sound warpgroup-aligned uniformity): if every CFG path from branch `pc` to both
@@ -876,6 +888,26 @@ def splice_standalone_sm_clock(
 
     site_pcs = _validated_site_pcs(rows, sites)
     successors = control_flow(rows)
+    # A checked line selection binds one adjacent start/end pair per compiled
+    # copy. Verify each copy separately, even when several share a label.
+    if site_plan is not None:
+        planned = cast(Sequence[Mapping[str, object]], site_plan['sites'])
+        checked: set[int] = set()
+        for index, entry in enumerate(planned):
+            resolution = entry.get('source_resolution')
+            if isinstance(resolution, Mapping) and 'expected_occurrences' in resolution:
+                checked.add(index - 1 if sites[index].phase == 'end' else index)
+        if checked:
+            window_shift = 0
+            exit_pcs = [row.pc for row in rows if row.flow == 'exit' and row.predicate not in DISABLED_GUARDS]
+            for index in sorted(checked):
+                if index < 0 or index + 1 >= len(sites):
+                    raise ValueError('A checked range requires both boundaries')
+                start, end = sites[index], sites[index + 1]
+                if start.phase != 'start' or end.phase != 'end' or start.name != end.name:
+                    raise ValueError(f'Expected an adjacent start and end for checked range {start.name}')
+                _verify_range_pairing(start.name, start.original_pc, end.original_pc, rows[0].pc,
+                                      exit_pcs, successors, 'timeline')
     entry_is_branch_target = any(0 in targets for targets in successors.values())
     call_return_movs = plan_call_rel_returns(rows, successors)
 
@@ -895,7 +927,7 @@ def splice_standalone_sm_clock(
     while True:
         if unavailable_pcs:
             if (site_policy == 'explicit' or site_plan is None
-                    or site_plan.get('resolution_mode') not in ('auto_skeleton', 'auto_async', 'auto_pcsamp')):
+                    or site_plan.get('resolution_mode') not in ('auto_skeleton', 'auto_ranges', 'auto_async', 'auto_pcsamp')):
                 raise ValueError(f'Site at {min(unavailable_pcs):#x} is unreachable under register-budget analysis')
             failed = {site.name for site in sites if site.original_pc in unavailable_pcs}
             reason = 'unreachable under register-budget analysis at ' + ', '.join(map(hex, sorted(unavailable_pcs)))
@@ -996,17 +1028,28 @@ def splice_standalone_sm_clock(
     init_1d_cta = required_dims is not None and required_dims[0] > 0 and required_dims[1:] == (1, 1)
     constraints = issue_constraints(rows, successors, arch) if placed else None
     barrier_origins = constraints[0] if constraints else {}
+    packed_tags = probe_schedule == 'packed' and overflow_mode == 'stop' and all(
+        site.phase != 'sync' and site.payload_width == 32 and not site.has_payload for site in sites
+    )
+    aliases = share_boundaries(placed, packed_tags=packed_tags, overflow_mode=overflow_mode)
+    followers = {m.site_id for group in aliases for m in group.followers}
+    physical = [record for record in placed if record.site_id not in followers]
     if probe_schedule == 'immediate':
-        plans = [ProbeSchedule(placed, [], {})]
+        plans = [ProbeSchedule(physical, [], {})]
     elif probe_schedule == 'sink':
-        sunk_items, sink_fallback = schedule_single_sinks(placed, scratch, arch=arch, overflow_mode=overflow_mode)
-        plans = [ProbeSchedule(placed, [], sink_fallback, sunk=sunk_items)]
+        sunk_items, sink_fallback = schedule_single_sinks(
+            physical, scratch, arch=arch, overflow_mode=overflow_mode, slab=slab,
+        )
+        plans = [ProbeSchedule(physical, [], sink_fallback, sunk=sunk_items)]
+    elif packed_tags:
+        plans = [schedule_packed(physical, scratch, arch=arch, barrier_origins=barrier_origins, compact=slab.compact)]
     elif probe_schedule == 'packed':
-        plans = [schedule_packed(placed, scratch, arch=arch, overflow_mode=overflow_mode,
-                                 barrier_origins=barrier_origins, compact=slab.compact)]
+        reason = ('requires stop overflow mode' if overflow_mode != 'stop'
+                  else 'requires payload-free 32-bit timeline sites without SYNC')
+        plans = [ProbeSchedule(physical, [], {r.site_id: reason for r in physical})]
     else:
         plans = writeback_candidates(
-            placed, scratch, arch=arch, max_growth=max_growth,
+            physical, scratch, arch=arch, max_growth=max_growth,
             tag_only=overflow_mode == 'stop' and all(site.tag_only for site in sites),
             barrier_origins=barrier_origins, text_size=len(original.text), automatic=extra_registers == 'auto',
             compact=slab.compact,
@@ -1019,7 +1062,18 @@ def splice_standalone_sm_clock(
     for plan in plans:
         records, pairs, sunk, fallback = plan.records, plan.pairs, plan.sunk, plan.fallback
         packed_pairs = plan.packed_pairs
-        shared_boundaries = plan.shared_boundaries
+        # Growth trials can own copies of the physical records. Restore the
+        # original logical order and point each alias at this trial's leader.
+        shared_boundaries = aliases
+        if aliases and not plan.growth:
+            records = placed
+        elif aliases:
+            trial = {r.site_id: r for r in records}
+            records = [trial.get(r.site_id, r) for r in placed]
+            shared_boundaries = [
+                SharedBoundary(trial[g.leader.site_id], tuple(trial.get(m.site_id, m) for m in g.members))
+                for g in aliases
+            ]
         uniform64_singles = plan.uniform64_singles
         container = Cubin.parse(original.original, original.kernel)
         param_ordinal, c0_param_offset = container.append_u64_parameter()
@@ -1062,12 +1116,12 @@ def splice_standalone_sm_clock(
             break
 
     site_reports = [record.to_report() for record in records]
-    # Use scheduled and relocated offsets. Packed followers reuse the leader's
+    # Use scheduled and relocated offsets. Shared followers reuse the leader's
     # sample, and a sunk writeback need not be in the sample's instruction span.
     probe_spans = {record.site_id: (entry_map[record.pc] + record.offset, len(record.words))
                    for record in records if record.words}
     for shared in shared_boundaries:
-        for member in shared.members[1:]:
+        for member in shared.followers:
             probe_spans[member.site_id] = probe_spans[shared.leader.site_id]
     window_shifted_sites = sum(record.pc != record.site.original_pc for record in records)
 
@@ -1075,11 +1129,10 @@ def splice_standalone_sm_clock(
     # the incoming barrier. Paired stores start with A, even if B has a
     # lower site ID. A clock alone cannot prove that a barrier has drained.
     if barrier_origins:
-        skipped_followers = {member.site_id for sb in shared_boundaries for member in sb.members[1:]}
         packed_first_ids = {pair.first.site_id for pair in packed_pairs}
         first_samples: dict[int, int] = {}
         for record in records:
-            if record.site_id in skipped_followers:
+            if not record.words:
                 continue
             first_samples.setdefault(record.pc, record.site_id)
         first_stores = {
@@ -1119,7 +1172,7 @@ def splice_standalone_sm_clock(
         'init_instruction_count': len(init_words),
         'init_1d_cta': init_1d_cta,
         'init_coalesced_header_store': entry_gprs[2] % 2 == 0 and entry_gprs[3] == entry_gprs[2] + 1,
-        'coalesced_record_sites': sum(record.resources.coalesced for record in records),
+        'coalesced_record_sites': sum(record.resources.coalesced for record in records if record.words),
         'elided_zero_payload_sites': sum(record.elided for record in records),
         'cold_exit_stub_count': len(exits.stubs),
         'deduplicated_cold_exit_stubs': len(exits.redirects) - len(exits.stubs),
@@ -1149,22 +1202,45 @@ def splice_standalone_sm_clock(
         report['static_cluster'] = list(static_cluster)
     if original.has_explicit_cluster():
         report['explicit_cluster'] = True
-    if probe_schedule == 'immediate':
+    shared_ids = [
+        {'physical_site_id': sb.leader.site_id, 'logical_site_ids': [m.site_id for m in sb.members]}
+        for sb in shared_boundaries
+    ]
+    shared_rows = [{**ids, 'original_pc': sb.leader.pc}
+                   for ids, sb in zip(shared_ids, shared_boundaries, strict=True)]
+    if shared_ids and not packed_tags:
+        report['record_encoding'] = {'version': 1, 'kind': 'shared_end_start', 'shared_boundaries': shared_ids}
+    if probe_schedule == 'immediate' and not shared_ids:
         return output_bytes, report
+    schedule: dict[str, object] = {'version': 1, 'requested': probe_schedule, 'pairs': [], 'fallback': fallback}
+    report['probe_schedule'] = schedule
+    if shared_rows or probe_schedule == 'packed':
+        schedule['shared_boundaries'] = shared_rows
     if probe_schedule == 'sink':
         sunk_rows = [
             dict(
                 site_id=item.record.site_id,
                 sample_pc=item.record.pc,
-                elect_pc=item.pc if item.elect_pc < 0 else item.elect_pc,
+                elect_pc=item.elect_pc,
+                elect_stall=item.elect_stall,
+                **({
+                    'prepare_before_pc': item.prepare_pc,
+                    'offset_stall': item.offset_stall,
+                } if item.prepare_pc < item.pc else {}),
                 writeback_pc=item.pc,
                 sink_insns=(item.pc - item.record.pc) // 16,
                 clock_pc=entry_map[item.record.pc] + item.record.offset,
                 store_pc=entry_map[item.pc] + item.record.store_offset,
+                **({
+                    'wait_before_pc': item.cursor.wait_pc,
+                    'advance_before_pc': item.cursor.advance_pc,
+                    'compare_stall': item.cursor.compare_stall,
+                    'advance_stall': item.cursor.advance_stall,
+                } if item.cursor is not None else {}),
             )
             for item in sunk
         ]
-        report['probe_schedule'] = dict(version=1, requested=probe_schedule, pairs=[], sunk=sunk_rows, fallback=fallback)
+        schedule['sunk'] = sunk_rows
         return output_bytes, report
     if probe_schedule == 'packed':
         packed_rows = [
@@ -1177,28 +1253,14 @@ def splice_standalone_sm_clock(
             )
             for pair in packed_pairs
         ]
-        shared_rows = [
-            dict(
-                physical_site_id=sb.leader.site_id,
-                logical_site_ids=[m.site_id for m in sb.members],
-                original_pc=sb.leader.pc,
-            )
-            for sb in shared_boundaries
-        ]
-        if packed_pairs or shared_boundaries:
+        if packed_tags and (packed_pairs or shared_boundaries):
             report['record_encoding'] = dict(
                 version=1,
                 kind='tag32_pairs',
                 pairs=[[pair.first.site_id, pair.second.site_id] for pair in packed_pairs],
-                shared_boundaries=[
-                    dict(physical_site_id=sb.leader.site_id, logical_site_ids=[m.site_id for m in sb.members])
-                    for sb in shared_boundaries
-                ],
+                shared_boundaries=shared_ids,
             )
-        report['probe_schedule'] = dict(
-            version=1, requested=probe_schedule, pairs=packed_rows,
-            shared_boundaries=shared_rows, uniform_64bit_stores=bool(packed_pairs), fallback=fallback,
-        )
+        schedule.update(pairs=packed_rows, uniform_64bit_stores=bool(packed_pairs))
         return output_bytes, report
     scheduled = []
     for pair in pairs:
@@ -1208,7 +1270,7 @@ def splice_standalone_sm_clock(
             clock_pcs=[entry_map[record.pc] + record.offset + 16 for record in members],
             store_pcs=[entry_map[pair.pc] + record.store_offset for record in members],
         ))
-    report['probe_schedule'] = dict(version=1, requested=probe_schedule, pairs=scheduled, fallback=fallback)
+    schedule['pairs'] = scheduled
     return output_bytes, report
 
 
@@ -1248,8 +1310,9 @@ def splice_plan(
     auto_fallback = native_effects is None and not plan_native
     use_native_effects = plan_native if native_effects is None else native_effects
     implicit = implicit_sites(config) and plan.get('resolution_mode') == 'auto_skeleton'
+    # Range discovery can omit an unsafe observation as a unit, just like implicit discovery.
     policy: Literal['implicit', 'auto', 'explicit'] = (
-        'implicit' if implicit else 'auto' if config.get('auto_mode') else 'explicit')
+        'implicit' if implicit or config.get('auto_mode') == 'ranges' else 'auto' if config.get('auto_mode') else 'explicit')
     capacity = config.get('capacity', default_trace_capacity('skeleton' if implicit else config.get('auto_mode')))
     standalone_sites: list[StandaloneSite] = []
     source_rows_by_pc: dict[int, str] | None = None
@@ -1297,7 +1360,7 @@ def splice_plan(
             extra_registers=config.get('extra_registers', 0), occupancy=occupancy,
             native_effects=native_mode,
             # The CFG proof applies to the selected endpoints only (including auto_*_incremental).
-            window_shift=0 if str(plan.get('resolution_mode', '')).startswith(('auto_skeleton', 'auto_async', 'auto_pcsamp')) else DEFAULT_WINDOW_SHIFT,
+            window_shift=0 if str(plan.get('resolution_mode', '')).startswith(('auto_skeleton', 'auto_ranges', 'auto_async', 'auto_pcsamp')) else DEFAULT_WINDOW_SHIFT,
             overflow_mode=config.get('overflow_mode', 'stop'),
             pack_entry_warpid=config.get('pack_entry_warpid', False),
             probe_schedule=config.get('probe_schedule', 'immediate'),

@@ -97,8 +97,8 @@ aiket trace --kernel my_kernel --auto cta --out-dir lifetimes -- python3 run_wor
 aiket show lifetimes
 ```
 
-Only the implicit skeleton can remove a range on a local record allocation
-failure. It drops dependent async histories together, retaining independent
+The implicit skeleton and `--auto ranges` can remove a range on a local
+record allocation failure. They drop dependent async histories together, retaining independent
 bindings. A missing UR or UP for record bounds triggers a fresh check of
 the 32-byte lifetime layout. Unsupported instruction effects, unsafe control
 flow or unavailable header resources still fail. Selection happens before
@@ -164,6 +164,10 @@ marker discovery and request a specific layout.
   The splicer keeps the exact verified endpoints. If scratch registers are
   unavailable, try `--auto cta`. Repeated visits consume capacity. Check
   overflow and fidelity in the summary.
+- **`--auto ranges`** discovers paired SASS boundaries without adding instant
+  events. Use `--max-auto-ranges N` to set the budget (default 8). Check
+  `patched.json` for omitted ranges and inspect the instructions between
+  the endpoints before interpreting a span as an algorithm phase.
 - **`--auto async`** dedicates up to 63 sites to SM90 WGMMA and TMA
   observations. See [Async waits and slot reuse](#async-waits-and-slot-reuse).
 - **`--auto cta`** uses just the 32-byte entry and exit header per warp.
@@ -175,7 +179,12 @@ marker discovery and request a specific layout.
 
 ### Experimental probe scheduling
 
-`trace` and `splice` default to `--probe-schedule immediate`. To compare
+`trace` and `splice` default to `--probe-schedule immediate`. Use
+`--probe-schedule sink` on SM90 or SM120 to keep eligible clock reads at
+their observation sites and delay writes within a straight-line region.
+Inspect `probe_schedule.sunk` and `fallback` for the actual placements.
+[Measure per-probe cost](tools/probe_bench/README.md) separately from
+whole-kernel latency. To compare
 writeback schedules on SM90, keep the original cubin and sites fixed.
 
 ```bash
@@ -286,20 +295,20 @@ nvcc -arch=sm_120a -O3 --use_fast_math -lineinfo -I aiket/include \
 # Disassemble, resolve sites, splice, and write sites.json + patched.cubin without running GPU
 python3 -m aiket trace \
   --cubin mla_decode.cubin \
-  --range qk_gemm=mla_decode.cu:25-33 \
-  --range softmax=mla_decode.cu:37-45 \
-  --range pv_gemm=mla_decode.cu:49-57 \
-  --mark epilogue=mla_decode.cu:61 \
+  --range qk_scores=mla_decode.cu:25-33 \
+  --range softmax_weights=mla_decode.cu:37-45 \
+  --range pv_reduce=mla_decode.cu:49-57 \
+  --range normalize_output=mla_decode.cu:61-62 \
   --dry-run \
   --out-dir mla_line_out
 
 # Run on GPU and collect trace
 python3 -m aiket trace \
   --cubin mla_decode.cubin \
-  --range qk_gemm=mla_decode.cu:25-33 \
-  --range softmax=mla_decode.cu:37-45 \
-  --range pv_gemm=mla_decode.cu:49-57 \
-  --mark epilogue=mla_decode.cu:61 \
+  --range qk_scores=mla_decode.cu:25-33 \
+  --range softmax_weights=mla_decode.cu:37-45 \
+  --range pv_reduce=mla_decode.cu:49-57 \
+  --range normalize_output=mla_decode.cu:61-62 \
   --capacity 128 \
   --out-dir mla_line_out \
   -- python3 examples/mla_decode/run.py mla_decode.cubin
@@ -307,7 +316,9 @@ python3 -m aiket trace \
 
 Line spec syntax:
 - `--range NAME=[FILE:]START[@OCC]-END[@OCC]` (repeatable; use `@OCC` to pick a
-  specific SASS code region when the compiler splits or unrolls a source line)
+  specific SASS code region when the compiler splits or unrolls a source line).
+  Use `@OCC/TOTAL` to require an exact line and region count, as in
+  `--range tile=op.cuh:24@1/3-31@2/4`. See the [FA3 and Llama examples](examples/README.md).
 - `--mark NAME=[FILE:]LINE[@OCC]` (single-point timestamp, repeatable)
 - `--sync NAME=[FILE:]LINE[@OCC]` (mid-kernel `(globaltimer64, sm_clock32)`
   calibration anchor, repeatable; consumes 2 buffer slots per execution)
@@ -317,68 +328,66 @@ Line spec syntax:
 
 ---
 
-### Option 2: Zero-Compiler-Intrusion CUDA Macros (`aiket_markers.cuh`, Recommended)
+### Option 2. Declare events in CUDA and toggle recording
 
-Include [aiket/include/aiket_markers.cuh](aiket/include/aiket_markers.cuh) and
-place `AIKET_START`, `AIKET_END`, `AIKET_POINT`, or `AIKET_SYNC` directly in
-`.cu` source.
-
-During `nvcc` compilation, all four macros expand to `do {} while (0)`—leaving
-register allocation, instruction scheduling, and code layout untouched.
-`aiket trace` scans the source and uses `-lineinfo` to find nearby instructions.
-A missing range start snaps forward and a missing end snaps backward within
-the requested lines. The end probe normally follows the selected region.
-Stripped point and sync macros search up to six lines forward, then up to six
-lines backward. Explicit CLI point sites require a matching line. Inspect
-the requested and matched lines and the surrounding SASS in `--dry-run`.
-A source line alone cannot prove that a range includes an async wait.
-The resolver accepts integer literals and supported loop induction variables
-([aiket/placement/lines.py](aiket/placement/lines.py)).
-
-Excerpt from [examples/mla_decode/mla_decode.cu](examples/mla_decode/mla_decode.cu):
+Include [aiket_markers.cuh](aiket/include/aiket_markers.cuh) and declare a
+scoped enum before the calls in the same file. Each member supplies one
+timeline label. The [MLA kernel](examples/mla_decode/mla_decode.cu) uses
+three ranges per KV block and one output range after the loop.
 
 ```cpp
 #include "aiket_markers.cuh"
+enum class Event { qk_scores, softmax_weights, pv_reduce, normalize_output };
 
-__global__ void mla_decode_kernel(/* ... */) {
+extern "C" __global__ void mla_decode_kernel(/* ... */) {
     for (int kv = 0; kv < num_kv_blocks; ++kv) {
-        AIKET_START("qk_gemm", kv);   // Best-effort auto-capture of loop counter kv
-        // ... QK^T dot product + __syncthreads() ...
-        AIKET_END("qk_gemm");
-
-        AIKET_START("softmax", kv);
-        // ... online softmax + __syncthreads() ...
-        AIKET_END("softmax");
-
-        AIKET_START("pv_gemm", kv);
-        // ... P * V accumulation + __syncthreads() ...
-        AIKET_END("pv_gemm");
+        AIKET_BEGIN(Event::qk_scores, kv);
+        // QK dot product and synchronization
+        AIKET_END(Event::qk_scores);
+        AIKET_BEGIN(Event::softmax_weights, kv);
+        // Online softmax and synchronization
+        AIKET_END(Event::softmax_weights);
+        AIKET_BEGIN(Event::pv_reduce, kv);
+        // PV accumulation and synchronization
+        AIKET_END(Event::pv_reduce);
     }
-    AIKET_POINT("epilogue");          // Single-point timestamp (Perfetto instant event)
+    AIKET_BEGIN(Event::normalize_output);
+    const float result = acc / (l_i + 1e-6f);
+    out[bid * head_dim + tid] = result;
+    AIKET_END(Event::normalize_output);
 }
 ```
 
-Copy-and-run using the checked-in zero-dependency fixture
-[examples/mla_decode/](examples/mla_decode/README.md) (`run.py` uses Python
-stdlib `ctypes` + `libcuda.so.1` and verifies numerical accuracy against a CPU
-reference):
+Build once with line information. Use `sm_120a` on Blackwell.
 
 ```bash
-nvcc -arch=sm_120a -O3 --use_fast_math -lineinfo -I aiket/include \
+nvcc -std=c++17 -arch=sm_90a -O3 --use_fast_math -lineinfo -I aiket/include \
   -cubin examples/mla_decode/mla_decode.cu -o mla_decode.cubin
-
-python3 -m aiket trace \
-  --cubin mla_decode.cubin \
-  --source examples/mla_decode/mla_decode.cu \
-  --capacity 128 \
-  --out-dir mla_trace_out \
-  -- python3 examples/mla_decode/run.py mla_decode.cubin
+python3 examples/mla_decode/run.py mla_decode.cubin
+python3 examples/mla_decode/run.py mla_decode.cubin --use-profiler
 ```
 
-- `--source` can be omitted when the source file paths recorded in `-lineinfo`
-  are directly readable on disk.
-- Omit `--cubin` and pass `--kernel mla_decode_kernel` instead if your cubin is
-  embedded inside an AOT executable or shared library.
+Both modes use the [same test](examples/mla_decode/run.py) and CPU reference.
+In Python, pass `use_profiler=True` to [the wrapper's plan](examples/mla_decode/README.md).
+This prepares the instrumented kernel once. Each run clears its buffer and
+returns the usual output. Open `mla_trace_out/trace.pftrace` in
+[Perfetto UI](https://ui.perfetto.dev) to inspect the last call.
+
+The original build strips the calls. The SASS backend uses `-lineinfo` to
+resolve their boundaries. A missing range start snaps forward and a missing
+end snaps backward within the requested lines. The end probe normally follows
+the selected region. Stripped point and sync macros search up to six lines
+forward, then up to six lines backward. Explicit CLI point sites require a
+matching line. Inspect the requested and matched lines and surrounding SASS
+with `aiket trace --dry-run`. A line alone cannot prove that a range includes
+an async wait. See [the placement rules](docs/manual/06-probe-sites-and-plan-contract.md)
+for payload support and legacy `AIKET_START`, `AIKET_END`, `AIKET_POINT` and
+`AIKET_SYNC` markers.
+
+For an external launcher, use `aiket trace --kernel mla_decode_kernel --source
+examples/mla_decode/mla_decode.cu --pftrace -o external_out -- <command>`.
+Leave the direct wrapper's profiler disabled when using injection. Omit
+`--source` if the paths recorded in the line information are readable.
 
 ---
 
@@ -416,16 +425,19 @@ using it. To generate just the plan, run `aiket match U.cubin M.cubin -o sites.j
 
 ## nvcc source recorder
 
-Write the same markers once for both backends. From the checked-in
-[MLA example](examples/mla_decode/mla_decode.cu), a range around the QK work
-and a point after the loop look like this.
+Write the same markers once for both backends. The checked-in
+[MLA example](examples/mla_decode/mla_decode.cu) supplies a KV index for
+each QK range and leaves the final output range without a payload.
 
 ```cpp
-AIKET_START("qk_gemm", kv);
+AIKET_BEGIN(Event::qk_scores, kv);
 // QK work
-AIKET_END("qk_gemm");
+AIKET_END(Event::qk_scores);
 // ... remaining stages and loop exit ...
-AIKET_POINT("epilogue");
+AIKET_BEGIN(Event::normalize_output);
+const float result = acc / (l_i + 1e-6f);
+out[bid * head_dim + tid] = result;
+AIKET_END(Event::normalize_output);
 ```
 
 Use `--backend sass` (the default) to keep the compiled schedule and
@@ -1184,93 +1196,34 @@ may contain useful work. Use the explicit role `idle` only for independently
 known idle paths. Compare candidate latency on paired uninstrumented runs
 before attributing a gain. The async plan changes no capture files.
 
-The following figures show recorded H100 (SM90) and RTX PRO 6000D (SM120) traces.
-
 ---
 
 ## Runnable Checked-In Examples
 
 ### Standalone MLA decode on SM90 and SM120
 
-Run the commands from the repository root. Use `-arch=sm_90a` on Hopper.
-The command and recorded output below use SM120.
-
-The single-build example uses [examples/mla_decode/](examples/mla_decode/README.md)
-(`16` CTAs × `4` warps/CTA = `64` warps across `16` SMs, `8` KV blocks per warp,
-`8 × 3 × 2 + 1 = 49` records/warp ≤ `--capacity 128`):
+Build [MLA decode](examples/mla_decode/README.md) from the repository root.
+Use `sm_90a` on Hopper or `sm_120a` on Blackwell. Choose a fresh output
+directory for the profiled run.
 
 ```bash
-nvcc -arch=sm_120a -O3 --use_fast_math -lineinfo -I aiket/include \
+nvcc -std=c++17 -arch=sm_120a -O3 --use_fast_math -lineinfo -I aiket/include \
   -cubin examples/mla_decode/mla_decode.cu -o mla_decode.cubin
-
-aiket trace \
-  --cubin mla_decode.cubin \
-  --source examples/mla_decode/mla_decode.cu \
-  --capacity 128 \
-  --out-dir mla_trace_out \
-  -- python3 examples/mla_decode/run.py mla_decode.cubin
+python3 examples/mla_decode/run.py mla_decode.cubin
+python3 examples/mla_decode/run.py mla_decode.cubin --use-profiler --out-dir mla_trace_out
+python3 -m aiket show mla_trace_out --agent
 ```
 
-Actual terminal output:
+Both runs check the output against the same CPU reference. For the default
+16 CTAs of four warps each, expect eight static sites. Each warp executes
+three ranges per KV iteration for eight iterations, then one `normalize_output`.
+That gives 50 endpoints per warp and 1,600 ranges across all 64 warps,
+with zero instant events, unmatched endpoints or overflows.
 
-```text
-AIKET Site Placement Preview (Source <-> SASS)
-==============================================================================
-Kernel : mla_decode_kernel   Sites : 7
-
-[1] qk_gemm start  (mla_decode.cu:macro L24 -> L25)
-    PC      : 0x0180  (loop: 0x180..0x970)
-    Prev    : /*0170*/ UMOV UR4, URZ  [mla_decode.cu:14]
-    At PC   : /*0180*/ LDC.64 R6, c[0x0][0x398]  [mla_decode.cu:25]  <-- probe inserted BEFORE this
-    Source  : 25 | int page_id = block_pages[kv];
-    Payload : UR4 (inferred from loop 'kv' at mla_decode.cu:23 (inc@0x210))
-
-[2] qk_gemm end    (mla_decode.cu:macro L34 -> L33)  PC: 0x0660
-[3] softmax start  (mla_decode.cu:macro L36 -> L37)  PC: 0x0660  Payload: UR4 -1 (inc@0x210)
-[4] softmax end    (mla_decode.cu:macro L46 -> L45)  PC: 0x0720
-[5] pv_gemm start  (mla_decode.cu:macro L48 -> L49)  PC: 0x0730  Payload: UR4 -1 (inc@0x210)
-[6] pv_gemm end    (mla_decode.cu:macro L58 -> L57)  PC: 0x0950
-[7] epilogue mark  (mla_decode.cu:macro L60 -> L61)  PC: 0x0980  (outside loop)
-
-Spliced mla_trace_out/patched.cubin (mode=native_effects, slots=168->248, GPR=30->30, slab=1056B)
-mla_decode.cubin: blocks=16 kv=8 max_abs_err=5.394e-07
-AIKET Standalone Trace Summary
-==============================================================================
-Kernel         : mla_decode_kernel
-Active warps   : 64   Anchored SMs : 16   Effective SM clock : 2346.93 MHz
-Events / Ranges: 3136 / 1536   Unmatched : 0   Overflow warps : 0
-
-Phase Latencies (calibrated SM clock -> ns)
-Phase                      Count        Min        p50        p95        Max   p50 cyc
---------------------------------------------------------------------------------------
-qk_gemm                      512     360 ns     387 ns     531 ns     545 ns       908
-pv_gemm                      512     156 ns     190 ns     202 ns     208 ns       445
-softmax                      512      44 ns      46 ns      47 ns      48 ns       109
-
-Top 5 Slowest Instances
-Phase                    Duration   Cycles   SM CTA          Warp  Payload
---------------------------------------------------------------------------
-qk_gemm                    545 ns     1280   14 14,0,0          0        0
-qk_gemm                    545 ns     1279   14 14,0,0          1        0
-qk_gemm                    543 ns     1276    0 0,0,0           0        0
-qk_gemm                    543 ns     1275    0 0,0,0           1        0
-qk_gemm                    541 ns     1269   14 14,0,0          3        0
-
-Payload summary: 8 unique values (min=0, max=7, total=1536)
-```
-
-Notice what the trace immediately reveals at `GPR=30->30 (+0)` and `Unmatched: 0`:
-- AIKET automatically inferred `UR4` (`kv`) before the compiler's `UIADD3` loop
-  increment (`0x210`) and `UR4 - 1` after it, yielding all 8 payloads `kv = 0..7`.
-- Every entry in `Top 5 Slowest Instances` has `Payload = 0`—exposing the cold
-  first-block KV cache miss (`525 ns` median at `kv = 0` vs `386 ns` steady
-  state for `kv = 1..7`).
-
-Run `aiket export mla_trace_out -o mla.pftrace` and open the result in
-[Perfetto UI](https://ui.perfetto.dev) to explore each warp and the 64
-`epilogue` instant markers.
-
-![SM120 mla_decode_kernel intra-kernel trace timeline](docs/images/trace_mla_decode_sm120.png)
+Open `mla_trace_out/trace.pftrace` in [Perfetto UI](https://ui.perfetto.dev).
+Check that each warp repeats `qk_scores`, `softmax_weights` and `pv_reduce` with payloads
+from 0 through 7. The final `normalize_output` covers normalization and output store
+issue. It has no KV payload. Exclude `warp_lifetime` from the range count.
 
 ## Measured Production Kernel Showcases
 
@@ -1538,8 +1491,9 @@ the per-warp timeline in [Perfetto UI](https://ui.perfetto.dev).
 
 ### Choosing `--capacity` and `--overflow-mode`
 
-`aiket trace --auto skeleton` (also spelled `--auto`) and `--auto async` default to 1024 records
-per warp. Other `trace` modes default to 128, and `aiket splice` defaults to 64.
+`aiket trace --auto skeleton` (also spelled `--auto`), `--auto ranges`,
+`--auto async` and `--auto pcsamp` default to 1024 records per warp.
+Other `trace` modes default to 128, and `aiket splice` defaults to 64.
 With no interior sites, `--auto cta` stores only the 32-byte warp header.
 
 - **`--overflow-mode stop` (default)** retains records that start below the
