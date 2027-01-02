@@ -27,6 +27,7 @@ If cumulative duration is a useful selection criterion, `--kernel auto` does the
 | Which CTAs finish late? | `--auto cta` | Entry and exit only, 32 bytes per warp |
 | What does this kernel do? | Omit site flags | Looks for readable markers first, then a SASS skeleton |
 | Can I force automatic discovery? | `--auto skeleton` | Loop and straight-line spans plus eligible async sites |
+| How can I record intervals only? | `--auto ranges` | Paired boundaries for work, issue and wait instructions. An issue interval cannot establish when an async operation completes. |
 | Which PCs warrant probes? | `--auto pcsamp` | An extra uninstrumented PC Sampling pass weights automatic placement |
 | Do producers get ahead of consumers? | `--auto async` | Spends the automatic site budget on supported async boundaries |
 | Which device metrics change near the tail? | Add `--pm` | Periodic device samples during the trace, subject to alignment and counter availability |

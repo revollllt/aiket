@@ -17,7 +17,7 @@ from ..placement.sites import MAX_STANDALONE_SITES, WARP_HEADER_BYTES, WARP_RECO
 
 
 def instrument_source(path: Path, kernel: str) -> tuple[str, list[NamedMarker]]:
-    """Lower direct named markers in one C-linkage kernel to recorder calls."""
+    """Lower resolved event and legacy markers in one C-linkage kernel to recorder calls."""
     source = path.read_text()
     text, code = cuda_text(source)
     signature = re.compile(r'\bextern\s+"C"\s+__global__\s+void\s+' + re.escape(kernel) + r'\s*\(')
@@ -50,14 +50,13 @@ def instrument_source(path: Path, kernel: str) -> tuple[str, list[NamedMarker]]:
         prefix = source[:close] + ', '
     declarations = ['#include "aiket_markers.cuh"']
     parts = [prefix, 'void* aiketTraceBuffer', source[close:body + 1], ' AIKET_TRACE_SCOPE(aiketTraceBuffer);']
-    cursor = body + 1
     starts: dict[str, deque[int]] = defaultdict(deque)
     for site_id, marker in enumerate(markers, 1):
         location = f'{path}:{marker.line}'
         if not body < marker.start < end:
             raise ValueError(f'{location}: expected all named markers inside {kernel}')
-        if marker.start < cursor or len(marker.name.encode()) > 128:
-            raise ValueError(f'{location}: nested marker call or name longer than 128 bytes')
+        if len(marker.name.encode()) > 128:
+            raise ValueError(f'{location}: marker name longer than 128 bytes')
         if marker.phase == 'start':
             starts[marker.name].append(marker.line)
         elif marker.phase == 'end':
@@ -67,7 +66,6 @@ def instrument_source(path: Path, kernel: str) -> tuple[str, list[NamedMarker]]:
         declarations.append(f'AIKET_DECLARE_SITE({site_id}, "{marker.phase}", "{marker.name}");')
         if marker.payload is not None:
             declarations.append(f'AIKET_DECLARE_PAYLOAD({site_id});')
-        cursor = marker.end
     for name, pending in starts.items():
         if pending:
             raise ValueError(f'{path}:{pending[0]}: unclosed start for {name!r}')

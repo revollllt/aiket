@@ -15,40 +15,40 @@ from ..analysis.fidelity import observation_filters, suggested_capacity
 from .pipeline import PipelineView
 
 
+_TraceNumber = int | float | str
+
+
 def trace_int(value: object) -> int:
     """Read an integer-valued field from decoded trace JSON."""
-    return int(cast(int | float | str, value))
+    return int(cast(_TraceNumber, value))
+
+
+def _median_ns(stats: Mapping[str, object]) -> int:
+    return trace_int(stats.get('p50_ns', stats.get('median_ns')))
 
 
 def format_ns(ns: int | float) -> str:
     if ns >= 1_000_000:
         return f'{ns / 1_000_000.0:.2f} ms'
-    elif ns >= 10_000:
+    if ns >= 10_000:
         return f'{ns / 1_000.0:.2f} us'
-    else:
-        return f'{ns} ns'
+    return f'{ns} ns'
 
 
 def format_range_summary(decoded: Mapping[str, object], top_slowest: int) -> list[str]:
     lines: list[str] = []
-    top_obj = decoded.get('top_slowest')
-    ranges_obj = decoded.get('ranges')
-    if isinstance(top_obj, list) and top_obj and (not isinstance(ranges_obj, list) or len(top_obj) >= top_slowest):
-        source_obj: object = top_obj
-    else:
-        source_obj = ranges_obj
-    if isinstance(source_obj, list) and source_obj and top_slowest > 0:
-        typed_ranges = [r for r in source_obj if isinstance(r, Mapping)]
-        if typed_ranges:
-            slowest = sorted(
-                typed_ranges,
-                key=lambda r: trace_int(r['duration_ns']),
-                reverse=True,
-            )[:top_slowest]
-            lines.append('')
-            lines.append(f'Top {len(slowest)} Slowest Instances')
-            lines.append(f'{"Phase":<22} {"Duration":>10} {"Cycles":>8} {"SM":>4} {"CTA":<12} {"Warp":>4} {"Payload":>8}')
-            lines.append('-' * 74)
+    source = decoded.get('top_slowest')
+    ranges = decoded.get('ranges')
+    if not isinstance(source, list) or not source or (isinstance(ranges, list) and len(source) < top_slowest):
+        source = ranges
+    if isinstance(source, list) and source and top_slowest > 0:
+        slowest = [r for r in source if isinstance(r, Mapping)]
+        slowest.sort(key=lambda r: trace_int(r['duration_ns']), reverse=True)
+        del slowest[top_slowest:]
+        if slowest:
+            lines.extend(('', f'Top {len(slowest)} Slowest Instances',
+                          f'{"Phase":<22} {"Duration":>10} {"Cycles":>8} {"SM":>4} {"CTA":<12} {"Warp":>4} {"Payload":>8}',
+                          '-' * 74))
             for r in slowest:
                 cta = r['cta_id']
                 cta_str = f'{cta[0]},{cta[1]},{cta[2]}' if isinstance(cta, list) and len(cta) == 3 else str(cta)
@@ -374,9 +374,9 @@ def format_trace_summary(decoded: Mapping[str, object], *, top_slowest: int = 5)
         f'Unmatched : {unmatched}   Overflow warps : {overflow_warps}',
     ]
     ring_wrapped = trace_int(decoded.get('ring_wrapped_warps', 0))
+    raw_cap = decoded.get('capacity_per_warp')
+    cap = int(raw_cap) if isinstance(raw_cap, int) and raw_cap > 0 else 64
     if ring_wrapped > 0:
-        raw_cap = decoded.get('capacity_per_warp')
-        cap = int(raw_cap) if isinstance(raw_cap, int) and raw_cap > 0 else 64
         lines.append(
             f'NOTE: ring buffer wrapped on {ring_wrapped} warp(s); showing latest {cap} slots per warp.'
         )
@@ -395,8 +395,6 @@ def format_trace_summary(decoded: Mapping[str, object], *, top_slowest: int = 5)
             if r.get('wrap_warning'):
                 lines.append(f'  ! WARNING: warp lifetime > 2.0 s; 32-bit sum_cycles for {name} may have wrapped.')
     elif overflow_warps > 0:
-        raw_cap = decoded.get('capacity_per_warp')
-        cap = int(raw_cap) if isinstance(raw_cap, int) and raw_cap > 0 else 64
         lines.append(
             f'WARNING: {overflow_warps} warp(s) hit slab capacity ({cap} slots). '
             f'For a separate capture, try --capacity {suggested_capacity(decoded)} and check coverage again.'
@@ -404,28 +402,23 @@ def format_trace_summary(decoded: Mapping[str, object], *, top_slowest: int = 5)
 
     phase_stats_obj = decoded.get('phase_stats')
     if isinstance(phase_stats_obj, Mapping) and phase_stats_obj:
-        lines.append('')
-        lines.append('Phase Latencies (calibrated SM clock -> ns)')
         header = (
             f'{"Phase":<24} {"Count":>7} {"Min":>10} {"p50":>10} '
             f'{"p95":>10} {"Max":>10} {"p50 cyc":>9}'
         )
-        lines.append(header)
-        lines.append('-' * len(header))
-        items: list[tuple[str, Mapping[str, object]]] = []
-        for name, stats in phase_stats_obj.items():
-            if isinstance(stats, Mapping):
-                items.append((str(name), stats))
-        items.sort(key=lambda pair: trace_int(pair[1].get('p50_ns', pair[1].get('median_ns'))), reverse=True)
-        for name, stats in items:
+        lines.extend(('', 'Phase Latencies (calibrated SM clock -> ns)', header, '-' * len(header)))
+        names = [name for name, stats in phase_stats_obj.items() if isinstance(stats, Mapping)]
+        names.sort(key=lambda key: _median_ns(phase_stats_obj[key]), reverse=True)
+        for name in names:
+            stats = phase_stats_obj[name]
             cnt = trace_int(stats['count'])
             mn = trace_int(stats['min_ns'])
-            p50 = trace_int(stats.get('p50_ns', stats.get('median_ns')))
+            p50 = _median_ns(stats)
             p95 = trace_int(stats['p95_ns'])
             mx = trace_int(stats['max_ns'])
             cyc = trace_int(stats.get('p50_cycles', stats.get('median_sm_cycles')))
             lines.append(
-                f'{name:<24} {cnt:>7} {format_ns(mn):>10} {format_ns(p50):>10} '
+                f'{str(name):<24} {cnt:>7} {format_ns(mn):>10} {format_ns(p50):>10} '
                 f'{format_ns(p95):>10} {format_ns(mx):>10} {cyc:>9}'
             )
     elif decoded.get('capacity_per_warp') == 0:

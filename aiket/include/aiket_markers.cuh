@@ -105,7 +105,15 @@
  * Use directly in .cu source without AIKET_DECLARE_* or dual compilation;
  * `aiket trace --cubin U.cubin [--source file.cu]` scans these markers from
  * source and splices SM-clock probes into clean U.cubin via -lineinfo.
+ * Declare a direct enum class in the same file for scoped events:
+ *   enum class Event { Compute, Done };
+ *   AIKET_BEGIN(Event::Compute, tile);
+ *   AIKET_END(Event::Compute);
+ *   AIKET_INSTANT(Event::Done);
+ * The profiler resolves member names. The clean build never evaluates payloads.
  */
+#define AIKET_BEGIN(...) do {} while (0)
+#define AIKET_INSTANT(...) do {} while (0)
 #define AIKET_START(...) do {} while (0)
 #define AIKET_END(...) do {} while (0)
 #define AIKET_POINT(...) do {} while (0)

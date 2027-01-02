@@ -51,10 +51,9 @@ def omit_auto_sites(plan: Mapping[str, object], failed: set[str], reason: str) -
             continue
         removed.update(names)
         if family == 'starts':
-            if 'wgmma' in bindings:
-                bindings['wgmma'] = {key: value for key, value in wgmma.items() if key != 'starts'}
-            else:
+            if 'wgmma' not in bindings:
                 continue
+            bindings['wgmma'] = {key: value for key, value in wgmma.items() if key != 'starts'}
             unknown.append(f'WGMMA: first MMA boundaries omitted ({reason})')
         else:
             del bindings[family]
@@ -177,7 +176,7 @@ def discover_auto_sites_from_listing(
 ) -> dict[str, object]:
     """Select straight-line spans and CFG-verified asynchronous boundaries."""
     arch_spec(arch)
-    if mode not in ('skeleton', 'cta', 'async', 'pcsamp'):
+    if mode not in ('skeleton', 'ranges', 'cta', 'async', 'pcsamp'):
         raise ValueError(f'Unknown --auto mode {mode!r}')
     if not 1 <= max_ranges <= MAX_STANDALONE_SITES // 2:
         raise ValueError(f'--max-auto-ranges must be in 1..{MAX_STANDALONE_SITES // 2}')
@@ -190,7 +189,7 @@ def discover_auto_sites_from_listing(
         return plan
 
     rows = parse_source_rows(listing, kernel)
-    if [row.pc for row in rows] != list(range(0, len(rows) * 16, 16)):
+    if any(row.pc != i * 16 for i, row in enumerate(rows)):
         raise ValueError('Automatic discovery requires a contiguous listing from kernel entry')
     instructions: list[PredicateInstruction] = []
     convergence: set[int] = set()
@@ -225,7 +224,8 @@ def discover_auto_sites_from_listing(
     full_predecessors = predecessors if loop_cfg is full_cfg else reachable_predecessors(full_cfg, rows[0].pc)
     budget = MAX_STANDALONE_SITES if mode == 'async' else 2 * max_ranges
     if arch == 90:
-        bindings = discover_async_sites(rows, instructions, full_predecessors, convergence, sites, budget)
+        bindings = discover_async_sites(rows, instructions, full_predecessors, convergence, sites, budget,
+                                        ranges_only=mode == 'ranges')
         plan['async_bindings'] = bindings
     else:
         plan['async_bindings'] = dict(version=1, unknown=[f'Automatic async analysis unsupported on SM{arch}'])
@@ -318,30 +318,23 @@ def discover_auto_sites_from_listing(
     sync = {'bar', 'mbar', 'wait'}
     blocking_sync = {'mbar', 'wait'}
 
-    def _span_pcs(span: Span) -> set[int]:
-        pcs = set(range(span.start, span.end, 16))
-        if span.extra_pcs:
-            pcs.update(span.extra_pcs)
-        return pcs
-
-    def _span_stalls(span: Span) -> int:
-        if not pc_stall_weights:
-            return 0
-        return sum(pc_stall_weights.get(pc, 0) for pc in _span_pcs(span))
-
-    stall_by_start = {span.start: _span_stalls(span) for span in spans}
-    # Compute matched stall total over the union of span PCs so no PC is double-counted.
-    matched_pcs: set[int] = set()
+    # Count a shared PC once across all candidate spans, even on a retry path.
+    stall_by_start: dict[int, int] = {}
+    use_pcsamp = False
     if pc_stall_weights:
+        matched_pcs: set[int] = set()
         for span in spans:
-            matched_pcs.update(_span_pcs(span))
-    total_matched_stalls = sum(pc_stall_weights.get(pc, 0) for pc in matched_pcs) if pc_stall_weights else 0
-    use_pcsamp = bool(pc_stall_weights) and total_matched_stalls >= 50
-    if pc_stall_weights and not use_pcsamp:
-        warnings.append(
-            f'PC sampling matched only {total_matched_stalls} stall samples on candidate spans (< 50); '
-            'fell back to static skeleton ranking.'
-        )
+            pcs = set(range(span.start, span.end, 16))
+            pcs.update(span.extra_pcs)
+            stall_by_start[span.start] = sum(pc_stall_weights.get(pc, 0) for pc in pcs)
+            matched_pcs.update(pcs)
+        total_matched_stalls = sum(pc_stall_weights.get(pc, 0) for pc in matched_pcs)
+        use_pcsamp = total_matched_stalls >= 50
+        if not use_pcsamp:
+            warnings.append(
+                f'PC sampling matched only {total_matched_stalls} stall samples on candidate spans (< 50); '
+                'fell back to static skeleton ranking.'
+            )
 
     work = {head: sum(s.count for s in group if s.family not in sync) for head, group in loops.items()}
     # Assign deterministic loop IDs purely from static CFG order so `loop0`/`loop1`
@@ -371,14 +364,12 @@ def discover_auto_sites_from_listing(
         # measured hardware stall count while preserving static fallback tiers.
         seen: Counter[str] = Counter()
         for order, span in enumerate(sorted(candidates, key=lambda s: (s.family in sync, -s.count, s.start))):
-            stalls = stall_by_start[span.start]
+            stalls = stall_by_start[span.start] if use_pcsamp else 0
+            measured = stalls > 0
+            reserve = not use_pcsamp and order == 0 and span.family not in sync
+            priority = 0 if measured or reserve else 1 + seen[span.family]
             sync_tier = 0 if span.family in blocking_sync else 1 if span.family in sync else 2
-            if use_pcsamp and stalls > 0:
-                ranked.append((0, -stalls, sync_tier, -span.count, span.start, span))
-            else:
-                reserve = (not use_pcsamp) and order == 0 and span.family not in sync
-                priority = 0 if reserve else 1 + seen[span.family]
-                ranked.append((priority, 0, sync_tier, -span.count, span.start, span))
+            ranked.append((priority, -stalls if measured else 0, sync_tier, -span.count, span.start, span))
             seen[span.family] += 1
     located = [row for row in rows if row.frames]
     reserved = {site['original_pc'] for site in sites}
@@ -392,8 +383,7 @@ def discover_auto_sites_from_listing(
             target = rows[pc // 16]
             if located:
                 nearest = target if target.frames else min(located, key=lambda row: abs(row.pc - pc))
-                chosen = pick_caller_frame(nearest.frames) or nearest.frames[0]
-                path, line = chosen
+                path, line = pick_caller_frame(nearest.frames) or nearest.frames[0]
                 hint = f'{path}:{line}'
             else:
                 hint = None

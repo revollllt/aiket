@@ -71,6 +71,35 @@ python3 -m pip install -e .
 aiket --version
 ```
 
+### Test and profile the same kernel
+
+Declare events in [MLA decode](examples/mla_decode/mla_decode.cu) and use
+the same [wrapper](examples/mla_decode/wrapper.py) for both runs.
+The only change is `use_profiler=True` in Python or `--use-profiler` on the CLI.
+
+```bash
+# Use sm_120a on Blackwell
+nvcc -std=c++17 -arch=sm_90a -O3 --use_fast_math -lineinfo -I aiket/include \
+  -cubin examples/mla_decode/mla_decode.cu -o mla_decode.cubin
+python3 examples/mla_decode/run.py mla_decode.cubin
+python3 examples/mla_decode/run.py mla_decode.cubin --use-profiler
+```
+
+Open `mla_trace_out/trace.pftrace` in [Perfetto UI](https://ui.perfetto.dev).
+The [walkthrough](examples/mla_decode/README.md) covers event declarations,
+buffer reset and export. [FlashAttention-3](examples/flashattention3/README.md)
+and [Llama 1B](examples/llama1b/README.md) use the same flag with external launchers.
+All three examples record paired intervals by default.
+
+| Example | Declared events | Perfetto file |
+| --- | --- | --- |
+| [MLA decode](examples/mla_decode/mla_decode.cu) | Per-KV scores, softmax weights and weighted V reduction, then output normalization | `mla_trace_out/trace.pftrace` |
+| [FA3 forward](examples/flashattention3/events.cuh) | Overlapping QK and PV through their respective waits, rescale and softmax packing | `fa3_trace_out/trace.pftrace` |
+| [Llama 3.2 1B](examples/llama1b/events.cuh) | RMS input preparation, matvec and store tiles, QKV store completion and logits buffer release | `llama1b_trace_out/trace.pftrace` |
+
+The external examples use matching `-lineinfo` builds. See the [example guide](examples/README.md)
+for supported source revisions, compiled copies and alternate placements.
+
 ### Trace an Unmodified Kernel
 
 ```bash

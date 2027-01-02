@@ -102,30 +102,22 @@ def extract_site_plan(raw: Mapping[str, object]) -> dict[str, object]:
         raw_sid = entry.get('site_id')
         if isinstance(raw_sid, int) and raw_sid > 0:
             item['site_id'] = raw_sid
-        has_payload = bool(
-            entry.get('has_payload')
-            or entry.get('payload_register') is not None
-            or entry.get('payload_ur') is not None
-            or entry.get('payload_expr') is not None
-        )
-        if entry.get('payload_register') is not None:
-            item['payload_register'] = entry['payload_register']
-        if entry.get('payload_ur') is not None:
-            item['payload_ur'] = entry['payload_ur']
-        if entry.get('payload_expr') is not None:
-            item['payload_expr'] = entry['payload_expr']
+        has_payload = bool(entry.get('has_payload'))
+        for field in ('payload_register', 'payload_ur', 'payload_expr'):
+            if entry.get(field) is not None:
+                item[field] = entry[field]
+                has_payload = True
         if has_payload:
             item['has_payload'] = True
-            if entry.get('payload_addend') is not None:
-                item['payload_addend'] = entry['payload_addend']
-            if entry.get('payload_width') is not None:
-                item['payload_width'] = entry['payload_width']
+            for field in ('payload_addend', 'payload_width'):
+                if entry.get(field) is not None:
+                    item[field] = entry[field]
         if entry.get('preserve_predicate') is not None:
             item['preserve_predicate'] = entry['preserve_predicate']
-        if isinstance(entry.get('source_resolution'), Mapping):
-            item['source_resolution'] = dict(cast(Mapping[str, object], entry['source_resolution']))
-        if isinstance(entry.get('auto_resolution'), Mapping):
-            item['auto_resolution'] = dict(cast(Mapping[str, object], entry['auto_resolution']))
+        for field in ('source_resolution', 'auto_resolution'):
+            resolution = entry.get(field)
+            if isinstance(resolution, Mapping):
+                item[field] = dict(resolution)
         normalized_sites.append(item)
     is_patched_report = 'backend' in raw or 'sass' in raw or 'warp_slab_bytes' in raw
     if not is_patched_report:
@@ -150,55 +142,34 @@ def merge_site_plans(base_plan: dict[str, object], extra_plan: dict[str, object]
     seen_payloads: dict[tuple[object, str, str], tuple[object, ...]] = {}
     used_ids: set[int] = set()
 
-    # Keep all base sites with their existing site_ids intact so any async_bindings remain consistent.
-    raw_base = base_plan.get('sites', ())
-    if isinstance(raw_base, list):
-        for entry in raw_base:
+    # Preserve valid base IDs for async bindings. New sites use the first free ID.
+    next_id = 1
+    for base, plan in ((True, base_plan), (False, extra_plan)):
+        entries = plan.get('sites')
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            norm_name, norm_phase = infer_phase_and_name(entry)
-            key = (entry.get('original_pc'), norm_name, norm_phase)
-            payload_sig = _site_payload_signature(entry)
+            name, phase = infer_phase_and_name(entry)
+            pc = entry.get('original_pc')
+            key = pc, name, phase
+            payload = _site_payload_signature(entry)
             if key in seen_payloads:
-                if seen_payloads[key] != payload_sig:
-                    raise ValueError(f'Conflicting payload bindings in base plan for site {norm_name} ({norm_phase}) at {entry.get("original_pc")}')
-                continue
-            seen_payloads[key] = payload_sig
-            cloned = dict(entry)
-            raw_sid = cloned.get('site_id')
-            if isinstance(raw_sid, int) and raw_sid > 0 and raw_sid not in used_ids:
-                sid = raw_sid
-            else:
-                sid = 1
-                while sid in used_ids:
-                    sid += 1
-            cloned['site_id'] = sid
+                if seen_payloads[key] == payload:
+                    continue
+                if base:
+                    raise ValueError(f'Conflicting payload bindings in base plan for site {name} ({phase}) at {pc}')
+                raise ValueError(f'Incremental site {name} ({phase}) at {pc} '
+                                 'conflicts with existing payload binding in base --sites plan')
+            seen_payloads[key] = payload
+            sid = entry.get('site_id') if base else None
+            if not isinstance(sid, int) or sid <= 0 or sid in used_ids:
+                while next_id in used_ids:
+                    next_id += 1
+                sid = next_id
             used_ids.add(sid)
-            merged_sites.append(cloned)
-
-    raw_extra = extra_plan.get('sites', ())
-    if isinstance(raw_extra, list):
-        for entry in raw_extra:
-            if not isinstance(entry, dict):
-                continue
-            norm_name, norm_phase = infer_phase_and_name(entry)
-            key = (entry.get('original_pc'), norm_name, norm_phase)
-            payload_sig = _site_payload_signature(entry)
-            if key in seen_payloads:
-                if seen_payloads[key] != payload_sig:
-                    raise ValueError(
-                        f'Incremental site {norm_name} ({norm_phase}) at {entry.get("original_pc")} '
-                        'conflicts with existing payload binding in base --sites plan'
-                    )
-                continue
-            seen_payloads[key] = payload_sig
-            cloned = dict(entry)
-            sid = 1
-            while sid in used_ids:
-                sid += 1
-            cloned['site_id'] = sid
-            used_ids.add(sid)
-            merged_sites.append(cloned)
+            merged_sites.append({**entry, 'site_id': sid})
 
     if len(merged_sites) > MAX_STANDALONE_SITES or (used_ids and max(used_ids) > MAX_STANDALONE_SITES):
         raise ValueError(
@@ -213,18 +184,15 @@ def merge_site_plans(base_plan: dict[str, object], extra_plan: dict[str, object]
         merged['resolution_mode'] = base_mode if base_mode.endswith('_incremental') else f'{base_mode}_incremental'
     else:
         merged['resolution_mode'] = 'incremental_sites'
-    warnings = list(base_plan.get('warnings', ())) if isinstance(base_plan.get('warnings'), list) else []
-    if isinstance(extra_plan.get('warnings'), list):
-        for w in extra_plan['warnings']:
-            if w not in warnings:
-                warnings.append(w)
-    if warnings:
-        merged['warnings'] = warnings
-    audits = list(base_plan.get('range_audits', ())) if isinstance(base_plan.get('range_audits'), list) else []
-    if isinstance(extra_plan.get('range_audits'), list):
-        audits.extend(extra_plan['range_audits'])
-    if audits:
-        merged['range_audits'] = audits
+    for field in ('warnings', 'range_audits'):
+        old, new = base_plan.get(field), extra_plan.get(field)
+        values = old.copy() if isinstance(old, list) else []
+        if isinstance(new, list):
+            for value in new:
+                if field == 'range_audits' or value not in values:
+                    values.append(value)
+        if values:
+            merged[field] = values
     return merged
 
 
@@ -255,51 +223,40 @@ def resolve_sites(
 ) -> tuple[KernelImage, dict[str, object]]:
     """Use an exact offline symbol or the full launch symbol supplied by the injector."""
     supplied = config.get('sites')
+    base = None
     if supplied is not None:
-        sites_file = resolve_sites_path(supplied)
-        plan = extract_site_plan(json.loads(sites_file.read_text()))
-        symbol = str(plan['kernel'])
+        base = extract_site_plan(json.loads(resolve_sites_path(supplied).read_text()))
+        symbol = str(base['kernel'])
         if kernel is not None and symbol != kernel:
             raise ValueError(f'Sites plan kernel {symbol!r} differs from launch symbol {kernel!r}')
-        image = KernelImage(cubin, symbol)
-        ranges = [parse_range_spec(spec) for spec in config.get('ranges', [])]
-        points = [parse_point_spec(spec, 'mark') for spec in config.get('marks', [])]
-        points.extend(parse_point_spec(spec, 'sync') for spec in config.get('syncs', []))
-        if ranges or points:
-            extra_plan = resolve_line_sites_from_listing(
-                image.listing, image.symbol, image.cubin.text, ranges=ranges, points=points,
-                payload_overrides=config.get('payloads', []), arch=image.cubin.arch,
-            )
-            plan = merge_site_plans(plan, extra_plan)
-        return image, plan
-
+        kernel = symbol
     image = KernelImage(cubin, kernel)
-    if marked is not None:
-        return image, match_marked(image, marked, audit)
-    if implicit_sites(config) and not config.get('payloads'):
-        try:
-            return image, resolve_markers(image, (), ())
-        except NoSourceMarkers:
-            mode = 'skeleton'
-    else:
+    if base is None:
+        if marked is not None:
+            return image, match_marked(image, marked, audit)
         mode = config.get('auto_mode')
-    if mode:
-        plan = discover_auto_sites_from_listing(
-            '' if mode == 'cta' else image.listing, image.symbol, image.cubin.text,
-            mode=mode, max_ranges=config.get('max_auto_ranges', 8), arch=image.cubin.arch,
-            pc_stall_weights=load_pc_stall_weights(config.get('pcsamp_path'), expected_kernel=image.symbol),
-        )
-        return image, plan
+        if implicit_sites(config) and not config.get('payloads'):
+            try:
+                return image, resolve_markers(image, (), ())
+            except NoSourceMarkers:
+                mode = 'skeleton'
+        if mode:
+            return image, discover_auto_sites_from_listing(
+                '' if mode == 'cta' else image.listing, image.symbol, image.cubin.text,
+                mode=mode, max_ranges=config.get('max_auto_ranges', 8), arch=image.cubin.arch,
+                pc_stall_weights=load_pc_stall_weights(config.get('pcsamp_path'), expected_kernel=image.symbol),
+            )
 
     payloads = config.get('payloads', [])
     ranges = [parse_range_spec(spec) for spec in config.get('ranges', [])]
     points = [parse_point_spec(spec, 'mark') for spec in config.get('marks', [])]
     points.extend(parse_point_spec(spec, 'sync') for spec in config.get('syncs', []))
-    if ranges or points:
-        plan = resolve_line_sites_from_listing(
-            image.listing, image.symbol, image.cubin.text, ranges=ranges, points=points,
-            payload_overrides=payloads, arch=image.cubin.arch,
-        )
-    else:
-        plan = resolve_markers(image, [Path(path) for path in config.get('sources', [])], payloads)
-    return image, plan
+    if not ranges and not points:
+        if base is not None:
+            return image, base
+        return image, resolve_markers(image, [Path(path) for path in config.get('sources', [])], payloads)
+    plan = resolve_line_sites_from_listing(
+        image.listing, image.symbol, image.cubin.text, ranges=ranges, points=points,
+        payload_overrides=payloads, arch=image.cubin.arch,
+    )
+    return image, merge_site_plans(base, plan) if base is not None else plan

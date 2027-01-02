@@ -5,6 +5,8 @@ from collections.abc import Mapping, Sequence
 import json
 from typing import cast
 
+from ..timeline.trace_format import int_field, is_array
+
 
 def _top_kernel_dict(row: Mapping[str, object], total_kernel_ns: int) -> dict[str, object]:
     total_ns = int(cast(int, row.get('total_ns', 0)))
@@ -30,15 +32,15 @@ def _top_kernel_dict(row: Mapping[str, object], total_kernel_ns: int) -> dict[st
 def summarize_overview(raw: Mapping[str, object], *, top: int = 10) -> dict[str, object]:
     """Normalize a raw overview.json written by activity_overview.h into compact diagnostics."""
     kernels_raw = raw.get('kernels')
-    if not isinstance(kernels_raw, Sequence) or isinstance(kernels_raw, (str, bytes)):
+    if not is_array(kernels_raw):
         raise ValueError('Invalid overview.json: missing kernels list')
     typed = [k for k in kernels_raw if isinstance(k, Mapping)]
-    typed.sort(key=lambda r: int(cast(int, r.get('total_ns', 0))), reverse=True)
-    total_kernel_ns = sum(int(cast(int, r.get('total_ns', 0))) for r in typed)
-    total_launches = int(cast(int, raw.get('total_launches', sum(int(cast(int, r.get('launches', 0))) for r in typed))))
-    window_span_ns = int(cast(int, raw.get('window_span_ns', total_kernel_ns)))
-    busy_ns = int(cast(int, raw.get('busy_ns', min(total_kernel_ns, window_span_ns))))
-    gap_ns = int(cast(int, raw.get('inter_kernel_gap_ns', max(0, window_span_ns - busy_ns))))
+    typed.sort(key=lambda r: int(r.get('total_ns', 0)), reverse=True)
+    total_kernel_ns = sum(int(r.get('total_ns', 0)) for r in typed)
+    total_launches = int_field(raw, 'total_launches', sum(int(r.get('launches', 0)) for r in typed))
+    window_span_ns = int_field(raw, 'window_span_ns', total_kernel_ns)
+    busy_ns = int_field(raw, 'busy_ns', min(total_kernel_ns, window_span_ns))
+    gap_ns = int_field(raw, 'inter_kernel_gap_ns', max(0, window_span_ns - busy_ns))
     gap_pct = round(100.0 * gap_ns / window_span_ns, 2) if window_span_ns > 0 else 0.0
     limit = top if top > 0 else len(typed)
     top_rows = [_top_kernel_dict(r, total_kernel_ns) for r in typed[:limit]]
@@ -56,7 +58,7 @@ def summarize_overview(raw: Mapping[str, object], *, top: int = 10) -> dict[str,
         total_kernel_us=round(total_kernel_ns / 1000.0, 2),
         inter_kernel_gap_us=round(gap_ns / 1000.0, 2),
         inter_kernel_gap_pct=gap_pct,
-        dropped_records=int(cast(int, raw.get('dropped_records', 0))),
+        dropped_records=int_field(raw, 'dropped_records'),
         top_kernel=top_kernel,
         kernels=top_rows,
     )

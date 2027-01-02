@@ -9,10 +9,11 @@ from .analysis import decode
 from .analysis.decode import load_trace, summarize_standalone_buffer
 
 if TYPE_CHECKING:
+    from .profiler import Profiler
     from .instrumentation.standalone import optimize_standalone
 
 __all__ = [
-    'AnchorCalibrator', 'ClockAnchor', 'SourceTrace', 'load_trace',
+    'AnchorCalibrator', 'ClockAnchor', 'Profiler', 'SourceTrace', 'load_trace',
     'summarize_standalone_buffer', 'optimize_standalone',
 ]
 
@@ -50,7 +51,11 @@ class SourceTrace:
         return summary
 
 
-def __getattr__(name: str) -> Callable[..., dict[str, object]]:
+def __getattr__(name: str) -> "Callable[..., dict[str, object]] | type[Profiler]":
+    if name == 'Profiler':
+        from .profiler import Profiler
+
+        return Profiler
     if name != 'optimize_standalone':
         raise AttributeError(name)
     from .instrumentation.standalone import optimize_standalone

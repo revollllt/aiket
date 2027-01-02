@@ -150,10 +150,14 @@ The `backend` field distinguishes `standalone_sm_clock` from `source_sm_clock`.
    boundaries. Ordinary ranges require a single reachable basic block and
    unique fallthrough edges. TMA waits require a verified retry path to a
    successful return. `--auto async` reserves the full site budget for async
-   observations. Convergence targets are excluded.
+   observations. Convergence targets are excluded. With `--auto ranges`,
+   L2 brackets the committing MMA and TMA issue instructions with two
+   samples each. The commit binding uses the end sample. The TMA issue
+   binding uses the start sample carrying the barrier address. Waits
+   retain their own measured boundaries.
    `--auto cta` records only INIT and EXIT warp headers. Skeleton discovery
    warns and uses this layout when it cannot prove a safe range.
-   On implicit skeleton requests, L3 can report a specific record allocation
+   On implicit skeleton and `--auto ranges` requests, L3 can report a specific record allocation
    conflict to L2, remove the dependent sites and recheck the remaining
    placement before execution. The proposed plan stays intact. The emitted
    report records the IDs, omissions and effective mode. L4 groups complete
@@ -184,8 +188,21 @@ the dependency-free `site_format.py`. Importing `aiket.analysis.decode` loads no
 site resolvers, binary analysis or splicer. The package-level `SourceTrace`
 reads source declarations only when constructed.
 
+The lazy [Profiler](../aiket/profiler.py) entry point also belongs to Layer 5.
+A [kernel wrapper](../examples/mla_decode/wrapper.py) supplies the current
+CUDA context, launch dimensions, stream and ctypes arguments. With
+`use_profiler=True`, the direct launcher reuses L2 event resolution, L3
+instrumentation, L4 buffer decoding and the Perfetto writer. The default
+path loads the original image. When an external library owns the launch,
+the [example adapter](../examples/extension.py) starts the existing CUPTI
+injector in a child process before importing the library. Its
+[excerpt reader](../examples/events.py) combines scoped event markers and
+reviewed compiler occurrences into checked line ranges. The regular L2
+resolver builds the site plan. L3 verifies pairing on the original control
+flow and keeps these endpoints fixed.
+
 ```text
-L5 CLI   ──► L2, L3, L4 and views
+L5 API and CLI ──► L2, L3, L4 and views
 L5 views ──► L4 decode and diagnostics
 L4       ──► shared record format, L2 instruction analysis for WGMMA bounds
 L3       ──► L2 site resolution and L1 binary operations

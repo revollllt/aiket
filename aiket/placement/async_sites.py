@@ -99,7 +99,8 @@ def successful_wait_with_retry_pcs(
         elif row.opcode == 'NANOSLEEP.SYNCS' and op.predicate in (None, '!' + pred):
             cursor += 16
             continue
-        elif polled and row.opcode == 'BRA' and op.predicate == '!' + pred and op.target in (retry, retry_poll):
+        elif (polled and row.opcode == 'BRA' and op.predicate == '!' + pred
+              and op.target is not None and op.target in (retry, retry_poll)):
             if op.target == retry:
                 if retry_poll is not None or predecessors[retry] != {pc, cursor}:
                     return None
@@ -133,7 +134,7 @@ def successful_wait(check: SourceRow, rows: list[SourceRow], instructions: list[
 
 def discover_async_sites(rows: list[SourceRow], instructions: list[PredicateInstruction],
                          predecessors: dict[int, set[int]], convergence: set[int],
-                         sites: list[dict[str, object]], budget: int) -> dict[str, object]:
+                         sites: list[dict[str, object]], budget: int, *, ranges_only: bool = False) -> dict[str, object]:
     """Emit complete sets of boundaries. Never infer participants from static warp numbers."""
     unknown: list[str] = []
     bindings: dict[str, object] = dict(version=1, unknown=unknown)
@@ -211,6 +212,10 @@ def discover_async_sites(rows: list[SourceRow], instructions: list[PredicateInst
             source = aliases.get(barrier, barrier)
             if source in issued:
                 continue
+            if ranges_only and (op.flow != 'fallthrough' or pc + 16 in convergence
+                                or predecessors.get(pc + 16) != {pc}):
+                load_error = True
+                continue
             loads.append((pc, barrier))
             issued.add(source)
         elif row.opcode == 'UMOV' and not op.predicate and (copy := re.fullmatch(r'UR(\d+), UR(\d+)', row.operands)):
@@ -220,35 +225,75 @@ def discover_async_sites(rows: list[SourceRow], instructions: list[PredicateInst
             aliases.clear()
             issued.clear()
 
-    group: dict[str, object] = {}
+    # Reserve complete histories. A post-commit mark can share a wait start,
+    # but a measured commit interval always needs both of its own endpoints.
+    remaining = budget - len(sites)
     if tensor_error or open_group or (bool(commits) != bool(waits)):
         unknown.append('WGMMA: incomplete or conditional commit/wait boundaries')
+        commits.clear()
     elif commits:
-        if len(commits) + 2 * len(waits) - len(set(commits) & waits.keys()) > budget:
+        cost = 2 * len(commits) if ranges_only else len(commits) - len(set(commits) & waits.keys())
+        cost += 2 * len(waits)
+        if cost > remaining:
             unknown.append('WGMMA: probe budget exceeded')
+            commits.clear()
         else:
-            # Emit in execution order at shared PCs, including back-to-back
-            # waits. A commit immediately before a wait uses its start site.
-            entries: dict[int, int] = {}
-            returns = []
-            for i, (pc, keep) in enumerate(waits.items()):
-                entries[pc] = emit(pc, f'wgmma_wait_{i}', 'start')
-                end = emit(pc + 16, f'wgmma_wait_{i}', 'end')
-                returns.append(dict(begin=entries[pc], end=end, keep=keep))
-            commit_ids = [entries[pc] if pc in entries else emit(pc, f'wgmma_commit_{i}')
-                          for i, pc in enumerate(commits)]
-            group.update(commits=commit_ids, waits=returns)
-            bindings['wgmma'] = group
+            remaining -= cost
     if load_error or (loads and not polls):
         unknown.append('TMA: unsupported load or no proven successful wait')
-    elif loads:
-        if len(sites) + len(loads) + 2 * len(polls) > budget:
-            unknown.append('TMA: probe budget exceeded')
-        else:
-            bindings['tma'] = dict(
-                issues=[emit(pc, f'tma_issue_{i}', ur=ur) for i, (pc, ur) in enumerate(loads)],
-                waits=[[emit(start, f'tma_wait_{i}', 'start', ur, offset), emit(end, f'tma_wait_{i}', 'end')]
-                       for i, (start, end, ur, offset) in enumerate(polls)])
+        loads.clear()
+    elif loads and (2 if ranges_only else 1) * len(loads) + 2 * len(polls) > remaining:
+        unknown.append('TMA: probe budget exceeded')
+        loads.clear()
+
+    if ranges_only:
+        # Bracket only the committing MMA or issuing TMA instruction. Its
+        # fallthrough says nothing about hardware completion. Emit in PC order
+        # so the previous end precedes the next start at a shared boundary.
+        spans: list[tuple[int, int, str, int | None, int]] = []
+        if commits:
+            spans.extend((pc - 16, pc, f'wgmma_commit_issue_{i}', None, 0) for i, pc in enumerate(commits))
+            spans.extend((pc, pc + 16, f'wgmma_wait_{i}', None, 0) for i, pc in enumerate(waits))
+        if loads:
+            spans.extend((pc, pc + 16, f'tma_issue_{i}', ur, 0) for i, (pc, ur) in enumerate(loads))
+            spans.extend((start, end, f'tma_wait_{i}', ur, offset)
+                         for i, (start, end, ur, offset) in enumerate(polls))
+        starts: dict[int, int] = {}
+        ends: dict[int, int] = {}
+        for start, end, name, ur, offset in sorted(spans):
+            starts[start] = emit(start, name, 'start', ur, offset)
+            ends[start] = emit(end, name, 'end')
+        if commits:
+            bindings['wgmma'] = {
+                'commits': [ends[pc - 16] for pc in commits],
+                'waits': [{'begin': starts[pc], 'end': ends[pc], 'keep': keep} for pc, keep in waits.items()],
+            }
+        if loads:
+            bindings['tma'] = {
+                'issues': [starts[pc] for pc, _ in loads],
+                'waits': [[starts[start], ends[start]] for start, _, _, _ in polls],
+            }
+        return bindings
+
+    group: dict[str, object] = {}
+    if commits:
+        # Emit in execution order at shared PCs, including back-to-back
+        # waits. A commit immediately before a wait uses its start site.
+        entries: dict[int, int] = {}
+        returns = []
+        for i, (pc, keep) in enumerate(waits.items()):
+            entries[pc] = emit(pc, f'wgmma_wait_{i}', 'start')
+            end = emit(pc + 16, f'wgmma_wait_{i}', 'end')
+            returns.append(dict(begin=entries[pc], end=end, keep=keep))
+        commit_ids = [entries[pc] if pc in entries else emit(pc, f'wgmma_commit_{i}')
+                      for i, pc in enumerate(commits)]
+        group.update(commits=commit_ids, waits=returns)
+        bindings['wgmma'] = group
+    if loads:
+        bindings['tma'] = dict(
+            issues=[emit(pc, f'tma_issue_{i}', ur=ur) for i, (pc, ur) in enumerate(loads)],
+            waits=[[emit(start, f'tma_wait_{i}', 'start', ur, offset), emit(end, f'tma_wait_{i}', 'end')]
+                   for i, (start, end, ur, offset) in enumerate(polls)])
     if not group or not contiguous or len(sites) + len(first_mmas) > budget:
         return bindings
     group['starts'] = [emit(pc, f'wgmma_first_{i}') for i, pc in enumerate(first_mmas)]

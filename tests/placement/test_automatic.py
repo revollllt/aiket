@@ -20,9 +20,9 @@ def predicate_cfg(body: list[str], text: bytes) -> dict[int, set[int]]:
                          for pc, asm in zip(range(0, len(text), 16), body)])
 
 
-def discover(body: list[str], *, max_ranges: int = 8, arch: int = 90) -> dict[str, object]:
+def discover(body: list[str], *, max_ranges: int = 8, arch: int = 90, mode: str = 'skeleton') -> dict[str, object]:
     listing, text = assemble(body)
-    return discover_auto_sites_from_listing(listing, 'test', text, max_ranges=max_ranges, arch=arch)
+    return discover_auto_sites_from_listing(listing, 'test', text, max_ranges=max_ranges, arch=arch, mode=mode)
 
 
 class LoopDiscoveryTests(unittest.TestCase):
@@ -154,6 +154,69 @@ class LoopDiscoveryTests(unittest.TestCase):
                 plan = discover(body)
                 self.assertEqual(plan['sites'], [])
                 self.assertIn('No proven loop structure', format_line_site_preview(plan))
+
+
+class RangeOnlyTests(unittest.TestCase):
+    commit = 'HGMMA.64x128x16.F32.BF16 R24, gdesc[UR4], R24, gsb0'
+    wait = 'WARPGROUP.DEPBAR.LE gsb0, 0x0'
+    load = 'UTMALDG.4D [UR8], [UR26], desc[UR34]'
+    poll = 'SYNCS.PHASECHK.TRANS64.TRYWAIT P0, [UR5+0x80], R9'
+
+    def test_commit_interval_is_one_instruction_even_at_a_shared_wait(self) -> None:
+        body = [self.commit.removesuffix(', gsb0'), self.commit, self.wait,
+                self.commit, 'NOP', self.wait, 'EXIT']
+        plan = discover(body, mode='ranges', max_ranges=4)
+        self.assertEqual(plan['resolution_mode'], 'auto_ranges')
+        sites = cast(list[dict[str, object]], plan['sites'])
+        self.assertEqual([s['phase'] for s in sites], ['start', 'end'] * 4)
+        self.assertEqual([s['original_pc'] for s in sites], [16, 32, 32, 48, 48, 64, 80, 96])
+        self.assertEqual([s['name'] for s in sites[::2]],
+                         ['wgmma_commit_issue_0', 'wgmma_wait_0', 'wgmma_commit_issue_1', 'wgmma_wait_1'])
+        self.assertEqual(plan['async_bindings']['wgmma'], {
+            'commits': [2, 6], 'waits': [{'begin': 3, 'end': 4, 'keep': 0}, {'begin': 7, 'end': 8, 'keep': 0}]})
+        for audit in plan['range_audits'][::2]:
+            self.assertEqual(audit['opcode_counts'], {'HGMMA': 1})
+            self.assertIn('before the operations complete', audit['warnings'][0])
+
+        # The ordinary skeleton retains its shared commit/wait site and optional marks.
+        legacy = discover(body)
+        self.assertEqual(legacy['async_bindings']['wgmma']['commits'], [1, 5])
+        self.assertEqual([s['name'] for s in legacy['sites'] if s['phase'] == 'mark'],
+                         ['wgmma_commit_1', 'wgmma_first_0', 'wgmma_first_1'])
+
+    def test_range_budget_never_emits_a_partial_binding_or_a_mark(self) -> None:
+        body = [self.commit, self.wait] * 15 + ['EXIT']
+        exact = discover(body, mode='ranges', max_ranges=30)
+        self.assertEqual(len(exact['sites']), 60)
+        self.assertEqual(len(exact['async_bindings']['wgmma']['commits']), 15)
+        limited = discover(body, mode='ranges', max_ranges=29)
+        self.assertNotIn('wgmma', limited['async_bindings'])
+        self.assertIn('WGMMA: probe budget exceeded', limited['async_bindings']['unknown'])
+        self.assertLessEqual(len(limited['sites']), 58)
+        self.assertEqual([s['phase'] for s in limited['sites']], ['start', 'end'] * len(limited['range_audits']))
+
+    def test_ambiguous_issue_edges_cannot_supply_async_evidence(self) -> None:
+        for family, body in [
+            ('wgmma', ['@P0 ' + self.commit, self.wait, 'EXIT']),
+            ('wgmma', ['@P1 BRA 2', self.commit, self.wait, 'EXIT']),
+            ('tma', ['@P1 BRA 2', self.load, 'NOP', self.poll, '@!P0 BRA 3', 'EXIT']),
+        ]:
+            with self.subTest(body=body):
+                plan = discover(body, mode='ranges')
+                self.assertNotIn(family, plan['async_bindings'])
+                self.assertTrue(plan['async_bindings']['unknown'])
+                self.assertFalse(any('issue' in s['name'] or s['phase'] == 'mark' for s in plan['sites']))
+
+    def test_tma_ranges_keep_the_issue_address_and_successful_return(self) -> None:
+        body = ['@P1 BRA 3', self.load, 'EXIT', 'NOP', self.poll, '@!P0 BRA 4', 'EXIT']
+        plan = discover(body, mode='ranges', max_ranges=2)
+        self.assertEqual(plan['async_bindings']['tma'], {'issues': [1], 'waits': [[3, 4]]})
+        self.assertEqual([(s['phase'], s['original_pc'], s['payload_ur'], s['payload_addend']) for s in plan['sites']],
+                         [('start', 16, 9, 0), ('end', 32, None, 0),
+                          ('start', 48, 5, 128), ('end', 96, None, 0)])
+        limited = discover(body, mode='ranges', max_ranges=1)
+        self.assertNotIn('tma', limited['async_bindings'])
+        self.assertIn('TMA: probe budget exceeded', limited['async_bindings']['unknown'])
 
 
 class RangeSelectionTests(unittest.TestCase):

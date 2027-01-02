@@ -17,7 +17,7 @@ from unittest.mock import patch
 from aiket import load_trace
 from aiket.analysis.decode import StandaloneScan, decode_standalone_buffer
 from aiket.views.pftrace import TrackWriter, message, uint, varint, write_pftrace_from_buffer, write_pftrace_from_dir
-from tests.fixtures.capture import BLOCK, GRID, capture_bytes, cli, save_capture
+from tests.fixtures.capture import BLOCK, GRID, capture_bytes, cli, save_capture, warp_slab
 from tests.fixtures.perfetto import fields, messages
 
 
@@ -98,6 +98,73 @@ class ExportTests(unittest.TestCase):
             expected.extend(('warp_lifetime', w['start_ns'], w['end_ns'], 0, None) for w in decoded['warp_lifetimes'])
             self.assertCountEqual(slices, expected)
             self.assertCountEqual(instants, [(e['name'], e['ts_ns'], e['payload']) for e in decoded['events'] if e['phase'] == 'mark'])
+
+    def test_zero_payload_and_adjacent_nested_ranges_on_the_wire(self) -> None:
+        sites = [
+            dict(site_id=1, name='Outer', phase='start', has_payload=True),
+            dict(site_id=2, name='Outer', phase='end'),
+            dict(site_id=3, name='Inner', phase='start'),
+            dict(site_id=4, name='Inner', phase='end'),
+            dict(site_id=5, name='Crossing', phase='start', has_payload=True),
+            dict(site_id=6, name='Crossing', phase='end'),
+            dict(site_id=7, name='Tile', phase='mark', has_payload=True),
+            dict(site_id=8, name='Done', phase='mark'),
+        ]
+        raw = warp_slab(16, 7, (1000, 100), (1100, 200), [
+            (1, 110, 0), (3, 110, 0), (5, 115, 3), (4, 120, 0), (3, 120, 0),
+            (7, 120, 0), (8, 121, 0), (4, 125, 0), (2, 130, 0), (6, 140, 0),
+            (1, 150, 1),  # No matching end. Do not close this range at warp exit.
+        ])
+        report = dict(kernel='events', capacity_per_warp=16, warp_slab_bytes=len(raw),
+                      warp_header_bytes=32, warp_record_bytes=8, sites=sites)
+        scan = StandaloneScan(raw, report, (1, 1, 1), (32, 1, 1))
+        stream = BytesIO()
+        TrackWriter(stream).scan(scan, None, None, None, 0, None)
+        packets = messages(fields(stream.getvalue()), 1)
+        interned, = messages(packets[0], 12)
+        names = {row[1][0]: row[2][0] for row in messages(interned, 2)}
+        keys = {row[1][0]: row[2][0] for row in messages(interned, 3)}
+        tracks: dict[int, list[tuple[int, int, bytes | None, dict[bytes, int]]]] = defaultdict(list)
+        for packet in packets:
+            for event in messages(packet, 11):
+                name = cast(bytes, names[event[10][0]]) if 10 in event else None
+                args = {cast(bytes, keys[row[1][0]]): int(row[3][0]) for row in messages(event, 4)}
+                tracks[int(event[11][0])].append((int(packet[8][0]), int(event[9][0]), name, args))
+        self.assertEqual(list(tracks.values()), [
+            [(1000, 1, b'warp_lifetime', {}),
+             (1010, 1, b'Outer', {b'payload': 0, b'cycles': 20}),
+             (1010, 1, b'Inner', {b'cycles': 10}),
+             (1020, 2, None, {}),
+             (1020, 1, b'Inner', {b'cycles': 5}),
+             (1020, 3, b'Tile', {b'payload': 0}),
+             (1021, 3, b'Done', {}),
+             (1025, 2, None, {}),
+             (1030, 2, None, {}),
+             (1100, 2, None, {})],
+            [(1015, 1, b'Crossing', {b'payload': 3, b'cycles': 25}), (1040, 2, None, {})],
+        ])
+
+    def test_dispatch_and_alternative_tasks_share_a_return_without_instants(self) -> None:
+        sites = [('dispatch', 'push'), ('selected', 'pop'), ('load', 'push'),
+                 ('compute', 'push'), ('return', 'pop')]
+        raw = warp_slab(16, 7, (1000, 100), (1100, 200), [
+            (1, 101, 0), (2, 105, 0), (3, 107, 0), (5, 127, 0),
+            (1, 130, 0), (5, 135, 0),  # Padding goes straight to the shared return.
+            (1, 140, 0), (2, 145, 0), (4, 147, 0), (5, 190, 0),
+        ])
+        report = dict(kernel='worker', capacity_per_warp=16, warp_slab_bytes=len(raw),
+                      warp_header_bytes=32, warp_record_bytes=8,
+                      sites=[dict(site_id=i, name=name, phase=phase) for i, (name, phase) in enumerate(sites, 1)])
+        scan = StandaloneScan(raw, report, (1, 1, 1), (32, 1, 1))
+        warp, = scan.warps()
+        self.assertEqual(warp.unmatched, 0)
+        self.assertEqual([(r.name, r.cycles) for r in warp.ranges],
+                         [('dispatch', 4), ('load', 20), ('dispatch', 5), ('dispatch', 5), ('compute', 43)])
+        stream = BytesIO()
+        TrackWriter(stream).scan(scan, None, None, None, 0, None)
+        packets = messages(fields(stream.getvalue()), 1)
+        kinds = [e[9][0] for packet in packets for e in messages(packet, 11)]
+        self.assertEqual(kinds, [1] + [1, 2] * 5 + [2])
 
     def test_direct_track_writer_packets_are_immediately_visible(self) -> None:
         stream = BytesIO()

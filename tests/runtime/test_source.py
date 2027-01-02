@@ -14,6 +14,100 @@ from aiket.instrumentation.source import instrument_source, nvcc_build_command
 
 
 class SourceTraceTests(unittest.TestCase):
+    def test_scoped_event_lowering_keeps_distinct_boundaries_and_source_lines(self) -> None:
+        source = '''// enum class Event { Other };
+enum class Unrelated : int { Red = 1 };
+enum class Event {
+    Outer, Inner, /* Skip, */ Done,
+};
+extern "C" __global__ void k(int tile) {
+    const char* name = R"(enum class Event { Bad }; AIKET_BEGIN(Event::Bad))";
+    AIKET_BEGIN(Event::Outer, pack(tile, 0));
+    AIKET_BEGIN(Event :: Inner);
+    do_work();
+    AIKET_END(Event::Inner);
+    AIKET_END(Event::Outer);
+    AIKET_BEGIN(Event::Outer,
+                __LINE__);
+    AIKET_INSTANT(Event::Done, 0);
+    AIKET_END(Event::Outer);
+    AIKET_POINT("legacy");
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'k.cu'
+            path.write_text(source)
+            shadow, markers = instrument_source(path, 'k')
+            ranges, points = scan_source_markers([path])
+            self.assertEqual(path.read_text(), source)
+        self.assertEqual([(m.name, m.phase) for m in markers],
+                         [('Outer', 'start'), ('Inner', 'start'), ('Inner', 'end'), ('Outer', 'end'),
+                          ('Outer', 'start'), ('Done', 'mark'), ('Outer', 'end'), ('legacy', 'mark')])
+        self.assertEqual([(r.name, r.start_line, r.end_line) for r in ranges],
+                         [('Inner', 9, 11), ('Outer', 8, 12), ('Outer', 13, 16)])
+        self.assertEqual([(p.name, p.phase, p.payload_expr) for p in points],
+                         [('Done', 'mark', '0'), ('legacy', 'mark', None)])
+        self.assertIn('AIKET_DECLARE_SITE(6, "mark", "Done");', shadow)
+        self.assertIn('AIKET_DECLARE_PAYLOAD(6);', shadow)
+        self.assertIn('AIKET_MARK_PAYLOAD(1, (pack(tile, 0)))', shadow)
+        self.assertIn('boundary<4, 5>(\n\n__LINE__)', shadow)
+        self.assertIn('AIKET_MARK_PAYLOAD(6, (0))', shadow)
+
+    def test_scoped_event_diagnostics_are_shared(self) -> None:
+        declaration = 'enum class Event { A, B };'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'k.cu'
+            for enum, body, reason in [
+                ('', 'AIKET_BEGIN(Event::A);', 'unknown event type'),
+                (declaration, 'AIKET_INSTANT(Event::C);', 'unknown event Event::C'),
+                (declaration * 2, 'AIKET_INSTANT(Event::A);', 'ambiguous event type'),
+                ('enum class Event { A, A };', 'AIKET_INSTANT(Event::A);', 'duplicate event member'),
+                ('enum class Event { A = 1 };', 'AIKET_INSTANT(Event::A);', 'plain member names'),
+                ('enum class Event : int { A };', 'AIKET_INSTANT(Event::A);', 'simple enum class'),
+                ('#if DEBUG\n' + declaration + '\n#endif', 'AIKET_INSTANT(Event::A);', 'conditional compilation'),
+                ('#define DECLARE \\\n' + declaration, 'AIKET_INSTANT(Event::A);', 'cannot use macros'),
+                (declaration + '\n#define MARK() AIKET_INSTANT(Event::A)', 'MARK();', 'preprocessor macros'),
+                ('void other() { ' + declaration + ' }', 'AIKET_INSTANT(Event::A);', 'out of scope'),
+                ('', 'AIKET_INSTANT(Event::A); ' + declaration, 'before its first event'),
+                (declaration, 'AIKET_BEGIN(A);', 'qualified event'),
+                (declaration, 'AIKET_INSTANT("A");', 'qualified event'),
+                (declaration, 'AIKET_BEGIN(Event::A); AIKET_END(Event::B);', 'unmatched end'),
+                (declaration, 'AIKET_BEGIN(Event::A);', 'unclosed start'),
+                (declaration, 'AIKET_BEGIN(Event::A); AIKET_BEGIN(Event::A);', 'already started'),
+                (declaration, 'AIKET_INSTANT(Event::A); AIKET_BEGIN(Event::A);', 'both a range and an instant'),
+                (declaration, 'AIKET_INSTANT(Event::A); AIKET_POINT("A");', 'ambiguous event label'),
+                (declaration, 'AIKET_INSTANT(Event::A, a, b);', 'one payload'),
+                (declaration, 'AIKET_INSTANT(Event::A, AIKET_INSTANT(Event::B));', 'nested marker call'),
+            ]:
+                path.write_text(enum + '\nextern "C" __global__ void k() {\n' + body + '\n}')
+                error = r'k\.cu:\d+: .*' + reason
+                with self.subTest(enum=enum, body=body):
+                    with self.assertRaisesRegex(ValueError, error):
+                        scan_source_markers([path])
+                    with self.assertRaisesRegex(ValueError, error):
+                        instrument_source(path, 'k')
+
+    def test_scoped_event_budget_counts_static_calls(self) -> None:
+        source = '''enum class Event { Work, Ready };
+extern "C" __global__ void k(int n) {
+    for (int i = 0; i < n; ++i) {
+        AIKET_BEGIN(Event::Work, i);
+        AIKET_END(Event::Work);
+    }
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'k.cu'
+            path.write_text(source + 'AIKET_INSTANT(Event::Ready);\n' * 61 + '}')
+            ranges, points = scan_source_markers([path])
+            self.assertEqual((len(ranges), len(points)), (1, 61))
+            _, markers = instrument_source(path, 'k')
+            self.assertEqual(len(markers), 63)
+            path.write_text(source + 'AIKET_INSTANT(Event::Ready);\n' * 62 + '}')
+            with self.assertRaisesRegex(ValueError, '63 static sites'):
+                scan_source_markers([path])
+            with self.assertRaisesRegex(ValueError, '63 static sites'):
+                instrument_source(path, 'k')
+
     def test_save_source_capture(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             image = Path(directory) / 'probe.cubin'

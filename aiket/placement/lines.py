@@ -1,9 +1,10 @@
 """Resolve explicit source lines and AIKET macro locations to original SASS boundaries."""
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 import re
 from typing import cast
@@ -21,9 +22,11 @@ from .ranges import (
     DISABLED_PREDICATES, RangeAudit as RangeAudit, audit_site_ranges,
     format_line_site_preview as format_line_site_preview, format_loop_nest, sync_family,
 )
+from .sites import MAX_STANDALONE_SITES
 
 RANGE_SPEC_RE = re.compile(
-    r'^([^=]+)=(?:(0x[0-9a-fA-F]+)-(0x[0-9a-fA-F]+)|(?:([^:]+):)?(\d+)(?:@(\d+))?-(\d+)(?:@(\d+))?)$'
+    r'^([^=]+)=(?:(0x[0-9a-fA-F]+)-(0x[0-9a-fA-F]+)|(?:([^:]+):)?'
+    r'(\d+)(?:@(\d+)(?:/(\d+))?)?-(\d+)(?:@(\d+)(?:/(\d+))?)?)$'
 )
 POINT_SPEC_RE = re.compile(
     r'^([^=]+)=(?:(0x[0-9a-fA-F]+)|(?:([^:]+):)?(\d+)(?:@(\d+))?)(?:@(addr|reg=[^@\s]+))?$'
@@ -46,6 +49,16 @@ class LineRangeSpec:
     end_explicit_occ: bool = False
     start_pc: int | None = None
     end_pc: int | None = None
+    start_total: int | None = None
+    end_total: int | None = None
+
+    def __post_init__(self) -> None:
+        for phase, occ, explicit, total in (
+            ('start', self.start_occ, self.start_explicit_occ, self.start_total),
+            ('end', self.end_occ, self.end_explicit_occ, self.end_total),
+        ):
+            if total is not None and (not explicit or not 1 <= occ <= total):
+                raise ValueError(f'{self.name} {phase} requires explicit @OCC/TOTAL with 1 <= OCC <= TOTAL')
 
 
 @dataclass(frozen=True)
@@ -62,32 +75,29 @@ class LinePointSpec:
 
 
 def parse_range_spec(spec: str) -> LineRangeSpec:
-    """Parse `name=[file.cu:]start[@occ]-end[@occ]` or `name=0xSTART-0xEND` into a LineRangeSpec."""
+    """Parse `name=[file.cu:]start[@occ[/total]]-end[@occ[/total]]` or `name=0xSTART-0xEND`."""
     match = RANGE_SPEC_RE.fullmatch(spec.strip())
     if match is None:
         raise ValueError(
-            f'Invalid --range spec {spec!r}; expected NAME=[FILE:]START[-END] or NAME=0xSTART-0xEND '
-            f'(e.g. softmax=kernel.cu:24-31, softmax=24-31, or softmax=0x6f80-0x7520)'
+            f'Invalid --range spec {spec!r}; expected NAME=[FILE:]START[@OCC[/TOTAL]]-END[@OCC[/TOTAL]] '
+            f'or NAME=0xSTART-0xEND (e.g. softmax=kernel.cu:24@1/2-31@1/2, softmax=24-31, or softmax=0x6f80-0x7520)'
         )
-    name = match.group(1).strip()
-    start_hex, end_hex = match.group(2), match.group(3)
-    if start_hex is not None and end_hex is not None:
-        start_pc = int(start_hex, 16)
-        end_pc = int(end_hex, 16)
-        if not name or start_pc < 0 or end_pc <= start_pc or start_pc % 16 != 0 or end_pc % 16 != 0:
-            raise ValueError(
-                f'Invalid --range PC values in {spec!r}: require 16-byte aligned 0 <= start_pc < end_pc'
-            )
+    name, start_hex, end_hex, file_hint, first, first_occ, first_total, last, last_occ, last_total = match.groups()
+    name = name.strip()
+    if start_hex is not None:
+        start_pc, end_pc = int(start_hex, 16), int(end_hex, 16)
+        if not name or end_pc <= start_pc or start_pc % 16 or end_pc % 16:
+            raise ValueError(f'Invalid --range PC values in {spec!r}: require 16-byte aligned 0 <= start_pc < end_pc')
         return LineRangeSpec(name, None, 0, 0, origin='cli_pc', start_pc=start_pc, end_pc=end_pc)
-    file_hint = match.group(4).strip() if match.group(4) is not None else None
-    start_line = int(match.group(5))
-    start_occ = int(match.group(6)) if match.group(6) is not None else 1
-    end_line = int(match.group(7))
-    end_occ = int(match.group(8)) if match.group(8) is not None else 1
+    file_hint = file_hint.strip() if file_hint else None
+    start_line, start_occ = int(first), int(first_occ or 1)
+    end_line, end_occ = int(last), int(last_occ or 1)
     if not name or start_line < 1 or end_line < start_line or start_occ < 1 or end_occ < 1:
         raise ValueError(f'Invalid --range values in {spec!r}: require 1 <= start <= end and occ >= 1')
     return LineRangeSpec(name, file_hint, start_line, end_line, start_occ, end_occ,
-                         start_explicit_occ=match[6] is not None, end_explicit_occ=match[8] is not None)
+                         start_explicit_occ=first_occ is not None, end_explicit_occ=last_occ is not None,
+                         start_total=int(first_total) if first_total else None,
+                         end_total=int(last_total) if last_total else None)
 
 
 def parse_point_spec(spec: str, phase: str) -> LinePointSpec:
@@ -100,28 +110,22 @@ def parse_point_spec(spec: str, phase: str) -> LinePointSpec:
             f'Invalid --{phase} spec {spec!r}; expected NAME=[FILE:]LINE[@OCC][@addr|@reg=EXPR] '
             f'or NAME=0xPC[@addr|@reg=EXPR] (e.g. iter_{phase}=kernel.cu:40 or ptr=0x2230@addr)'
         )
-    name = match.group(1).strip()
-    pc_hex = match.group(2)
-    file_hint = match.group(3).strip() if match.group(3) is not None else None
-    line_no = int(match.group(4)) if match.group(4) is not None else 0
-    occ = int(match.group(5)) if match.group(5) is not None else 1
-    payload_tag = match.group(6)
-    payload_expr: str | None = None
-    if payload_tag == 'addr':
-        payload_expr = 'mem_addr'
-    elif payload_tag is not None and payload_tag.startswith('reg='):
-        payload_expr = payload_tag[4:]
+    name, pc_hex, file_hint, line, occurrence, payload_tag = match.groups()
+    name = name.strip()
+    file_hint = file_hint.strip() if file_hint else None
+    line_no, occ = int(line or 0), int(occurrence or 1)
+    payload_expr = 'mem_addr' if payload_tag == 'addr' else payload_tag.removeprefix('reg=') if payload_tag else None
     if payload_expr is not None and phase == 'sync':
         raise ValueError(f'--sync does not accept @addr/@reg payload suffix in {spec!r}')
     if pc_hex is not None:
         pc = int(pc_hex, 16)
-        if not name or pc < 0 or pc % 16 != 0:
+        if not name or pc % 16:
             raise ValueError(f'Invalid --{phase} PC in {spec!r}: require non-negative 16-byte aligned hex PC')
         return LinePointSpec(name, phase, None, 0, 1, origin='cli_pc', payload_expr=payload_expr, pc=pc)
     if not name or line_no < 1 or occ < 1:
         raise ValueError(f'Invalid --{phase} values in {spec!r}: require line >= 1 and occ >= 1')
     return LinePointSpec(name, phase, file_hint, line_no, occ, payload_expr=payload_expr,
-                         explicit_occ=match[5] is not None)
+                         explicit_occ=occurrence is not None)
 
 
 def detect_natural_loops(rows: Sequence[SourceRow], text_bytes: bytes) -> list[tuple[int, int]]:
@@ -148,19 +152,22 @@ def frame_matches_file(full_path: str, file_hint: str) -> bool:
     norm_hint = file_hint.replace('\\', '/')
     if '/' in norm_hint:
         return norm_full == norm_hint or norm_full.endswith('/' + norm_hint)
-    else:
-        return Path(norm_full).name == norm_hint
+    return Path(norm_full).name == norm_hint
 
 
 def matching_indices(rows: Sequence[SourceRow], file_hint: str | None, line_no: int) -> tuple[list[int], str | None]:
     """Return row indices referencing `(file_hint, line_no)` and the resolved full file path."""
     matched: list[int] = []
     paths: set[str] = set()
+    matches: dict[str, bool] = {}
     for index, row in enumerate(rows):
         for path, line in row.frames:
-            if file_hint is not None and not frame_matches_file(path, file_hint):
-                continue
-            if line != line_no and file_hint is None:
+            if file_hint is not None:
+                if path not in matches:
+                    matches[path] = frame_matches_file(path, file_hint)
+                if not matches[path]:
+                    continue
+            elif line != line_no:
                 continue
             paths.add(path)
             if line == line_no and (not matched or matched[-1] != index):
@@ -215,10 +222,7 @@ def read_source_snippet(full_path: str | None, line_no: int) -> str | None:
         file_lines = path.read_text(errors='replace').splitlines()
     except OSError:
         return None
-    if 1 <= line_no <= len(file_lines):
-        return file_lines[line_no - 1].strip()
-    else:
-        return None
+    return file_lines[line_no - 1].strip() if 1 <= line_no <= len(file_lines) else None
 
 
 def enclosing_loops(pc: int, loops: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -252,6 +256,11 @@ def control_targets(rows: Sequence[SourceRow], text_bytes: bytes) -> set[int] | 
     return targets
 
 
+def _end_index(rows: Sequence[SourceRow], last: int) -> int:
+    # The probe follows the last instruction unless that would put it past EXIT.
+    return last if last + 1 == len(rows) or rows[last].opcode.partition('.')[0] == 'EXIT' else last + 1
+
+
 def resolve_single_anchor(
     rows: Sequence[SourceRow],
     loops: Sequence[tuple[int, int]],
@@ -267,49 +276,36 @@ def resolve_single_anchor(
     snap_bounds: tuple[int, int] | None = None,
     snap_direction: int = 1,
     origin: str = 'cli_line',
+    expected_total: int | None = None,
 ) -> dict[str, object]:
     """Resolve one source line anchor to a concrete SASS PC plus full diagnostic metadata."""
     matched_line = requested_line
     indices, resolved_file = matching_indices(rows, file_hint, requested_line)
     warnings: list[str] = []
-    if not indices and snap_bounds is not None:
+    if not indices and snap_bounds is not None and expected_total is None:
         lo, hi = snap_bounds
-        if snap_direction > 0:
-            candidates = list(range(requested_line + 1, hi + 1))
-        elif snap_direction < 0:
-            candidates = list(range(requested_line - 1, lo - 1, -1))
-        else:
-            # Bidirectional snap (for stripped point/sync macros): prefer next line, then previous.
-            candidates = list(range(requested_line + 1, hi + 1)) + list(range(requested_line - 1, lo - 1, -1))
-        fallback: tuple[list[int], str | None, int] | None = None
-        for cand_line in candidates:
+        # For stripped point/sync macros search forward first, then backward.
+        forward = range(requested_line + 1, hi + 1) if snap_direction >= 0 else ()
+        backward = range(requested_line - 1, lo - 1, -1) if snap_direction <= 0 else ()
+        for cand_line in chain(forward, backward):
             cand_indices, cand_file = matching_indices(rows, file_hint, cand_line)
             if not cand_indices:
                 continue
-            if start_pc is not None and not explicit_occ:
-                cand_runs = group_runs(cand_indices, rows)
-                has_after = any(
-                    rows[last if (rows[last].opcode.partition('.')[0] == 'EXIT' or last + 1 == len(rows)) else last + 1].pc > start_pc
-                    for _, last in cand_runs
-                )
-                if not has_after:
-                    if fallback is None:
-                        fallback = (cand_indices, cand_file, cand_line)
-                    continue
-            indices = cand_indices
-            resolved_file = cand_file
-            matched_line = cand_line
-            if origin != 'source_macro':
-                warnings.append(
-                    f'requested line {requested_line} has no SASS instructions; snapped to line {matched_line}'
-                )
+            if start_pc is not None and not explicit_occ and not any(
+                rows[_end_index(rows, last)].pc > start_pc for _, last in group_runs(cand_indices, rows)
+            ):
+                # Retain the nearest match if no candidate follows the start.
+                if not indices:
+                    indices, resolved_file, matched_line = cand_indices, cand_file, cand_line
+                continue
+            indices, resolved_file, matched_line = cand_indices, cand_file, cand_line
             break
-        if not indices and fallback is not None:
-            indices, resolved_file, matched_line = fallback
-            if origin != 'source_macro':
-                warnings.append(
-                    f'requested line {requested_line} has no SASS instructions; snapped to line {matched_line}'
-                )
+        if indices and origin != 'source_macro':
+            warnings.append(f'requested line {requested_line} has no SASS instructions; snapped to line {matched_line}')
+    runs = group_runs(indices, rows)
+    if expected_total is not None and len(runs) != expected_total:
+        raise ValueError(f'{name} {phase} at line {requested_line} expected a region count of {expected_total}, '
+                         f'found {len(runs)}')
     if not indices:
         nearby = nearby_line_hints(rows, file_hint, requested_line)
         hint_str = f'{file_hint}:' if file_hint is not None else ''
@@ -317,7 +313,6 @@ def resolve_single_anchor(
             f'No SASS instructions found for {name} {phase} at {hint_str}{requested_line} '
             f'(nearby lines with -lineinfo: {nearby}; verify cubin was compiled with -lineinfo)'
         )
-    runs = group_runs(indices, rows)
     if occ > len(runs):
         run_pcs = [f'{rows[r[0]].pc:#x}' for r in runs]
         raise ValueError(
@@ -331,12 +326,11 @@ def resolve_single_anchor(
         target_idx = runs[occ - 1][0]
     else:
         for index, (_, last) in enumerate(runs, 1):
-            at_exit = rows[last].opcode.partition('.')[0] == 'EXIT' or last + 1 == len(rows)
-            target_idx = last if at_exit else last + 1
+            target_idx = _end_index(rows, last)
             selected = index == occ if explicit_occ else rows[target_idx].pc > start_pc
             if selected:
                 occ = index
-                if at_exit:
+                if target_idx == last:
                     warnings.append('end line ends at kernel EXIT; probe placed immediately before EXIT')
                 break
         else:
@@ -410,6 +404,7 @@ def resolve_single_anchor(
             'matched_line': matched_line,
             'occurrence': occ,
             'explicit_occ': explicit_occ,
+            **({'expected_occurrences': expected_total} if expected_total is not None else {}),
             'notes': notes,
             'skipped_barriers': [dict(pc=row.pc, opcode=row.opcode, line=line) for row, line in skipped],
             **({'barrier_hoisted_from_pc': first_pc} if skipped and start_pc is None else {}),
@@ -428,6 +423,87 @@ def resolve_single_anchor(
             'warnings': warnings,
         },
     }
+
+
+def _pc_site(
+    row: SourceRow, loops: Sequence[tuple[int, int]], name: str, phase: str, *, range_bound: bool,
+) -> dict[str, object]:
+    pc = row.pc
+    path, line = row.frames[0] if row.frames else (None, 0)
+    filename = Path(path).name if path is not None else '<pc>'
+    nesting = [[h, t] for h, t in enclosing_loops(pc, loops)]
+    site: dict[str, object] = {
+        'original_pc': pc, 'name': name, 'phase': phase, 'meaning': f'{name} {phase}; PC {pc:#x}',
+        'payload_register': None, 'payload_ur': None, 'payload_addend': 0,
+    }
+    # PC ranges carry the full line-anchor diagnostics. PC points have a compact schema.
+    if range_bound:
+        site['has_payload'] = False
+        site['source_resolution'] = {
+            'origin': 'cli_pc', 'requested_file': None, 'resolved_file': path, 'file_name': filename,
+            'requested_line': line, 'matched_line': line, 'occurrence': 1, 'explicit_occ': True,
+            'notes': [], 'skipped_barriers': [], 'total_occurrences': 1,
+            'candidate_regions': [{'occurrence': 1, 'start_pc': pc, 'end_pc': pc}],
+            'target_sass': row.text, 'target_call_stack': format_frames(row.frames),
+            'prev_pc': None, 'prev_sass': None, 'prev_call_stack': [],
+            'enclosing_loops': nesting, 'source_snippet': [], 'warnings': [],
+        }
+    else:
+        site['source_resolution'] = {
+            'origin': 'cli_pc', 'file': path, 'file_name': filename,
+            'requested_line': line, 'resolved_line': line, 'occurrence': 1, 'occurrence_count': 1,
+            'instruction': row.text, 'enclosing_loops': nesting, 'warnings': [],
+        }
+    return site
+
+
+def _line_pair(
+    spec: LineRangeSpec, rows: Sequence[SourceRow], loops: Sequence[tuple[int, int]], targets: set[int] | None,
+) -> tuple[dict[str, object], dict[str, object]]:
+    bounds = spec.start_line, spec.end_line
+    start_explicit = spec.start_explicit_occ or spec.start_occ != 1
+    end_explicit = spec.end_explicit_occ or spec.end_occ != 1
+
+    def start_at(occ: int) -> dict[str, object]:
+        return resolve_single_anchor(
+            rows, loops, name=spec.name, phase='start', file_hint=spec.file_hint,
+            requested_line=spec.start_line, occ=occ, explicit_occ=start_explicit,
+            snap_bounds=bounds, snap_direction=1, targets=targets, origin=spec.origin, expected_total=spec.start_total,
+        )
+
+    def end_after(start: dict[str, object]) -> dict[str, object]:
+        meta = cast(dict[str, object], start['source_resolution'])
+        return resolve_single_anchor(
+            rows, loops, name=spec.name, phase='end',
+            file_hint=spec.file_hint or cast(str | None, meta.get('resolved_file')),
+            requested_line=spec.end_line, occ=spec.end_occ, explicit_occ=end_explicit,
+            start_pc=cast(int, start['original_pc']), snap_bounds=bounds, snap_direction=-1,
+            targets=targets, origin=spec.origin, expected_total=spec.end_total,
+        )
+
+    start = start_at(spec.start_occ)
+    try:
+        return start, end_after(start)
+    except ValueError:
+        meta = cast(dict[str, object], start['source_resolution'])
+        if start_explicit or end_explicit or 'barrier_hoisted_from_pc' in meta:
+            raise
+        # Prefer the first matching loop nest, otherwise the last complete pair.
+        paired = None
+        for occ in range(cast(int, meta['occurrence']) + 1, cast(int, meta['total_occurrences']) + 1):
+            start = start_at(occ)
+            try:
+                end = end_after(start)
+            except ValueError:
+                continue
+            paired = start, end
+            left = cast(dict[str, object], start['source_resolution'])
+            right = cast(dict[str, object], end['source_resolution'])
+            if left['enclosing_loops'] == right['enclosing_loops']:
+                break
+        if paired is None:
+            raise
+        return paired
 
 
 def resolve_line_sites_from_listing(
@@ -461,145 +537,22 @@ def resolve_line_sites_from_listing(
             for bound_label, bound_pc in (('start', rspec.start_pc), ('end', rspec.end_pc)):
                 if bound_pc not in by_pc:
                     raise ValueError(f'Requested --range {bound_label} PC {bound_pc:#x} does not exist in {kernel}')
-            pc_pair: list[dict[str, object]] = []
-            for phase_name, bound_pc, pexpr in (
-                ('start', rspec.start_pc, rspec.start_payload_expr),
-                ('end', rspec.end_pc, rspec.end_payload_expr),
-            ):
-                row = by_pc[bound_pc]
-                file_name = Path(row.frames[0][0]).name if row.frames else '<pc>'
-                line_no = row.frames[0][1] if row.frames else 0
-                site_obj: dict[str, object] = {
-                    'original_pc': bound_pc,
-                    'name': rspec.name,
-                    'phase': phase_name,
-                    'meaning': f'{rspec.name} {phase_name}; PC {bound_pc:#x}',
-                    'payload_register': None,
-                    'payload_ur': None,
-                    'payload_addend': 0,
-                    'has_payload': False,
-                    'source_resolution': {
-                        'origin': 'cli_pc',
-                        'requested_file': None,
-                        'resolved_file': row.frames[0][0] if row.frames else None,
-                        'file_name': file_name,
-                        'requested_line': line_no,
-                        'matched_line': line_no,
-                        'occurrence': 1,
-                        'explicit_occ': True,
-                        'notes': [],
-                        'skipped_barriers': [],
-                        'total_occurrences': 1,
-                        'candidate_regions': [{'occurrence': 1, 'start_pc': bound_pc, 'end_pc': bound_pc}],
-                        'target_sass': row.text,
-                        'target_call_stack': format_frames(row.frames),
-                        'prev_pc': None,
-                        'prev_sass': None,
-                        'prev_call_stack': [],
-                        'enclosing_loops': [[h, t] for h, t in enclosing_loops(bound_pc, loops)],
-                        'source_snippet': [],
-                        'warnings': [],
-                    },
-                }
-                apply_payload_binding(
-                    site_obj, rows, text_bytes,
-                    payload_expr=pexpr,
-                    override=overrides_by_name.get(rspec.name),
-                )
-                pc_pair.append(site_obj)
-            start_res_pc = cast(dict[str, object], pc_pair[0]['source_resolution'])
-            end_res_pc = cast(dict[str, object], pc_pair[1]['source_resolution'])
-            if start_res_pc['enclosing_loops'] != end_res_pc['enclosing_loops']:
-                cast(list[str], end_res_pc['warnings']).append(
-                    f'loop_mismatch: start={format_loop_nest(cast(list[list[int]], start_res_pc["enclosing_loops"]))} '
-                    f'!= end={format_loop_nest(cast(list[list[int]], end_res_pc["enclosing_loops"]))}'
-                )
-            sites.extend(pc_pair)
-            continue
-        start_explicit = rspec.start_explicit_occ or rspec.start_occ != 1
-        end_explicit = rspec.end_explicit_occ or rspec.end_occ != 1
-        start_site = resolve_single_anchor(
-            rows,
-            loops,
-            name=rspec.name,
-            phase='start',
-            file_hint=rspec.file_hint,
-            requested_line=rspec.start_line,
-            occ=rspec.start_occ,
-            explicit_occ=start_explicit,
-            snap_bounds=(rspec.start_line, rspec.end_line),
-            snap_direction=1,
-            targets=targets,
-            origin=rspec.origin,
-        )
-        start_res_init = cast(dict[str, object], start_site['source_resolution'])
-        end_file_hint = rspec.file_hint or cast(str | None, start_res_init.get('resolved_file'))
-        try:
-            end_site = resolve_single_anchor(
-                rows,
-                loops,
-                name=rspec.name,
-                phase='end',
-                file_hint=end_file_hint,
-                requested_line=rspec.end_line,
-                occ=rspec.end_occ,
-                explicit_occ=end_explicit,
-                start_pc=cast(int, start_site['original_pc']),
-                snap_bounds=(rspec.start_line, rspec.end_line),
-                snap_direction=-1,
-                targets=targets,
-                origin=rspec.origin,
-            )
-        except ValueError:
-            start_meta = start_res_init
-            total_starts = cast(int, start_meta['total_occurrences'])
-            if start_explicit or end_explicit or 'barrier_hoisted_from_pc' in start_meta or total_starts <= 1:
-                raise
-            paired: tuple[dict[str, object], dict[str, object]] | None = None
-            for alt_occ in range(cast(int, start_meta['occurrence']) + 1, total_starts + 1):
-                alt_start = resolve_single_anchor(
-                    rows, loops, name=rspec.name, phase='start', file_hint=rspec.file_hint,
-                    requested_line=rspec.start_line, occ=alt_occ, explicit_occ=False,
-                    snap_bounds=(rspec.start_line, rspec.end_line), snap_direction=1,
-                    targets=targets, origin=rspec.origin,
-                )
-                alt_start_res = cast(dict[str, object], alt_start['source_resolution'])
-                alt_end_hint = rspec.file_hint or cast(str | None, alt_start_res.get('resolved_file'))
-                try:
-                    alt_end = resolve_single_anchor(
-                        rows, loops, name=rspec.name, phase='end', file_hint=alt_end_hint,
-                        requested_line=rspec.end_line, occ=rspec.end_occ, explicit_occ=False,
-                        start_pc=cast(int, alt_start['original_pc']),
-                        snap_bounds=(rspec.start_line, rspec.end_line), snap_direction=-1,
-                        targets=targets, origin=rspec.origin,
-                    )
-                except ValueError:
-                    continue
-                paired = (alt_start, alt_end)
-                alt_end_res = cast(dict[str, object], alt_end['source_resolution'])
-                if alt_start_res['enclosing_loops'] == alt_end_res['enclosing_loops']:
-                    break
-            if paired is None:
-                raise
-            start_site, end_site = paired
-        apply_payload_binding(
-            start_site, rows, text_bytes,
-            payload_expr=rspec.start_payload_expr,
-            override=overrides_by_name.get(rspec.name),
-        )
-        apply_payload_binding(
-            end_site, rows, text_bytes,
-            payload_expr=rspec.end_payload_expr,
-            override=overrides_by_name.get(rspec.name),
-        )
-        start_pc = int(cast(int | str, start_site['original_pc']))
-        end_pc = int(cast(int | str, end_site['original_pc']))
-        start_res = start_site['source_resolution']
-        end_res = end_site['source_resolution']
-        assert isinstance(start_res, dict) and isinstance(end_res, dict)
-        end_warnings = end_res['warnings']
-        assert isinstance(end_warnings, list)
-        if end_pc <= start_pc:
+            start_site = _pc_site(by_pc[rspec.start_pc], loops, rspec.name, 'start', range_bound=True)
+            end_site = _pc_site(by_pc[rspec.end_pc], loops, rspec.name, 'end', range_bound=True)
+            by_line = False
+        else:
+            start_site, end_site = _line_pair(rspec, rows, loops, targets)
+            by_line = True
+        for site, expr in ((start_site, rspec.start_payload_expr), (end_site, rspec.end_payload_expr)):
+            apply_payload_binding(site, rows, text_bytes, payload_expr=expr, override=overrides_by_name.get(rspec.name))
+        start_pc = cast(int, start_site['original_pc'])
+        end_pc = cast(int, end_site['original_pc'])
+        start_res = cast(dict[str, object], start_site['source_resolution'])
+        end_res = cast(dict[str, object], end_site['source_resolution'])
+        end_warnings = cast(list[str], end_res['warnings'])
+        if by_line and end_pc <= start_pc:
+            if rspec.start_total is not None or rspec.end_total is not None:
+                raise ValueError(f'{rspec.name} expected end PC after start PC {start_pc:#x}, found {end_pc:#x}')
             end_warnings.append(
                 f'reordered under -O3: end PC ({end_pc:#x}) <= start PC ({start_pc:#x}); '
                 f'check SASS placement or pick @occ'
@@ -615,30 +568,7 @@ def resolve_line_sites_from_listing(
         if pspec.pc is not None:
             if pspec.pc not in by_pc:
                 raise ValueError(f'Requested --{pspec.phase} PC {pspec.pc:#x} does not exist in {kernel}')
-            row = by_pc[pspec.pc]
-            file_name = Path(row.frames[0][0]).name if row.frames else '<pc>'
-            line_no = row.frames[0][1] if row.frames else 0
-            psite: dict[str, object] = {
-                'original_pc': pspec.pc,
-                'name': pspec.name,
-                'phase': pspec.phase,
-                'meaning': f'{pspec.name} {pspec.phase}; PC {pspec.pc:#x}',
-                'payload_register': None,
-                'payload_ur': None,
-                'payload_addend': 0,
-                'source_resolution': {
-                    'origin': 'cli_pc',
-                    'file': row.frames[0][0] if row.frames else None,
-                    'file_name': file_name,
-                    'requested_line': line_no,
-                    'resolved_line': line_no,
-                    'occurrence': 1,
-                    'occurrence_count': 1,
-                    'instruction': row.text,
-                    'enclosing_loops': [[h, t] for h, t in loops if h <= pspec.pc <= t],
-                    'warnings': [],
-                },
-            }
+            psite = _pc_site(by_pc[pspec.pc], loops, pspec.name, pspec.phase, range_bound=False)
         else:
             point_snap = (max(1, pspec.line - 6), pspec.line + 6) if pspec.origin == 'source_macro' else None
             psite = resolve_single_anchor(
@@ -740,67 +670,56 @@ def scan_source_markers(source_paths: Sequence[Path]) -> tuple[list[LineRangeSpe
     # Pass 2: Collect call-site line numbers per file and pair start/end ranges.
     ranges: list[LineRangeSpec] = []
     points: list[LinePointSpec] = []
+    owners: dict[str, tuple[Path, str] | None] = {}
+    site_count = 0
     for path, text, code in stripped_files:
         file_hint = path.name
-        open_named: dict[str, list[tuple[int, str | None]]] = {}
+        open_named: defaultdict[str, deque[tuple[int, str | None]]] = defaultdict(deque)
         calls: dict[int, list[tuple[int, str, str, str | None]]] = defaultdict(list)
-        for marker in named_markers(text, code, path):
+        for marker in named_markers(text, code, path, owners=owners):
             column = marker.start - text.rfind('\n', 0, marker.start) - 1
             calls[marker.line].append((column, marker.phase, marker.name, clean_payload_expr(marker.payload)))
         for line_no, (raw_line, code_line) in enumerate(zip(text.split("\n"), code.split("\n")), start=1):
+            if 'AIKET_' not in raw_line:
+                continue
             hits = calls.get(line_no, [])
             for m in CALL_AIKET_ID_RE.finditer(raw_line):
                 if code_line[m.start()] != 'A':
                     continue
-                macro = m.group(1)
-                site_id = int(m.group(2))
-                pexpr = clean_payload_expr(m.group(3))
-                if macro.startswith('AIKET_RANGE_START'):
+                macro, site_id, pexpr = m[1], int(m[2]), clean_payload_expr(m[3])
+                if macro.startswith('AIKET_RANGE_'):
+                    action = 'start' if macro.startswith('AIKET_RANGE_START') else 'end'
                     name = id_to_range_name[site_id][0] if site_id in id_to_range_name else f'range_{site_id}'
-                    hits.append((m.start(), 'start', name, pexpr))
-                elif macro.startswith('AIKET_RANGE_END'):
-                    name = id_to_range_name[site_id][0] if site_id in id_to_range_name else f'range_{site_id}'
-                    hits.append((m.start(), 'end', name, pexpr))
                 elif macro == 'AIKET_SYNC_ANCHOR':
                     name = id_to_point_name[site_id][0] if site_id in id_to_point_name else f'sync_{site_id}'
-                    hits.append((m.start(), 'sync', name, None))
+                    action, pexpr = 'sync', None
                 else:
-                    if site_id in id_to_range_name:
-                        rname, rphase = id_to_range_name[site_id]
-                        hits.append((m.start(), rphase, rname, pexpr))
-                    elif site_id in id_to_point_name:
-                        pname, pphase = id_to_point_name[site_id]
-                        hits.append((m.start(), pphase, pname, pexpr))
-                    else:
-                        hits.append((m.start(), 'mark', f'site_{site_id}', pexpr))
+                    name, action = id_to_range_name.get(site_id) or id_to_point_name.get(site_id) or (f'site_{site_id}', 'mark')
+                if owners.setdefault(name, None) is not None:
+                    raise ValueError(f'{path}:{line_no}: ambiguous event label {name!r} shared with a numbered marker')
+                hits.append((m.start(), action, name, pexpr))
             hits.sort(key=lambda item: item[0])
             for _, action, name, pexpr in hits:
+                site_count += 1
+                if site_count > MAX_STANDALONE_SITES:
+                    raise ValueError(f'{path}:{line_no}: more than {MAX_STANDALONE_SITES} static sites')
                 if action == 'start':
-                    open_named.setdefault(name, []).append((line_no, pexpr))
+                    open_named[name].append((line_no, pexpr))
                 elif action == 'end':
-                    stack = open_named.get(name)
-                    if not stack:
+                    if not open_named[name]:
                         raise ValueError(f'Unmatched end macro for {name!r} at {file_hint}:{line_no}')
-                    start_line, start_pexpr = stack.pop(0)
-                    ranges.append(LineRangeSpec(
-                        name, file_hint, start_line, line_no,
-                        origin='source_macro',
-                        start_payload_expr=start_pexpr,
-                        end_payload_expr=pexpr,
-                    ))
+                    start_line, start_pexpr = open_named[name].popleft()
+                    ranges.append(LineRangeSpec(name, file_hint, start_line, line_no, origin='source_macro',
+                                                start_payload_expr=start_pexpr, end_payload_expr=pexpr))
                 elif action in ('mark', 'sync'):
-                    points.append(LinePointSpec(
-                        name, action, file_hint, line_no,
-                        origin='source_macro',
-                        payload_expr=pexpr,
-                    ))
+                    points.append(LinePointSpec(name, action, file_hint, line_no, origin='source_macro', payload_expr=pexpr))
         unclosed = [name for name, q in open_named.items() if q]
         if unclosed:
             raise ValueError(f'Unclosed start macro(s) in {file_hint}: {unclosed}')
     if not ranges and not points:
         names = ', '.join(p.name for p in source_paths)
         raise NoSourceMarkers(
-            f'No AIKET_* macros found in {names}; add AIKET_START/AIKET_END markers '
+            f'No AIKET_* macros found in {names}; add AIKET_BEGIN/AIKET_END or AIKET_INSTANT markers '
             f'or pass explicit --range NAME=FILE:L1-L2'
         )
     return ranges, points

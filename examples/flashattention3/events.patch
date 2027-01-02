@@ -1,0 +1,69 @@
+--- a/mainloop_fwd_sm90_tma_gmma_ws.hpp
++++ b/mainloop_fwd_sm90_tma_gmma_ws.hpp
+@@ -25,3 +25,3 @@
+ #include "sm90_pipeline_no_cluster.hpp"
+-
++#include "aiket_markers.cuh"
+ namespace flash {
+@@ -34,3 +34,3 @@
+ struct CollectiveMainloopFwdSm90 {
+-
++    enum class Event { first_qk_gemm, first_qk_wait, first_softmax_pack, qk_gemm, rescale, pv_gemm, qk_wait, softmax_pack, pv_wait, final_pv_gemm, final_pv_wait };
+     static constexpr int kStages = Stages;
+@@ -1168,4 +1168,4 @@
+             consumer_wait(pipeline_k, smem_pipe_read);
+-            flash::gemm</*zero_init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ, tSrK(_, _, _, smem_pipe_read.index()), tSrS);
+-            warpgroup_wait<0>();
++            AIKET_BEGIN(Event::first_qk_gemm); flash::gemm</*zero_init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ, tSrK(_, _, _, smem_pipe_read.index()), tSrS);
++            AIKET_BEGIN(Event::first_qk_wait); warpgroup_wait<0>(); AIKET_END(Event::first_qk_wait); AIKET_END(Event::first_qk_gemm);
+             pipeline_k.consumer_release(smem_pipe_read);
+@@ -1178,3 +1178,3 @@
+             scoremod_premask_fn(tSrS);
+-            mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block);
++            AIKET_BEGIN(Event::first_softmax_pack); mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block);
+
+@@ -1187,3 +1187,3 @@
+             Tensor tOrP = make_tensor_like<Element>(tOrP_acc);
+-            convert_type_out(tOrP_acc, tOrP);
++            convert_type_out(tOrP_acc, tOrP); AIKET_END(Event::first_softmax_pack);
+             if constexpr (Is_FP8 && V_colmajor) { flash::permute_Aregs_fp8(tOrP); }
+@@ -1206,4 +1206,4 @@
+                 warp_scheduler_barrier_sync();
+-                flash::gemm</*zero_init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ, tSrK(_, _, _, smem_pipe_read.index()), tSrS);
+-                if constexpr (RescaleOBeforeGemm) { softmax.rescale_o(tOrO, scores_scale); }
++                AIKET_BEGIN(Event::qk_gemm); flash::gemm</*zero_init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ, tSrK(_, _, _, smem_pipe_read.index()), tSrS);
++                AIKET_BEGIN(Event::rescale); if constexpr (RescaleOBeforeGemm) { softmax.rescale_o(tOrO, scores_scale); } AIKET_END(Event::rescale);
+                 if constexpr(!HasQv) {
+@@ -1211,5 +1211,5 @@
+                 }
+-                flash::gemm</*zero_init=*/false, /*wg_wait=*/-1>(tiled_mma_pv, cute::conditional_return<MmaPV_is_RS>(tOrP, tOsP), tOrV(_, _, _, smem_pipe_read_v.index()), tOrO);
++                AIKET_BEGIN(Event::pv_gemm); flash::gemm</*zero_init=*/false, /*wg_wait=*/-1>(tiled_mma_pv, cute::conditional_return<MmaPV_is_RS>(tOrP, tOsP), tOrV(_, _, _, smem_pipe_read_v.index()), tOrO);
+                 warp_scheduler_barrier_arrive();
+-                warpgroup_wait<1>();
++                AIKET_BEGIN(Event::qk_wait); warpgroup_wait<1>(); AIKET_END(Event::qk_wait); AIKET_END(Event::qk_gemm);
+                 pipeline_k.consumer_release(smem_pipe_read);  // release K
+@@ -1223,3 +1223,3 @@
+                 mask_fn(tSrS, n_block);
+-                cute::copy(softmax.template max_get_scale</*Is_first=*/false, Check_inf>(tSrS), scores_scale);
++                AIKET_BEGIN(Event::softmax_pack); cute::copy(softmax.template max_get_scale</*Is_first=*/false, Check_inf>(tSrS), scores_scale);
+                 if constexpr (LargeHeadDimV) { store_scales(scores_scale, smem_pipe_read_v.index()); }
+@@ -1227,3 +1227,3 @@
+                 if constexpr (!HasQv) {
+-                    warpgroup_wait<0>();
++                    AIKET_BEGIN(Event::pv_wait); warpgroup_wait<0>(); AIKET_END(Event::pv_wait); AIKET_END(Event::pv_gemm);
+                     pipeline_v.consumer_release(smem_pipe_read_v);  // release V
+@@ -1231,3 +1231,3 @@
+                 if constexpr (Is_FP8 && !V_colmajor) { flash::permute_Cregs_fp8(tSrS); }
+-                convert_type_out(make_tensor(tSrS.data(), tOrP.layout()), tOrP);
++                convert_type_out(make_tensor(tSrS.data(), tOrP.layout()), tOrP); AIKET_END(Event::softmax_pack);
+                 if constexpr (Is_FP8 && V_colmajor) { flash::permute_Aregs_fp8(tOrP); }
+@@ -1269,3 +1269,3 @@
+             if constexpr (!HasQv) { consumer_wait(pipeline_v, smem_pipe_read); }
+-            flash::gemm</*zero_init=*/false, /*wg_wait=*/-1>(tiled_mma_pv, cute::conditional_return<MmaPV_is_RS>(tOrP, tOsP), tOrV(_, _, _, smem_pipe_read.index()), tOrO);
++            AIKET_BEGIN(Event::final_pv_gemm); flash::gemm</*zero_init=*/false, /*wg_wait=*/-1>(tiled_mma_pv, cute::conditional_return<MmaPV_is_RS>(tOrP, tOsP), tOrV(_, _, _, smem_pipe_read.index()), tOrO);
+             float const v_descale = !Is_FP8 || params.ptr_v_descale == nullptr ? 1.0f : params.ptr_v_descale[bidb * get<0>(params.stride_v_descale) + bidh_kv * get<1>(params.stride_v_descale)];
+@@ -1277,3 +1277,3 @@
+             }
+-            warpgroup_wait<0>();
++            AIKET_BEGIN(Event::final_pv_wait); warpgroup_wait<0>(); AIKET_END(Event::final_pv_wait); AIKET_END(Event::final_pv_gemm);
+             pipeline_v.consumer_release(smem_pipe_read);  // release V, otherwise producers will hang

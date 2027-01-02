@@ -1,5 +1,5 @@
 """Acquire nvdisasm listings and retain raw instruction fields and inline frames."""
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -70,6 +70,32 @@ class SourceRow:
         return f'{prefix}{self.opcode}{suffix}'
 
 
+def pc_strings(raw: object) -> Iterator[tuple[int, str]]:
+    """Read text indexed by integer or serialized PCs, skipping malformed entries."""
+    if isinstance(raw, Mapping):
+        for key, value in raw.items():
+            if isinstance(value, str):
+                try:
+                    pc = int(key, 0) if isinstance(key, str) else int(key)
+                except (TypeError, ValueError):
+                    continue
+                yield pc, value
+
+
+def pc_pairs(raw: object) -> Iterator[tuple[int, tuple[int, int]]]:
+    """Read PC-indexed source locations or probe spans from saved metadata."""
+    if isinstance(raw, Mapping):
+        for key, value in raw.items():
+            if not isinstance(value, Sequence) or isinstance(value, (str, bytes)) or len(value) != 2:
+                continue
+            try:
+                pc = int(key, 0) if isinstance(key, str) else int(key)
+                pair = int(value[0]), int(value[1])
+            except (TypeError, ValueError):
+                continue
+            yield pc, pair
+
+
 def instruction_form(arch: int, word: int, text: str) -> tuple[str, tuple[tuple[int, str], ...]]:
     """Match the original disassembly and word. Ambiguous aliases keep the saved layout."""
     from .common import split_instruction_guard
@@ -104,8 +130,6 @@ def parse_source_rows(listing: str, kernel: str) -> list[SourceRow]:
     for line in lines:
         if line == section + ':' or declaration.match(line):
             break
-        else:
-            continue
     else:
         raise ValueError(f'Could not locate {section} in nvdisasm listing')
 

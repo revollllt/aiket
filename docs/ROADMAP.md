@@ -3,6 +3,9 @@
 Engineering-first roadmap focused on making AIKET a fast, reliable, everyday
 profiler for Coding Agents and GPU kernel engineers.
 
+The [event profiling plan](EVENT_PROFILING_PLAN.md) describes declared
+events, a shared test and capture wrapper, and validation in Perfetto.
+
 The [interactive report plan](REPORT_PLAN.md) covers GPU → SM → CTA → warp
 navigation, instruction and dependency inspection, and evaluation.
 

@@ -81,7 +81,9 @@ class SitePlanTests(unittest.TestCase):
                     ('// AIKET_POINT(comment)', [], 'auto_skeleton', 1019),
                     ('int n;', ['--capacity', '47'], 'auto_skeleton', 47),
                     ('AIKET_POINT(math);', [], 'source_macro_lineinfo', 123),
+                    ('enum class Step { math }; AIKET_INSTANT(Step::math);', [], 'source_macro_lineinfo', 123),
                     ('AIKET_POINT(math);', ['--auto'], 'auto_skeleton', 1019),
+                    ('AIKET_POINT(math);', ['--auto', 'ranges', '--max-auto-ranges', '12'], 'auto_ranges', 1019),
                 ):
                     if contents is None:
                         self.assertFalse(source.exists())
@@ -100,6 +102,9 @@ class SitePlanTests(unittest.TestCase):
                         self.assertEqual((root / 'jit.cubin').read_bytes(), (root / 'patched.cubin').read_bytes())
                 source.write_text('AIKET_START(unclosed);')
                 with self.assertRaisesRegex(SystemExit, 'Unclosed'):
+                    main(command)
+                source.write_text('enum class Step { math }; AIKET_INSTANT(Step::typo);')
+                with self.assertRaisesRegex(SystemExit, 'unknown event Step::typo'):
                     main(command)
                 source.write_text('int n;')
                 for flags in (['--source', str(source)], ['--payload', 'tile=R11']):

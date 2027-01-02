@@ -9,7 +9,7 @@ from tests.fixtures.sass import loop_text, source_listing
 from aiket.isa import Control, encode_nop
 from aiket.isa.emit import encode_bra
 from aiket.placement.lines import (
-    format_line_site_preview, parse_point_spec, parse_range_spec, resolve_line_sites_from_listing,
+    LineRangeSpec, format_line_site_preview, parse_point_spec, parse_range_spec, resolve_line_sites_from_listing,
     scan_source_markers,
 )
 
@@ -63,6 +63,16 @@ wgmma_kernel:
         with self.assertRaises(ValueError):
             parse_point_spec('missing_eq:10', 'mark')
 
+    def test_checked_occurrences_require_explicit_in_bounds_indices(self) -> None:
+        spec = parse_range_spec('proj=dir/op.cuh:10@1/3-20@2/4')
+        self.assertEqual((spec.file_hint, spec.start_occ, spec.start_total, spec.end_occ, spec.end_total),
+                         ('dir/op.cuh', 1, 3, 2, 4))
+        for value in ('10/1-20', '10-20/2', '10@2/1-20', '10-20@0/1', '10-20@1/0', '10@1/-20'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_range_spec(f'proj={value}')
+        with self.assertRaisesRegex(ValueError, 'proj start requires explicit'):
+            LineRangeSpec('proj', None, 10, 20, start_total=2)
+
     def test_resolve_line_sites_detects_loops_occurrences_and_renders_preview(self) -> None:
         listing = source_listing('/tmp/demo.cu', [
             (10, 'MOV R0, RZ'), (20, 'LDG.E R1, [R2.64]'), (21, 'FFMA R3, R1, R1, R3'),
@@ -97,6 +107,35 @@ wgmma_kernel:
 
 
 class RangeBoundaryTests(unittest.TestCase):
+    def test_checked_occurrences_count_regions_and_pin_each_boundary(self) -> None:
+        listing = source_listing('op.cuh', [
+            (10, 'MOV'), (10, 'MOV'), (11, 'FFMA'), (8, 'BAR.SYNC'),
+            (10, 'LDSM'), (11, 'HMMA'), (12, 'EXIT'),
+        ])
+        for value, expected in [('10@2/2-11@2/2', [64, 96]), ('10@2/2-11', [64, 96]),
+                                ('10@1/2-11@1', [0, 48]), ('10-11@2/2', [64, 96])]:
+            with self.subTest(value=value):
+                spec = parse_range_spec(f'proj=op.cuh:{value}')
+                plan = resolve_line_sites_from_listing(listing, 'k', b'', ranges=[spec])
+                self.assertEqual([s['original_pc'] for s in plan['sites']], expected)
+                self.assertEqual([s['source_resolution']['total_occurrences'] for s in plan['sites']], [2, 2])
+        for value, expected in [('10@1/1-11', 'start at line 10 expected a region count of 1, found 2'),
+                                ('10-11@3/3', 'end at line 11 expected a region count of 3, found 2')]:
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, f'proj {expected}'):
+                resolve_line_sites_from_listing(listing, 'k', b'', ranges=[parse_range_spec(f'proj={value}')])
+
+    def test_checked_boundaries_reject_missing_lines_and_non_increasing_pcs(self) -> None:
+        listing = source_listing('k.cu', [(12, 'MOV'), (10, 'FFMA'), (14, 'EXIT')])
+        for value, expected in [('9@1/1-10', 'start at line 9 expected a region count of 1, found 0'),
+                                ('10-11@1/1', 'end at line 11 expected a region count of 1, found 0'),
+                                ('10@1/1-12@1', 'expected end PC after start PC 0x10, found 0x10'),
+                                ('14-14@1/1', 'expected end PC after start PC 0x20, found 0x20')]:
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, f'proj {expected}'):
+                resolve_line_sites_from_listing(listing, 'k', b'', ranges=[parse_range_spec(f'proj={value}')])
+        # Endpoints without a count retain legacy snapping.
+        plan = resolve_line_sites_from_listing(listing, 'k', b'', ranges=[parse_range_spec('proj=9@1-10@1/1')])
+        self.assertEqual([s['original_pc'] for s in plan['sites']], [16, 32])
+
     def test_default_end_follows_relocated_start_even_across_source_lines(self) -> None:
         listing = source_listing('k.cu', [
             (20, 'S2UR'), (21, 'UMOV'), (10, 'BAR.SYNC'), (20, 'LDSM'),
@@ -109,6 +148,8 @@ class RangeBoundaryTests(unittest.TestCase):
         pinned = resolve_line_sites_from_listing(listing, 'k', b'', ranges=[parse_range_spec('work=20-21@1')])
         self.assertEqual([s['original_pc'] for s in pinned['sites']], [48, 32])
         self.assertTrue(pinned['range_audits'][0]['non_increasing'])
+        with self.assertRaisesRegex(ValueError, 'work expected end PC after start PC 0x30, found 0x20'):
+            resolve_line_sites_from_listing(listing, 'k', b'', ranges=[parse_range_spec('work=20-21@1/3')])
         with self.assertRaisesRegex(ValueError, 'no target after start PC 0x30.*@OCC'):
             resolve_line_sites_from_listing(listing.split('/*0030*/')[0] + '/*0030*/ EXIT ;', 'k', b'',
                                             ranges=[parse_range_spec('work=20-21')])
@@ -243,6 +284,57 @@ class RangeBoundaryTests(unittest.TestCase):
 
 
 class SourceMarkerTests(unittest.TestCase):
+    def test_scoped_events_resolve_to_existing_sites_and_payloads(self) -> None:
+        source = """enum class Step { Compute, Ready };
+__global__ void k(float* x, int tiles) {
+    for (int t = 0; t < tiles; ++t) {
+        AIKET_BEGIN(Step::Compute, t);
+        x[t] *= 2.0f;
+        AIKET_END(Step::Compute);
+    }
+    AIKET_INSTANT(Step::Ready, 0u);
+    x[0] = 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'k.cu'
+            path.write_text(source)
+            ranges, points = scan_source_markers([path])
+            listing = source_listing(path, [
+                (3, 'UMOV UR4, URZ'), (5, 'LDG.E R1, [R2.64]'), (5, 'FMUL R1, R1, 2.0'),
+                (5, 'STG.E [R2.64], R1'), (3, 'UIADD3 UR4, UR4, 0x1, URZ'), (3, '@!P0 BRA loop'),
+                (9, 'STG.E [R2.64], RZ'), (10, 'EXIT'),
+            ])
+            plan = resolve_line_sites_from_listing(listing, 'k', loop_text(8, (0, 0x50, 0x10)),
+                                                   ranges=ranges, points=points)
+            with self.assertRaisesRegex(ValueError, 'No SASS instructions found for Compute'):
+                resolve_line_sites_from_listing(source_listing(path, [(9, 'EXIT')]), 'k', b'', ranges=ranges)
+            with self.assertRaisesRegex(ValueError, 'cannot bind payload'):
+                resolve_line_sites_from_listing(listing, 'k', b'', ranges=ranges)
+        start, end, mark = plan['sites']
+        self.assertEqual([(s['site_id'], s['name'], s['phase'], s['original_pc']) for s in plan['sites']],
+                         [(1, 'Compute', 'start', 0x10), (2, 'Compute', 'end', 0x40), (3, 'Ready', 'mark', 0x60)])
+        self.assertEqual((start['payload_ur'], start['payload_addend']), (4, 0))
+        self.assertFalse(end['has_payload'])
+        self.assertEqual((mark['has_payload'], mark['payload_addend']), (True, 0))
+        self.assertIn('k.cu:macro L4 -> L5', format_line_site_preview(plan))
+        self.assertIn('k.cu:macro L8 -> L9', format_line_site_preview(plan))
+
+    def test_scoped_events_do_not_resolve_across_files_or_merge_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / 'a.cuh'
+            second = Path(directory) / 'b.cu'
+            first.write_text('enum class Step { ready };\nAIKET_INSTANT(Step::ready);')
+            for body, reason in [
+                ('AIKET_INSTANT(Step::other);', 'unknown event type'),
+                ('enum class Next { ready }; AIKET_INSTANT(Next::ready);', 'ambiguous event label'),
+                ('AIKET_POINT("ready");', 'ambiguous event label'),
+                ('AIKET_DECLARE_POINT(3, "ready"); AIKET_EVENT_POINT(3);', 'ambiguous event label'),
+            ]:
+                second.write_text(body)
+                with self.subTest(body=body), self.assertRaisesRegex(ValueError, f'b.cu:1: {reason}'):
+                    scan_source_markers([first, second])
+
     def test_scan_named_and_numbered_markers_ignores_comments(self) -> None:
         source = """// AIKET_START(commented_out)
 /* AIKET_START(block_comment) */

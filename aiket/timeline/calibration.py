@@ -14,7 +14,7 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from itertools import groupby
+from itertools import groupby, pairwise
 
 MASK32 = 0xFFFFFFFF
 HALF32 = 1 << 31
@@ -70,22 +70,23 @@ def cycle_weighted_median_exact(segments: Sequence[CalibratedSegment]) -> Fracti
         cumulative_cycles += cycles
         if 2 * cumulative_cycles > total_cycles:
             return rate
-        elif 2 * cumulative_cycles == total_cycles:
+        if 2 * cumulative_cycles == total_cycles:
             return (rate + weighted_rates[index + 1][0]) / 2
-        else:
-            continue
     return None
 
 
 def clamp_quantized_runs(segments: list[CalibratedSegment], body_rate: Fraction) -> list[CalibratedSegment]:
-    min_rate = Fraction(1, 10)
+    max_tick_cycles = GLOBALTIMER_TICK_NS // Fraction(1, 10)
     max_rate = min(Fraction(5, 1), Fraction(3, 2) * body_rate)
     body_slope = float(body_rate)
+    # Measure excess time in units of 1 / denominator ns, exactly.
+    tick = GLOBALTIMER_TICK_NS * max_rate.denominator
+    body_tick = GLOBALTIMER_TICK_NS * body_rate.denominator
 
     def _single_tick(segment: CalibratedSegment) -> bool:
         cycles = segment.sm_end - segment.sm_start
         return (segment.gt_end - segment.gt_start == GLOBALTIMER_TICK_NS
-                and cycles > 0 and Fraction(GLOBALTIMER_TICK_NS, cycles) >= min_rate)
+                and 0 < cycles <= max_tick_cycles)
 
     calibrated: list[CalibratedSegment] = []
     for single_tick, group in groupby(segments, _single_tick):
@@ -94,23 +95,19 @@ def clamp_quantized_runs(segments: list[CalibratedSegment], body_rate: Fraction)
             continue
         run = list(group)
         # The minimum prefix gives the largest excess time of any window ending here.
-        phi = min_phi = Fraction(0)
-        consistent = True
+        phi = min_phi = 0
         for segment in run:
-            phi += GLOBALTIMER_TICK_NS - max_rate * (segment.sm_end - segment.sm_start)
-            if phi - min_phi > GLOBALTIMER_TICK_NS:
-                consistent = False
+            phi += tick - max_rate.numerator * (segment.sm_end - segment.sm_start)
+            if phi - min_phi > tick:
+                calibrated.extend(run)
                 break
-            else:
-                min_phi = min(min_phi, phi)
-        if consistent:
+            min_phi = min(min_phi, phi)
+        else:
             calibrated.extend(
                 replace(segment, ns_per_cycle=body_slope, fallback=False, quantized=True)
-                if body_rate < Fraction(GLOBALTIMER_TICK_NS, segment.sm_end - segment.sm_start) else segment
+                if body_rate.numerator * (segment.sm_end - segment.sm_start) < body_tick else segment
                 for segment in run
             )
-        else:
-            calibrated.extend(run)
     return calibrated
 
 
@@ -141,8 +138,7 @@ class AnchorCalibrator:
             if delta_gt <= 0 or (delta_gt < HALF32 * MIN_NS_PER_CYCLE
                                  and s32_delta(prev_sm, anchor.sm_clock) <= 0):
                 continue
-            else:
-                unwrapped.append((prev_sm + u32_delta(prev_sm, anchor.sm_clock), anchor.global_ns))
+            unwrapped.append((prev_sm + u32_delta(prev_sm, anchor.sm_clock), anchor.global_ns))
         self.anchors = unwrapped
         # Each 32-bit sample maps to the earliest matching absolute clock, as in
         # the nearest-anchor search. Keep that tie rule across counter wraps.
@@ -156,35 +152,32 @@ class AnchorCalibrator:
         rate_spans: list[CalibratedSegment] = []
         span_start = unwrapped[0]
         min_span_ns = min(MIN_RATE_SPAN_NS, unwrapped[-1][1] - span_start[1])
-        for start, end in zip(unwrapped, unwrapped[1:]):
+        for start, end in pairwise(unwrapped):
             sm0, gt0 = start
             sm1, gt1 = end
             delta_sm = sm1 - sm0
             delta_gt = gt1 - gt0
             # Even a plausible slope can hide a complete CLOCKLO wrap.
-            if delta_gt >= (1 << 32) * MIN_NS_PER_CYCLE:
-                segments.append(CalibratedSegment(sm0, sm1, gt0, gt1, fallback_ns_per_cycle, fallback=True))
-                span_start = end
-                continue
-            fitted = delta_sm > 0 and valid_rate(rate := delta_gt / delta_sm)
+            may_wrap = delta_gt >= (1 << 32) * MIN_NS_PER_CYCLE
+            fitted = not may_wrap and delta_sm > 0 and valid_rate(rate := delta_gt / delta_sm)
             if fitted:
                 self.measured_rates.append(rate)
             else:
                 rate = fallback_ns_per_cycle
             segments.append(CalibratedSegment(sm0, sm1, gt0, gt1, rate, fallback=not fitted))
+            if may_wrap:
+                span_start = end
+                continue
 
             # Measure a long gap directly so nearby warp headers cannot bias it.
             # Else accumulate adjacent gaps until timer quantization is small.
             span_sm, span_gt = start if delta_gt >= MIN_RATE_SPAN_NS else span_start
             if gt1 - span_gt < min_span_ns:
                 continue
-            else:
-                span_start = end
-                span_cycles = sm1 - span_sm
+            span_start = end
+            span_cycles = sm1 - span_sm
             if span_cycles > 0 and valid_rate(span_rate := (gt1 - span_gt) / span_cycles):
                 rate_spans.append(CalibratedSegment(span_sm, sm1, span_gt, gt1, span_rate))
-            else:
-                continue
         body_rate_exact = cycle_weighted_median_exact(rate_spans)
         self.measured_ns_per_cycle: float | None = None if body_rate_exact is None else float(body_rate_exact)
         self.segment_ends = [segment.sm_end for segment in segments]

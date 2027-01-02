@@ -1,6 +1,6 @@
 #include "aiket_markers.cuh"
 #include <math.h>
-
+enum class Event { qk_scores, softmax_weights, pv_reduce, normalize_output };
 extern "C" __global__ void mla_decode_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k,
@@ -21,7 +21,7 @@ extern "C" __global__ void mla_decode_kernel(
 
     #pragma unroll 1
     for (int kv = 0; kv < num_kv_blocks; ++kv) {
-        AIKET_START("qk_gemm", kv);
+        AIKET_BEGIN(Event::qk_scores, kv);
         int page_id = block_pages[kv];
         const float* k_ptr = k + page_id * head_dim;
         float score = (float)kv * 1e-3f;
@@ -31,11 +31,11 @@ extern "C" __global__ void mla_decode_kernel(
         }
         s_scores[tid] = score * 0.125f;
         __syncthreads();
-        AIKET_END("qk_gemm");
+        AIKET_END(Event::qk_scores);
 
-        AIKET_START("softmax", kv);
-        float s_val = s_scores[tid];
-        float s_nb = s_scores[tid ^ 1];
+        AIKET_BEGIN(Event::softmax_weights, kv);
+        float s_val = s_scores[tid], s_nb = s_scores[tid ^ 1];
+        __syncwarp();  // Finish the neighbor reads before replacing scores with probabilities.
         float m_new = fmaxf(m_i, fmaxf(s_val, s_nb));
         float alpha = __expf(m_i - m_new);
         float p = __expf(s_val - m_new);
@@ -43,9 +43,9 @@ extern "C" __global__ void mla_decode_kernel(
         m_i = m_new;
         s_scores[tid] = p;
         __syncthreads();
-        AIKET_END("softmax");
+        AIKET_END(Event::softmax_weights);
 
-        AIKET_START("pv_gemm", kv);
+        AIKET_BEGIN(Event::pv_reduce, kv);
         float p_val = s_scores[tid];
         const float* v_ptr = v + page_id * head_dim;
         float v_sum = p_val * v_ptr[tid & 127];
@@ -55,8 +55,10 @@ extern "C" __global__ void mla_decode_kernel(
         }
         acc = acc * alpha + v_sum;
         __syncthreads();
-        AIKET_END("pv_gemm");
+        AIKET_END(Event::pv_reduce);
     }
-    AIKET_POINT("epilogue");
-    out[bid * head_dim + tid] = acc / (l_i + 1e-6f);
+    AIKET_BEGIN(Event::normalize_output);
+    const float result = acc / (l_i + 1e-6f);
+    out[bid * head_dim + tid] = result;
+    AIKET_END(Event::normalize_output);
 }

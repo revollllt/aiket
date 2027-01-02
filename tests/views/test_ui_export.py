@@ -10,7 +10,7 @@ from typing import cast
 
 from aiket.__main__ import main as aiket_main
 from aiket.site_format import SITE_ID_BITS, WARP_HEADER_BYTES
-from aiket.views.ui_export import UI_TRACE_SCHEMA, UI_TRACE_VERSION, build_ui_trace
+from aiket.views.ui_export import UI_TRACE_SCHEMA, UI_TRACE_VERSION, _extract_site_probe_details, build_ui_trace
 
 
 class UiExportTests(unittest.TestCase):
@@ -213,6 +213,19 @@ class UiExportTests(unittest.TestCase):
             loaded = json.loads(out_file.read_text())
             self.assertEqual(loaded['schema'], UI_TRACE_SCHEMA)
             self.assertEqual(loaded['interval_sass']['1:2']['kind'], 'sfu')
+
+    def test_shared_boundary_reports_the_physical_writeback_for_both_sites(self) -> None:
+        sites, *_ = _extract_site_probe_details({
+            'sites': [{'site_id': 2, 'phase': 'end'}, {'site_id': 3, 'phase': 'start'}],
+            'probe_schedule': {
+                'requested': 'sink', 'shared_boundaries': [{'physical_site_id': 3, 'logical_site_ids': [2, 3]}],
+                'sunk': [{'site_id': 3, 'clock_pc': 0x100, 'store_pc': 0x170}],
+            },
+        })
+        for entry in sites.values():
+            self.assertEqual(entry['schedule_mode'], 'sink')
+            self.assertEqual(entry['clock_pc'], 0x100)
+            self.assertEqual(entry['store_pcs'], [0x170])
 
     def test_sunk_store_inside_window_and_missing_layout_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as d:

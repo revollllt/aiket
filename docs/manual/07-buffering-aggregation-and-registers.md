@@ -19,6 +19,8 @@ A **slab** is the contiguous slice of the trace buffer assigned to one warp. The
 
 **Slot size and bytes stored are different.** In `stop` mode the buffer starts cleared. An ordinary probe without a payload can write only the tag word and leave its zero payload word alone, even when another site records a value. The cursor still advances by eight bytes. Ring mode reuses slots, so an ordinary record must also replace the old payload. Check `elided_zero_payload_sites` in the report. See the [record probe sequence](../wiki/14-standalone-probes-and-ring.md).
 
+**Shared boundaries.** With `record_encoding.version = 1` and `kind = shared_end_start`, one ordinary slot represents two logical events. Each entry in `record_encoding.shared_boundaries` maps a physical START ID to ordered `logical_site_ids` of the form `[end_id, start_id]`. The decoder emits END first with no payload, then START with the original raw payload and its own addend. Both use the same SM clock and calibrated timestamp. Capacity and overflow count physical slots. Event counts, range pairing and Perfetto slices use the expanded sequence.
+
 Site ID zero denotes an empty ordinary slot. Packed writeback can use a different encoding. Always read `record_encoding` and the actual `warp_slab_bytes` in `patched.json`. The full trace allocation scales with the number of launched warps, including warps that never visit an interior site.
 
 For example, a grid of 132 CTAs with 384 threads each contains 132 × 12 = 1,584 warps. Headers alone occupy 50,688 B. A stride of 8,192 B reserves 12,976,128 B for the same grid, or 12.375 MiB. This is a sizing example, independent of the number of events ultimately recorded.
