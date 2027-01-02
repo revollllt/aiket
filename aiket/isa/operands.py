@@ -31,6 +31,7 @@ from .opcodes import (
     SCALAR_FAMILIES,
     STATIC_LOAD_FAMILIES,
 )
+from . import sm100
 from .sm90 import wgmma_operand_widths
 
 SCALAR_RESULTS = SCALAR_FAMILIES | {'HADD2', 'HMUL2', 'P2R'}
@@ -56,10 +57,10 @@ INPUT_ONLY_OPCODES = COPY_OPCODES | GLOBAL_ADD_REDUCTIONS | CCTL_PLAIN_OPCODES |
     'ACQBULK', 'USETMAXREG.TRY_ALLOC.CTAPOOL', 'USETMAXREG.DEALLOC.CTAPOOL',
     'UCGABAR_ARV', 'UCGABAR_WAIT', 'CCTL.IVALL',
 }
-INPUT_ONLY_FAMILIES = ORDINARY_CONTROL_FAMILIES | PREDICATE_PAIR_FAMILIES | {
+INPUT_ONLY_FAMILIES = ORDINARY_CONTROL_FAMILIES | PREDICATE_PAIR_FAMILIES | sm100.TMEM_ASYNC_FAMILIES | sm100.SYNC_MISC_FAMILIES | {
     'LDGDEPBAR', 'ERRBAR', 'CGAERRBAR', 'WARPSYNC', 'PREEXIT', 'NOP', 'YIELD',
     'ENDCOLLECTIVE', 'BAR', 'MEMBAR', 'FENCE', 'WARPGROUP', 'DEPBAR',
-    'NANOSLEEP', 'UTMACMDFLUSH', 'R2P', 'PMTRIG',
+    'NANOSLEEP', 'UTMACMDFLUSH', 'R2P', 'PMTRIG', 'UTCBAR', 'UTCSTSWS',
 }
 
 
@@ -87,6 +88,45 @@ def register_layout(row: PredicateInstruction, operands: list[str]) -> tuple[int
         if mnemonic in WIDE_SCALARS:
             return destination, dict.fromkeys(range(destination, len(operands)), 2)
         return destination, {}
+
+    if family in sm100.PAIRED_FP32_FAMILIES:
+        widths = {0: 2}
+        for idx in range(1, len(operands)):
+            if '.F32x2' in operands[idx]:
+                widths[idx] = 2
+        return 0, widths
+
+    if family in sm100.UMMA_FAMILIES:
+        widths = {idx: 2 for idx, op in enumerate(operands) if 'gdesc[UR' in op}
+        if len(operands) == 7 and family in {'UTCQMMA', 'UTCMXQMMA', 'UTCOMMA'}:
+            widths[3] = 2
+            widths[5] = 2
+        return None, widths
+
+    if family in {'UTCLDSWS', 'UTCATOMSWS'}:
+        width = 2 if '.2CTA' in mnemonic else 1
+        if family == 'UTCLDSWS':
+            return 0, {0: width}
+        dest = 1 if operands and PREDICATE.fullmatch(operands[0]) else 0
+        widths = {idx: width for idx in range(dest, len(operands))}
+        return dest, widths
+
+    if family == 'LDTM':
+        if len(operands) != 2:
+            raise UnsupportedStaticDecodeError(f'Unqualified LDTM form: {row.text}')
+        return 0, {0: sm100.tmem_vector_words(mnemonic)}
+
+    if family == 'STTM':
+        if len(operands) != 2:
+            raise UnsupportedStaticDecodeError(f'Unqualified STTM form: {row.text}')
+        return None, {1: sm100.tmem_vector_words(mnemonic)}
+
+    if family in {'USTGR', 'UREDGR'}:
+        data_words = 2 if ('.64' in mnemonic or '.U64' in mnemonic) else 1
+        return None, {0: 2, 1: data_words}
+
+    if family == 'UMEMSETS':
+        return None, {}
 
     if family == 'HMMA':
         if not matches_operands(operands, GPR, VALUE_GPR, VALUE_GPR, VALUE_GPR):

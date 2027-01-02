@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from functools import cached_property
 import re
 
-from . import sm90, sm120
+from . import sm90, sm100, sm120
 from .opcodes import (
     ASYNC_MEM_TRANSFER_FAMILIES,
     ASYNC_TENSOR_FAMILIES,
@@ -449,11 +449,17 @@ MEMORY_LAYOUTS = {
 }
 
 # These forms only read predicates. PREEXIT is a launch hint with fallthrough.
-PREDICATE_INPUT_FAMILIES = SCALAR_FAMILIES | STATIC_LOAD_FAMILIES | ASYNC_TENSOR_FAMILIES | ORDINARY_STORE_FAMILIES | {
-    'NOP', 'YIELD', 'ENDCOLLECTIVE', 'PMTRIG',
-    'UTMACCTL', 'UTMACMDFLUSH', 'UTMALDG', 'UTMAPF', 'UTMASTG', 'UBLKCP', 'UBLKPF', 'ACQBULK',
-}
-PREDICATE_INPUT_OPCODES = sm90.WARPGROUP_OPCODES | CCTL_EXTENDED_OPCODES | CCTL_PLAIN_OPCODES | {
+PREDICATE_INPUT_FAMILIES = (
+    SCALAR_FAMILIES | STATIC_LOAD_FAMILIES | ASYNC_TENSOR_FAMILIES | ORDINARY_STORE_FAMILIES
+    | sm100.PAIRED_FP32_FAMILIES | sm100.UMMA_FAMILIES | sm100.TMEM_ASYNC_FAMILIES
+    | sm100.UNIFORM_RED_FAMILIES | sm100.SYNC_MISC_FAMILIES
+    | {
+        'NOP', 'YIELD', 'ENDCOLLECTIVE', 'PMTRIG', 'NANOSLEEP',
+        'UTMACCTL', 'UTMACMDFLUSH', 'UTMALDG', 'UTMAPF', 'UTMASTG', 'UBLKCP', 'UBLKPF', 'ACQBULK',
+        'UTCBAR', 'UTCLDSWS', 'UTCSTSWS',
+    }
+)
+PREDICATE_INPUT_OPCODES = sm90.WARPGROUP_OPCODES | sm100.FENCE_OPCODES | CCTL_EXTENDED_OPCODES | CCTL_PLAIN_OPCODES | {
     'HMMA.16816.F32', 'HMMA.16816.F32.BF16', 'HMMA.16816.F32.F16',
     'SGXT', 'USGXT', 'SGXT.U32', 'USGXT.U32',
     'R2UR', 'BAR.ARV', 'BAR.SYNC', 'BAR.SYNC.DEFER_BLOCKING', 'MEMBAR.ALL.CTA', 'FENCE.VIEW.ASYNC.S',
@@ -609,6 +615,7 @@ def decode_predicate_instruction(pc: int, word: int, text: str) -> PredicateInst
         source_start = 2
     elif (family in {'ELECT', 'SHFL', 'VOTEU'} or mnemonic in PHASE_CHECK_OPCODES
           or mnemonic == 'USETMAXREG.TRY_ALLOC.CTAPOOL'
+          or (family == 'UTCATOMSWS' and operands and PREDICATE.fullmatch(operands[0]))
           or (mnemonic in {'R2UR', 'R2UR.OR'} and operands and PREDICATE.fullmatch(operands[0]))):
         # VOTEU can also return a uniform vote mask before its predicate.
         index = 1 if family == 'VOTEU' and operands and re.fullmatch('U' + GPR, operands[0]) else 0

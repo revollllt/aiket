@@ -6,9 +6,12 @@ in this catalog can have several encodings and different operands per target.
 
 from __future__ import annotations
 
-from . import sm90, sm120
+from . import sm90, sm100, sm120
 
-ARITHMETIC = {'FADD', 'FFMA', 'FMUL', 'FMNMX', 'FMNMX3', 'HADD2', 'HFMA2', 'HMUL2', 'IADD', 'IADD3', 'IMAD'}
+ARITHMETIC = {
+    'FADD', 'FFMA', 'FMUL', 'FMNMX', 'FMNMX3', 'FADD2', 'FMUL2', 'FFMA2',
+    'QADD4', 'QMUL4', 'QFMA4', 'HADD2', 'HFMA2', 'HMUL2', 'IADD', 'IADD3', 'IMAD',
+}
 
 # ---------------------------------------------------------------------------
 # 13-bit control/relocation opcodes: bit 91 || bits 11..0
@@ -46,25 +49,27 @@ def opcode13(word: int) -> int:
 # Plain destination-first scalar forms shared by predicate and register decoding.
 SCALAR_FAMILIES = frozenset({
     'S2R', 'S2UR', 'MOV', 'UMOV', 'SEL', 'USEL', 'FSEL', 'PRMT', 'UPRMT', 'SHF', 'USHF',
-    'IADD', 'VIADD', 'VIMNMX', 'FFMA', 'HFMA2', 'FMUL', 'FADD', 'FMNMX', 'FMNMX3',
+    'IADD', 'VIADD', 'VIMNMX', 'FFMA', 'HFMA2', 'FMUL', 'FADD', 'FMNMX',
     'F2FP', 'F2I', 'I2F', 'I2FP', 'IABS', 'MUFU', 'FLO', 'UFLO', 'POPC', 'UPOPC', 'BREV', 'UBREV',
-}) | sm90.SCALAR_FAMILIES | sm120.SCALAR_FAMILIES
+}) | sm90.SCALAR_FAMILIES | sm100.SCALAR_FAMILIES | sm120.SCALAR_FAMILIES
 
 # A value result can be preceded or followed by carry/predicate outputs.
 CARRY_FAMILIES = frozenset({'IADD3', 'UIADD3', 'IMAD', 'UIMAD', 'LEA', 'ULEA', 'LOP3', 'ULOP3'})
 PREDICATE_PAIR_FAMILIES = frozenset({'ISETP', 'UISETP', 'FSETP', 'UFSETP', 'PLOP3'})
 
 # The native life reader also covers forms without a static operand model.
-ORDINARY_COMPUTE_FAMILIES = SCALAR_FAMILIES | sm90.COMPUTE_FAMILIES | sm120.COMPUTE_FAMILIES | {
-    'CS2R', 'RPCMOV', 'FLO', 'UFLO', 'POPC', 'UPOPC', 'BMSK', 'UBMSK', 'BREV', 'UBREV',
-    'BFE', 'BFI', 'BPT', 'SGXT', 'USGXT', 'CLMAD', 'QSPC', 'R2UR',
-    *CARRY_FAMILIES, 'IDP', 'IDP4A', 'IMNMX',
-    'HADD2', 'HMUL2', 'HMNMX2', 'FRND', 'FSWZADD', 'DADD', 'DMUL', 'DFMA',
-    'F2F', 'UF2FP', 'F2IP', 'I2I', 'I2IP',
-    *PREDICATE_PAIR_FAMILIES, 'DSETP', 'HSETP2', 'FSET', 'HSET2',
-    'PSETP', 'UPSETP', 'UPLOP3', 'VOTE', 'VOTEU', 'ELECT', 'SHFL',
-    'REDUX', 'REDUXU', 'MATCH',
-}
+ORDINARY_COMPUTE_FAMILIES = (
+    SCALAR_FAMILIES | sm90.COMPUTE_FAMILIES | sm100.COMPUTE_FAMILIES | sm120.COMPUTE_FAMILIES | {
+        'CS2R', 'RPCMOV', 'FLO', 'UFLO', 'POPC', 'UPOPC', 'BMSK', 'UBMSK', 'BREV', 'UBREV',
+        'BFE', 'BFI', 'BPT', 'SGXT', 'USGXT', 'CLMAD', 'QSPC', 'R2UR',
+        *CARRY_FAMILIES, 'IDP', 'IDP4A', 'IMNMX',
+        'HADD2', 'HMUL2', 'HMNMX2', 'FRND', 'FSWZADD', 'DADD', 'DMUL', 'DFMA',
+        'F2F', 'UF2FP', 'F2IP', 'I2I', 'I2IP',
+        *PREDICATE_PAIR_FAMILIES, 'DSETP', 'HSETP2', 'FSET', 'HSET2',
+        'PSETP', 'UPSETP', 'UPLOP3', 'VOTE', 'VOTEU', 'ELECT', 'SHFL',
+        'REDUX', 'REDUXU', 'MATCH',
+    }
+)
 
 # Implicit predicate-bank transfers (PR / UPR) that nvdisasm life tables may omit.
 PREDICATE_BANK_FAMILIES = frozenset({'P2R', 'R2P', 'UP2UR', 'UR2P', 'UR2UP'})
@@ -75,20 +80,23 @@ SYNC_TENSOR_FAMILIES = sm120.SYNC_TENSOR_FAMILIES | {'HMMA'}
 # Asynchronous SM90 warpgroup Tensor Core MMA (gsb0 tensor-hold projection).
 ASYNC_TENSOR_FAMILIES = sm90.WGMMA_FAMILIES
 
+# Asynchronous SM100 5th-gen Tensor Core UMMA (tcgen05.mma: DECOUPLED RD_SCBD, TMEM output).
+SM100_UMMA_FAMILIES = sm100.UMMA_FAMILIES
+
 # Ordinary scoreboarded memory operations.
-ORDINARY_CBANK_LOAD_FAMILIES = frozenset({'LDC', 'ULDC', 'LDCU'})  # Shared, SM90, SM120.
-ORDINARY_MEM_LOAD_FAMILIES = frozenset({'LD', 'LDG', 'LDGMC', 'LDL', 'LDS', 'LDSM'})
+ORDINARY_CBANK_LOAD_FAMILIES = frozenset({'LDC', 'ULDC', 'LDCU'})  # Shared, SM90, SM100/SM120.
+ORDINARY_MEM_LOAD_FAMILIES = frozenset({'LD', 'LDG', 'LDGMC', 'LDL', 'LDS', 'LDSM'}) | sm100.TMEM_LOAD_FAMILIES
 ORDINARY_LOAD_FAMILIES = ORDINARY_CBANK_LOAD_FAMILIES | ORDINARY_MEM_LOAD_FAMILIES
-ORDINARY_STORE_FAMILIES = frozenset({'ST', 'STG', 'STL', 'STS', 'STSM'})
+ORDINARY_STORE_FAMILIES = frozenset({'ST', 'STG', 'STL', 'STS', 'STSM'}) | sm100.TMEM_STORE_FAMILIES | sm100.UNIFORM_STORE_FAMILIES
 ORDINARY_ATOMIC_FAMILIES = frozenset({'ATOM', 'ATOMG', 'ATOMS'})
-ORDINARY_RED_FAMILIES = frozenset({'REDG', 'RED', 'REDS'})  # Shared, SM90, SM120.
+ORDINARY_RED_FAMILIES = frozenset({'REDG', 'RED', 'REDS'}) | sm100.UNIFORM_RED_FAMILIES
 
 # The static decoder qualifies LD by exact mnemonic and leaves LDGMC to native life tables.
-STATIC_LOAD_FAMILIES = ORDINARY_CBANK_LOAD_FAMILIES | {'LDG', 'LDL', 'LDS', 'LDSM', 'CS2R', 'CS2UR'}
+STATIC_LOAD_FAMILIES = ORDINARY_CBANK_LOAD_FAMILIES | sm100.TMEM_LOAD_FAMILIES | {'LDG', 'LDL', 'LDS', 'LDSM', 'CS2R', 'CS2UR'}
 
 # Asynchronous memory / TMA / bulk-copy families (exact mnemonics qualified below).
 TMA_TRANSFER_FAMILIES = frozenset({'UTMALDG', 'UTMASTG', 'UTMAREDG', 'UBLKCP', 'UBLKRED'})
-ASYNC_MEM_TRANSFER_FAMILIES = TMA_TRANSFER_FAMILIES | {'LDGSTS', 'STAS'}
+ASYNC_MEM_TRANSFER_FAMILIES = TMA_TRANSFER_FAMILIES | sm100.TMEM_ASYNC_FAMILIES | {'LDGSTS', 'STAS'}
 ASYNC_MEM_HINT_FAMILIES = frozenset({'UTMAPF', 'UTMACCTL', 'UTMACMDFLUSH', 'UBLKPF'})
 ASYNC_MEM_FAMILIES = ASYNC_MEM_TRANSFER_FAMILIES | ASYNC_MEM_HINT_FAMILIES
 
@@ -97,15 +105,19 @@ ORDINARY_SYNC_MISC_FAMILIES = frozenset({
     'BAR', 'DEPBAR', 'ERRBAR', 'CGAERRBAR', 'ENDCOLLECTIVE', 'NANOSLEEP',
     'NOP', 'PMTRIG', 'PREEXIT', 'WARPSYNC', 'YIELD',
 })
-ASYNC_SYNC_ROLE_FAMILIES = frozenset({
-    'ACQBULK', 'ARRIVES', 'CCTL', 'FENCE', 'LDGDEPBAR', 'MEMBAR', 'SYNCS',
-    'UCGABAR_ARV', 'UCGABAR_WAIT', 'USETMAXREG', 'WARPGROUP',
-})
+ASYNC_SYNC_ROLE_FAMILIES = (
+    frozenset({
+        'ACQBULK', 'ARRIVES', 'CCTL', 'FENCE', 'LDGDEPBAR', 'MEMBAR', 'SYNCS',
+        'UCGABAR_ARV', 'UCGABAR_WAIT', 'USETMAXREG', 'WARPGROUP',
+    })
+    | sm100.TMEM_CONTROL_FAMILIES
+    | sm100.SYNC_MISC_FAMILIES
+)
 
 # Fallthrough families accepted in native life tables but still fail-closed in
 # scoreboard projection until individually qualified in `hazards.py`.
 UNQUALIFIED_HAZARD_FALLTHROUGH_FAMILIES = frozenset({
-    'AL2P', 'BMOV', 'CCTLL', 'DMMA', 'FADD2', 'FCHK', 'IMMA', 'MOVM',
+    'AL2P', 'BMOV', 'CCTLL', 'DMMA', 'FCHK', 'IMMA', 'MOVM',
 })
 
 # Control-flow families.
@@ -142,7 +154,7 @@ QUALIFIED_ASYNC_OPCODES = frozenset({
     'LD.E.STRONG.SM', 'LD.E.STRONG.GPU', 'LD.E',
     'LDGDEPBAR',
     *COPY_OPCODES,
-    *sm90.WARPGROUP_OPCODES, 'FENCE.VIEW.ASYNC.S',
+    *sm90.WARPGROUP_OPCODES, 'FENCE.VIEW.ASYNC.S', *sm100.FENCE_OPCODES,
     'MEMBAR.ALL.CTA', 'MEMBAR.ALL.CLUSTER', 'MEMBAR.ALL.GPU', 'MEMBAR.ALL.SYS',
     *PHASE_CHECK_OPCODES, 'SYNCS.CCTL.IV',
     'SYNCS.EXCH.64', 'SYNCS.ARRIVE.TRANS64', 'SYNCS.ARRIVE.TRANS64.A1T0', 'SYNCS.ARRIVE.TRANS64.ART0',
@@ -173,6 +185,7 @@ FALLTHROUGH_FAMILIES = (
     | PREDICATE_BANK_FAMILIES
     | SYNC_TENSOR_FAMILIES
     | ASYNC_TENSOR_FAMILIES
+    | SM100_UMMA_FAMILIES
     | ORDINARY_LOAD_FAMILIES
     | ORDINARY_STORE_FAMILIES
     | ORDINARY_ATOMIC_FAMILIES
@@ -188,28 +201,38 @@ ORDINARY_HAZARD_FAMILIES = (
     ORDINARY_COMPUTE_FAMILIES
     | PREDICATE_BANK_FAMILIES
     | SYNC_TENSOR_FAMILIES
+    | SM100_UMMA_FAMILIES
     | ORDINARY_LOAD_FAMILIES
     | ORDINARY_STORE_FAMILIES
     | ORDINARY_ATOMIC_FAMILIES
     | ORDINARY_RED_FAMILIES
+    | sm100.TMEM_ASYNC_FAMILIES
+    | sm100.TMEM_CONTROL_FAMILIES
+    | sm100.SYNC_MISC_FAMILIES
     | ORDINARY_SYNC_MISC_FAMILIES
     | ORDINARY_CONTROL_FAMILIES
 )
 
 # Standalone splicer unbarriered read/write hold protection.
-UNBARRIERED_ASYNC_LOAD_FAMILIES = ORDINARY_LOAD_FAMILIES | ORDINARY_ATOMIC_FAMILIES
+UNBARRIERED_ASYNC_LOAD_FAMILIES = ORDINARY_LOAD_FAMILIES | ORDINARY_ATOMIC_FAMILIES | frozenset({'UTCLDSWS', 'UTCATOMSWS'})
 UNBARRIERED_MEM_FAMILIES = (
     ORDINARY_MEM_LOAD_FAMILIES
     | ORDINARY_STORE_FAMILIES
     | ORDINARY_ATOMIC_FAMILIES
     | ORDINARY_RED_FAMILIES
     | ASYNC_MEM_FAMILIES
+    | SM100_UMMA_FAMILIES
+    | sm100.TMEM_CONTROL_FAMILIES
     | frozenset({'CCTL'})
 )
 
 # Families that stop probe window shifting across observation cuts.
 OBSERVATION_CUT_FAMILIES = (
     ASYNC_TENSOR_FAMILIES
+    | SM100_UMMA_FAMILIES
+    | sm100.TMEM_LOAD_FAMILIES
+    | sm100.TMEM_STORE_FAMILIES
+    | sm100.TMEM_ASYNC_FAMILIES
     | TMA_TRANSFER_FAMILIES
     | (ASYNC_SYNC_ROLE_FAMILIES - frozenset({'CCTL'}))
     | frozenset({'BAR', 'DEPBAR', 'ERRBAR', 'CGAERRBAR', 'PMTRIG', 'WARPSYNC'})
@@ -218,10 +241,10 @@ OBSERVATION_CUT_FAMILIES = (
 )
 
 # Async families reported in source-range static audits.
-ASYNC_OBSERVATION_FAMILIES = ASYNC_TENSOR_FAMILIES | TMA_TRANSFER_FAMILIES | {'LDGSTS'}
+ASYNC_OBSERVATION_FAMILIES = ASYNC_TENSOR_FAMILIES | SM100_UMMA_FAMILIES | sm100.TMEM_ASYNC_FAMILIES | TMA_TRANSFER_FAMILIES | {'LDGSTS'}
 
 # Observation includes IMMA and DMMA even though their register holds are unqualified.
-MMA_FAMILIES = SYNC_TENSOR_FAMILIES | ASYNC_TENSOR_FAMILIES | {'IMMA', 'DMMA'}
+MMA_FAMILIES = SYNC_TENSOR_FAMILIES | ASYNC_TENSOR_FAMILIES | SM100_UMMA_FAMILIES | {'IMMA', 'DMMA'}
 
 # Execution classes for deferred-barrier analysis. Coverage is intentionally
 # narrower than the register decoder's (Wang et al., arXiv:2611.24437, Table I).
@@ -230,18 +253,19 @@ EXECUTION_PIPELINES = {
     family: pipeline
     for pipeline, families in {
         'ALU': {'IADD', 'IADD3', 'LOP3', 'LEA', 'SHF', 'ISETP', 'PLOP3', 'SEL', 'VIADD', 'MOV'},
-        'FMA': {'FFMA', 'IMAD', 'FADD', 'FMUL'},
+        'FMA': {'FFMA', 'IMAD', 'FADD', 'FMUL', 'FADD2', 'FMUL2', 'FFMA2', 'QADD4', 'QMUL4', 'QFMA4'},
         'FP64': {'DADD', 'DMUL', 'DFMA'},
         'Uniform': {'UIADD3', 'ULOP3', 'ULEA', 'UIMAD', 'USHF', 'UMOV', 'UISETP', 'USEL'},
         'Tensor MMA': SYNC_TENSOR_FAMILIES | {'DMMA'},
         'Tensor WGMMA': ASYNC_TENSOR_FAMILIES,
+        'Tensor UMMA': SM100_UMMA_FAMILIES,
         'SFU': {'MUFU', 'F2F'},
         'LSU': ORDINARY_MEM_LOAD_FAMILIES | ORDINARY_STORE_FAMILIES | ORDINARY_ATOMIC_FAMILIES | ORDINARY_RED_FAMILIES,
         'ADU': {'BAR', 'LDC', 'S2R'},
         'CBU': {'BSSY', 'EXIT'},
-        'TMA': TMA_TRANSFER_FAMILIES,
+        'TMA': TMA_TRANSFER_FAMILIES | sm100.TMEM_ASYNC_FAMILIES,
         'Fence': {'MEMBAR'},
-        'Other': {'ACQBULK', 'ERRBAR', 'WARPGROUP', 'NOP', 'DEPBAR', 'ULDC', 'BRA'},
+        'Other': {'ACQBULK', 'ERRBAR', 'WARPGROUP', 'NOP', 'DEPBAR', 'ULDC', 'BRA'} | sm100.TMEM_CONTROL_FAMILIES | sm100.SYNC_MISC_FAMILIES,
     }.items()
     for family in families
 }
@@ -249,6 +273,10 @@ EXECUTION_PIPELINES = {
 # High-signal anchor families for marked-cubin sentinel matching.
 HIGH_SIGNAL_FAMILIES = (
     MMA_FAMILIES
+    | sm100.TMEM_LOAD_FAMILIES
+    | sm100.TMEM_STORE_FAMILIES
+    | sm100.TMEM_ASYNC_FAMILIES
+    | sm100.TMEM_CONTROL_FAMILIES
     | frozenset({
         'GMMA',
         'WARPGROUP', 'BAR', 'UTMALDG', 'UTMASTG', 'UTMAPF', 'UTMACCTL',

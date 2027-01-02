@@ -236,7 +236,8 @@ def unbarriered_async_reads(
     fixed_writers = {
         'MOV', 'UMOV', 'SEL', 'USEL', 'FSEL', 'PRMT', 'UPRMT', 'IADD', 'IADD3', 'UIADD3',
         'IMAD', 'UIMAD', 'LEA', 'ULEA', 'SHF', 'USHF', 'LOP3', 'ULOP3', 'FFMA', 'FADD',
-        'FMUL', 'FMNMX', 'FMNMX3', 'ISETP', 'FSETP', 'UISETP', 'UFSETP', 'PLOP3', 'UPLOP3',
+        'FMUL', 'FMNMX', 'FMNMX3', 'FADD2', 'FMUL2', 'FFMA2', 'QADD4', 'QMUL4', 'QFMA4', 'CREDUX',
+        'ISETP', 'FSETP', 'UISETP', 'UFSETP', 'PLOP3', 'UPLOP3',
     }
     transfers = {}
     for row in rows:

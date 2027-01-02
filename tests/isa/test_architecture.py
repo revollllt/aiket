@@ -6,15 +6,16 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from aiket.isa.elf import Cubin
-from aiket.isa.hazards import pending_register_holds
+from aiket.isa.hazards import pending_register_holds, unbarriered_async_reads, unbarriered_async_writes
 from aiket.isa import (
     SUPPORTED_ARCHS, Control, arch_spec, branch_target, brx_base, call_rel_target, decode_predicate_instruction,
     relocate_branch, relocate_mov_imm32, ret_rel_base,
 )
 from aiket.isa.opcodes import (
-    ASYNC_TENSOR_FAMILIES, FALLTHROUGH_FAMILIES, ORDINARY_ATOMIC_FAMILIES, ORDINARY_HAZARD_FAMILIES,
-    ORDINARY_LOAD_FAMILIES, ORDINARY_MEM_LOAD_FAMILIES, ORDINARY_RED_FAMILIES, ORDINARY_STORE_FAMILIES,
-    UNBARRIERED_ASYNC_LOAD_FAMILIES, UNBARRIERED_MEM_FAMILIES, UNSUPPORTED_CONTROL_OPCODES,
+    ASYNC_TENSOR_FAMILIES, FALLTHROUGH_FAMILIES, OBSERVATION_CUT_FAMILIES, ORDINARY_ATOMIC_FAMILIES,
+    ORDINARY_HAZARD_FAMILIES, ORDINARY_LOAD_FAMILIES, ORDINARY_MEM_LOAD_FAMILIES, ORDINARY_RED_FAMILIES,
+    ORDINARY_STORE_FAMILIES, SM100_UMMA_FAMILIES, UNBARRIERED_ASYNC_LOAD_FAMILIES, UNBARRIERED_MEM_FAMILIES,
+    UNSUPPORTED_CONTROL_OPCODES,
 )
 from aiket.placement.lines import parse_payload_override, parse_point_spec, resolve_line_sites
 from aiket.isa.operands import decode_register_instruction, parse_life_listing
@@ -263,5 +264,74 @@ class ArchitectureTests(unittest.TestCase):
         self.assertIn('REDS', UNBARRIERED_MEM_FAMILIES)
         # Async tensor and unsupported control families must never leak into ordinary sets.
         self.assertTrue(ASYNC_TENSOR_FAMILIES.isdisjoint(ORDINARY_HAZARD_FAMILIES))
+        self.assertTrue(SM100_UMMA_FAMILIES.isdisjoint(ASYNC_TENSOR_FAMILIES))
+        self.assertTrue(SM100_UMMA_FAMILIES <= FALLTHROUGH_FAMILIES)
+        self.assertTrue(SM100_UMMA_FAMILIES <= ORDINARY_HAZARD_FAMILIES)
+        self.assertTrue(SM100_UMMA_FAMILIES <= UNBARRIERED_MEM_FAMILIES)
+        self.assertTrue(SM100_UMMA_FAMILIES <= OBSERVATION_CUT_FAMILIES)
+        self.assertIn('LDTM', UNBARRIERED_ASYNC_LOAD_FAMILIES)
+        self.assertIn('STTM', UNBARRIERED_MEM_FAMILIES)
+        self.assertIn('UTCBAR', OBSERVATION_CUT_FAMILIES)
         self.assertTrue(UNSUPPORTED_CONTROL_OPCODES.isdisjoint(FALLTHROUGH_FAMILIES))
         self.assertTrue(UNSUPPORTED_CONTROL_OPCODES.isdisjoint(ORDINARY_HAZARD_FAMILIES))
+
+    def test_sm100_tcgen05_tmem_umma_and_fp2_families_decode_and_protect_hazards(self) -> None:
+        # Static decode checks for SM100-exclusive instructions (derived from denvdis sm100_1.txt).
+        w = Control(stall=1).apply(0)
+        fadd2 = decode_register_instruction(0, w, 'FADD2.RN R4, R0.F32x2, R2')
+        self.assertEqual(fadd2.writes, frozenset({'R4', 'R5'}))
+        self.assertEqual(fadd2.reads, frozenset({'R0', 'R1', 'R2'}))
+
+        ldtm = decode_register_instruction(0, w, 'LDTM.16dp128bit.x4 R8, tmem[UR6]')
+        self.assertEqual(ldtm.writes, frozenset({f'R{i}' for i in range(8, 16)}))
+        self.assertEqual(ldtm.reads, frozenset({'UR6'}))
+
+        sttm = decode_register_instruction(0, w, 'STTM.x4 tmem[UR6], R4')
+        self.assertEqual(sttm.writes, frozenset())
+        self.assertEqual(sttm.reads, frozenset({'UR6', 'R4', 'R5', 'R6', 'R7'}))
+
+        utchmma = decode_register_instruction(0, w, 'UTCHMMA gdesc[UR8], gdesc[UR10], tmem[UR6], tmem[URZ], idesc[URZ], !UP0')
+        self.assertEqual(utchmma.writes, frozenset())
+        self.assertEqual(utchmma.reads, frozenset({'UR8', 'UR9', 'UR10', 'UR11', 'UR6', 'UP0'}))
+
+        utcqmma = decode_register_instruction(0, w, 'UTCQMMA.1CTA.SCALE gdesc[UR8], gdesc[UR10], tmem[UR6], UR12, tmem[URZ], UR14, !UP0')
+        self.assertEqual(utcqmma.reads, frozenset({'UR8', 'UR9', 'UR10', 'UR11', 'UR6', 'UR12', 'UR13', 'UR14', 'UR15', 'UP0'}))
+
+        utcatom = decode_register_instruction(0, w, 'UTCATOMSWS.FIND_AND_SET.ALIGN UP0, UR6, UR6')
+        self.assertEqual(utcatom.writes, frozenset({'UP0', 'UR6'}))
+        self.assertEqual(utcatom.reads, frozenset({'UR6'}))
+
+        fence_t = decode_register_instruction(0, w, 'FENCE.VIEW.ASYNC.T')
+        self.assertEqual((fence_t.reads, fence_t.writes), (frozenset(), frozenset()))
+
+        # Native life-table + slotless async hold protection on SM100 tcgen05 sequence.
+        header = '\n.section .text.kernel,\n// | GPR | UGPR | UPRED |\n// | # 0 1 2 3 4 5 6 7| # 0 1 2 3 4 5| # 0|\n'
+        asm_rows = [
+            ('UTCATOMSWS.FIND_AND_SET.ALIGN UP0, UR0, UR0', '                  ', '   x          ', '   ^'),
+            ('UVIRTCOUNT.DEALLOC.SMPOOL 0x80', '                  ', '              ', '    '),
+            ('STTM.x4 tmem[UR0], R0', '   v v v v        ', '   v          ', '    '),
+            ('FENCE.VIEW.ASYNC.T', '                  ', '              ', '    '),
+            ('UTCHMMA gdesc[UR2], gdesc[UR4], tmem[UR0], tmem[URZ], idesc[URZ], !UP0', '                  ', '   v   v v v v', '   v'),
+            ('UTCBAR [UR0], URZ', '                  ', '   v          ', '    '),
+            ('LDTM.x4 R4, tmem[UR0]', '           ^ ^ ^ ^', '   v          ', '    '),
+            ('FADD2.RN R0, R4.F32x2, R6.F32x2', '   ^ ^     v v v v', '              ', '    '),
+            ('QADD4.E4M3.E4M3 R0, R0, R2', '   x   v          ', '              ', '    '),
+            ('CREDUX.ADD.U32 UR0, R0', '   v              ', '   ^          ', '    '),
+            ('EXIT', '                  ', '              ', '    '),
+        ]
+        listing = header + ''.join(
+            f'/*{idx * 16:04x}*/ {asm}; // |{gpr}|{ugpr}|{up}|\n'
+            for idx, (asm, gpr, ugpr, up) in enumerate(asm_rows)
+        )
+        words = b''.join(Control(stall=1).apply(0).to_bytes(16, 'little') for _ in asm_rows)
+        image = Mock(spec=Cubin, arch=100, text=words, kernel='kernel')
+        image.indirect_targets.return_value = {}
+        rows = parse_life_listing(image, listing)
+        self.assertEqual(len(rows), len(asm_rows))
+        holds = pending_register_holds(rows)
+        self.assertIn(0xA0, holds)
+        succ = {row.pc: ({row.pc + 16} if i + 1 < len(rows) else set()) for i, row in enumerate(rows)}
+        # Slotless LDTM at 0x60 keeps R4..R7 protected before FADD2 at 0x70 reads them.
+        self.assertTrue({'R4', 'R5', 'R6', 'R7'} <= unbarriered_async_writes(rows, succ)[0x70])
+        # Slotless UTCHMMA at 0x40 keeps gdesc UR2..UR5 protected before UTCBAR at 0x50.
+        self.assertTrue({'UR2', 'UR3', 'UR4', 'UR5'} <= unbarriered_async_reads(rows, succ)[0x50])

@@ -10,10 +10,12 @@ import re
 # Select whole families. Dropping an unhandled alternate within a family
 # could turn an ambiguous encoding into a spurious unique match.
 TRACE_FAMILIES = {
-    'CS2R', 'S2R', 'S2UR', 'FFMA', 'FMUL', 'FADD', 'UMOV', 'FSEL', 'FMNMX', 'MUFU',
+    'CS2R', 'S2R', 'S2UR', 'FFMA', 'FMUL', 'FADD', 'UMOV', 'FSEL', 'FMNMX', 'FMNMX3', 'MUFU',
+    'FADD2', 'FMUL2', 'FFMA2', 'QADD4', 'QMUL4', 'QFMA4',
     'IADD', 'IADD3', 'UIADD3', 'ELECT', 'ULDC', 'LDCU', 'LDGSTS',
     'HGMMA', 'QGMMA', 'WARPGROUP', 'UTMALDG', 'UTMASTG', 'UTMAPF',
     'HMMA', 'QMMA', 'OMMA', 'MXQMMA',
+    'LDTM', 'STTM', 'UTCHMMA', 'UTCQMMA', 'UTCMXQMMA', 'UTCOMMA', 'UTCIMMA', 'UTCBAR', 'UTCCP', 'UTCSHIFT',
 }
 OUTPUT = Path(__file__).resolve().parents[1] / 'aiket/isa/generated.py'
 Layout = tuple[tuple[int, int, str], ...]  # Low bit, high bit, logical binding.
@@ -88,8 +90,11 @@ def generate(directory: Path, *, all_families: bool = False) -> str:
     """Intern identical physical layouts across targets, keeping selection architecture-specific."""
     layouts: dict[Layout, int] = {}
     rules: dict[tuple[int, int, str], list[tuple[str, int, int, int, Selectors]]] = defaultdict(list)
-    for arch in (90, 120):
-        enums, classes = descriptions((directory / f'sm{arch}_1.txt').read_text())
+    for arch in (90, 100, 120):
+        source_path = directory / f'sm{arch}_1.txt'
+        if not source_path.exists():
+            continue
+        enums, classes = descriptions(source_path.read_text())
         for name, body in classes.items():
             opcodes, encoded = body.split('\nOPCODES\n')[1].split('\nENCODING\n')
             # Ignore pipeline aliases. UIADD3.64 is a distinct opcode in the same family.

@@ -410,10 +410,14 @@ class Cubin:
         # not instruction offsets (observed native persistent DSL kernels).
         # 0x3d = EIATTR_CTA_PER_CLUSTER, 0x3e = EIATTR_EXPLICIT_CLUSTER,
         # 0x45 = EIATTR_KPARAM_INFO_V2.
+        # 0x41 = EIATTR_RESERVED_SMEM_USED, 0x4f = EIATTR_AT_ENTRY_FRAGMENTS,
+        # 0x51 = EIATTR_TCGEN05_1CTA_USED, 0x52 = EIATTR_TCGEN05_2CTA_USED
+        # (observed via cuobjdump on SM100a 1CTA/2CTA tcgen05 cubins).
         # 0x4a = EIATTR_VRC_CTA_INIT_COUNT (1-byte BVAL scalar on SM120 Blackwell).
         # 0x66 / 0x6b = CUDA 13.1 kernel-level scalar attributes (SVAL 4B / HVAL 2B, observed on Humming SM90a).
         scalar_attributes = {0x05, 0x0A, 0x10, 0x17, 0x19, 0x1B, 0x1E, 0x29, 0x36, 0x37,
-                             0x38, 0x3D, 0x3E, 0x3F, 0x45, 0x4A, 0x4C, 0x50, 0x54, 0x5F, 0x66, 0x6B}
+                             0x38, 0x3D, 0x3E, 0x3F, 0x41, 0x45, 0x4A, 0x4C, 0x4F, 0x50,
+                             0x51, 0x52, 0x54, 0x5F, 0x66, 0x6B}
         for attribute in attributes:
             if attribute.kind in pc_attributes:
                 if not isinstance(attribute.value, bytes) or len(attribute.value) % 4:
