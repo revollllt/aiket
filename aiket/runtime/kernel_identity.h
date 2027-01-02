@@ -95,7 +95,7 @@ public:
         const unsigned abi = static_cast<uint8_t>(image[8]);
         if (abi != 7 && abi != 8) return std::nullopt;
         const uint64_t arch = little(image, abi == 7 ? 48 : 49, 1);
-        if (arch != 90 && arch != 120) return std::nullopt;
+        if (arch != 90 && arch != 100 && arch != 120) return std::nullopt;
         const uint64_t urz = arch == 90 ? 0x3F : 0xFF;
         const std::string text = ".text." + kernel;
         constexpr uint64_t operand_mask = 0x000001FFFFFFFFFFULL;

@@ -103,7 +103,7 @@ class SpliceTestCase(unittest.TestCase):
         """Splice a small ELF with real parameter metadata and reparse its emitted text."""
         names = b'\0.strtab\0.symtab\0.text.k\0.nv.info.k\0.nv.constant0.k\0.nv.info\0k\0'
         text = b''.join(word.to_bytes(16, 'little') for _, word in body)
-        param_base = 0x380 if arch == 120 else 0x210
+        param_base = 0x380 if arch in (100, 120) else 0x210
         info = encode_attributes([
             NvAttribute(4, 0x17, struct.pack('<IHHI', 0, 0, 0, 0x21F000)),
             NvAttribute(4, 0x0A, struct.pack('<IHH', 2, param_base, 8)),

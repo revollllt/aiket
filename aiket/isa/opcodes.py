@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from . import sm90, sm120
 
-ARITHMETIC = {'FADD', 'FFMA', 'FMUL', 'FMNMX', 'HADD2', 'HFMA2', 'HMUL2', 'IADD', 'IADD3', 'IMAD'}
+ARITHMETIC = {'FADD', 'FFMA', 'FMUL', 'FMNMX', 'FMNMX3', 'HADD2', 'HFMA2', 'HMUL2', 'IADD', 'IADD3', 'IMAD'}
 
 # ---------------------------------------------------------------------------
 # 13-bit control/relocation opcodes: bit 91 || bits 11..0
@@ -46,7 +46,7 @@ def opcode13(word: int) -> int:
 # Plain destination-first scalar forms shared by predicate and register decoding.
 SCALAR_FAMILIES = frozenset({
     'S2R', 'S2UR', 'MOV', 'UMOV', 'SEL', 'USEL', 'FSEL', 'PRMT', 'UPRMT', 'SHF', 'USHF',
-    'IADD', 'VIADD', 'VIMNMX', 'FFMA', 'HFMA2', 'FMUL', 'FADD', 'FMNMX',
+    'IADD', 'VIADD', 'VIMNMX', 'FFMA', 'HFMA2', 'FMUL', 'FADD', 'FMNMX', 'FMNMX3',
     'F2FP', 'F2I', 'I2F', 'I2FP', 'IABS', 'MUFU', 'FLO', 'UFLO', 'POPC', 'UPOPC', 'BREV', 'UBREV',
 }) | sm90.SCALAR_FAMILIES | sm120.SCALAR_FAMILIES
 

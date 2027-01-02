@@ -155,7 +155,7 @@ int main() {
             subprocess.run([compiler, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', str(headers), '-x', 'c++',
                             '-', '-o', str(binary)], input=driver, text=True, check=True)
             ctrl = Control()
-            for arch in (90, 120):
+            for arch in (90, 100, 120):
                 for cta_dims in (None, (32, 1, 1)):
                     for compact in (False, True):
                         for mode in ('stop', 'ring'):

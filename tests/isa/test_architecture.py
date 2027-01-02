@@ -97,12 +97,15 @@ class ArchitectureTests(unittest.TestCase):
             self.assertEqual(((word >> (hi - 13)) & 0x3fff) * 4, expected)
 
     def test_supported_architecture_facts(self) -> None:
-        self.assertEqual(SUPPORTED_ARCHS, {90, 120})
-        sm90, sm120 = arch_spec(90), arch_spec(120)
+        self.assertEqual(SUPPORTED_ARCHS, {90, 100, 120})
+        sm90, sm100, sm120 = arch_spec(90), arch_spec(100), arch_spec(120)
         self.assertEqual(sm90.c0_dim_offsets, (0, 4, 8, 12, 16))
+        self.assertEqual(sm100.c0_dim_offsets, (0x360, 0x364, 0x368, 0x370, 0x374))
         self.assertEqual(sm120.c0_dim_offsets, (0x360, 0x364, 0x368, 0x370, 0x374))
         for spec, limit, urz, life_cap, ldcu, elect in (
-            (sm90, 62, 63, None, False, False), (sm120, 79, 255, 62, True, True),
+            (sm90, 62, 63, None, False, False),
+            (sm100, 79, 255, 62, True, True),
+            (sm120, 79, 255, 62, True, True),
         ):
             with self.subTest(arch=spec.arch):
                 self.assertEqual((spec.max_encodable_ur, spec.urz_encoding), (limit, urz))
@@ -111,8 +114,8 @@ class ArchitectureTests(unittest.TestCase):
                 self.assertEqual(spec.elect_uses_sm120_encoding, elect)
                 self.assertEqual(spec.max_scratch_ur, 62)
                 self.assertEqual(spec.stg_wait_stall, 4)
-        with self.assertRaisesRegex(ValueError, 'sm_100'):
-            arch_spec(100)
+        with self.assertRaisesRegex(ValueError, 'sm_80'):
+            arch_spec(80)
 
     def test_payload_register_limits(self) -> None:
         self.assertEqual(parse_payload_override('x=UR62', arch=90).reg_num, 62)
