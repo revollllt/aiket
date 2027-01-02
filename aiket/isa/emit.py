@@ -22,12 +22,17 @@ SR_CTAID_Z = 0x27
 SR_VIRTUALSMID = 0x43
 
 
-def check_gpr(reg: int, *, allow_rz: bool = False, even: bool = False) -> None:
+def check_gpr(reg: int, *, allow_rz: bool = False, even: bool = False, align: int = 1) -> None:
     limit = 255 if allow_rz else 254
     if not 0 <= reg <= limit:
         raise ValueError(f'GPR index out of range: R{reg}')
-    if even and reg < 255 and reg % 2 != 0:
-        raise ValueError(f'64-bit GPR pair must be even-aligned: R{reg}')
+    effective_align = max(align, 2 if even else 1)
+    if effective_align > 1 and reg < 255:
+        if reg % effective_align != 0:
+            label = '64-bit GPR pair must be even-aligned' if effective_align == 2 else f'{effective_align * 32}-bit GPR tuple must be {effective_align}-aligned'
+            raise ValueError(f'{label}: R{reg}')
+        if reg + effective_align - 1 > 254:
+            raise ValueError(f'{effective_align * 32}-bit GPR tuple exceeds R254: R{reg}')
 
 
 def check_ur(reg: int, spec: ArchSpec, *, even: bool = False) -> None:
@@ -248,22 +253,25 @@ def encode_lop3_and_imm(
     return control.apply((hi << 64) | lo)
 
 
+_STG_WIDTH_HI = {32: 0x08100900, 64: 0x08100B00, 128: 0x08100D00}
+
+
 def encode_stg_ur(r_val: int, ur_base_pair: int, offset: int, pred_guard: int,
                   width_bits: int, control: Control, *, arch: int = 90) -> int:
-    """Encode `@P STG.E[.64] [RZ.U32+URbase+offset], Rval`."""
-    check_gpr(r_val, allow_rz=True, even=(width_bits == 64))
+    """Encode `@P STG.E[.64|.128] [RZ.U32+URbase+offset], Rval`."""
+    if width_bits not in _STG_WIDTH_HI:
+        raise ValueError(f'Unsupported STG width_bits: {width_bits}')
+    check_gpr(r_val, allow_rz=True, align=width_bits // 32)
     check_ur(ur_base_pair, arch_spec(arch), even=True)
     check_pred(pred_guard, allow_pt=True)
-    if width_bits not in (32, 64):
-        raise ValueError(f'Unsupported STG width_bits: {width_bits}')
     if not -(1 << 23) <= offset < (1 << 23):
         raise ValueError(f'STG signed 24-bit offset out of range: {offset}')
     lo = (((offset & 0xFFFFFF) << 40)  # [63:40] Signed byte displacement.
-          | (r_val << 32)              # [39:32] Store data, single GPR or pair base.
+          | (r_val << 32)              # [39:32] Store data, single GPR, pair, or 4-aligned quad base.
           | (255 << 24)                # [31:24] Zero per-lane offset (RZ).
           | (pred_guard << 12)         # [15:12] Elected lane predicate.
           | 0x986)                     # [11:0]  STG.E.
-    hi = (0x08100B00 if width_bits == 64 else 0x08100900) | ur_base_pair  # [71:64] Address UR pair.
+    hi = _STG_WIDTH_HI[width_bits] | ur_base_pair  # [75:73] sz (4/5/6), [72] .E, [71:64] Address UR pair.
     return control.apply((hi << 64) | lo)
 
 

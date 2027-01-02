@@ -196,38 +196,44 @@ def build_init_words(
     if not single_pair:
         words.append(encode_uiadd3_64_imm(ur_cursor_pair, ur_base_pair, WARP_HEADER_BYTES,
                                           _STALL_1, arch=arch))
+    quad_header = (not pack_entry_warpid and r_gt_pair % 4 == 0 and r_gt_pair <= 248
+                   and r_acc == r_gt_pair + 2 and r_tmp == r_gt_pair + 3)
     words.extend([
         encode_elect(p_init, Control(stall=2, yield_flag=False), arch=arch),
         encode_cs2r_globaltimer64(r_gt_pair, _YIELD_13),
         encode_cs2r_clock32(r_acc, _STALL_6),
         encode_s2r(r_tmp, SR_VIRTUALSMID, Control(stall=1, yield_flag=False, write_barrier=sb_smid)),
-        encode_stg_ur(
+    ])
+    if quad_header:
+        ready_smid = Control(stall=stg_wait_stall, yield_flag=False, read_barrier=sb_stg, wait_mask=w_smid)
+        words.append(encode_stg_ur(r_gt_pair, ur_base_pair, 0x00, p_init, 128, ready_smid, arch=arch))
+    else:
+        words.append(encode_stg_ur(
             r_gt_pair, ur_base_pair, 0x00, p_init, 64,
             _store_control(sb_stg, stg_wait_stall if pack_entry_warpid else 1),
             arch=arch,
-        ),
-    ])
-    # Both SM90 and SM120 STG read_barrier require >=2 cycles before a following
-    # wait_mask (especially on Uniform Datapath UIADD3.64) observes it; pad to 4
-    # cycles, which hides inside LSU operand capture at zero instruction cost.
-    if pack_entry_warpid:
-        # Reuse r_gt_pair after STG.64 retires (+0 GPRs): pack 7-bit entry %warpid
-        # ((SR_VIRTID >> 8) & 0x7F) into bits [16..22] of header word 0x0c.
-        words.extend([
-            encode_s2r(r_gt_pair, SR_VIRTID, Control(stall=4, yield_flag=False, write_barrier=sb_s2r, wait_mask=w_stg)),
-            encode_lop3_and_imm(r_gt_pair, r_gt_pair, 0x7F00, Control(stall=6, yield_flag=False, wait_mask=w_s2r)),
-            encode_lea_rr(r_tmp, r_gt_pair, r_tmp, 8, Control(stall=6, yield_flag=False, wait_mask=w_smid)),
-        ])
-        ready_smid = _store_control(sb_stg, stg_wait_stall)
-    else:
-        ready_smid = Control(stall=stg_wait_stall, yield_flag=False, read_barrier=sb_stg, wait_mask=w_smid)
-    if r_acc % 2 == 0 and r_tmp == r_acc + 1:
-        words.append(encode_stg_ur(r_acc, ur_base_pair, 0x08, p_init, 64, ready_smid, arch=arch))
-    else:
-        words.extend([
-            encode_stg_ur(r_acc, ur_base_pair, 0x08, p_init, 32, _store_control(sb_stg, 1), arch=arch),
-            encode_stg_ur(r_tmp, ur_base_pair, 0x0C, p_init, 32, ready_smid, arch=arch),
-        ])
+        ))
+        # Both SM90 and SM120 STG read_barrier require >=2 cycles before a following
+        # wait_mask (especially on Uniform Datapath UIADD3.64) observes it; pad to 4
+        # cycles, which hides inside LSU operand capture at zero instruction cost.
+        if pack_entry_warpid:
+            # Reuse r_gt_pair after STG.64 retires (+0 GPRs): pack 7-bit entry %warpid
+            # ((SR_VIRTID >> 8) & 0x7F) into bits [16..22] of header word 0x0c.
+            words.extend([
+                encode_s2r(r_gt_pair, SR_VIRTID, Control(stall=4, yield_flag=False, write_barrier=sb_s2r, wait_mask=w_stg)),
+                encode_lop3_and_imm(r_gt_pair, r_gt_pair, 0x7F00, Control(stall=6, yield_flag=False, wait_mask=w_s2r)),
+                encode_lea_rr(r_tmp, r_gt_pair, r_tmp, 8, Control(stall=6, yield_flag=False, wait_mask=w_smid)),
+            ])
+            ready_smid = _store_control(sb_stg, stg_wait_stall)
+        else:
+            ready_smid = Control(stall=stg_wait_stall, yield_flag=False, read_barrier=sb_stg, wait_mask=w_smid)
+        if r_acc % 2 == 0 and r_tmp == r_acc + 1:
+            words.append(encode_stg_ur(r_acc, ur_base_pair, 0x08, p_init, 64, ready_smid, arch=arch))
+        else:
+            words.extend([
+                encode_stg_ur(r_acc, ur_base_pair, 0x08, p_init, 32, _store_control(sb_stg, 1), arch=arch),
+                encode_stg_ur(r_tmp, ur_base_pair, 0x0C, p_init, 32, ready_smid, arch=arch),
+            ])
     # Retire STG source/address capture before original kernel runs (and before advancing single-pair cursor).
     if single_pair and advance_cursor and slab_bytes > WARP_HEADER_BYTES:
         words.append(encode_uiadd3_64_imm(ur_cursor_pair, ur_cursor_pair, WARP_HEADER_BYTES,
@@ -294,7 +300,17 @@ def build_reg_exit_flush_words(
     final_store = _store_control(sb_slot, arch_spec(arch).stg_wait_stall)
     words: list[int] = []
     wr_pred = p_guard if conditional_exit and p_guard is not None else p_exit
-    for idx, (offset, r_lo, r_hi) in enumerate(range_slots):
+    idx = 0
+    while idx < len(range_slots):
+        offset, r_lo, r_hi = range_slots[idx]
+        if not conditional_exit and idx + 1 < len(range_slots):
+            next_offset, r_lo2, r_hi2 = range_slots[idx + 1]
+            if (next_offset == offset + 8 and r_lo % 4 == 0 and r_lo <= 248
+                    and (r_hi, r_lo2, r_hi2) == (r_lo + 1, r_lo + 2, r_lo + 3)):
+                control = final_store if idx + 2 == len(range_slots) else store
+                words.append(encode_stg_ur(r_lo, ur_base_pair, offset, wr_pred, 128, control, arch=arch))
+                idx += 2
+                continue
         if conditional_exit:
             words.append(encode_isetp_pred_from_gpr(wr_pred, r_hi, _YIELD_13, pred_and=p_exit))
         control = final_store if idx + 1 == len(range_slots) else store
@@ -303,6 +319,7 @@ def build_reg_exit_flush_words(
         else:
             words.append(encode_stg_ur(r_lo, ur_base_pair, offset, wr_pred, 32, store, arch=arch))
             words.append(encode_stg_ur(r_hi, ur_base_pair, offset + 4, wr_pred, 32, control, arch=arch))
+        idx += 1
     return words
 
 
@@ -398,45 +415,59 @@ def build_record_words(
     """
     words = _elect_guard(p_guard, r_save_pred, reclaim_entry_wait, arch)
     words.append(encode_cs2r_clock32(r_clk, _STALL_6))
-    if early_ur_move:
-        # The sink scheduler proves the UR stable and the even pair free.
-        # LEA and the offset calculation provide six cycles before STG.64.
-        assert payload_ur is not None and payload_width == 32 and coalesced
-        words.append(encode_mov_r_ur(r_clk + 1, payload_ur, _STALL_1, arch=arch))
-    words.extend(build_record_tag(site_id_1based, r_clk, r_clk, ur_cursor_pair, stop_clamp, arch=arch))
     stg_wait_stall = arch_spec(arch).stg_wait_stall
     store_control = _store_control(sb_slot, 1)
     wait_store_control = _store_control(sb_slot, stg_wait_stall)
     record_bytes = WARP_SYNC_RECORD_BYTES if payload_width == 64 else WARP_RECORD_BYTES
-    if payload_width == 64:
-        hi_ctrl = store_control if ring_wrap is not None else wait_store_control
+    if payload_width == 64 and coalesced:
+        # Pack [tag, payload_lo, payload_hi, 0] into the 4-aligned quad r_clk..r_clk+3
+        # so one STG.E.128 replaces 3-4 scalar STG.E instructions and intermediate waits.
         if payload_ur is not None:
-            words.append(encode_stg_ur(r_clk, ur_cursor_pair, 0, p_guard, 32, wait_store_control, arch=arch))
-            words.append(encode_mov_r_ur(r_clk, payload_ur,
-                                         Control(stall=6, yield_flag=False, wait_mask=1 << sb_slot), arch=arch))
-            words.append(encode_stg_ur(r_clk, ur_cursor_pair, 4, p_guard, 32, wait_store_control, arch=arch))
-            words.append(encode_mov_r_ur(r_clk, payload_ur + 1,
-                                         Control(stall=6, yield_flag=False, wait_mask=1 << sb_slot), arch=arch))
-            words.append(encode_stg_ur(r_clk, ur_cursor_pair, 8, p_guard, 32, hi_ctrl, arch=arch))
+            words.append(encode_mov_r_ur(r_clk + 1, payload_ur, _STALL_1, arch=arch))
+            words.append(encode_mov_r_ur(r_clk + 2, payload_ur + 1, _STALL_1, arch=arch))
         else:
-            words.append(encode_stg_ur(r_clk, ur_cursor_pair, 0, p_guard, 32, store_control, arch=arch))
-            words.append(encode_stg_ur(r_payload, ur_cursor_pair, 4, p_guard, 32, store_control, arch=arch))
-            words.append(encode_stg_ur(r_payload + 1, ur_cursor_pair, 8, p_guard, 32, hi_ctrl, arch=arch))
-        if ring_wrap is not None:
-            words.append(encode_stg_ur(255, ur_cursor_pair, 12, p_guard, 32, wait_store_control, arch=arch))
-    elif coalesced:
-        if payload_ur is not None and not early_ur_move:
-            words.append(encode_mov_r_ur(r_clk + 1, payload_ur, _STALL_6, arch=arch))
-        words.append(encode_stg_ur(r_clk, ur_cursor_pair, 0, p_guard, 64, wait_store_control, arch=arch))
+            hi_src = r_payload + 1 if r_payload < 255 else 255
+            words.append(encode_lea_imm(r_clk + 1, r_payload, 0, 0, _STALL_1))
+            words.append(encode_lea_imm(r_clk + 2, hi_src, 0, 0, _STALL_1))
+        words.append(encode_lea_imm(r_clk + 3, 255, 0, 0, _STALL_1))
+        words.extend(build_record_tag(site_id_1based, r_clk, r_clk, ur_cursor_pair, stop_clamp, arch=arch))
+        words.append(encode_stg_ur(r_clk, ur_cursor_pair, 0, p_guard, 128, wait_store_control, arch=arch))
     else:
-        first_store_control = wait_store_control if (payload_ur is not None or elide_zero_payload) else store_control
-        words.append(encode_stg_ur(r_clk, ur_cursor_pair, 0, p_guard, 32, first_store_control, arch=arch))
-        if payload_ur is not None:
-            # Reuse the tag GPR only after the scalar store captures it.
-            words.append(encode_mov_r_ur(r_clk, payload_ur, Control(stall=6, yield_flag=False, wait_mask=1 << sb_slot), arch=arch))
-            r_payload = r_clk
-        if not elide_zero_payload:
-            words.append(encode_stg_ur(r_payload, ur_cursor_pair, 4, p_guard, 32, wait_store_control, arch=arch))
+        if early_ur_move:
+            # The sink scheduler proves the UR stable and the even pair free.
+            # LEA and the offset calculation provide six cycles before STG.64.
+            assert payload_ur is not None and payload_width == 32 and coalesced
+            words.append(encode_mov_r_ur(r_clk + 1, payload_ur, _STALL_1, arch=arch))
+        words.extend(build_record_tag(site_id_1based, r_clk, r_clk, ur_cursor_pair, stop_clamp, arch=arch))
+        if payload_width == 64:
+            hi_ctrl = store_control if ring_wrap is not None else wait_store_control
+            if payload_ur is not None:
+                words.append(encode_stg_ur(r_clk, ur_cursor_pair, 0, p_guard, 32, wait_store_control, arch=arch))
+                words.append(encode_mov_r_ur(r_clk, payload_ur,
+                                             Control(stall=6, yield_flag=False, wait_mask=1 << sb_slot), arch=arch))
+                words.append(encode_stg_ur(r_clk, ur_cursor_pair, 4, p_guard, 32, wait_store_control, arch=arch))
+                words.append(encode_mov_r_ur(r_clk, payload_ur + 1,
+                                             Control(stall=6, yield_flag=False, wait_mask=1 << sb_slot), arch=arch))
+                words.append(encode_stg_ur(r_clk, ur_cursor_pair, 8, p_guard, 32, hi_ctrl, arch=arch))
+            else:
+                words.append(encode_stg_ur(r_clk, ur_cursor_pair, 0, p_guard, 32, store_control, arch=arch))
+                words.append(encode_stg_ur(r_payload, ur_cursor_pair, 4, p_guard, 32, store_control, arch=arch))
+                words.append(encode_stg_ur(r_payload + 1, ur_cursor_pair, 8, p_guard, 32, hi_ctrl, arch=arch))
+            if ring_wrap is not None:
+                words.append(encode_stg_ur(255, ur_cursor_pair, 12, p_guard, 32, wait_store_control, arch=arch))
+        elif coalesced:
+            if payload_ur is not None and not early_ur_move:
+                words.append(encode_mov_r_ur(r_clk + 1, payload_ur, _STALL_6, arch=arch))
+            words.append(encode_stg_ur(r_clk, ur_cursor_pair, 0, p_guard, 64, wait_store_control, arch=arch))
+        else:
+            first_store_control = wait_store_control if (payload_ur is not None or elide_zero_payload) else store_control
+            words.append(encode_stg_ur(r_clk, ur_cursor_pair, 0, p_guard, 32, first_store_control, arch=arch))
+            if payload_ur is not None:
+                # Reuse the tag GPR only after the scalar store captures it.
+                words.append(encode_mov_r_ur(r_clk, payload_ur, Control(stall=6, yield_flag=False, wait_mask=1 << sb_slot), arch=arch))
+                r_payload = r_clk
+            if not elide_zero_payload:
+                words.append(encode_stg_ur(r_payload, ur_cursor_pair, 4, p_guard, 32, wait_store_control, arch=arch))
     words.extend(advance_cursor(ur_cursor_pair, record_bytes, sb_slot, arch=arch,
                                 stop_clamp=stop_clamp, ring_wrap=ring_wrap,
                                 scratch_gpr=r_clk, guard_pred=p_guard))
@@ -472,18 +503,32 @@ def build_sync_anchor_words(
     """
     stg_wait_stall = arch_spec(arch).stg_wait_stall
     words = _elect_guard(p_guard, r_save_pred, reclaim_entry_wait, arch)
-    words.extend([
-        encode_cs2r_globaltimer64(r_gt_pair, _YIELD_13),
-        encode_cs2r_clock32(r_clk, _STALL_6),
-    ])
-    words.extend(build_record_tag(site_id_1based, r_clk, r_tag, ur_cursor_pair, stop_clamp, arch=arch))
-    store = _store_control(sb_slot, 1)
-    words.extend([
-        encode_stg_ur(r_tag, ur_cursor_pair, 0x00, p_guard, 32, store, arch=arch),
-        encode_stg_ur(r_gt_pair, ur_cursor_pair, 0x04, p_guard, 32, store, arch=arch),
-        encode_stg_ur(r_clk, ur_cursor_pair, 0x08, p_guard, 32, store, arch=arch),
-        encode_stg_ur(r_gt_pair + 1, ur_cursor_pair, 0x0C, p_guard, 32, _store_control(sb_slot, stg_wait_stall), arch=arch),
-    ])
+    quad_sync = r_tag % 4 == 0 and r_tag <= 248 and r_clk == r_tag + 1 and r_gt_pair == r_tag + 2
+    if quad_sync:
+        # Pack [tag, gt_lo, sm_clock32, gt_hi] into r_tag..r_tag+3 and flush with one STG.E.128.
+        words.extend([
+            encode_cs2r_globaltimer64(r_gt_pair, _YIELD_13),
+            encode_cs2r_clock32(r_tag, _STALL_6),
+            encode_lea_imm(r_tag + 1, r_tag + 2, 0, 0, _STALL_1),
+            encode_lea_imm(r_tag + 2, r_tag, 0, 0, _STALL_1),
+        ])
+        words.extend(build_record_tag(site_id_1based, r_tag, r_tag, ur_cursor_pair, stop_clamp, arch=arch))
+        words.append(encode_stg_ur(r_tag, ur_cursor_pair, 0x00, p_guard, 128,
+                                   _store_control(sb_slot, stg_wait_stall), arch=arch))
+    else:
+        words.extend([
+            encode_cs2r_globaltimer64(r_gt_pair, _YIELD_13),
+            encode_cs2r_clock32(r_clk, _STALL_6),
+        ])
+        words.extend(build_record_tag(site_id_1based, r_clk, r_tag, ur_cursor_pair, stop_clamp, arch=arch))
+        store = _store_control(sb_slot, 1)
+        words.extend([
+            encode_stg_ur(r_tag, ur_cursor_pair, 0x00, p_guard, 32, store, arch=arch),
+            encode_stg_ur(r_gt_pair, ur_cursor_pair, 0x04, p_guard, 32, store, arch=arch),
+            encode_stg_ur(r_clk, ur_cursor_pair, 0x08, p_guard, 32, store, arch=arch),
+            encode_stg_ur(r_gt_pair + 1, ur_cursor_pair, 0x0C, p_guard, 32,
+                          _store_control(sb_slot, stg_wait_stall), arch=arch),
+        ])
     words.extend(advance_cursor(ur_cursor_pair, WARP_SYNC_RECORD_BYTES, sb_slot, arch=arch,
                                 stop_clamp=stop_clamp, ring_wrap=ring_wrap,
                                 scratch_gpr=r_clk, guard_pred=p_guard))
@@ -518,7 +563,7 @@ def init_slab_bytes(cubin: Cubin) -> int | None:
             return slab
         # Compact 1-pair or register-only INIT: ur_base == ur_cursor and ELECT follows immediately.
         if ur_base == ur_cursor and (next_lo & 0xFFFF) == 0x782F:
-            for delta in (7, 8, 10, 11):
+            for delta in (6, 7, 8, 10, 11):
                 tail_off = offset + 16 * delta
                 if len(text) < tail_off + 16:
                     continue
@@ -600,3 +645,86 @@ def build_uniform64_single_words(
     if r_save_pred is not None:
         words.append(encode_isetp_pred_from_gpr(p_guard, r_save_pred, _YIELD_13))
     return words
+
+
+def build_packed_quad_words(
+    site_ids: tuple[int, int, int, int],
+    ur_cursor_pair: int,
+    r_quad_base: int,
+    p_guard: int,
+    sb_slot: int,
+    *,
+    stop_clamp: CursorBounds,
+    arch: int = 90,
+) -> tuple[list[int], list[int], list[int], list[int]]:
+    """Build a 4-event packed quad sharing one STG.E.128 and one stop-mode cursor advance (+16 B).
+
+    Returns ``(words_a, words_b, words_c, words_d)``:
+      - Standard stop (5 UR + 1 UP): 1 + 1 + 1 + 10 = 13 instructions total.
+      - Compact stop (2 UR + 0 UP): 1 + 1 + 1 + 13 = 16 instructions total.
+    ELECT -> STG.E.128 spacing is 17 cycles; last LEA -> STG.E.128 spacing is 6 cycles.
+    """
+    sid_a, sid_b, sid_c, sid_d = site_ids
+    words_a = [encode_cs2r_clock32(r_quad_base, _STALL_6)]
+    words_b = [encode_cs2r_clock32(r_quad_base + 1, _STALL_6)]
+    words_c = [encode_cs2r_clock32(r_quad_base + 2, _STALL_6)]
+    words_d: list[int] = [
+        encode_elect(p_guard, Control(stall=2, yield_flag=False), arch=arch),
+        encode_cs2r_clock32(r_quad_base + 3, _STALL_6),
+        encode_lea_imm(r_quad_base, r_quad_base, sid_a, SITE_ID_BITS, _STALL_1),
+        encode_lea_imm(r_quad_base + 1, r_quad_base + 1, sid_b, SITE_ID_BITS, _STALL_1),
+        encode_lea_imm(r_quad_base + 2, r_quad_base + 2, sid_c, SITE_ID_BITS, _STALL_1),
+    ]
+    words_d.extend(build_record_tag(sid_d, r_quad_base + 3, r_quad_base + 3, ur_cursor_pair, stop_clamp, arch=arch))
+    control = _store_control(sb_slot, arch_spec(arch).stg_wait_stall)
+    words_d.append(encode_stg_ur(r_quad_base, ur_cursor_pair, 0, p_guard, 128, control, arch=arch))
+    words_d.extend(advance_cursor(
+        ur_cursor_pair, 2 * WARP_RECORD_BYTES, sb_slot, arch=arch, stop_clamp=stop_clamp,
+        ring_wrap=None, scratch_gpr=r_quad_base, guard_pred=p_guard,
+    ))
+    return words_a, words_b, words_c, words_d
+
+
+def build_packed_payload_pair_words(
+    site_id_a: int,
+    site_id_b: int,
+    ur_cursor_pair: int,
+    r_quad_base: int,
+    p_guard: int,
+    sb_slot: int,
+    *,
+    payload_a_gpr: int | None,
+    payload_a_ur: int | None,
+    payload_b_gpr: int | None,
+    payload_b_ur: int | None,
+    stop_clamp: CursorBounds,
+    arch: int = 90,
+) -> tuple[list[int], list[int]]:
+    """Pack two ordinary 32-bit payload records `(tag_A, pay_A, tag_B, pay_B)` into one STG.E.128.
+
+    Wire layout matches two consecutive standard 8-byte records so no decoder change is required.
+    ELECT -> STG.E.128 spacing is 15 cycles; CS2R -> LEA is 7 cycles; last LEA -> STG.E.128 is 6 cycles.
+    """
+    def _copy(dst: int, gpr: int | None, ur: int | None, ctrl: Control) -> int:
+        if ur is not None:
+            return encode_mov_r_ur(dst, ur, ctrl, arch=arch)
+        return encode_lea_imm(dst, gpr if gpr is not None else 255, 0, 0, ctrl)
+
+    words_a = [
+        encode_cs2r_clock32(r_quad_base, _STALL_1),
+        _copy(r_quad_base + 1, payload_a_gpr, payload_a_ur, _STALL_6),
+    ]
+    words_b: list[int] = [
+        encode_elect(p_guard, Control(stall=2, yield_flag=False), arch=arch),
+        encode_cs2r_clock32(r_quad_base + 2, Control(stall=5, yield_flag=False)),
+        _copy(r_quad_base + 3, payload_b_gpr, payload_b_ur, _STALL_1),
+        encode_lea_imm(r_quad_base, r_quad_base, site_id_a, SITE_ID_BITS, _STALL_1),
+    ]
+    words_b.extend(build_record_tag(site_id_b, r_quad_base + 2, r_quad_base + 2, ur_cursor_pair, stop_clamp, arch=arch))
+    control = _store_control(sb_slot, arch_spec(arch).stg_wait_stall)
+    words_b.append(encode_stg_ur(r_quad_base, ur_cursor_pair, 0, p_guard, 128, control, arch=arch))
+    words_b.extend(advance_cursor(
+        ur_cursor_pair, 2 * WARP_RECORD_BYTES, sb_slot, arch=arch, stop_clamp=stop_clamp,
+        ring_wrap=None, scratch_gpr=r_quad_base, guard_pred=p_guard,
+    ))
+    return words_a, words_b

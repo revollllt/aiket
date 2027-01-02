@@ -143,7 +143,11 @@ class ProbesTests(SpliceTestCase):
 
         base_init = build_init_words(0x160, 544, 4, 6, 8, 0, 2, 3, 0, arch=90, pack_entry_warpid=False)
         packed_init = build_init_words(0x160, 544, 4, 6, 8, 0, 2, 3, 0, arch=90, pack_entry_warpid=True)
-        self.assertEqual(len(packed_init), len(base_init) + 3)
+        # Base INIT coalesces R0..R3 into one STG.E.128; warpid packing splits the 2 stores (+1) plus 3 bit-pack insns.
+        self.assertEqual(len(packed_init), len(base_init) + 4)
+        base_stores = [w for w in base_init if w & 0xFFF == 0x986]
+        self.assertEqual(len(base_stores), 1)
+        self.assertEqual((base_stores[0] >> 73) & 7, 6)
         # Verify the 3 inserted instructions reuse R0 (r_gt_pair) and update R3 (r_tmp).
         low64 = [w & ((1 << 64) - 1) for w in packed_init]
         self.assertIn(0x0000000000007919, low64)          # S2R R0, SR_VIRTID

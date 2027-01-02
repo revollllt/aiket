@@ -39,8 +39,14 @@ class EncodingTests(unittest.TestCase):
         self.assertEqual(encode_lea_imm(8, 8, 0x15, 6, issue), 0x000FE200078E30FF0000001508087811)
         store64 = Control(stall=1, yield_flag=False, read_barrier=1)
         store32 = Control(stall=1, yield_flag=False, read_barrier=2)
+        store128 = Control(stall=4, yield_flag=False, read_barrier=1)
         self.assertEqual(encode_stg_ur(42, 2, 0, 3, 64, store64), 0x0003E20008100B020000002AFF003986)
         self.assertEqual(encode_stg_ur(222, 0, 4, 4, 32, store32), 0x0005E20008100900000004DEFF004986)
+        self.assertEqual(encode_stg_ur(40, 2, 0, 3, 128, store128), 0x0003E80008100D0200000028FF003986)
+        self.assertEqual(encode_stg_ur(40, 2, 0, 3, 128, store128, arch=120), 0x0003E80008100D0200000028FF003986)
+        for bad_reg in (1, 2, 3, 252):
+            with self.assertRaises(ValueError):
+                encode_stg_ur(bad_reg, 2, 0, 3, 128, store128)
 
         # Predicate save at 0x02a40, restore at 0x000a0, exit at 0x00590
         save = Control(stall=4, yield_flag=True)

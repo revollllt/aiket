@@ -122,7 +122,7 @@ def compact_fitted_capacity(capacity: int, *, overflow_mode: str, has_wide: bool
 def allocate_warp_slab(
     rows: Sequence[Instruction], sites: Sequence[StandaloneSite], entry_live: frozenset[str], *,
     capacity: int, overflow_mode: str, max_scratch_ur: int,
-    auto_capacity: bool = False, force_compact: bool = False,
+    auto_capacity: bool = False, force_compact: bool = False, has_packed128: bool = False,
 ) -> WarpSlab:
     """Size the record area and reserve the registers required by the overflow mode.
 
@@ -131,7 +131,7 @@ def allocate_warp_slab(
     Automatically falls back to the compact 2-UR + 0-UP power-of-2 aligned slab
     when uniform registers or uniform predicates are exhausted (or ``force_compact``).
     """
-    has_wide = any(site.phase == 'sync' or site.payload_width == 64 for site in sites)
+    has_wide = has_packed128 or any(site.phase == 'sync' or site.payload_width == 64 for site in sites)
 
     def _raw_size(cap: int) -> tuple[int, int]:
         lim = WARP_HEADER_BYTES + cap * WARP_RECORD_BYTES
@@ -196,6 +196,13 @@ def usable_gpr_cap(guaranteed_cap: int) -> int:
 def even_gpr_pairs(free: Sequence[int]) -> list[int]:
     """Return the low halves of intact even pairs in ascending free GPR indices."""
     return [low for low, high in zip(free, free[1:]) if low % 2 == 0 and high == low + 1]
+
+
+def aligned_gpr_quads(free: Sequence[int]) -> list[int]:
+    """Return the bases of intact 4-aligned GPR quads (`base..base+3 <= R251`) in ascending order."""
+    free_set = set(free)
+    return [base for base in free if base % 4 == 0 and base <= 248
+            and (base + 1) in free_set and (base + 2) in free_set and (base + 3) in free_set]
 
 
 @dataclass(frozen=True)
@@ -411,6 +418,15 @@ class Scratch:
             guard = eligible[-1]
 
         if site.phase == 'sync':
+            free_sync = [reg for reg in range(cap) if f'R{reg}' not in unavailable]
+            quads = aligned_gpr_quads(free_sync)
+            if quads and len(free_sync) >= 4 + int(save_guard):
+                q = quads[0]
+                saved = next(reg for reg in free_sync if reg not in (q, q + 1, q + 2, q + 3)) if save_guard else None
+                return ProbeResources(
+                    q + 1, guard, slot, predicate_save_gpr=saved,
+                    reclaimed_scoreboard=reclaimed, coalesced=True, timer_and_tag=(q + 2, q),
+                )
             gprs = pick_free_gprs(unavailable, cap, 4 + int(save_guard))
             return ProbeResources(
                 gprs[2], guard, slot, predicate_save_gpr=gprs[4] if save_guard else None,
@@ -424,9 +440,16 @@ class Scratch:
                 f'Need {required} physically free GPRs below R{cap}; found {len(free)} '
                 f'(try --extra-registers for static-allocation kernels)'
             )
-        # A single 64-bit store needs an even pair: clock in the low half, payload in the high half.
+        # Coalesce 64-bit payload records into one STG.E.128 when a 4-aligned quad is free;
+        # coalesce 32-bit payload records into one STG.E.64 when an even pair is free.
         payload_gpr = site.payload_register
         if site.payload_width == 64:
+            quads = aligned_gpr_quads(free)
+            if quads and len(free) >= 4 + int(save_guard):
+                q = quads[0]
+                saved = next(reg for reg in free if reg not in (q, q + 1, q + 2, q + 3)) if save_guard else None
+                return ProbeResources(q, guard, slot, predicate_save_gpr=saved,
+                                      reclaimed_scoreboard=reclaimed, coalesced=True)
             pair = None
         elif site.payload_ur is not None and len(free) > required:
             pair = next(iter(even_gpr_pairs(free)), None)

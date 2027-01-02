@@ -38,6 +38,10 @@ def describe_probe_schedule(report: Mapping[str, object]) -> str | None:
     if schedule.get('requested') == 'packed':
         return (f"Requested packed · packed pairs {len(schedule['pairs'])} · "
                 f"shared boundaries {shared} · immediate sites {len(schedule['fallback'])}")
+    if schedule.get('requested') == 'packed128':
+        quads = len(schedule.get('quads', ()))
+        return (f"Requested packed128 · packed quads {quads} · packed pairs {len(schedule['pairs'])} · "
+                f"shared boundaries {shared} · immediate sites {len(schedule['fallback'])}")
     return (f"Requested {schedule['requested']} · scheduled pairs {len(schedule['pairs'])} · "
             f"immediate sites {len(schedule['fallback'])}{suffix}")
 

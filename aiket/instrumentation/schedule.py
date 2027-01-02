@@ -13,14 +13,15 @@ from ..isa.sm90 import WGMMA_COMMIT, WGMMA_FAMILIES, commit_only, hgmma_f32_n, w
 from ..placement.sites import StandaloneSite
 from .probes import (
     STOP_ADVANCE_CONTROL, STOP_COMPARE_CONTROL, STOP_OFFSET_CONTROL,
-    build_packed_pair_words, build_record_words, build_sync_anchor_words, build_uniform64_single_words,
+    build_packed_pair_words, build_packed_payload_pair_words, build_packed_quad_words, build_record_words,
+    build_sync_anchor_words, build_uniform64_single_words,
 )
 from .scratch import (
-    ProbeResources, Scratch, ScratchUnavailable, WarpSlab, even_gpr_pairs, observation_safe_window_pcs,
-    pick_free_scoreboard, usable_gpr_cap,
+    ProbeResources, Scratch, ScratchUnavailable, WarpSlab, even_gpr_pairs,
+    observation_safe_window_pcs, pick_free_scoreboard, usable_gpr_cap,
 )
 
-PROBE_SCHEDULES = ('immediate', 'deferred', 'interleaved', 'sink', 'packed')
+PROBE_SCHEDULES = ('immediate', 'deferred', 'interleaved', 'sink', 'packed', 'packed128')
 PARTICIPATION_BARRIER_FAMILIES = frozenset({'ELECT', 'BSSY', 'BSYNC', 'WARPSYNC', 'USETMAXREG'})
 GPR_SHORTAGE = 'insufficient scratch GPRs across interval'
 PREDICATE_SHORTAGE = 'insufficient scratch predicates across interval'
@@ -159,6 +160,25 @@ class PackedPair:
 
 
 @dataclass(frozen=True)
+class PackedQuad:
+    members: tuple[RecordProbe, RecordProbe, RecordProbe, RecordProbe]
+    pc: int  # Writeback boundary (= members[3].pc).
+    quad_gpr: int
+    guard_predicate: int
+    scoreboard_slot: int
+
+
+@dataclass(frozen=True)
+class PackedPayloadPair:
+    first: RecordProbe
+    second: RecordProbe
+    pc: int  # Writeback boundary (= second.pc).
+    quad_gpr: int
+    guard_predicate: int
+    scoreboard_slot: int
+
+
+@dataclass(frozen=True)
 class ProbeSchedule:
     records: list[RecordProbe]
     pairs: list[Writeback]
@@ -167,6 +187,8 @@ class ProbeSchedule:
     sunk: list[SunkWriteback] = field(default_factory=list)
     packed_pairs: list[PackedPair] = field(default_factory=list)
     uniform64_singles: dict[int, tuple[int, int | None]] = field(default_factory=dict)
+    packed_quads: list[PackedQuad] = field(default_factory=list)
+    packed_payload_pairs: list[PackedPayloadPair] = field(default_factory=list)
 
 
 def share_boundaries(records: list[RecordProbe], *, packed_tags: bool, overflow_mode: str) -> list[SharedBoundary]:
@@ -827,6 +849,269 @@ def schedule_packed(
     )
 
 
+_PACK128_SAFE_FAMILIES = SINK_REGISTER_FAMILIES | {'LEA'}
+
+
+def _straight_line_pack_reason(
+    pcs: Sequence[int], scratch: Scratch, barrier_origins: Mapping[int, list[int]],
+) -> str | None:
+    """Verify a strictly straight-line, unpredicated, wait-free, barrier-free register span."""
+    if any(a >= b for a, b in zip(pcs, pcs[1:])):
+        return 'shared or non-ascending observation boundary'
+    if any(pc in barrier_origins for pc in pcs):
+        return 'pending CTA barrier exposure'
+    start_pc, end_pc = pcs[0], pcs[-1]
+    by_pc = scratch.by_pc
+    for pc in range(start_pc, end_pc, 16):
+        row = by_pc.get(pc)
+        if row is None or row.flow != 'fallthrough' or scratch.successors.get(pc) != {pc + 16}:
+            return 'control flow boundary'
+        if pc + 16 in scratch.branch_targets:
+            return 'control flow or side entry'
+        if row.predicate is not None:
+            return 'predicated instruction in packed window'
+        if row.family in SINK_STOP_FAMILIES or row.family not in _PACK128_SAFE_FAMILIES or '[' in row.text:
+            return 'outside unpredicated register arithmetic'
+        if scratch.occupied_slots(pc).intersection(row.control.wait_slots):
+            return PENDING_WAIT
+    return None
+
+
+def _pick_packed_quad_gpr(
+    pcs: tuple[int, int, int, int], scratch: Scratch,
+) -> int | None:
+    """Find a 4-aligned GPR quad `q..q+3` where `q+i` is unused from `pcs[i]` through `pcs[3]`."""
+    by_pc = scratch.by_pc
+    unavail_end, _ = scratch.unavailable_at(pcs[3])
+    cap_end = usable_gpr_cap(scratch.caps[pcs[3]])
+    # Accumulate busy sets and minimum caps backward from pcs[3] to each pcs[i].
+    busy_suffix: list[set[str]] = [set() for _ in range(4)]
+    cap_suffix = [cap_end] * 4
+    cur_busy = set(unavail_end)
+    cur_cap = cap_end
+    busy_suffix[3] = set(cur_busy)
+    for idx in (2, 1, 0):
+        for pc in range(pcs[idx + 1] - 16, pcs[idx] - 16, -16):
+            row = by_pc[pc]
+            unavail, _ = scratch.unavailable_at(pc)
+            cur_busy.update(unavail, row.reads, row.writes)
+            cur_cap = min(cur_cap, usable_gpr_cap(scratch.caps[pc]))
+        busy_suffix[idx] = set(cur_busy)
+        cap_suffix[idx] = cur_cap
+    limit = min(cap_suffix)
+    for base in range(0, min(limit - 3, 249), 4):
+        if all(f'R{base + i}' not in busy_suffix[i] and base + i < cap_suffix[i] for i in range(4)):
+            return base
+    return None
+
+
+def _pick_payload_pair_quad_gpr(
+    first: RecordProbe, second: RecordProbe, scratch: Scratch,
+) -> int | None:
+    """Find a 4-aligned GPR quad `q..q+3`: `q..q+1` free across [first, second], `q+2..q+3` free at second."""
+    by_pc = scratch.by_pc
+    busy_end, _ = scratch.unavailable_at(second.pc)
+    busy_end = set(busy_end) | set(second.site.payload_names)
+    cap_end = usable_gpr_cap(scratch.caps[second.pc])
+    busy_span = set(busy_end) | set(first.site.payload_names)
+    cap_span = cap_end
+    for pc in range(first.pc, second.pc, 16):
+        row = by_pc[pc]
+        unavail, _ = scratch.unavailable_at(pc)
+        busy_span.update(unavail, row.reads, row.writes)
+        cap_span = min(cap_span, usable_gpr_cap(scratch.caps[pc]))
+    for base in range(0, min(cap_span - 1, cap_end - 3, 249), 4):
+        if (f'R{base}' not in busy_span and f'R{base + 1}' not in busy_span
+                and f'R{base + 2}' not in busy_end and f'R{base + 3}' not in busy_end):
+            return base
+    return None
+
+
+def _try_pack_wgmma_pair(
+    first: RecordProbe, second: RecordProbe, scratch: Scratch, *,
+    arch: int, barrier_origins: Mapping[int, list[int]],
+) -> PackedPair | str:
+    """Try packing an isolated SM90 WARPGROUP.DEPBAR.LE wait pair into one STG.E.64."""
+    if arch != 90:
+        return 'packed pairs require SM90'
+    row_a = scratch.by_pc[first.pc]
+    row_b = scratch.by_pc[second.pc]
+    if second.pc != first.pc + 16:
+        return 'not an isolated adjacent instruction'
+    if row_a.predicate is not None or wgmma_keep(row_a.text) is None:
+        return 'not an unpredicated SM90 WARPGROUP.DEPBAR.LE'
+    if scratch.successors.get(first.pc) != {second.pc} or second.pc in scratch.branch_targets:
+        return 'control flow or side entry'
+    if first.pc in barrier_origins or second.pc in barrier_origins:
+        return 'pending CTA barrier exposure'
+    if scratch.occupied_slots(first.pc).intersection(row_a.control.wait_slots):
+        return PENDING_WAIT
+    if not _has_wgmma_participation_witness(first.pc, scratch):
+        return 'no backward WGMMA participation witness'
+    unavail_a, _ = scratch.unavailable_at(first.pc)
+    unavail_b, _ = scratch.unavailable_at(second.pc)
+    busy = unavail_a | unavail_b | row_a.reads | row_a.writes
+    cap = min(usable_gpr_cap(scratch.caps[first.pc]), usable_gpr_cap(scratch.caps[second.pc]))
+    free_gprs = [g for g in range(cap) if f'R{g}' not in busy]
+    gpr_pairs = even_gpr_pairs(free_gprs)
+    if not gpr_pairs:
+        return GPR_SHORTAGE
+    free_preds = [p for p in range(7) if f'P{p}' not in unavail_b]
+    if not free_preds:
+        return PREDICATE_SHORTAGE
+    wb_occ = scratch.occupied_slots(second.pc)
+    wb_occ.update((row_b.control.read_barrier, row_b.control.write_barrier))
+    wb_occ.update(row_b.control.wait_slots)
+    sb_slot, reclaimed = pick_free_scoreboard(wb_occ)
+    if reclaimed:
+        return 'no free store barrier at writeback'
+    return PackedPair(first, second, second.pc, gpr_pairs[0], free_preds[0], sb_slot)
+
+
+def schedule_packed128(
+    physical: list[RecordProbe], scratch: Scratch, *, arch: int,
+    barrier_origins: Mapping[int, list[int]], tag_only: bool, compact: bool = False,
+) -> ProbeSchedule:
+    """3-tier fail-closed STG.E.128 batching: 128-bit quad/payload-pair -> 64-bit pair -> immediate."""
+    ordered = sorted(physical, key=lambda rec: (rec.pc, rec.site_id))
+    fallback: dict[int, str] = {}
+
+    if not tag_only:
+        # 32-bit payload stop plan: pack 2 consecutive straight-line records into one STG.E.128.
+        payload_pairs: list[PackedPayloadPair] = []
+        pos = 0
+        while pos < len(ordered):
+            first = ordered[pos]
+            if pos + 1 >= len(ordered):
+                fallback[first.site_id] = 'no following site'
+                pos += 1
+                continue
+            second = ordered[pos + 1]
+            reason = _straight_line_pack_reason((first.pc, second.pc), scratch, barrier_origins)
+            if reason is not None:
+                fallback[first.site_id] = reason
+                pos += 1
+                continue
+            quad = _pick_payload_pair_quad_gpr(first, second, scratch)
+            if quad is None:
+                fallback[first.site_id] = GPR_SHORTAGE
+                pos += 1
+                continue
+            unavail_b, _ = scratch.unavailable_at(second.pc)
+            free_preds = [p for p in range(7) if f'P{p}' not in unavail_b]
+            if not free_preds:
+                fallback[first.site_id] = PREDICATE_SHORTAGE
+                pos += 1
+                continue
+            row_b = scratch.by_pc[second.pc]
+            wb_occ = scratch.occupied_slots(second.pc)
+            wb_occ.update((row_b.control.read_barrier, row_b.control.write_barrier))
+            wb_occ.update(row_b.control.wait_slots)
+            sb_slot, reclaimed = pick_free_scoreboard(wb_occ)
+            if reclaimed:
+                fallback[first.site_id] = 'no free store barrier at writeback'
+                pos += 1
+                continue
+            pred = free_preds[0]
+            first.resources = ProbeResources(quad, pred, sb_slot, coalesced=True)
+            second.resources = ProbeResources(quad + 2, pred, sb_slot, coalesced=True)
+            payload_pairs.append(PackedPayloadPair(first, second, second.pc, quad, pred, sb_slot))
+            pos += 2
+        return ProbeSchedule(physical, [], fallback, packed_payload_pairs=payload_pairs)
+
+    # Payload-free stop plan: Tier 1 = 4-event STG.E.128 quad, Tier 2 = SM90 2-event STG.E.64 pair, Tier 3 = immediate.
+    packed_quads: list[PackedQuad] = []
+    packed_pairs: list[PackedPair] = []
+    grouped_ids: set[int] = set()
+    pos = 0
+    while pos < len(ordered):
+        if pos + 3 < len(ordered):
+            group = (ordered[pos], ordered[pos + 1], ordered[pos + 2], ordered[pos + 3])
+            pcs = (group[0].pc, group[1].pc, group[2].pc, group[3].pc)
+            quad_reason = _straight_line_pack_reason(pcs, scratch, barrier_origins)
+            if quad_reason is None:
+                quad_gpr = _pick_packed_quad_gpr(pcs, scratch)
+                unavail_d, _ = scratch.unavailable_at(pcs[3])
+                free_preds = [p for p in range(7) if f'P{p}' not in unavail_d]
+                row_d = scratch.by_pc[pcs[3]]
+                wb_occ = scratch.occupied_slots(pcs[3])
+                wb_occ.update((row_d.control.read_barrier, row_d.control.write_barrier))
+                wb_occ.update(row_d.control.wait_slots)
+                sb_slot, reclaimed = pick_free_scoreboard(wb_occ)
+                if quad_gpr is not None and free_preds and not reclaimed:
+                    pred = free_preds[0]
+                    for offset, member in enumerate(group):
+                        member.resources = ProbeResources(quad_gpr + offset, pred, sb_slot, coalesced=True)
+                    packed_quads.append(PackedQuad(group, pcs[3], quad_gpr, pred, sb_slot))
+                    grouped_ids.update(member.site_id for member in group)
+                    pos += 4
+                    continue
+                quad_reason = (GPR_SHORTAGE if quad_gpr is None else
+                               PREDICATE_SHORTAGE if not free_preds else 'no free store barrier at writeback')
+        else:
+            quad_reason = 'fewer than 4 remaining sites'
+
+        # Tier 2 fallback: try SM90 64-bit WGMMA wait pair before falling back to immediate.
+        if pos + 1 < len(ordered):
+            pair_result = _try_pack_wgmma_pair(
+                ordered[pos], ordered[pos + 1], scratch, arch=arch, barrier_origins=barrier_origins,
+            )
+            if isinstance(pair_result, PackedPair):
+                pair_result.first.resources = ProbeResources(
+                    pair_result.pair_gpr, pair_result.guard_predicate, pair_result.scoreboard_slot,
+                )
+                pair_result.second.resources = ProbeResources(
+                    pair_result.pair_gpr + 1, pair_result.guard_predicate, pair_result.scoreboard_slot,
+                )
+                packed_pairs.append(pair_result)
+                grouped_ids.update((pair_result.first.site_id, pair_result.second.site_id))
+                pos += 2
+                continue
+        fallback[ordered[pos].site_id] = quad_reason
+        pos += 1
+
+    uniform64_singles: dict[int, tuple[int, int | None]] = {}
+    if packed_quads or packed_pairs:
+        unpaired = [rec for rec in physical if rec.site_id not in grouped_ids]
+        saved = (len(packed_quads) * (24 if compact else 15)
+                 + len(packed_pairs) * (8 if compact else 5))
+        demote_reason: str | None = None
+        if saved < len(unpaired):
+            demote_reason = (
+                f'uniform 64-bit fallback overhead ({len(unpaired)} singles) exceeds '
+                f'packed savings ({saved} insns)'
+            )
+        else:
+            for rec in unpaired:
+                alloc = _pick_uniform64_single_gprs(rec, scratch)
+                if alloc is None:
+                    demote_reason = f'uniform 64-bit fallback single #{rec.site_id} lacks even GPR pair'
+                    break
+                uniform64_singles[rec.site_id] = alloc
+        if demote_reason is not None:
+            uniform64_singles.clear()
+            for quad in packed_quads:
+                for member in quad.members:
+                    member.resources = scratch.allocate_record(member.pc, member.site)
+                    fallback[member.site_id] = demote_reason
+            for pair in packed_pairs:
+                pair.first.resources = scratch.allocate_record(pair.first.pc, pair.first.site)
+                pair.second.resources = scratch.allocate_record(pair.second.pc, pair.second.site)
+                fallback[pair.first.site_id] = demote_reason
+                fallback[pair.second.site_id] = demote_reason
+            packed_quads.clear()
+            packed_pairs.clear()
+        else:
+            for rec in unpaired:
+                pair_lo, save_gpr = uniform64_singles[rec.site_id]
+                rec.resources = replace(rec.resources, clock_gpr=pair_lo, predicate_save_gpr=save_gpr)
+
+    return ProbeSchedule(
+        physical, [], fallback, packed_pairs=packed_pairs, uniform64_singles=uniform64_singles,
+        packed_quads=packed_quads,
+    )
+
+
 def _store_offset(words: Sequence[int], slot: int) -> int:
     """Byte offset of the first store taking this scoreboard slot."""
     return 16 * next(i for i, word in enumerate(words) if Control.from_word(word).read_barrier == slot)
@@ -837,18 +1122,26 @@ def encode_records(
     arch: int, slab: WarpSlab, interleaved: bool, sunk: Sequence[SunkWriteback] = (),
     packed_pairs: Sequence[PackedPair] = (), shared_boundaries: Sequence[SharedBoundary] = (),
     uniform64_singles: Mapping[int, tuple[int, int | None]] | None = None,
+    packed_quads: Sequence[PackedQuad] = (),
+    packed_payload_pairs: Sequence[PackedPayloadPair] = (),
 ) -> None:
     """Encode each final allocation once. Keep insertion offsets relative to their original PCs."""
     sunk_ids = {item.record.site_id for item in sunk}
     skipped_followers = {member.site_id for sb in shared_boundaries for member in sb.followers}
     packed_first = {pair.first.site_id for pair in packed_pairs}
     packed_by_second = {pair.second.site_id: pair for pair in packed_pairs}
+    quad_early = {member.site_id for quad in packed_quads for member in quad.members[:-1]}
+    quad_by_last = {quad.members[3].site_id: quad for quad in packed_quads}
+    payload_pair_first = {pair.first.site_id for pair in packed_payload_pairs}
+    payload_pair_by_second = {pair.second.site_id: pair for pair in packed_payload_pairs}
 
     for record in records:
         if record.site_id in skipped_followers:
             record.words = []
             continue
-        if record.site_id in packed_first or record.site_id in packed_by_second:
+        if (record.site_id in packed_first or record.site_id in packed_by_second
+                or record.site_id in quad_early or record.site_id in quad_by_last
+                or record.site_id in payload_pair_first or record.site_id in payload_pair_by_second):
             continue
         site, regs = record.site, record.resources
         wait = 1 << regs.scoreboard_slot if regs.reclaimed_scoreboard else 0
@@ -884,6 +1177,27 @@ def encode_records(
         pair.first.words, pair.second.words = build_packed_pair_words(
             pair.first.site_id, pair.second.site_id, slab.cursor_pair, pair.pair_gpr,
             pair.guard_predicate, pair.scoreboard_slot, stop_clamp=slab.stop_clamp, arch=arch,
+        )
+
+    for quad in packed_quads:
+        assert slab.stop_clamp is not None
+        sids = (quad.members[0].site_id, quad.members[1].site_id,
+                quad.members[2].site_id, quad.members[3].site_id)
+        words_tuple = build_packed_quad_words(
+            sids, slab.cursor_pair, quad.quad_gpr, quad.guard_predicate, quad.scoreboard_slot,
+            stop_clamp=slab.stop_clamp, arch=arch,
+        )
+        for member, mwords in zip(quad.members, words_tuple, strict=True):
+            member.words = mwords
+
+    for pp in packed_payload_pairs:
+        assert slab.stop_clamp is not None
+        pp.first.words, pp.second.words = build_packed_payload_pair_words(
+            pp.first.site_id, pp.second.site_id, slab.cursor_pair, pp.quad_gpr,
+            pp.guard_predicate, pp.scoreboard_slot,
+            payload_a_gpr=pp.first.site.payload_register, payload_a_ur=pp.first.site.payload_ur,
+            payload_b_gpr=pp.second.site.payload_register, payload_b_ur=pp.second.site.payload_ur,
+            stop_clamp=slab.stop_clamp, arch=arch,
         )
 
     for item in sunk:
@@ -955,13 +1269,24 @@ def encode_records(
             continue
         prefix = insertion.setdefault(record.pc, [])
         record.offset = 16 * len(prefix)
-        if record.site_id in packed_first or record.site_id in sunk_ids:
+        if record.site_id in packed_first or record.site_id in quad_early or record.site_id in payload_pair_first or record.site_id in sunk_ids:
             record.clock_offset = record.offset
         elif record.site_id in packed_by_second:
             pair = packed_by_second[record.site_id]
             record.clock_offset = record.offset + 16
             offset = record.offset + _store_offset(record.words, pair.scoreboard_slot)
             pair.first.store_offset = pair.second.store_offset = offset
+        elif record.site_id in quad_by_last:
+            quad = quad_by_last[record.site_id]
+            record.clock_offset = record.offset + 16
+            offset = record.offset + _store_offset(record.words, quad.scoreboard_slot)
+            for member in quad.members:
+                member.store_offset = offset
+        elif record.site_id in payload_pair_by_second:
+            pp = payload_pair_by_second[record.site_id]
+            record.clock_offset = record.offset + 16
+            offset = record.offset + _store_offset(record.words, pp.scoreboard_slot)
+            pp.first.store_offset = pp.second.store_offset = offset
         else:
             record.clock_offset = record.offset + (32 if record.resources.predicate_save_gpr is not None else 16)
         prefix.extend(record.words)

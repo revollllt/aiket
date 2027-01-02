@@ -112,8 +112,9 @@ def _reach(code: RecordedCode, start: int, stops: Set[int]) -> set[int]:
 def _store_pcs(report: Mapping[str, object]) -> dict[int, int] | None:
     """Original PC of the first store of each probe that does not store at its own clock. None if it is not recorded."""
     schedule = cast(Mapping[str, list[Mapping[str, object]]], report.get('probe_schedule', {}))
-    emitted = {site: min(cast(list[int], pair['store_pcs']))
-               for pair in schedule.get('pairs', ()) for site in cast(list[int], pair['site_ids'])}
+    emitted = {site: min(cast(list[int], group['store_pcs']))
+               for key in ('pairs', 'quads') for group in schedule.get(key, ())
+               for site in cast(list[int], group['site_ids'])}
     emitted.update({cast(int, item['site_id']): cast(int, item['store_pc']) for item in schedule.get('sunk', ())})
     for group in schedule.get('shared_boundaries', ()):
         physical = group['physical_site_id']

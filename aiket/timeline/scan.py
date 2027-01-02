@@ -48,10 +48,10 @@ def dimensions(values: Sequence[int]) -> Dimensions:
 
 
 def _shared_ends(encoding: Mapping[str, object], rows: Sequence[Mapping[str, object]],
-                 sites: Mapping[int, Site]) -> dict[int, int]:
+                 sites: Mapping[int, Site], *, allow_pairs: bool = False) -> dict[int, int]:
     """Validate physical START → logical END mappings against the ordered site table."""
     groups = encoding.get('shared_boundaries')
-    if not is_array(groups) or not groups or encoding.get('pairs'):
+    if not is_array(groups) or not groups or (not allow_pairs and encoding.get('pairs')):
         raise ValueError('shared_end_start requires shared_boundaries without packed pairs')
     eligible: dict[int, int] = {}
     for left, right in pairwise(rows):
@@ -142,6 +142,8 @@ class StandaloneScan:
             self.payload_fields[i] = width if site.has_payload else 0, site.addend, width
         self.tag32_pairs = False
         self.packed_pairs: dict[int, int] = {}
+        self.packed_quads: dict[int, tuple[int, int, int]] = {}
+        self.packed_payload_pairs: dict[int, int] = {}
         self.shared_boundaries: dict[int, tuple[int, ...]] = {}
         self.shared_ends: dict[int, int] = {}
         raw_enc = report.get('record_encoding')
@@ -150,6 +152,24 @@ class StandaloneScan:
             if self.mode != 'stop' or self.record_mode != 'timeline':
                 raise ValueError('shared_end_start requires a stop mode timeline')
             self.shared_ends = _shared_ends(raw_enc, sites, self.sites)
+        elif (isinstance(raw_enc, Mapping) and raw_enc.get('version') == 1
+              and raw_enc.get('kind') == 'payload_pairs_128'):
+            if self.mode != 'stop' or self.record_mode != 'timeline':
+                raise ValueError('payload_pairs_128 requires a stop mode timeline')
+            raw_pairs = raw_enc.get('pairs', ())
+            if not is_array(raw_pairs):
+                raise ValueError('record_encoding.pairs must be a list of [id_a, id_b] pairs')
+            for entry in raw_pairs:
+                if not is_array(entry) or len(entry) != 2 or type(entry[0]) is not int or type(entry[1]) is not int:
+                    raise ValueError(f'Invalid payload_pairs_128 entry: {entry!r}')
+                sid_a, sid_b = entry[0], entry[1]
+                if sid_a not in self.sites or sid_b not in self.sites:
+                    raise ValueError(f'Unknown site_id in record_encoding.pairs: {entry!r}')
+                if sid_a in self.packed_payload_pairs:
+                    raise ValueError(f'Duplicate pair leader site_id {sid_a} in record_encoding.pairs')
+                self.packed_payload_pairs[sid_a] = sid_b
+            if raw_enc.get('shared_boundaries'):
+                self.shared_ends = _shared_ends(raw_enc, sites, self.sites, allow_pairs=True)
         elif raw_enc is not None:
             if not isinstance(raw_enc, Mapping):
                 raise ValueError('record_encoding must be an object')
@@ -174,6 +194,18 @@ class StandaloneScan:
                 if sid_a in self.packed_pairs:
                     raise ValueError(f'Duplicate pair leader site_id {sid_a} in record_encoding.pairs')
                 self.packed_pairs[sid_a] = sid_b
+            raw_quads = raw_enc.get('quads', ())
+            if not is_array(raw_quads):
+                raise ValueError('record_encoding.quads must be a list of [id_a, id_b, id_c, id_d] quads')
+            for entry in raw_quads:
+                if not is_array(entry) or len(entry) != 4 or any(type(x) is not int for x in entry):
+                    raise ValueError(f'Invalid tag32_pairs quad entry: {entry!r}')
+                sid_a, sid_b, sid_c, sid_d = entry[0], entry[1], entry[2], entry[3]
+                if any(sid not in self.sites for sid in (sid_a, sid_b, sid_c, sid_d)):
+                    raise ValueError(f'Unknown site_id in record_encoding.quads: {entry!r}')
+                if sid_a in self.packed_pairs or sid_a in self.packed_quads:
+                    raise ValueError(f'Duplicate packed leader site_id {sid_a} in record_encoding.quads')
+                self.packed_quads[sid_a] = (sid_b, sid_c, sid_d)
             raw_shared = raw_enc.get('shared_boundaries', ())
             if not is_array(raw_shared):
                 raise ValueError('record_encoding.shared_boundaries must be a list')
@@ -315,6 +347,18 @@ class StandaloneScan:
                     site_id = word & SITE_ID_MASK
                     if site_id not in self.sync_ids and site_id not in self.wide_ids:
                         yield word, payload, None, 0
+                        if slot == self.capacity - 1 and site_id in self.packed_payload_pairs:
+                            # A retained 16-byte STG.E.128 payload pair can straddle the final logical slot.
+                            offset = base + (slot + 1) * RECORD.size
+                            if offset + RECORD.size > (index + 1) * self.slab:
+                                self.truncated_sync_warps.add(index)
+                                return
+                            w2, p2 = RECORD.unpack_from(view, offset)
+                            if w2 == 0 or (w2 & SITE_ID_MASK) != self.packed_payload_pairs[site_id]:
+                                raise ValueError(
+                                    f'Invalid straddling payload_pairs_128 partner at warp {index} for site_id {site_id}'
+                                )
+                            yield w2, p2, None, 0
                         continue
                     # Both SYNC and wide payloads consume a continuation in the same slab.
                     offset = base + (slot + 1) * RECORD.size
@@ -329,16 +373,49 @@ class StandaloneScan:
                     skip_next = slot != self.capacity - 1
 
     def _iter_tag32_pairs(self, index: int, spans: tuple[range, ...]) -> Iterator[tuple[int, int]]:
-        """Yield `(tag32, physical_slot_inc)` for a `tag32_pairs` warp slab."""
+        """Yield `(tag32, physical_slot_inc)` for a `tag32_pairs` warp slab (including 4-tag quads)."""
         base = index * self.slab + HEADER.size
         with memoryview(self.raw) as view:
+            skip_next = False
             for span in spans:
-                for w0, w1 in RECORD.iter_unpack(
+                for slot, (w0, w1) in zip(span, RECORD.iter_unpack(
                     view[base + span.start * RECORD.size:base + span.stop * RECORD.size]
-                ):
+                )):
+                    if skip_next:
+                        skip_next = False
+                        continue
                     if w0 == 0:
                         return
                     sid0 = w0 & SITE_ID_MASK
+                    expected_quad = self.packed_quads.get(sid0)
+                    if expected_quad is not None:
+                        exp_b, exp_c, exp_d = expected_quad
+                        if w1 == 0:
+                            raise ValueError(f'Incomplete packed quad for site_id {sid0} at warp {index}')
+                        sid1 = w1 & SITE_ID_MASK
+                        if sid1 != exp_b:
+                            raise ValueError(
+                                f'Unexpected packed quad ({sid0}, {sid1}) at warp {index}; expected ({sid0}, {exp_b})'
+                            )
+                        offset = base + (slot + 1) * RECORD.size
+                        if offset + RECORD.size > (index + 1) * self.slab:
+                            self.truncated_sync_warps.add(index)
+                            return
+                        w2, w3 = RECORD.unpack_from(view, offset)
+                        if w2 == 0 or w3 == 0:
+                            raise ValueError(f'Incomplete packed quad continuation for site_id {sid0} at warp {index}')
+                        sid2, sid3 = w2 & SITE_ID_MASK, w3 & SITE_ID_MASK
+                        if (sid2, sid3) != (exp_c, exp_d):
+                            raise ValueError(
+                                f'Unexpected packed quad tail ({sid2}, {sid3}) at warp {index}; '
+                                f'expected ({exp_c}, {exp_d})'
+                            )
+                        yield w0, 2
+                        yield w1, 0
+                        yield w2, 0
+                        yield w3, 0
+                        skip_next = slot != self.capacity - 1
+                        continue
                     expected_b = self.packed_pairs.get(sid0)
                     if expected_b is not None:
                         if w1 == 0:
@@ -399,7 +476,7 @@ class StandaloneScan:
                 site_ids.extend(logical)
                 clocks.extend(repeat(clock, len(logical)))
             payloads = [0] * len(site_ids)
-        elif self.sync_ids or self.wide_ids or self.shared_ends:
+        elif self.sync_ids or self.wide_ids or self.shared_ends or self.packed_payload_pairs:
             for word, payload, sync_clock, _ in self.records(index, spans):
                 if sync_clock is not None:
                     used += 2

@@ -34,11 +34,11 @@ from .probes import init_slab_bytes as init_slab_bytes
 from .relocation import place_exits, plan_brx_jump_tables, plan_call_rel_returns, relocate
 from .schedule import (
     PENDING_WAIT, PROBE_SCHEDULES, ProbeSchedule, RecordUnavailable, SharedBoundary, encode_records,
-    place_records, schedule_packed, schedule_single_sinks, share_boundaries, writeback_candidates,
+    place_records, schedule_packed, schedule_packed128, schedule_single_sinks, share_boundaries, writeback_candidates,
 )
 from .scratch import (
-    RecordBoundsUnavailable, Scratch, ScratchUnavailable, allocate_warp_slab, even_gpr_pairs, pick_free_gprs,
-    select_init_ur, unused_ur_pairs, usable_gpr_cap, used_uniform_registers,
+    RecordBoundsUnavailable, Scratch, ScratchUnavailable, aligned_gpr_quads, allocate_warp_slab, even_gpr_pairs,
+    pick_free_gprs, select_init_ur, unused_ur_pairs, usable_gpr_cap, used_uniform_registers,
 )
 from ..isa import Instruction, UnsupportedStaticDecodeError, arch_spec
 from ..isa.common import DISABLED_GUARDS
@@ -612,14 +612,25 @@ def _splice_register_only(
                               f'(scope init {reg_init_pc:#x}), found {len(free_pool)} (growth=+{growth})')
                 continue
 
-            # Prefer even pairs for (r_sum, r_cnt) or (r_start, r_end) so EXIT uses STG.64.
+            # Prefer 4-aligned quads for consecutive unconditional range pairs so EXIT
+            # coalesces two 8-byte slots into one STG.E.128, falling back to even pairs (STG.E.64).
+            has_cond_flush = any(exit_pred_by_pc.get(epc) is not None for epc in flush_exits)
             avail = list(free_pool)
             alloc_ranges: list[dict[str, object]] = []
             flush_slots: list[tuple[int, int, int]] = []
             persistent_list: list[int] = []
+            pending_pair: tuple[int, int] | None = None
             for idx, (name, s_site, e_site) in enumerate(paired):
-                pairs_avail = even_gpr_pairs(avail)
-                if pairs_avail:
+                if pending_pair is not None:
+                    r_lo, r_hi = pending_pair
+                    pending_pair = None
+                elif not has_cond_flush and idx + 1 < len(paired) and (quads_avail := aligned_gpr_quads(avail)):
+                    q = quads_avail[0]
+                    r_lo, r_hi = q, q + 1
+                    pending_pair = (q + 2, q + 3)
+                    for reg in (q, q + 1, q + 2, q + 3):
+                        avail.remove(reg)
+                elif pairs_avail := even_gpr_pairs(avail):
                     r_lo = pairs_avail[0]
                     r_hi = r_lo + 1
                     avail.remove(r_lo)
@@ -871,7 +882,7 @@ def splice_standalone_sm_clock(
         if extra_registers == 'auto':
             if probe_schedule in ('immediate', 'sink'):
                 neutral_headroom, _ = occupancy_neutral_gpr_headroom(original, is_dynamic_regs)
-            elif probe_schedule != 'packed':
+            elif probe_schedule not in ('packed', 'packed128'):
                 if arch != 90:
                     reason = 'requires SM90 paired writeback'
                 elif original.required_cluster_dims() or original.has_explicit_cluster():
@@ -938,7 +949,8 @@ def splice_standalone_sm_clock(
             try:
                 slab = allocate_warp_slab(rows, sites, entry_live, capacity=capacity, overflow_mode=overflow_mode,
                                           max_scratch_ur=spec.max_scratch_ur,
-                                          auto_capacity=auto_capacity, force_compact=force_compact)
+                                          auto_capacity=auto_capacity, force_compact=force_compact,
+                                          has_packed128=probe_schedule == 'packed128' and overflow_mode == 'stop')
                 placed = place_records(sites, scratch, window_shift)
             except (RecordBoundsUnavailable, RecordUnavailable) as error:
                 if (isinstance(error, RecordUnavailable) and neutral_headroom > 0
@@ -1028,9 +1040,11 @@ def splice_standalone_sm_clock(
     init_1d_cta = required_dims is not None and required_dims[0] > 0 and required_dims[1:] == (1, 1)
     constraints = issue_constraints(rows, successors, arch) if placed else None
     barrier_origins = constraints[0] if constraints else {}
-    packed_tags = probe_schedule == 'packed' and overflow_mode == 'stop' and all(
+    packed_tags = probe_schedule in ('packed', 'packed128') and overflow_mode == 'stop' and all(
         site.phase != 'sync' and site.payload_width == 32 and not site.has_payload for site in sites
     )
+    packed128_payload = (probe_schedule == 'packed128' and overflow_mode == 'stop' and not packed_tags
+                         and all(site.phase != 'sync' and site.payload_width == 32 for site in sites))
     aliases = share_boundaries(placed, packed_tags=packed_tags, overflow_mode=overflow_mode)
     followers = {m.site_id for group in aliases for m in group.followers}
     physical = [record for record in placed if record.site_id not in followers]
@@ -1041,10 +1055,16 @@ def splice_standalone_sm_clock(
             physical, scratch, arch=arch, overflow_mode=overflow_mode, slab=slab,
         )
         plans = [ProbeSchedule(physical, [], sink_fallback, sunk=sunk_items)]
+    elif probe_schedule == 'packed128' and (packed_tags or packed128_payload):
+        plans = [schedule_packed128(
+            physical, scratch, arch=arch, barrier_origins=barrier_origins,
+            tag_only=packed_tags, compact=slab.compact,
+        )]
     elif packed_tags:
         plans = [schedule_packed(physical, scratch, arch=arch, barrier_origins=barrier_origins, compact=slab.compact)]
-    elif probe_schedule == 'packed':
+    elif probe_schedule in ('packed', 'packed128'):
         reason = ('requires stop overflow mode' if overflow_mode != 'stop'
+                  else 'requires 32-bit timeline sites without SYNC' if probe_schedule == 'packed128'
                   else 'requires payload-free 32-bit timeline sites without SYNC')
         plans = [ProbeSchedule(physical, [], {r.site_id: reason for r in physical})]
     else:
@@ -1062,6 +1082,8 @@ def splice_standalone_sm_clock(
     for plan in plans:
         records, pairs, sunk, fallback = plan.records, plan.pairs, plan.sunk, plan.fallback
         packed_pairs = plan.packed_pairs
+        packed_quads = plan.packed_quads
+        packed_payload_pairs = plan.packed_payload_pairs
         # Growth trials can own copies of the physical records. Restore the
         # original logical order and point each alias at this trial's leader.
         shared_boundaries = aliases
@@ -1087,7 +1109,8 @@ def splice_standalone_sm_clock(
         encode_records(records, pairs, insertion, arch=arch, slab=slab,
                        interleaved=probe_schedule == 'interleaved', sunk=sunk,
                        packed_pairs=packed_pairs, shared_boundaries=shared_boundaries,
-                       uniform64_singles=uniform64_singles)
+                       uniform64_singles=uniform64_singles,
+                       packed_quads=packed_quads, packed_payload_pairs=packed_payload_pairs)
         exits = place_exits(
             scratch, insertion, arch=arch, ur_base_pair=slab.base_pair, ring_head=ring_head,
             compact_slab_bytes=slab.size_bytes if slab.compact else None,
@@ -1129,7 +1152,11 @@ def splice_standalone_sm_clock(
     # the incoming barrier. Paired stores start with A, even if B has a
     # lower site ID. A clock alone cannot prove that a barrier has drained.
     if barrier_origins:
-        packed_first_ids = {pair.first.site_id for pair in packed_pairs}
+        packed_first_ids = (
+            {pair.first.site_id for pair in packed_pairs}
+            | {member.site_id for quad in packed_quads for member in quad.members[:-1]}
+            | {pp.first.site_id for pp in packed_payload_pairs}
+        )
         first_samples: dict[int, int] = {}
         for record in records:
             if not record.words:
@@ -1141,6 +1168,8 @@ def splice_standalone_sm_clock(
         }
         first_stores.update({pair.pc: pair.first.site_id for pair in pairs})
         first_stores.update({pair.pc: pair.first.site_id for pair in packed_pairs})
+        first_stores.update({quad.pc: quad.members[0].site_id for quad in packed_quads})
+        first_stores.update({pp.pc: pp.first.site_id for pp in packed_payload_pairs})
         first_stores.update({item.pc: item.record.site_id for item in sunk})
         origins, _ = issue_constraints(rows, successors, arch, blocking_before=first_stores.keys())
         boundaries = {
@@ -1214,7 +1243,7 @@ def splice_standalone_sm_clock(
         return output_bytes, report
     schedule: dict[str, object] = {'version': 1, 'requested': probe_schedule, 'pairs': [], 'fallback': fallback}
     report['probe_schedule'] = schedule
-    if shared_rows or probe_schedule == 'packed':
+    if shared_rows or probe_schedule in ('packed', 'packed128'):
         schedule['shared_boundaries'] = shared_rows
     if probe_schedule == 'sink':
         sunk_rows = [
@@ -1242,7 +1271,7 @@ def splice_standalone_sm_clock(
         ]
         schedule['sunk'] = sunk_rows
         return output_bytes, report
-    if probe_schedule == 'packed':
+    if probe_schedule in ('packed', 'packed128'):
         packed_rows = [
             dict(
                 site_ids=[pair.first.site_id, pair.second.site_id],
@@ -1253,14 +1282,49 @@ def splice_standalone_sm_clock(
             )
             for pair in packed_pairs
         ]
-        if packed_tags and (packed_pairs or shared_boundaries):
-            report['record_encoding'] = dict(
+        packed_rows.extend(
+            dict(
+                site_ids=[pp.first.site_id, pp.second.site_id],
+                clock_pcs=[entry_map[pp.first.pc] + pp.first.clock_offset,
+                           entry_map[pp.second.pc] + pp.second.clock_offset],
+                store_pcs=[entry_map[pp.pc] + pp.first.store_offset,
+                           entry_map[pp.pc] + pp.second.store_offset],
+                store_width=128,
+            )
+            for pp in packed_payload_pairs
+        )
+        quad_rows = [
+            dict(
+                site_ids=[m.site_id for m in quad.members],
+                clock_pcs=[entry_map[m.pc] + m.clock_offset for m in quad.members],
+                store_pcs=[entry_map[quad.pc] + m.store_offset for m in quad.members],
+                store_width=128,
+            )
+            for quad in packed_quads
+        ]
+        if packed_tags and (packed_quads or packed_pairs or shared_boundaries):
+            enc_payload: dict[str, object] = dict(
                 version=1,
                 kind='tag32_pairs',
                 pairs=[[pair.first.site_id, pair.second.site_id] for pair in packed_pairs],
                 shared_boundaries=shared_ids,
             )
-        schedule.update(pairs=packed_rows, uniform_64bit_stores=bool(packed_pairs))
+            if packed_quads:
+                enc_payload['quads'] = [[m.site_id for m in quad.members] for quad in packed_quads]
+            report['record_encoding'] = enc_payload
+        elif packed_payload_pairs:
+            report['record_encoding'] = dict(
+                version=1,
+                kind='payload_pairs_128',
+                pairs=[[pp.first.site_id, pp.second.site_id] for pp in packed_payload_pairs],
+                **({'shared_boundaries': shared_ids} if shared_ids else {}),
+            )
+        schedule.update(
+            pairs=packed_rows,
+            uniform_64bit_stores=bool(packed_pairs or packed_quads),
+            **({'quads': quad_rows, 'stg128_groups': len(packed_quads) + len(packed_payload_pairs)}
+               if probe_schedule == 'packed128' else {}),
+        )
         return output_bytes, report
     scheduled = []
     for pair in pairs:
