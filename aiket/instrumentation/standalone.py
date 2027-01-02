@@ -682,6 +682,7 @@ def _splice_register_only(
                 place_exits(
                     cand_scratch, {}, arch=arch, ur_base_pair=ur_base_pair, ring_head=None,
                     reserved_gprs=reserved_gprs, reg_flush_slots=flush_slots, reg_flush_exits=flush_exits,
+                    reg_flush_slab_bytes=slab_bytes,
                 )
             except ValueError as err:
                 last_error = f'EXIT scratch unavailable (growth=+{growth}): {err}'
@@ -740,6 +741,7 @@ def _splice_register_only(
     exits = place_exits(
         scratch, insertion, arch=arch, ur_base_pair=ur_base_pair, ring_head=None,
         reserved_gprs=reserved_gprs, reg_flush_slots=flush_slots, reg_flush_exits=flush_exits,
+        reg_flush_slab_bytes=slab_bytes,
     )
     _, relocated_branches, relocated_calls = relocate(
         container, rows, insertion, exits, init_bytes=16 * len(init_words),
@@ -1058,7 +1060,7 @@ def splice_standalone_sm_clock(
     elif probe_schedule == 'packed128' and (packed_tags or packed128_payload):
         plans = [schedule_packed128(
             physical, scratch, arch=arch, barrier_origins=barrier_origins,
-            tag_only=packed_tags, compact=slab.compact,
+            tag_only=packed_tags, compact=slab.compact, slab_aligned_16=slab.size_bytes % 16 == 0,
         )]
     elif packed_tags:
         plans = [schedule_packed(physical, scratch, arch=arch, barrier_origins=barrier_origins, compact=slab.compact)]

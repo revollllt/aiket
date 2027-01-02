@@ -57,16 +57,47 @@ class Stg128EmitterTests(unittest.TestCase):
                     self.assertEqual(sum(Control.from_word(w).stall for w in pb[p_last_lea:p_stg]), 6)
 
     def test_reg_exit_flush_coalesces_aligned_quad_for_unconditional_exits(self) -> None:
-        uncond = build_reg_exit_flush_words(4, 0, None, 1, [(32, 8, 9), (40, 10, 11)], conditional_exit=False)
+        uncond = build_reg_exit_flush_words(4, 0, None, 1, [(32, 8, 9), (40, 10, 11)],
+                                            conditional_exit=False, slab_bytes=64)
         self.assertEqual(_stg_widths(uncond), [16])
         self.assertEqual(len(uncond), 1)
-        cond = build_reg_exit_flush_words(4, 0, 1, 1, [(32, 8, 9), (40, 10, 11)], conditional_exit=True)
+        unaligned = build_reg_exit_flush_words(4, 0, None, 1, [(32, 8, 9), (40, 10, 11)],
+                                               conditional_exit=False, slab_bytes=56)
+        self.assertEqual(_stg_widths(unaligned), [8, 8])
+        cond = build_reg_exit_flush_words(4, 0, 1, 1, [(32, 8, 9), (40, 10, 11)],
+                                          conditional_exit=True, slab_bytes=64)
         self.assertEqual(_stg_widths(cond), [8, 8])
 
 
 class Packed128ScheduleTests(SpliceTestCase):
     def test_packed128_tag_quad_and_degradation_chain(self) -> None:
         ctrl = Control(stall=1)
+        # Pure 4-site straight-line stream on SM90 uses 1x STG.E.128 quad (saves 15 insns vs immediate).
+        straight = [
+            ('FADD R32, R32, R33', ctrl.apply(0)),
+            ('FADD R32, R32, R33', ctrl.apply(1)),
+            ('FADD R32, R32, R33', ctrl.apply(2)),
+            ('FADD R32, R32, R33', ctrl.apply(3)),
+            ('EXIT', encode_exit(7, False, ctrl)),
+        ]
+        quad_sites = [
+            StandaloneSite(0x00, 'a_s', name='a', phase='start'),
+            StandaloneSite(0x10, 'a_e', name='a', phase='end'),
+            StandaloneSite(0x20, 'b_s', name='b', phase='start'),
+            StandaloneSite(0x30, 'b_e', name='b', phase='end'),
+        ]
+        imm_q, _ = self.splice_kernel(90, straight, quad_sites, register_count=48, probe_schedule='immediate')
+        words_q, report_q = self.splice_kernel(90, straight, quad_sites, register_count=48, probe_schedule='packed128')
+        # 15 insns saved across 4-site quad + 1 insn saved from 16B-aligned INIT STG.E.128 header.
+        self.assertEqual(len(imm_q) - len(words_q), 16)
+        self.assertEqual(report_q['warp_slab_bytes'] % 16, 0)
+        self.assertEqual(report_q['record_encoding']['kind'], 'tag32_pairs')
+        self.assertEqual(report_q['record_encoding']['quads'], [[1, 2, 3, 4]])
+        self.assertEqual(report_q['probe_schedule']['stg128_groups'], 1)
+        self.assertIn('packed quads 1', describe_probe_schedule(report_q) or '')
+
+        # Mixed WGMMA wait (8B pair) + 4 straight-line sites must fail closed to Tier 2 (STG.E.64 pairs)
+        # rather than mixing 8B and 16B cursor strides (which would misalign STG.E.128).
         body = [
             ('HGMMA.64x64x16.F32.BF16 R0, gdesc[UR4], gdesc[UR6], R0, gsb0', ctrl.apply(0)),
             ('WARPGROUP.DEPBAR.LE gsb0, 0x1', ctrl.apply(1)),
@@ -77,29 +108,51 @@ class Packed128ScheduleTests(SpliceTestCase):
             ('FADD R32, R32, R33', ctrl.apply(6)),
             ('EXIT', encode_exit(7, False, ctrl)),
         ]
-        # Sites 1..2 bracket WGMMA wait (64-bit pair fallback); sites 3..6 are a straight-line quad (128-bit).
         sites = [
-            StandaloneSite(0x10, 'w_s', 'start', 'w'),
-            StandaloneSite(0x20, 'w_e', 'end', 'w'),
-            StandaloneSite(0x30, 'a_s', 'start', 'a'),
-            StandaloneSite(0x40, 'a_e', 'end', 'a'),
-            StandaloneSite(0x50, 'b_s', 'start', 'b'),
-            StandaloneSite(0x60, 'b_e', 'end', 'b'),
+            StandaloneSite(0x10, 'w_s', name='w', phase='start'),
+            StandaloneSite(0x20, 'w_e', name='w', phase='end'),
+            StandaloneSite(0x30, 'a_s', name='a', phase='start'),
+            StandaloneSite(0x40, 'a_e', name='a', phase='end'),
+            StandaloneSite(0x50, 'b_s', name='b', phase='start'),
+            StandaloneSite(0x60, 'b_e', name='b', phase='end'),
         ]
-        imm_words, _ = self.splice_kernel(90, body, sites, register_count=48, probe_schedule='immediate')
         words, report = self.splice_kernel(90, body, sites, register_count=48, probe_schedule='packed128')
-        # 6 immediate probes = 42 insns; 1 packed pair (9) + 1 packed quad (13) = 22 insns (saves 20 insns!).
-        self.assertEqual(len(imm_words) - len(words), 20)
         enc = report['record_encoding']
         self.assertEqual(enc['kind'], 'tag32_pairs')
         self.assertEqual(enc['pairs'], [[1, 2]])
-        self.assertEqual(enc['quads'], [[3, 4, 5, 6]])
+        self.assertEqual(enc.get('quads', []), [])
         sched = report['probe_schedule']
         self.assertEqual(sched['requested'], 'packed128')
-        self.assertEqual(sched['stg128_groups'], 1)
-        self.assertEqual(len(sched['quads']), 1)
+        self.assertEqual(sched['stg128_groups'], 0)
         self.assertEqual(len(sched['pairs']), 1)
-        self.assertIn('packed quads 1 · packed pairs 1', describe_probe_schedule(report) or '')
+
+    def test_pure_16b_wide_payload_and_sync_use_stg128_when_slab_aligned(self) -> None:
+        ctrl = Control(stall=1)
+        body = [
+            ('FADD R10, R10, R11', ctrl.apply(0)),
+            ('FADD R10, R10, R11', ctrl.apply(1)),
+            ('EXIT', encode_exit(7, False, ctrl)),
+        ]
+        sites = [
+            StandaloneSite(0x00, 'addr', name='addr', phase='mark', payload_register=10, payload_width=64),
+            StandaloneSite(0x10, 'anchor', name='anchor', phase='sync'),
+        ]
+        # capacity=5 with has_wide=True => limit=72, padding=24, slab=96 (16B aligned).
+        for arch in (90, 120):
+            with self.subTest(arch=arch):
+                words, report = self.splice_kernel(arch, body, sites, capacity=5, register_count=32)
+                self.assertEqual(report['warp_slab_bytes'], 96)
+                spans = cast(dict[str, dict[int, tuple[int, int]]], report['probe_layout'])['spans']
+                for sid in (1, 2):
+                    pc, count = spans[sid]
+                    self.assertEqual(_stg_widths(words[pc // 16:pc // 16 + count]), [16])
+                # capacity=4 => slab=88 (8B aligned only) must fail closed to 2x STG.E.64.
+                words88, report88 = self.splice_kernel(arch, body, sites, capacity=4, register_count=32)
+                self.assertEqual(report88['warp_slab_bytes'], 88)
+                spans88 = cast(dict[str, dict[int, tuple[int, int]]], report88['probe_layout'])['spans']
+                for sid in (1, 2):
+                    pc, count = spans88[sid]
+                    self.assertEqual(_stg_widths(words88[pc // 16:pc // 16 + count]), [8, 8])
 
     def test_packed128_works_on_sm120_and_rejects_pending_wait_or_branch(self) -> None:
         ctrl = Control(stall=1)
@@ -110,10 +163,11 @@ class Packed128ScheduleTests(SpliceTestCase):
             ('FADD R10, R10, R11', ctrl.apply(3)),
             ('EXIT', encode_exit(7, False, ctrl)),
         ]
-        sites = [StandaloneSite(16 * i, f's{i}', 'mark', f's{i}') for i in range(4)]
+        sites = [StandaloneSite(16 * i, f's{i}', name=f's{i}', phase='mark') for i in range(4)]
         imm, _ = self.splice_kernel(120, straight, sites, register_count=32, probe_schedule='immediate')
         pck, rep = self.splice_kernel(120, straight, sites, register_count=32, probe_schedule='packed128')
-        self.assertEqual(len(imm) - len(pck), 15)
+        # 15 insns saved across 4-site quad + 1 insn saved from 16B-aligned INIT STG.E.128 header.
+        self.assertEqual(len(imm) - len(pck), 16)
         self.assertEqual(rep['record_encoding']['quads'], [[1, 2, 3, 4]])
 
         # Crossing a branch must fail closed cleanly back to immediate.
@@ -138,8 +192,8 @@ class Packed128ScheduleTests(SpliceTestCase):
             ('EXIT', encode_exit(7, False, ctrl)),
         ]
         sites = [
-            StandaloneSite(0x00, 'a', 'start', 'a', payload_register=10),
-            StandaloneSite(0x10, 'a', 'end', 'a', payload_ur=12),
+            StandaloneSite(0x00, 'a', name='a', phase='start', payload_register=10),
+            StandaloneSite(0x10, 'a', name='a', phase='end', payload_ur=12),
         ]
         for arch in (90, 120):
             with self.subTest(arch=arch):

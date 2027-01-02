@@ -971,8 +971,16 @@ def _try_pack_wgmma_pair(
 def schedule_packed128(
     physical: list[RecordProbe], scratch: Scratch, *, arch: int,
     barrier_origins: Mapping[int, list[int]], tag_only: bool, compact: bool = False,
+    slab_aligned_16: bool = True,
 ) -> ProbeSchedule:
-    """3-tier fail-closed STG.E.128 batching: 128-bit quad/payload-pair -> 64-bit pair -> immediate."""
+    """3-tier fail-closed STG.E.128 batching: 128-bit quad/payload-pair -> 64-bit pair -> immediate.
+
+    STG.E.128 requires a 16-byte aligned cursor address (`ur_cursor_pair % 16 == 0`).
+    16-byte packed groups are only retained when the warp slab is 16-byte aligned AND
+    every physical record in the stream has a 16-byte stride (zero 8-byte records that
+    could flip cursor alignment to 8 mod 16); otherwise the schedule fails closed to
+    8-byte-aligned 64-bit pairs or immediate recording.
+    """
     ordered = sorted(physical, key=lambda rec: (rec.pc, rec.site_id))
     fallback: dict[int, str] = {}
 
@@ -982,6 +990,10 @@ def schedule_packed128(
         pos = 0
         while pos < len(ordered):
             first = ordered[pos]
+            if not slab_aligned_16:
+                fallback[first.site_id] = 'STG.E.128 requires 16-byte aligned warp slab'
+                pos += 1
+                continue
             if pos + 1 >= len(ordered):
                 fallback[first.site_id] = 'no following site'
                 pos += 1
@@ -1017,99 +1029,56 @@ def schedule_packed128(
             second.resources = ProbeResources(quad + 2, pred, sb_slot, coalesced=True)
             payload_pairs.append(PackedPayloadPair(first, second, second.pc, quad, pred, sb_slot))
             pos += 2
+        if payload_pairs and len(payload_pairs) * 2 != len(ordered):
+            demote_reason = 'mixed 8-byte/16-byte cursor stride breaks STG.E.128 16-byte alignment'
+            for pp in payload_pairs:
+                pp.first.resources = scratch.allocate_record(pp.first.pc, pp.first.site)
+                pp.second.resources = scratch.allocate_record(pp.second.pc, pp.second.site)
+                fallback[pp.first.site_id] = demote_reason
+                fallback[pp.second.site_id] = demote_reason
+            payload_pairs.clear()
         return ProbeSchedule(physical, [], fallback, packed_payload_pairs=payload_pairs)
 
-    # Payload-free stop plan: Tier 1 = 4-event STG.E.128 quad, Tier 2 = SM90 2-event STG.E.64 pair, Tier 3 = immediate.
+    # Payload-free stop plan: Tier 1 = uniform 4-event STG.E.128 quads (all physical sites),
+    # else degrade cleanly to Tier 2 = SM90 2-event STG.E.64 pairs -> Tier 3 = immediate.
     packed_quads: list[PackedQuad] = []
-    packed_pairs: list[PackedPair] = []
-    grouped_ids: set[int] = set()
-    pos = 0
-    while pos < len(ordered):
-        if pos + 3 < len(ordered):
+    if slab_aligned_16 and len(ordered) >= 4 and len(ordered) % 4 == 0:
+        for pos in range(0, len(ordered), 4):
             group = (ordered[pos], ordered[pos + 1], ordered[pos + 2], ordered[pos + 3])
             pcs = (group[0].pc, group[1].pc, group[2].pc, group[3].pc)
             quad_reason = _straight_line_pack_reason(pcs, scratch, barrier_origins)
-            if quad_reason is None:
-                quad_gpr = _pick_packed_quad_gpr(pcs, scratch)
-                unavail_d, _ = scratch.unavailable_at(pcs[3])
-                free_preds = [p for p in range(7) if f'P{p}' not in unavail_d]
-                row_d = scratch.by_pc[pcs[3]]
-                wb_occ = scratch.occupied_slots(pcs[3])
-                wb_occ.update((row_d.control.read_barrier, row_d.control.write_barrier))
-                wb_occ.update(row_d.control.wait_slots)
-                sb_slot, reclaimed = pick_free_scoreboard(wb_occ)
-                if quad_gpr is not None and free_preds and not reclaimed:
-                    pred = free_preds[0]
-                    for offset, member in enumerate(group):
-                        member.resources = ProbeResources(quad_gpr + offset, pred, sb_slot, coalesced=True)
-                    packed_quads.append(PackedQuad(group, pcs[3], quad_gpr, pred, sb_slot))
-                    grouped_ids.update(member.site_id for member in group)
-                    pos += 4
-                    continue
-                quad_reason = (GPR_SHORTAGE if quad_gpr is None else
-                               PREDICATE_SHORTAGE if not free_preds else 'no free store barrier at writeback')
-        else:
-            quad_reason = 'fewer than 4 remaining sites'
-
-        # Tier 2 fallback: try SM90 64-bit WGMMA wait pair before falling back to immediate.
-        if pos + 1 < len(ordered):
-            pair_result = _try_pack_wgmma_pair(
-                ordered[pos], ordered[pos + 1], scratch, arch=arch, barrier_origins=barrier_origins,
-            )
-            if isinstance(pair_result, PackedPair):
-                pair_result.first.resources = ProbeResources(
-                    pair_result.pair_gpr, pair_result.guard_predicate, pair_result.scoreboard_slot,
+            if quad_reason is not None:
+                fallback[group[0].site_id] = quad_reason
+                break
+            quad_gpr = _pick_packed_quad_gpr(pcs, scratch)
+            unavail_d, _ = scratch.unavailable_at(pcs[3])
+            free_preds = [p for p in range(7) if f'P{p}' not in unavail_d]
+            row_d = scratch.by_pc[pcs[3]]
+            wb_occ = scratch.occupied_slots(pcs[3])
+            wb_occ.update((row_d.control.read_barrier, row_d.control.write_barrier))
+            wb_occ.update(row_d.control.wait_slots)
+            sb_slot, reclaimed = pick_free_scoreboard(wb_occ)
+            if quad_gpr is None or not free_preds or reclaimed:
+                fallback[group[0].site_id] = (
+                    GPR_SHORTAGE if quad_gpr is None else
+                    PREDICATE_SHORTAGE if not free_preds else 'no free store barrier at writeback'
                 )
-                pair_result.second.resources = ProbeResources(
-                    pair_result.pair_gpr + 1, pair_result.guard_predicate, pair_result.scoreboard_slot,
-                )
-                packed_pairs.append(pair_result)
-                grouped_ids.update((pair_result.first.site_id, pair_result.second.site_id))
-                pos += 2
-                continue
-        fallback[ordered[pos].site_id] = quad_reason
-        pos += 1
-
-    uniform64_singles: dict[int, tuple[int, int | None]] = {}
-    if packed_quads or packed_pairs:
-        unpaired = [rec for rec in physical if rec.site_id not in grouped_ids]
-        saved = (len(packed_quads) * (24 if compact else 15)
-                 + len(packed_pairs) * (8 if compact else 5))
-        demote_reason: str | None = None
-        if saved < len(unpaired):
-            demote_reason = (
-                f'uniform 64-bit fallback overhead ({len(unpaired)} singles) exceeds '
-                f'packed savings ({saved} insns)'
-            )
+                break
+            pred = free_preds[0]
+            for offset, member in enumerate(group):
+                member.resources = ProbeResources(quad_gpr + offset, pred, sb_slot, coalesced=True)
+            packed_quads.append(PackedQuad(group, pcs[3], quad_gpr, pred, sb_slot))
         else:
-            for rec in unpaired:
-                alloc = _pick_uniform64_single_gprs(rec, scratch)
-                if alloc is None:
-                    demote_reason = f'uniform 64-bit fallback single #{rec.site_id} lacks even GPR pair'
-                    break
-                uniform64_singles[rec.site_id] = alloc
-        if demote_reason is not None:
-            uniform64_singles.clear()
-            for quad in packed_quads:
-                for member in quad.members:
-                    member.resources = scratch.allocate_record(member.pc, member.site)
-                    fallback[member.site_id] = demote_reason
-            for pair in packed_pairs:
-                pair.first.resources = scratch.allocate_record(pair.first.pc, pair.first.site)
-                pair.second.resources = scratch.allocate_record(pair.second.pc, pair.second.site)
-                fallback[pair.first.site_id] = demote_reason
-                fallback[pair.second.site_id] = demote_reason
-            packed_quads.clear()
-            packed_pairs.clear()
-        else:
-            for rec in unpaired:
-                pair_lo, save_gpr = uniform64_singles[rec.site_id]
-                rec.resources = replace(rec.resources, clock_gpr=pair_lo, predicate_save_gpr=save_gpr)
+            return ProbeSchedule(physical, [], {}, packed_quads=packed_quads)
+        # Incomplete quad coverage would mix 8B and 16B strides; restore and degrade to Tier 2.
+        for quad in packed_quads:
+            for member in quad.members:
+                member.resources = scratch.allocate_record(member.pc, member.site)
+        packed_quads.clear()
 
-    return ProbeSchedule(
-        physical, [], fallback, packed_pairs=packed_pairs, uniform64_singles=uniform64_singles,
-        packed_quads=packed_quads,
-    )
+    # Tier 2 -> Tier 3 fail-closed degradation via 8-byte-aligned SM90 packed pairs.
+    tier2 = schedule_packed(physical, scratch, arch=arch, barrier_origins=barrier_origins, compact=compact)
+    return tier2
 
 
 def _store_offset(words: Sequence[int], slot: int) -> int:
@@ -1134,6 +1103,16 @@ def encode_records(
     quad_by_last = {quad.members[3].site_id: quad for quad in packed_quads}
     payload_pair_first = {pair.first.site_id for pair in packed_payload_pairs}
     payload_pair_by_second = {pair.second.site_id: pair for pair in packed_payload_pairs}
+    # STG.E.128 on ur_cursor_pair requires every record in the stream to keep cursor % 16 == 0.
+    all_16b_records = bool(records) and all(
+        r.site_id in skipped_followers
+        or r.site_id in quad_early or r.site_id in quad_by_last
+        or r.site_id in payload_pair_first or r.site_id in payload_pair_by_second
+        or r.resources.timer_and_tag is not None
+        or r.site.payload_width == 64
+        for r in records
+    )
+    cursor_16b_aligned = slab.size_bytes % 16 == 0 and all_16b_records
 
     for record in records:
         if record.site_id in skipped_followers:
@@ -1158,7 +1137,8 @@ def encode_records(
             record.words = build_sync_anchor_words(
                 record.site_id, slab.cursor_pair, timer_pair, regs.clock_gpr, tag, regs.guard_predicate,
                 regs.scoreboard_slot, r_save_pred=regs.predicate_save_gpr, reclaim_entry_wait=wait,
-                ring_wrap=slab.ring_wrap, stop_clamp=slab.stop_clamp, arch=arch,
+                ring_wrap=slab.ring_wrap, stop_clamp=slab.stop_clamp,
+                cursor_16b_aligned=cursor_16b_aligned, arch=arch,
             )
         else:
             payload = site.payload_register if site.payload_register is not None else 255
@@ -1169,7 +1149,8 @@ def encode_records(
                 payload_ur=site.payload_ur, payload_width=site.payload_width, coalesced=regs.coalesced,
                 early_ur_move=record.site_id in sunk_ids and site.payload_ur is not None,
                 elide_zero_payload=record.elided, r_save_pred=regs.predicate_save_gpr,
-                reclaim_entry_wait=wait, ring_wrap=slab.ring_wrap, stop_clamp=slab.stop_clamp, arch=arch,
+                reclaim_entry_wait=wait, ring_wrap=slab.ring_wrap, stop_clamp=slab.stop_clamp,
+                cursor_16b_aligned=cursor_16b_aligned, arch=arch,
             )
 
     for pair in packed_pairs:

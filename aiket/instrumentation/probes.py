@@ -196,7 +196,8 @@ def build_init_words(
     if not single_pair:
         words.append(encode_uiadd3_64_imm(ur_cursor_pair, ur_base_pair, WARP_HEADER_BYTES,
                                           _STALL_1, arch=arch))
-    quad_header = (not pack_entry_warpid and r_gt_pair % 4 == 0 and r_gt_pair <= 248
+    quad_header = (not pack_entry_warpid and slab_bytes % 16 == 0
+                   and r_gt_pair % 4 == 0 and r_gt_pair <= 248
                    and r_acc == r_gt_pair + 2 and r_tmp == r_gt_pair + 3)
     words.extend([
         encode_elect(p_init, Control(stall=2, yield_flag=False), arch=arch),
@@ -287,6 +288,7 @@ def build_reg_exit_flush_words(
     range_slots: tuple[tuple[int, int, int], ...] | list[tuple[int, int, int]],
     *,
     conditional_exit: bool,
+    slab_bytes: int = 0,
     arch: int = 90,
 ) -> list[int]:
     """Write register-only range pairs (r_lo, r_hi) once at warp EXIT.
@@ -303,7 +305,8 @@ def build_reg_exit_flush_words(
     idx = 0
     while idx < len(range_slots):
         offset, r_lo, r_hi = range_slots[idx]
-        if not conditional_exit and idx + 1 < len(range_slots):
+        if (not conditional_exit and slab_bytes > 0 and slab_bytes % 16 == 0 and offset % 16 == 0
+                and idx + 1 < len(range_slots)):
             next_offset, r_lo2, r_hi2 = range_slots[idx + 1]
             if (next_offset == offset + 8 and r_lo % 4 == 0 and r_lo <= 248
                     and (r_hi, r_lo2, r_hi2) == (r_lo + 1, r_lo + 2, r_lo + 3)):
@@ -406,6 +409,7 @@ def build_record_words(
     reclaim_entry_wait: int = 0,
     ring_wrap: CursorBounds | None = None,
     stop_clamp: CursorBounds | None = None,
+    cursor_16b_aligned: bool = False,
     arch: int = 90,
 ) -> list[int]:
     """Build one SM-clock probe with a 32-bit paired/scalar/zero or 64-bit 2-slot payload.
@@ -420,8 +424,9 @@ def build_record_words(
     wait_store_control = _store_control(sb_slot, stg_wait_stall)
     record_bytes = WARP_SYNC_RECORD_BYTES if payload_width == 64 else WARP_RECORD_BYTES
     if payload_width == 64 and coalesced:
-        # Pack [tag, payload_lo, payload_hi, 0] into the 4-aligned quad r_clk..r_clk+3
-        # so one STG.E.128 replaces 3-4 scalar STG.E instructions and intermediate waits.
+        # Pack [tag, payload_lo, payload_hi, 0] into the 4-aligned quad r_clk..r_clk+3.
+        # Emit STG.E.128 only when ur_cursor_pair is proven 16-byte aligned; otherwise
+        # emit two 8-byte-aligned STG.E.64 stores (still eliminating UR wait barriers).
         if payload_ur is not None:
             words.append(encode_mov_r_ur(r_clk + 1, payload_ur, _STALL_1, arch=arch))
             words.append(encode_mov_r_ur(r_clk + 2, payload_ur + 1, _STALL_1, arch=arch))
@@ -431,7 +436,11 @@ def build_record_words(
             words.append(encode_lea_imm(r_clk + 2, hi_src, 0, 0, _STALL_1))
         words.append(encode_lea_imm(r_clk + 3, 255, 0, 0, _STALL_1))
         words.extend(build_record_tag(site_id_1based, r_clk, r_clk, ur_cursor_pair, stop_clamp, arch=arch))
-        words.append(encode_stg_ur(r_clk, ur_cursor_pair, 0, p_guard, 128, wait_store_control, arch=arch))
+        if cursor_16b_aligned:
+            words.append(encode_stg_ur(r_clk, ur_cursor_pair, 0, p_guard, 128, wait_store_control, arch=arch))
+        else:
+            words.append(encode_stg_ur(r_clk, ur_cursor_pair, 0, p_guard, 64, store_control, arch=arch))
+            words.append(encode_stg_ur(r_clk + 2, ur_cursor_pair, 8, p_guard, 64, wait_store_control, arch=arch))
     else:
         if early_ur_move:
             # The sink scheduler proves the UR stable and the even pair free.
@@ -489,6 +498,7 @@ def build_sync_anchor_words(
     reclaim_entry_wait: int = 0,
     ring_wrap: CursorBounds | None = None,
     stop_clamp: CursorBounds | None = None,
+    cursor_16b_aligned: bool = False,
     arch: int = 90,
 ) -> list[int]:
     """Build a 2-slot (16-byte) inline (globaltimer64, sm_clock32) sync anchor probe.
@@ -503,9 +513,10 @@ def build_sync_anchor_words(
     """
     stg_wait_stall = arch_spec(arch).stg_wait_stall
     words = _elect_guard(p_guard, r_save_pred, reclaim_entry_wait, arch)
-    quad_sync = r_tag % 4 == 0 and r_tag <= 248 and r_clk == r_tag + 1 and r_gt_pair == r_tag + 2
+    quad_sync = r_tag % 4 == 0 and r_tag <= 248 and r_clk == r_tag and r_gt_pair == r_tag + 2
     if quad_sync:
-        # Pack [tag, gt_lo, sm_clock32, gt_hi] into r_tag..r_tag+3 and flush with one STG.E.128.
+        # Pack [tag, gt_lo, sm_clock32, gt_hi] into r_tag..r_tag+3.
+        # Use one STG.E.128 when ur_cursor_pair is proven 16-byte aligned, else two STG.E.64.
         words.extend([
             encode_cs2r_globaltimer64(r_gt_pair, _YIELD_13),
             encode_cs2r_clock32(r_tag, _STALL_6),
@@ -513,8 +524,14 @@ def build_sync_anchor_words(
             encode_lea_imm(r_tag + 2, r_tag, 0, 0, _STALL_1),
         ])
         words.extend(build_record_tag(site_id_1based, r_tag, r_tag, ur_cursor_pair, stop_clamp, arch=arch))
-        words.append(encode_stg_ur(r_tag, ur_cursor_pair, 0x00, p_guard, 128,
-                                   _store_control(sb_slot, stg_wait_stall), arch=arch))
+        if cursor_16b_aligned:
+            words.append(encode_stg_ur(r_tag, ur_cursor_pair, 0x00, p_guard, 128,
+                                       _store_control(sb_slot, stg_wait_stall), arch=arch))
+        else:
+            words.append(encode_stg_ur(r_tag, ur_cursor_pair, 0x00, p_guard, 64,
+                                       _store_control(sb_slot, 1), arch=arch))
+            words.append(encode_stg_ur(r_tag + 2, ur_cursor_pair, 0x08, p_guard, 64,
+                                       _store_control(sb_slot, stg_wait_stall), arch=arch))
     else:
         words.extend([
             encode_cs2r_globaltimer64(r_gt_pair, _YIELD_13),

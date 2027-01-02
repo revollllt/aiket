@@ -121,7 +121,7 @@ public:
                 }
                 // Compact 1-pair or register-only INIT: ur_base == ur_cursor, ELECT follows, tail UIADD3.64 or NOP closes INIT.
                 if (ur_base == ur_cursor && (next_lo & 0xFFFF) == 0x782F) {
-                    for (size_t delta : {7, 8, 10, 11}) {
+                    for (size_t delta : {6, 7, 8, 10, 11}) {
                         const size_t tail_off = offset + 16 * delta;
                         if (section.data.size() < tail_off + 16) continue;
                         const uint64_t tail_lo = little(section.data, tail_off, 8);

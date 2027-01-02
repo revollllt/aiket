@@ -45,8 +45,9 @@ class WidePayloadTests(SpliceTestCase):
                     stores[site_id] = [(word >> 40 & 0xFFFFFF, width_map[(word >> 73) & 7]) for word in probe]
                 self.assertEqual([len(stores[i]) for i in range(1, 7)], [1, 1, 1, 2, 1, 1])
                 if not narrow:
-                    self.assertEqual(stores[7], [(0, 16)])
-                    self.assertEqual(stores[8], [(0, 16)])
+                    # Mixed 8B + 16B stream can put cursor at 8 mod 16, so 16B records fail closed to 2x STG.E.64.
+                    self.assertEqual(stores[7], [(0, 8), (8, 8)])
+                    self.assertEqual(stores[8], [(0, 8), (8, 8)])
                 for visit in range(60):
                     clock, cursor, overflow = 1000, WARP_HEADER_BYTES, False
                     limit = WARP_HEADER_BYTES + capacity * 8

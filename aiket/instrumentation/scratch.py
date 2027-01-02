@@ -141,7 +141,10 @@ def allocate_warp_slab(
             # The second half of a retained 2-slot record (SYNC or 64-bit payload) can cross the logical limit.
             return lim, lim + (WARP_RECORD_BYTES if has_wide else 0)
         # An overflowing 2-slot record may follow a retained 2-slot record that straddles the limit.
-        return lim, lim + (3 if has_wide else 1) * WARP_RECORD_BYTES
+        size = lim + (3 if has_wide else 1) * WARP_RECORD_BYTES
+        if has_packed128:
+            size = (size + 15) & ~15
+        return lim, size
 
     eff_cap = (compact_fitted_capacity(capacity, overflow_mode=overflow_mode, has_wide=has_wide)
                if auto_capacity and sites else capacity)
@@ -424,7 +427,7 @@ class Scratch:
                 q = quads[0]
                 saved = next(reg for reg in free_sync if reg not in (q, q + 1, q + 2, q + 3)) if save_guard else None
                 return ProbeResources(
-                    q + 1, guard, slot, predicate_save_gpr=saved,
+                    q, guard, slot, predicate_save_gpr=saved,
                     reclaimed_scoreboard=reclaimed, coalesced=True, timer_and_tag=(q + 2, q),
                 )
             gprs = pick_free_gprs(unavailable, cap, 4 + int(save_guard))

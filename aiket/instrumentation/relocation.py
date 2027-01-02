@@ -181,6 +181,7 @@ def place_exits(
     reserved_gprs: Set[str] = frozenset(),
     reg_flush_slots: Sequence[tuple[int, int, int]] = (),
     reg_flush_exits: Set[int] | None = None,
+    reg_flush_slab_bytes: int = 0,
 ) -> ExitProbes:
     """Keep predicated exits off the fall-through path and share compatible cold stubs."""
     exit_reports_by_pc: dict[int, dict[str, object]] = {}
@@ -209,7 +210,8 @@ def place_exits(
                 if guard is None and len(slots) > 1:
                     raise ValueError(f'Multi-range register-only mode needs an extra free predicate at {location}')
             words.extend(build_reg_exit_flush_words(ur_base_pair, pred, guard, slot, slots,
-                                                    conditional_exit=conditional_flush, arch=arch))
+                                                    conditional_exit=conditional_flush,
+                                                    slab_bytes=reg_flush_slab_bytes, arch=arch))
         return words
 
     for row in exits:

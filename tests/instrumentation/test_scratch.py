@@ -191,7 +191,7 @@ class ScratchTests(SpliceTestCase):
                 _, report = self.splice_kernel(90, body, [StandaloneSite(304, phase, phase=phase)],
                                               register_count=16)
                 site = cast(list[dict[str, object]], report['sites'])[0]
-                self.assertEqual(site['scratch_gpr'], 1)
+                self.assertEqual(site['scratch_gpr'], 1 if phase == 'mark' else 8)
                 self.assertEqual(site['guard_predicate'], 1)
                 anchor = cast(list[dict[str, object]], report['exits'])[0]
                 self.assertEqual((anchor['gt_pair'], anchor['clk_gpr'], anchor['guard_predicate']), ([2, 3], 1, 1))
