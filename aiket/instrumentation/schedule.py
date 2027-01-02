@@ -567,8 +567,8 @@ def schedule_single_sinks(
                 if row.scheduling_mark or row.family not in PAYLOAD_SINK_FAMILIES:
                     stop_reason = 'outside payload sink window'
                     break
-            elif arch in (100, 120) and (row.scheduling_mark or '[' in row.text
-                                         or row.family not in SINK_REGISTER_FAMILIES):
+            elif arch in (100, 103, 120) and (row.scheduling_mark or '[' in row.text
+                                              or row.family not in SINK_REGISTER_FAMILIES):
                 stop_reason = f'outside SM{arch} register arithmetic'
                 break
             if row.family in SINK_STOP_FAMILIES:

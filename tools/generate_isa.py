@@ -90,15 +90,18 @@ def generate(directory: Path, *, all_families: bool = False) -> str:
     """Intern identical physical layouts across targets, keeping selection architecture-specific."""
     layouts: dict[Layout, int] = {}
     rules: dict[tuple[int, int, str], list[tuple[str, int, int, int, Selectors]]] = defaultdict(list)
-    for arch in (90, 100, 120):
+    for arch in (90, 100, 103, 120):
         source_path = directory / f'sm{arch}_1.txt'
         if not source_path.exists():
             continue
         enums, classes = descriptions(source_path.read_text())
         for name, body in classes.items():
             opcodes, encoded = body.split('\nOPCODES\n')[1].split('\nENCODING\n')
-            # Ignore pipeline aliases. UIADD3.64 is a distinct opcode in the same family.
-            (mnemonic, binary), = re.findall(r'^\s*([A-Z][A-Z0-9_.]*)\s*=\s*0b([01]+);', opcodes, re.M)
+            # Ignore pipeline aliases and internal __HIR stubs. UIADD3.64 is a distinct opcode in the same family.
+            matches = re.findall(r'^\s*([A-Z][A-Z0-9_.]*)\s*=\s*0b([01]+);', opcodes, re.M)
+            if not matches:
+                continue
+            (mnemonic, binary), = matches
             family = mnemonic.partition('.')[0]
             if not all_families and family not in TRACE_FAMILIES:
                 continue

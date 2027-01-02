@@ -31,7 +31,7 @@ class Stg128EmitterTests(unittest.TestCase):
     def test_packed_quad_and_payload_pair_instruction_counts_and_stalls(self) -> None:
         std_bounds = CursorBounds(base_pair=4, offset_ur=6, limit_predicate=0, limit_bytes=8168)
         cmp_bounds = CursorBounds(base_pair=4, offset_ur=None, limit_predicate=None, limit_bytes=8168, slab_bytes=8192)
-        for arch in (90, 100, 120):
+        for arch in (90, 100, 103, 120):
             for label, bounds, exp_quad, exp_pp in (
                 ('standard', std_bounds, 13, 11),
                 ('compact', cmp_bounds, 16, 14),
@@ -138,7 +138,7 @@ class Packed128ScheduleTests(SpliceTestCase):
             StandaloneSite(0x10, 'anchor', name='anchor', phase='sync'),
         ]
         # capacity=5 with has_wide=True => limit=72, padding=24, slab=96 (16B aligned).
-        for arch in (90, 100, 120):
+        for arch in (90, 100, 103, 120):
             with self.subTest(arch=arch):
                 words, report = self.splice_kernel(arch, body, sites, capacity=5, register_count=32)
                 self.assertEqual(report['warp_slab_bytes'], 96)
@@ -164,7 +164,7 @@ class Packed128ScheduleTests(SpliceTestCase):
             ('EXIT', encode_exit(7, False, ctrl)),
         ]
         sites = [StandaloneSite(16 * i, f's{i}', name=f's{i}', phase='mark') for i in range(4)]
-        for arch in (100, 120):
+        for arch in (100, 103, 120):
             with self.subTest(arch=arch):
                 imm, _ = self.splice_kernel(arch, straight, sites, register_count=32, probe_schedule='immediate')
                 pck, rep = self.splice_kernel(arch, straight, sites, register_count=32, probe_schedule='packed128')
@@ -208,7 +208,7 @@ class Packed128ScheduleTests(SpliceTestCase):
             StandaloneSite(0x00, 'a', name='a', phase='start', payload_register=10),
             StandaloneSite(0x10, 'a', name='a', phase='end', payload_ur=12),
         ]
-        for arch in (90, 100, 120):
+        for arch in (90, 100, 103, 120):
             with self.subTest(arch=arch):
                 imm, _ = self.splice_kernel(arch, body, sites, register_count=32, probe_schedule='immediate')
                 pck, rep = self.splice_kernel(arch, body, sites, register_count=32, probe_schedule='packed128')

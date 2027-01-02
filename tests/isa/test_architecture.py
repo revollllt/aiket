@@ -98,14 +98,15 @@ class ArchitectureTests(unittest.TestCase):
             self.assertEqual(((word >> (hi - 13)) & 0x3fff) * 4, expected)
 
     def test_supported_architecture_facts(self) -> None:
-        self.assertEqual(SUPPORTED_ARCHS, {90, 100, 120})
-        sm90, sm100, sm120 = arch_spec(90), arch_spec(100), arch_spec(120)
+        self.assertEqual(SUPPORTED_ARCHS, {90, 100, 103, 120})
+        sm90, sm100, sm103, sm120 = arch_spec(90), arch_spec(100), arch_spec(103), arch_spec(120)
         self.assertEqual(sm90.c0_dim_offsets, (0, 4, 8, 12, 16))
-        self.assertEqual(sm100.c0_dim_offsets, (0x360, 0x364, 0x368, 0x370, 0x374))
-        self.assertEqual(sm120.c0_dim_offsets, (0x360, 0x364, 0x368, 0x370, 0x374))
+        for spec in (sm100, sm103, sm120):
+            self.assertEqual(spec.c0_dim_offsets, (0x360, 0x364, 0x368, 0x370, 0x374))
         for spec, limit, urz, life_cap, ldcu, elect in (
             (sm90, 62, 63, None, False, False),
             (sm100, 79, 255, 62, True, True),
+            (sm103, 79, 255, 62, True, True),
             (sm120, 79, 255, 62, True, True),
         ):
             with self.subTest(arch=spec.arch):
@@ -324,14 +325,15 @@ class ArchitectureTests(unittest.TestCase):
             for idx, (asm, gpr, ugpr, up) in enumerate(asm_rows)
         )
         words = b''.join(Control(stall=1).apply(0).to_bytes(16, 'little') for _ in asm_rows)
-        image = Mock(spec=Cubin, arch=100, text=words, kernel='kernel')
-        image.indirect_targets.return_value = {}
-        rows = parse_life_listing(image, listing)
-        self.assertEqual(len(rows), len(asm_rows))
-        holds = pending_register_holds(rows)
-        self.assertIn(0xA0, holds)
-        succ = {row.pc: ({row.pc + 16} if i + 1 < len(rows) else set()) for i, row in enumerate(rows)}
-        # Slotless LDTM at 0x60 keeps R4..R7 protected before FADD2 at 0x70 reads them.
-        self.assertTrue({'R4', 'R5', 'R6', 'R7'} <= unbarriered_async_writes(rows, succ)[0x70])
-        # Slotless UTCHMMA at 0x40 keeps gdesc UR2..UR5 protected before UTCBAR at 0x50.
-        self.assertTrue({'UR2', 'UR3', 'UR4', 'UR5'} <= unbarriered_async_reads(rows, succ)[0x50])
+        for arch in (100, 103):
+            image = Mock(spec=Cubin, arch=arch, text=words, kernel='kernel')
+            image.indirect_targets.return_value = {}
+            rows = parse_life_listing(image, listing)
+            self.assertEqual(len(rows), len(asm_rows))
+            holds = pending_register_holds(rows)
+            self.assertIn(0xA0, holds)
+            succ = {row.pc: ({row.pc + 16} if i + 1 < len(rows) else set()) for i, row in enumerate(rows)}
+            # Slotless LDTM at 0x60 keeps R4..R7 protected before FADD2 at 0x70 reads them.
+            self.assertTrue({'R4', 'R5', 'R6', 'R7'} <= unbarriered_async_writes(rows, succ)[0x70])
+            # Slotless UTCHMMA at 0x40 keeps gdesc UR2..UR5 protected before UTCBAR at 0x50.
+            self.assertTrue({'UR2', 'UR3', 'UR4', 'UR5'} <= unbarriered_async_reads(rows, succ)[0x50])

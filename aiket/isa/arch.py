@@ -1,4 +1,4 @@
-"""Architecture facts used by the SM90, SM100, and SM120 decoders and probe encoders."""
+"""Architecture facts used by the SM90, SM100, SM103, and SM120 decoders and probe encoders."""
 from dataclasses import dataclass
 
 
@@ -30,6 +30,13 @@ SM100 = ArchSpec(
     dim_load_stall=2, pointer_load_stall=6, stg_wait_stall=4,
     nvdisasm_ugpr_life_cap=62, max_scratch_ur=62,
 )
+SM103 = ArchSpec(
+    arch=103, c0_dim_offsets=(0x360, 0x364, 0x368, 0x370, 0x374),
+    # SM103 Blackwell Ultra shares SM100's LDCU/URZ=255/ELECT encoding and c[0x0] dim offsets.
+    max_encodable_ur=79, urz_encoding=255, use_ldcu=True, elect_uses_sm120_encoding=True,
+    dim_load_stall=2, pointer_load_stall=6, stg_wait_stall=4,
+    nvdisasm_ugpr_life_cap=62, max_scratch_ur=62,
+)
 SM120 = ArchSpec(
     arch=120, c0_dim_offsets=(0x360, 0x364, 0x368, 0x370, 0x374),
     # SM120 has 80 architectural URs (UR0..UR79); the 8-bit operand field encodes URZ as 255.
@@ -37,7 +44,7 @@ SM120 = ArchSpec(
     dim_load_stall=2, pointer_load_stall=6, stg_wait_stall=4,
     nvdisasm_ugpr_life_cap=62, max_scratch_ur=62,
 )
-SUPPORTED_ARCHS = frozenset({SM90.arch, SM100.arch, SM120.arch})
+SUPPORTED_ARCHS = frozenset({SM90.arch, SM100.arch, SM103.arch, SM120.arch})
 
 
 def arch_spec(arch: int) -> ArchSpec:
@@ -45,6 +52,8 @@ def arch_spec(arch: int) -> ArchSpec:
         return SM90
     if arch == SM100.arch:
         return SM100
+    if arch == SM103.arch:
+        return SM103
     if arch == SM120.arch:
         return SM120
     raise ValueError(f'Unsupported architecture: sm_{arch}')
